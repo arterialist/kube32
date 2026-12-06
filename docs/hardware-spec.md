@@ -1,6 +1,6 @@
 # Hardware
 
-Kube32 runs on ESP32-S3 microcontrollers with 8 MB of flash, and on the ESP32-S31 ([ESP32-S31-Function-CoreBoard-1](#esp32-s31-function-coreboard-1)). One firmware image per chip boots both cluster roles:
+Kube32 runs on ESP32-S3 microcontrollers with 8 MB of flash, and on the ESP32-S31 ([ESP32-S31-Function-CoreBoard-1](#esp32-s31-function-coreboard-1) and [ESP-Mosaico](#esp-mosaico)). One firmware image per chip boots both cluster roles:
 
 | Role | Reference board | PSRAM | Console |
 | --- | --- | --- | --- |
@@ -11,14 +11,15 @@ A board with PSRAM defaults to the control plane. A board without PSRAM defaults
 
 ## Board profiles and labels
 
-Select the peripheral profile with `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|generic`. The ESP32-S31 image has the `s31-coreboard` profile, and the ESP32-S3 image the others:
+Select the peripheral profile with `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|esp-mosaico|generic|auto` (`display` aliases `cardputer`, and `kit` aliases `esp-mosaico`). `K32_CMD:BOARD:auto` (or `K32_CMD:BOARD:`) erases the NVS key so ESP32-S31 boards fall back to eFuse auto-detection (`esp-mosaico`), whereas `K32_CMD:BOARD:generic` stores `generic` in NVS and overrides auto-detection. The ESP32-S31 image includes `s31-coreboard` and `esp-mosaico` alongside the ESP32-S3 profiles:
 
 | Profile | Labels | Allocatable peripherals | Default bus pins |
 | --- | --- | --- | --- |
 | `generic` | `kube32.io/board: generic` | 33 GPIO, 10 ADC, 2 I2C, 2 UART, chip temperature | I2C0 on GPIO 8/9, UART1 on GPIO 17/18 |
 | `cardputer` | `kube32.io/board: cardputer` | 11 GPIO, 3 ADC, 1 I2C, 1 UART, chip temperature | I2C0 or UART1 on Grove port GPIO 2/1 |
 | `atoms3-lite` | `kube32.io/board: atoms3-lite` | 9 GPIO, 6 ADC, 1 I2C, 1 UART, 3 RMT TX, RGB LED, chip temperature | I2C0 or UART1 on Grove port GPIO 2/1; RMT TX on GPIO 4 (IR LED) |
-| `s31-coreboard` | `kube32.io/board: s31-coreboard` | 22 GPIO and 3 input-only pins, 8 ADC, 2 I2C, 2 UART, 3 RMT TX, speaker, microphone, RGB LED, chip temperature | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
+| `s31-coreboard` | `kube32.io/board: s31-coreboard` | 22 GPIO and 1 input-only pin (GPIO 61), 8 ADC, 2 I2C, 2 UART, 3 RMT TX, speaker, microphone, RGB LED, chip temperature | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
+| `esp-mosaico` | `kube32.io/board: esp-mosaico`, `kube32.io/board-revision: v1.0\|v1.2` | Fixed I2C0, 0 UART, 4 RMT TX (2 with Interaction Module), GPIO 7 input-only, display, 5-point touch, speaker, mic, IMU, motor, plus Camera/Interaction modules | Fixed BSP I2C0 on GPIO 56/3 (`v1.2`) or GPIO 0/1 (`v1.0`) at 400 kHz |
 
 Control plane nodes also carry the `node-role.kubernetes.io/control-plane` label, and worker nodes carry `node-role.kubernetes.io/worker`. Every node carries `kubernetes.io/arch` (`xtensa` on the ESP32-S3, `riscv32` on the RISC-V chips) and `kubernetes.io/os` (`freertos` on a board), the same values as its `status.nodeInfo.architecture` and `operatingSystem` ([Node labels and system info](api-reference.md#node-labels-and-system-info)).
 
@@ -50,7 +51,7 @@ K32_CMD:BOARD:atoms3-lite
 
 ## ESP32-S31-Function-CoreBoard-1
 
-The Espressif ESP32-S31-Function-CoreBoard-1 carries an ESP32-S31-WROOM-3 module: a dual-core RISC-V ESP32-S31 at 320 MHz with Wi-Fi 6, 16 MB of quad SPI flash and 16 MB of octal PSRAM. Its node reports `kubernetes.io/arch: riscv32`, and with PSRAM it defaults to the control plane. The console runs on both Type-C ports: USB Serial/JTAG, and the CP2102N USB-to-UART bridge on UART0. [ESP32-S31](#esp32-s31) shows how to build and flash the firmware. The `s31-coreboard` profile drives the on-board audio and LED and offers pods the header pins that nothing on the board uses:
+The Espressif ESP32-S31-Function-CoreBoard-1 carries an ESP32-S31-WROOM-3 module: a dual-core RISC-V ESP32-S31 at 320 MHz with Wi-Fi 6, 16 MB of quad SPI flash and 16 MB of octal PSRAM. Its node reports `kubernetes.io/arch: riscv32`, and with PSRAM it defaults to the control plane. When built with the `sdkconfig.coreboard` overlay, the console runs on both Type-C ports: USB Serial/JTAG, and the CP2102N USB-to-UART bridge on UART0. [ESP32-S31](#esp32-s31) shows how to build and flash the firmware. The `s31-coreboard` profile drives the on-board audio and LED and offers pods the header pins that nothing on the board uses:
 
 | Function | GPIO |
 | --- | --- |
@@ -62,16 +63,41 @@ The Espressif ESP32-S31-Function-CoreBoard-1 carries an ESP32-S31-WROOM-3 module
 | Gigabit Ethernet PHY (RGMII, MDIO, reset, interrupt), reserved | 4 to 19 |
 | USB-to-UART bridge (UART0), reserved | TX 58, RX 59 |
 | Header J2 | 0 to 3, 20 to 25, 35, 38 to 40, 42 to 49 |
-| Header J2, strapping pins, input only | 36, 37 |
+| Header J2, strapping pins (reserved by `KUBE32_RESERVED_GPIO_MASK`) | 36, 37 |
 
 ADC1 channels 0 to 7 sample GPIO 42 to 49, all on the header. The ESP32-S31's ADC has one input range and returns 12-bit readings. GPIO 4, on the header, is also the Ethernet PHY's interrupt line, so the profile reserves it. The Ethernet port and the USB 2.0 host port are not supported yet: the node uses Wi-Fi, and the PHY's pins stay reserved.
 
 ```sh
-# on the board's console
+# on the board's console (with sdkconfig.coreboard)
 K32_CMD:BOARD:s31-coreboard
 ```
 
 Measured on the board: 20.83 million wasm3 operations per second (`kube32.io/interp-mops`; 9.65 on an AtomS3 Lite), 15.19 MB of PSRAM free with the node running, and 8 ms to load and compile a 3.5 KB pod. The chip's temperature sensor reads whole degrees: chips of revision v0.0 carry no calibration for it in eFuse.
+
+## ESP-Mosaico
+
+The ESP-Mosaico (`esp-mosaico`, alias `kit`) is an ESP32-S31 board with 16 MB flash, octal PSRAM, a 480x480 AMOLED touchscreen, audio codec, motion sensors, vibration motor, and two expansion slots. When NVS has no `board` setting, ESP32-S31 firmware reads eFuse `USER_DATA` (`bsp_board_variant_get()`) at boot and selects `esp-mosaico` automatically, labeling the node with `kube32.io/board: esp-mosaico` and `kube32.io/board-revision: v1.0` or `v1.2`.
+
+| Function | Pins / Address |
+| --- | --- |
+| CO5300 QSPI AMOLED, 480x480 RGB565, on SPI2 | CS 50, DATA0..3 36/51/35/9, TE 43; `v1.2` SCL 42 / RST 44 (`v1.0` SCL 44 / RST 42) |
+| CST9220 5-point capacitive touch | I2C0 `0x5A`, INT GPIO 6 |
+| ES8311 audio codec & PA | I2C0 `0x19`; I2S0 MCLK 54, BCLK 37, WS 49, DOUT 52, DIN 40, PA enable GPIO 45 |
+| BMI270 IMU | I2C0 `0x69` (`kube32.io/imu: bmi270`, `hardware.kube32.io/imu`) |
+| Dual BMM150 magnetometers | I2C0 `0x11`, `0x12` (`kube32.io/magnetometer: bmm150`) |
+| BQ27220 battery fuel gauge | I2C0 `0x55` (`kube32.io/battery: bq27220`) |
+| Vibration motor | GPIO 8, active-high MOSFET (`kube32.io/motor: true`, `hardware.kube32.io/motor`) |
+| AI button / Boot button | GPIO 7 (`input_only_gpio_mask`, active-low) / GPIO 61 (`KUBE32_INPUT_GPIO_MASK`) |
+| `VCC_3V3_CTRL` / SPI3 NAND flash (reserved) | GPIO 60 (active-low) / GPIO 20 to 25 |
+| Board I2C0 (borrowed BSP bus, 400 kHz) | `v1.2`: SDA 56, SCL 3; `v1.0`: SDA 0, SCL 1 (`0x19`, `0x5A` reserved; `0x50`/`0x51` reserved on `v1.0`) |
+| Subboard I2C1 (`v1.2`, module manager & SCCB) | SDA 0, SCL 1; slot EEPROMs `0x50` (left, GPIO 14) and `0x51` (right, GPIO 39) |
+
+The node probes left and right expansion slots via EEPROM at boot (`K32_CMD:MODULES` prints slot state) and publishes `mosaico.kube32.io/slot-left` and `mosaico.kube32.io/slot-right` labels alongside `hardware.kube32.io/camera: "true"` and `hardware.kube32.io/interact: "true"`:
+
+- **Left-slot Camera Module**: OV3640 (640x480 at 30 fps) or SC101IOT (1280x720 at 25 fps) persistent DVP YUV422 UYVY stream, hardware JPEG encoder, and PPA UYVY-to-RGB565 display preview. Reserves GPIOs 4, 12 to 19, 33, 34, 48, 53, 55 and SCCB addresses `0x30`, `0x3C`, `0x68`.
+- **Right-slot Interaction Module**: 6x WS2812 RGB LEDs (firmware caps brightness to 48/255), AS312 PIR motion sensor, GL5506 LDR light sensor, 38 kHz NEC IR transmitter, and 2 buttons (GPIO or Touch mode). Consumes 2 RMT TX channels and reserves its mapped slot pins.
+
+The default `sdkconfig.defaults.esp32s31` disables USB-Serial/JTAG (GPIO 33 and 34 are used by the Camera module's D2 and flash pins) and runs the console over TinyUSB CDC-ACM on the USB OTG port (`CONFIG_KUBE32_CONSOLE_USB_OTG=y`) plus UART0 (GPIO 58/59). Flash ESP-Mosaico builds with [`tools/kit_flash.py`](flashing-troubleshooting.md#esp-mosaico-safe-flashing), never `scripts/flash.sh` or `esptool erase-flash`.
 
 ## Memory budget
 
@@ -79,8 +105,9 @@ The firmware reserves contiguous pod memory at boot before Wi-Fi initializes:
 
 | Board type | Boot reservation | Pod allocation |
 | --- | --- | --- |
-| With PSRAM | One 1,284 KiB PSRAM block, 64 KiB shared interpreter stack in PSRAM | Serves a large linear memory of at least half the block from its start, up to 1,280 KiB, and every other pod allocation from its end down. When the block is full, pods take PSRAM above the system reserve, never internal RAM. The kubelet admits a pod against the block's free part plus that PSRAM. Ticks and events run on two pod workers, one per core (the core 0 worker on its own 68 KiB stack, taken from the block: allocatable memory and the largest linear memory are 68 KiB smaller); other pod calls run one at a time on the 64 KiB stack |
-| Without PSRAM | 80 KiB internal RAM pool block holding the 28 KiB shared interpreter stack, 24 KiB system heap reserve, 1 KiB log ring per pod | Serves all pod allocations from the pool block first, falling back to the general heap when full. The kubelet admits a pod only when its estimated footprint fits in the pool block. Serializes all pod calls on the 28 KiB stack (`app_main` pods require PSRAM). The kubelet refuses API responses over 16 KB |
+| With PSRAM (`>= 8 MiB`, e.g., ESP32-S31) | One 4,100 KiB (`4 MiB + 4 KiB`) PSRAM block, 64 KiB shared interpreter stack in PSRAM | Serves a large linear memory of at least half the block from its start, and every other pod allocation from its end down. When the block is full, pods take PSRAM above the system reserve, never internal RAM. Ticks and events run on two pod workers, one per core; **both** workers allocate their own 68 KiB stack from the block (136 KiB total when both fit), leaving the 64 KiB shared stack free for HTTP `k32_handle` and kubelet calls without mutex contention |
+| With PSRAM (`< 8 MiB`, e.g., 2 MB ESP32-S3) | One 1,284 KiB PSRAM block, 64 KiB shared interpreter stack in PSRAM | Same allocation policy and dual 68 KiB worker stacks (up to 136 KiB from the block; Core 1 falls back to an 8 KiB stack + shared stack if the pool lacks room). Allocatable memory and largest linear memory exclude the reserved worker stack bytes |
+| Without PSRAM | 80 KiB internal RAM pool block (`56 KiB` when free internal SRAM is under 260 KiB, such as ESP32-C3), separate 28 KiB shared interpreter stack, 24 KiB system heap reserve, 1 KiB log ring per pod | Serves all pod allocations from the pool block first, falling back to the general heap when full. The kubelet admits a pod only when its estimated footprint fits in the pool block. Serializes all pod calls on the 28 KiB stack (`app_main` pods require PSRAM). The kubelet refuses API responses over 16 KB |
 
 Without PSRAM, network buffers come from internal RAM. The Wi-Fi station uses a 576-byte MTU, ~650 bytes per frame, with 12 dynamic RX and 12 dynamic TX buffers. Each socket holds up to 4 unread and 2 out-of-order segments. The pod HTTP server queues one connection, keeps two idle, and returns 503 when free internal heap is under 10 KB.
 
@@ -101,11 +128,13 @@ Check free internal RAM and PSRAM on the serial console with `K32_CMD:STATUS`.
 | `kube32.io/heap-free` annotation | Free internal RAM | Free internal RAM |
 | `kube32.io/psram-free` annotation | Free PSRAM | not reported |
 
-The system-reserved PSRAM is what the node keeps for its own allocations and never offers to pods: the object store, the JSON of list and watch responses, the controllers' working sets, the console relay and firmware staging. `capacity` less `allocatable` covers it, as `system-reserved` and `kube-reserved` do in Kubernetes. A control plane keeps 192 KiB and a worker with PSRAM keeps 64 KiB. `K32_CMD:SYSRESERVE:<size>` sets another figure from the next boot on (16 KiB to 1 MiB), and `kube32-sim --system-reserved` sets it for the modelled heap. `K32_CMD:PODCORES:<1|2>` sets the number of [pod workers](architecture/wasm-runtime.md#pod-workers) from the next boot on (2 by default on a board with PSRAM).
+The system-reserved PSRAM is what the node keeps for its own allocations and never offers to pods: the object store, the JSON of list and watch responses, the controllers' working sets, the console relay, camera/JPEG buffers, and firmware staging. `capacity` less `allocatable` covers it, as `system-reserved` and `kube-reserved` do in Kubernetes. On 2 MiB PSRAM boards, a control plane keeps 192 KiB and a worker keeps 64 KiB; on `>= 8 MiB` PSRAM boards (ESP32-S31), a control plane keeps 2 MiB and a worker keeps 1 MiB. `K32_CMD:SYSRESERVE:<size>` sets another figure from the next boot on (`16Ki` to `8Mi`), and `kube32-sim --system-reserved` sets it for the modelled heap. `K32_CMD:PODCORES:<1|2>` sets the number of [pod workers](architecture/wasm-runtime.md#pod-workers) from the next boot on (2 by default on a board with PSRAM).
 
-The 192 KiB come from the control plane's peak use of PSRAM above its boot level. A list copies every object it returns and the controllers each hold a working set of that size, so the peak grows with the number of pods: it measured 109 KiB with a few pods and passed 122 KiB with the node full. 192 KiB leave half again as much as that peak, and a node that needs more raises the figure. When PSRAM runs out anyway, a controller pass or an API request that cannot allocate ends with a log line (`pass skipped: std::bad_alloc`, or a `503` Status for the request) and the next pass runs a second later.
+The 192 KiB minimum on 2 MiB boards comes from the control plane's peak use of PSRAM above its boot level. A list copies every object it returns and the controllers each hold a working set of that size, so the peak grows with the number of pods: it measured 109 KiB with a few pods and passed 122 KiB with the node full. 192 KiB leave half again as much as that peak, and a node that needs more raises the figure. When PSRAM runs out anyway, a controller pass or an API request that cannot allocate ends with a log line (`pass skipped: std::bad_alloc`, or a `503` Status for the request) and the next pass runs a second later.
 
-A control plane also sets 64 KiB of PSRAM aside at boot for its large allocations. Its heap holds thousands of small objects that live for minutes (stored objects, buffers, task stacks), and once they are spread over PSRAM the free memory lies in pieces of a few KiB, while a list, a copy of a large object or a controller's working set needs one block of 4 to 60 KiB. Allocations over 4 KiB go to the region first and to the heap when it has no room. Only large blocks share the region, and most of them live for one request or one pass, so it stays in large pieces. The API server's workers allocate their request scratch at start, so a request whose objects are under 4 KiB needs no larger block. Allocatable `memory` leaves the region out. The `[MEM]` console lines report the largest free PSRAM block and, for the region, its free bytes, its largest free block and the allocations it had no room for.
+A control plane also sets PSRAM aside at boot for its large allocations: 64 KiB on 2 MiB boards, or 256 KiB on `>= 8 MiB` PSRAM boards. Its heap holds thousands of small objects that live for minutes (stored objects, buffers, task stacks), and once they are spread over PSRAM the free memory lies in pieces of a few KiB, while a list, a copy of a large object or a controller's working set needs one block of 4 to 60 KiB. Allocations over 4 KiB go to the region first and to the heap when it has no room. Only large blocks share the region, and most of them live for one request or one pass, so it stays in large pieces. The API server's workers allocate their request scratch at start, so a request whose objects are under 4 KiB needs no larger block. Allocatable `memory` leaves the region out. The `[MEM]` console lines report the largest free PSRAM block and, for the region, its free bytes, its largest free block and the allocations it had no room for.
+
+On PSRAM boards, control-plane HTTP, kubelet, pod-server, and ingress tasks are pinned to Core 0 at priority 4 so pod workers (priority 5 on Core 1 and Core 0) are not starved of CPU, while fast I/O pumps (`k32_ipc_disp`, `k32_sse`, `k32_relay`, `k32_cdc`) run on Core 0 at priority 6, `k32_storage` at priority 10, and `k32_console` at priority 11. On ESP32-S31, `sdkconfig.defaults.esp32s31` also configures Wi-Fi and lwIP to prefer PSRAM buffers (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`).
 
 Allocatable figures stay the same while pods start and stop. The scheduler subtracts what bound pods request, and the kubelet admits each pod against what is free now. The kubelet writes the annotations with each heartbeat, in bytes. `MemoryPressure` compares free internal RAM with 24 KiB.
 
@@ -129,7 +158,10 @@ Layout in `partitions.csv` for 8 MB flash:
 | `journal` | `0x6A0000` | 1 MB | Raw object store journal (`data`, subtype `0x40`), used when no microSD card is mounted |
 | `storage` | `0x7A0000` | 384 KB | FAT filesystem with wear levelling at `/data`, used when no microSD card is mounted |
 
-`partitions-esp32s31.csv` has the same partitions on 16 MB of flash, with 5 MB app slots for the ESP32-S31 image of about 3.5 MB: `ota_0` at `0x20000`, `ota_1` at `0x520000`, `journal` (1 MB) at `0xA20000` and `storage` (4.9 MB) at `0xB20000`. The ESP32-S31's bootloader starts at `0x2000`.
+On 16 MB ESP32-S31 boards:
+
+- **`partitions-kit.csv` (ESP-Mosaico, default in `sdkconfig.defaults.esp32s31`)**: preserves the factory first 2 MiB untouched (`otadata` `0x9000`, `phy_init` `0xb000`, `sysmeta` `0xc000` 80 KB, `vibe_mode` `0x20000` 1.75 MB, `coredump` `0x1e0000` 128 KB) and places kube32 partitions starting at `0x200000`: `nvs` (64 KB at `0x200000`), `ota_0` (5 MB at `0x210000`), `ota_1` (5 MB at `0x710000`), `journal` (1 MB at `0xc10000`), and `storage` (2.94 MB at `0xd10000`).
+- **`partitions-coreboard.csv` / `partitions-esp32s31.csv` (`sdkconfig.coreboard`)**: mirrors `partitions.csv` on 16 MB flash with 5 MB app slots: `ota_0` at `0x20000`, `ota_1` at `0x520000`, `journal` (1 MB) at `0xA20000`, and `storage` (4.88 MB, `0x4E0000`) at `0xB20000`. The ESP32-S31's bootloader starts at `0x2000`.
 
 ## Other targets
 
@@ -137,7 +169,7 @@ The firmware also builds with ESP-IDF 6.1 for the ESP32-C3 (`sdkconfig.defaults.
 
 ### ESP32-S31
 
-No ESP-IDF release supports the ESP32-S31 yet. The firmware builds with ESP-IDF master at commit `7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe`, the commit CI builds with. `sdkconfig.defaults.esp32s31` sets 16 MB of quad SPI flash at 80 MHz, octal PSRAM at 200 MHz, the cores at 320 MHz and `partitions-esp32s31.csv`:
+No ESP-IDF release supports the ESP32-S31 yet. The firmware builds with ESP-IDF master at commit `7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe`, the commit CI builds with. `sdkconfig.defaults.esp32s31` sets 16 MB of quad SPI flash at 80 MHz (QIO), octal PSRAM at 200 MHz, the cores at 320 MHz, USB OTG CDC-ACM console, and `partitions-kit.csv` for ESP-Mosaico:
 
 ```sh
 # in an ESP-IDF clone
@@ -146,12 +178,17 @@ git checkout FETCH_HEAD
 git submodule update --init --recursive --depth 1
 ./install.sh esp32s31
 . ./export.sh
-# in the kube32 checkout
+
+# ESP-Mosaico (uses partitions-kit.csv; scripts/flash.sh refuses partitions-kit.csv builds)
 idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkconfig build
-scripts/flash.sh --build build-esp32s31 <serial port>
+tools/kit_flash.py --build build-esp32s31 --from-console <serial port> --write
+
+# ESP32-S31-Function-CoreBoard-1 (overlay sdkconfig.coreboard for partitions-coreboard.csv + USB-Serial/JTAG)
+idf.py -B build-coreboard -DIDF_TARGET=esp32s31 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s31;sdkconfig.coreboard" -DSDKCONFIG=build-coreboard/sdkconfig build
+scripts/flash.sh --build build-coreboard <serial port>
 ```
 
-Flashing the ESP32-S31 takes esptool 5.6 or later, which ESP-IDF at that commit installs; PlatformIO's esptool 5.4 cannot flash it. `scripts/flash.sh --build` picks an esptool that is new enough and writes the parts that `flash_args` in the build directory lists, the bootloader at `0x2000`. The browser installer writes ESP32-S3 releases only.
+Flashing the ESP32-S31 takes esptool 5.6 or later, which ESP-IDF at that commit installs; PlatformIO's esptool 5.4 cannot flash it. `tools/kit_flash.py` is dry-run by default (pass `--write` to flash) and never touches the retained first 2 MiB of factory flash except the partition table at `0x8000`. `scripts/flash.sh --build` flashes `partitions-coreboard.csv` builds using `flash_args` from the build directory. The browser installer writes ESP32-S3 releases only.
 
 ## Linux boards
 
@@ -209,24 +246,25 @@ The unit starts with the user's systemd instance, which the board's image starts
 
 ## Console over USB OTG
 
-On a board whose USB port is wired to the USB OTG peripheral rather than USB-Serial/JTAG, the node's console runs as a CDC-ACM port. Build with `CONFIG_KUBE32_CONSOLE_USB_OTG` (`sdkconfig.defaults.usb-otg`: `idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.usb-otg"`). `K32_CMD:*` lines, the log stream and `tools/kube32_serial_gateway.py` run over it without a USB-serial adapter. It is off by default: the default console stays USB-Serial/JTAG.
+On a board whose USB port is wired to the USB OTG peripheral rather than USB-Serial/JTAG, the node's console runs as a CDC-ACM port. On ESP32-S3, build with `CONFIG_KUBE32_CONSOLE_USB_OTG` (`sdkconfig.defaults.usb-otg`: `idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.usb-otg"`), where it is off by default. On ESP32-S31 (`sdkconfig.defaults.esp32s31`), `CONFIG_KUBE32_CONSOLE_USB_OTG=y` is enabled by default for ESP-Mosaico. `K32_CMD:*` lines, the log stream and `tools/kube32_serial_gateway.py` run over it without a USB-serial adapter.
 
 - The port is TinyUSB CDC-ACM (Espressif VID 303A, product string `Kube32 Console`), full speed on the ESP32-S3 and high speed where the chip's controller is. It has no reset wiring: DTR and RTS only tell the node a host opened the port, so `esptool --before default-reset` cannot reach it.
 - Boot and panic output stays on UART0. Output after `app_main` starts also goes to a 4 KiB ring (`CONFIG_KUBE32_CONSOLE_USB_OTG_RING_BYTES`). The first host to open the port gets it, oldest first, after a line saying how many bytes were lost when the ring overflowed. The second-stage bootloader's lines, output printed before `app_main`, and panic dumps go to UART0 only.
 - Nothing waits for a host: output with nobody reading stays in the ring, the oldest whole lines dropping first; a slow host loses new log lines, but frames (the gateway's data) wait up to their timeout and are never split.
-- `K32_CMD:BOOTLOADER` detaches from USB and resets into the ROM's download mode. Run esptool on the ROM's own port with `--before no-reset`: on the ESP32-S3 that is the USB-Serial/JTAG port, which comes back in place of the CDC port.
-- A boot after a crash stays on USB-Serial/JTAG on chips where OTG and USB-Serial/JTAG share the USB PHY, so a crash loop cannot take the port away. `CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS` restarts the node on USB-Serial/JTAG when no console line arrives over OTG for that long after boot, for bringing up a board with no other way back.
+- `K32_CMD:BOOTLOADER` detaches from USB and resets into the ROM's download mode. Run esptool on the ROM's own port with `--before no-reset`: on the ESP32-S3 that is the USB-Serial/JTAG port, and on the ESP32-S31 it comes back on the same Type-C port as USB ID `303a:0020`.
+- On chips where OTG and USB-Serial/JTAG share a PHY (ESP32-S3), a boot after a crash stays on USB-Serial/JTAG and `CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS` reverts to USB-Serial/JTAG if no OTG line arrives. On dedicated High-Speed UTMI PHY chips (`SOC_USB_UTMI_PHY_NUM`, ESP32-S31), OTG always starts even after a crash, the guard timer is disabled, and `usb_shutdown` stops UTMI DMA cleanly before restart.
 - The port takes 7 KB of internal RAM statically and 7 to 8 KB when it starts (measured on an ESP32-S3: tasks, the ring and TinyUSB's buffers), which is tight on a board without PSRAM.
 
 ## Configuration notes
 
-Settings in `platformio.ini` and `sdkconfig.defaults`:
+Settings in `platformio.ini`, `sdkconfig.defaults`, and target overrides:
 
-- Target CPU clock is 240 MHz. Flash runs at 80 MHz, written with `--flash-mode dio` by `scripts/flash.sh`.
-- PSRAM is configured for 80 MHz quad SPI via `CONFIG_SPIRAM_MODE_QUAD=y` and `CONFIG_SPIRAM_IGNORE_NOTFOUND=y` so the same image boots on boards without PSRAM.
-- The ESP32-S31 image (`sdkconfig.defaults.esp32s31`) runs its cores at 320 MHz, the most the chip and the ESP32-S31-WROOM-3 module support, with 16 MB of flash in QIO mode at 80 MHz and octal PSRAM at 200 MHz.
+- On ESP32-S3, target CPU clock is 240 MHz and flash runs at 80 MHz (`scripts/flash.sh` writes `dio` mode; `platformio.ini` sets `board_build.flash_mode = qio` while `sdkconfig.esp32s3` defaults to `dio`).
+- PSRAM on ESP32-S3 is configured for 80 MHz quad SPI via `CONFIG_SPIRAM_MODE_QUAD=y` and `CONFIG_SPIRAM_IGNORE_NOTFOUND=y` in `sdkconfig.defaults.esp32s3` so the same image boots on boards without PSRAM.
+- The ESP32-S31 image (`sdkconfig.defaults.esp32s31`) runs its cores at 320 MHz, the most the chip and module support, with 16 MB of flash in QIO mode at 80 MHz and octal PSRAM at 200 MHz (`CONFIG_SPIRAM_MODE_OCT=y`).
+- On macOS, `kube32-sim --board macos` (or `--mac-audio`) enables a CoreAudio speaker backend and advertises `hardware.kube32.io/speaker` ([Tools](cli-reference.md)).
 
 ## Limitations
 
-- Boards with octal PSRAM require `CONFIG_SPIRAM_MODE_OCT=y` in `sdkconfig.defaults`.
-- Pods cannot claim strapping, USB, flash/PSRAM, or board profile peripheral pins. See [Capability firewall](architecture/capability-firewall.md#reserved-pins).
+- ESP32-S3 boards with octal PSRAM require `CONFIG_SPIRAM_MODE_OCT=y` in `sdkconfig.defaults.esp32s3` (`sdkconfig.defaults.esp32s31` already sets it for ESP32-S31).
+- Pods cannot claim strapping, USB, flash/PSRAM, or board profile peripheral pins. See [Capability firewall](architecture/capability-firewall.md#board-profiles-and-reserved-pins).

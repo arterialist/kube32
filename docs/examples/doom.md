@@ -23,7 +23,7 @@ flowchart LR
 
 | Pod | Node | What it runs | Module |
 | --- | --- | --- | ---: |
-| `doom-sim` | devkit | the game at 35 tics a second, the BSP pass, a draw list a frame, the lockstep with player 2 | 291 KB blob image, 640 KiB of linear memory |
+| `doom-sim` | devkit | the game at 35 tics a second, the BSP pass, a draw list a frame, the lockstep with player 2 | 291 KB blob image, 640 KiB of linear memory at 160 wide (704 KiB at 240 wide) |
 | `doom-view` | Cardputer | draws each list on the 240 x 135 screen with `k32_raster_columns` and `k32_raster_spans`, shows ammo, health, armor and keys, sends the keyboard | 10 KB blob image, 32 KiB of linear memory |
 
 A frame does not fit on either board alone: the renderer's textures and sprites come to 1.4 MB, and the Cardputer's pod pool is 80 KiB. So the devkit decides what is visible and sends that as a list of wall columns, spans and sprites, 3.9 KB on average. The Cardputer holds the textures in a blob in its flash and reads them in place. A host check (`make -C apps/doom verify`) draws the sim's lists and compares them with the engine's own frames pixel for pixel.
@@ -133,6 +133,6 @@ On the boards over home Wi-Fi, `DOOM_FPS=4`, `DOOM_DETAIL=1`:
 
 The game's speed is the sim's limit, not the Cardputer's: a frame costs the devkit about 174 ms of interpreter time, and the Cardputer draws and shows one in about 100 ms. Above `DOOM_FPS=4` the Cardputer's internal heap fragments until its Wi-Fi driver cannot allocate receive buffers. Guest networks that limit traffic between clients drop draw lists and keys, so run the boards on a network that does not.
 
-`llm-diffusion` does not fit beside a switch: stop it before applying `doom.yaml`. The [DOOM README](https://github.com/arterialist/kube32/tree/main/apps/doom) has the frame costs, the pack formats and the lockstep's design.
+`examples/doom.yaml` includes `Deployment/llm-diffusion` with `replicas: 0` before the DOOM deployments, so `kubectl apply -f apps/doom/build/doom.yaml` stops `llm-diffusion` automatically before starting DOOM. The [DOOM README](https://github.com/arterialist/kube32/tree/main/apps/doom) has the frame costs, the pack formats and the lockstep's design.
 
 The code in `apps/doom` is GPL-2.0-or-later; the runtime that runs it stays Apache-2.0.

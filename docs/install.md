@@ -31,7 +31,7 @@ uv tool upgrade kube32
 uv tool install kube32==<version>
 ```
 
-`uv tool uninstall kube32` removes it. The package needs Python 3.9 or newer, which uv downloads when the system has none. It installs `pyserial` and `esptool` as its dependencies, and also installs the command under the name `kube32-cli`.
+`uv tool uninstall kube32` removes it. The package needs Python 3.9 or newer, which uv downloads when the system has none. It installs `pyserial` and `esptool` as its dependencies, and also installs the command under the name `kube32-cli`. Note that `kube32 flash` targets ESP32-S3 releases; flashing ESP32-S31 boards from source requires `esptool >= 5.6` with `tools/kit_flash.py` (ESP-Mosaico) or `scripts/flash.sh --build` (CoreBoard).
 
 ## What each command needs
 
@@ -42,7 +42,7 @@ uv tool install kube32==<version>
 | `kube32 new`, `kube32 build` (C) | `clang` with the wasm32 target, `make`, and `wasm-ld` from LLVM's lld, or `rust-lld` from a Rust toolchain |
 | `kube32 new`, `kube32 build` (Rust) | Rust from [rustup](https://rustup.rs) and `rustup target add wasm32-unknown-unknown` |
 | `kube32 build` (AssemblyScript) | `npm install --save-dev assemblyscript` in the project |
-| `kube32 deploy`, `push`, `sd-push --node`, `firmware`, `devices`, `checkpoint`, `move`, `checkpoints` | [`kubectl`](https://kubernetes.io/docs/tasks/tools/) on `PATH` and a kubeconfig context for the cluster |
+| `kube32 deploy`, `push`, `sd-push --node`, `firmware`, `devices`, `checkpoint`, `copy`, `move`, `checkpoints`, `mcp` | [`kubectl`](https://kubernetes.io/docs/tasks/tools/) on `PATH` and a kubeconfig context for the cluster |
 | `kube32 check`, `embed`, `sd-push --to` | Nothing else to install |
 
 On Debian and Ubuntu, `sudo apt-get install clang lld make` installs the C toolchain. On macOS, `clang` from the Xcode Command Line Tools compiles for wasm32, and `brew install lld` adds `wasm-ld`.

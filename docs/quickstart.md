@@ -1,6 +1,6 @@
 # Quick start
 
-Run Kube32 on the host simulator or on a two-board ESP32-S3 cluster. Both use the `kube32` command, installed with `uv tool install kube32` ([Install](install.md)), and `kubectl`.
+Run Kube32 on the host simulator or on a cluster of ESP32-S3 and ESP32-S31 boards. Both use the `kube32` command, installed with `uv tool install kube32` ([Install](install.md)), and `kubectl`.
 
 ## Host simulator
 
@@ -33,7 +33,7 @@ KUBE32_SD_ROOT=$PWD/sdcard kube32 sim --ingress-port 8080 --pod-port 17000
 | `--pod-port` | `7000` | Pod HTTP server port for request pods and node storage |
 | `--kubelet-name` | `esp32-node-01` | Control-plane node name in `standalone` mode |
 | `--workers` | `esp32-node-02` | Comma-separated in-process worker node names |
-| `--board` | `generic` | `kube32.io/board` label for the primary kubelet |
+| `--board` | `generic` | `kube32.io/board` label for the primary kubelet (`cardputer-zero` on Linux; `macos` enables real CoreAudio speaker output on macOS unless `--no-mac-audio` is passed) |
 | `--worker-board` | `cardputer` | `kube32.io/board` label for in-process workers |
 | `--psram` | `1284Ki` | Host memory reserved as `esp32.io/psram`, `0` on `worker` |
 | `--data-dir` | `/tmp/kube32_<node>_data` | Node storage directory when `KUBE32_SD_ROOT` is unset |
@@ -147,7 +147,7 @@ The control plane announces its API server address to workers on the same networ
 
 Without stored Wi-Fi credentials, the control plane starts a WPA2 softAP named `Kube32-Cluster` at `192.168.4.1`. The control plane generates a password on first boot; run `K32_CMD:APPASS` on its console to print it. Send `K32_CMD:APPASS:<password>` to each worker so workers without other Wi-Fi credentials can join the access point.
 
-To run the cluster without a local network, keep both boards on that access point. Send `K32_CMD:WIFI:` to each board to erase stored credentials, and send `K32_CMD:API:auto` to the worker. Connect the control plane to the host computer over USB and run `kube32 gateway`. The gateway serves the API server at `http://127.0.0.1:6443` and the ingress at `http://127.0.0.1:8080`. Use `http://127.0.0.1:6443` as the server in step 3. If a worker on a connected link receives no response to pod syncs for 60 seconds, it disconnects from the access point and reconnects. If the control plane does not answer a minute later, the worker restarts its Wi-Fi driver (at most once a minute). This clears the 802.11w keys of a restarted access point and recovers the connection when the control plane restarts.
+To run the cluster without a local network, keep both boards on that access point. Send `K32_CMD:WIFI:` to each board to erase stored credentials, and send `K32_CMD:API:auto` to the worker. Connect the control plane to the host computer over USB and run `kube32 gateway`. The gateway serves the API server at `http://127.0.0.1:6443` and the ingress at `http://127.0.0.1:8080`. Use `http://127.0.0.1:6443` as the server in step 3. If a worker on a connected link receives no response to pod syncs for 60 seconds, it disconnects from the access point and reconnects. If the control plane does not answer a minute later, the worker restarts its Wi-Fi driver (at most once a minute); after 5 unanswered driver restarts, the worker reboots. This clears the 802.11w keys of a restarted access point and recovers the connection when the control plane restarts.
 
 ### 3. Configure kubectl and deploy Tessera
 

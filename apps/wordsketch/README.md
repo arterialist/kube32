@@ -43,7 +43,7 @@ The listen pod needs firmware with `k32_fft_q15`.
 make -C apps/wordsketch
 ```
 
-This builds the three modules with clang, llm-pipeline's shard and coordinator, the blobs in `build/blobs/` (the spotter and the doodle model from `models/`, the story model and tokenizer with `llm.py build --split 0-4 --bits 8`, which downloads stories260K once) and `build/wordsketch.yaml`, the manifest with the modules inline.
+This builds the three modules with clang, llm-pipeline's shard and coordinator, the blobs in `build/blobs/` (the spotter and the doodle model from `models/`, the story model and tokenizer with `llm.py build --split 0-4 --bits 8`, which downloads stories260K once) and `build/wordsketch.yaml`, where `wordsketch-draw` and `wordsketch-store` are inline and `wordsketch-listen`, `llm-shard`, and `llm-coordinator` run as `wasm://blob/...` images.
 
 ## Run
 
@@ -53,7 +53,7 @@ kubectl --context kube32 apply -f apps/wordsketch/build/wordsketch.yaml
 kubectl --context kube32 get pods -o wide -l app=wordsketch
 ```
 
-`upload` puts `wordsketch-kws` on the Cardputer and the other three blobs on the control plane, through the API server's node proxy. Say one of the six words to the Cardputer. The listen pod logs every classification (`heard <class> <percent> <second class> <percent> word_ms <length> end_to_result_ms <ms> network_ms <ms>`) and, once the drawing and the story are done, the word's timing on the Cardputer's clock from the word's last loud frame: the result, the noise, the first step, the last step (with the frames that arrived), the story's first and last token and the teller's tokens/s:
+`upload` pushes 7 blobs through the API server's node proxy: `wordsketch-kws` and `wordsketch-listen` on the Cardputer, and the 5 PSRAM blobs (`wordsketch-doodle`, `wordsketch-story`, `wordsketch-tok`, `llm-shard`, `llm-coordinator`) on the control plane. Say one of the six words to the Cardputer. The listen pod logs every classification (`heard <class> <percent> <second class> <percent> word_ms <length> end_to_result_ms <ms> network_ms <ms>`) and, once the drawing and the story are done, the word's timing on the Cardputer's clock from the word's last loud frame: the result, the noise, the first step, the last step (with the frames that arrived), the story's first and last token and the teller's tokens/s:
 
 ```sh
 kubectl --context kube32 logs deploy/wordsketch-listen

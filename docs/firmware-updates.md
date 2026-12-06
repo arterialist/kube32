@@ -21,6 +21,11 @@ kube32 firmware rollout
 
 The build fails if `firmware.bin` exceeds the app slot size (`tools/pio_slot_check.py`). The tool prints how much of the slot the image uses.
 
+On 16 MB ESP32-S31 boards, the app slots are 5 MB (`0x500000`) each:
+
+- **`partitions-coreboard.csv` / `partitions-esp32s31.csv`**: `ota_0` at `0x20000`, `ota_1` at `0x520000`, `journal` (1 MB) at `0xA20000`, `storage` (4.88 MB) at `0xB20000`.
+- **`partitions-kit.csv` (ESP-Mosaico)**: preserves the factory first 2 MiB (`0x0–0x200000`), with `nvs` at `0x200000`, `ota_0` at `0x210000`, `ota_1` at `0x710000`, `journal` at `0xc10000`, and `storage` (2.94 MB) at `0xd10000`.
+
 ## Moving a board to this layout
 
 A board flashed with the single-app partition table (`factory` at `0x20000`) requires a one-time USB flash to install the dual-slot table and a rollback-capable bootloader:
@@ -30,7 +35,7 @@ pio run -e esp32s3
 bash scripts/flash.sh <serial port> 921600
 ```
 
-`scripts/flash.sh` writes the bootloader at `0x0`, the partition table at `0x8000`, an erased `otadata` at `0x11000`, and the firmware into `ota_0` at `0x20000`. The NVS partition (name, role, board profile, Wi-Fi, token, TLS key) and the control plane journal partition keep their offsets and survive. The FAT `storage` partition moves. The node formats `storage` on the next boot, which erases internal flash files (pod volumes and container logs on a node without a card). The update leaves a microSD card untouched.
+`scripts/flash.sh` writes the bootloader at `0x0`, the partition table at `0x8000`, an erased `otadata` at `0x11000`, and the firmware into `ota_0` at `0x20000`. The NVS partition (name, role, board profile, Wi-Fi, token, TLS key) and the control plane journal partition keep their offsets and survive. The FAT `storage` partition moves. The node formats `storage` on the next boot, which erases internal flash files (pod volumes on a node without a card; container logs on ESP32 stay in RAM and are written only when a microSD card is mounted). The update leaves a microSD card untouched.
 
 Any later USB flash with `scripts/flash.sh` also erases `otadata`. The board then boots the flashed image from `ota_0`, regardless of which slot ran before.
 

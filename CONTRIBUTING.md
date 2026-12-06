@@ -8,6 +8,7 @@ Install the required toolchains for the components you work on:
 | :--- | :--- |
 | Host simulator and C++ tests | CMake 3.16 or newer, C++17 compiler, Python 3 |
 | ESP32-S3 firmware | PlatformIO Core 6.1, `espressif32 @ 6.13.0`, ESP-IDF 5.5.3 |
+| ESP32-C3 / P4 / S31 firmware | ESP-IDF 6.1 (`esp32c3`, `esp32p4`) or ESP-IDF master `7b9cc1ac` (`esp32s31`), `esptool >= 5.6` for ESP32-S31 |
 | WebAssembly apps | `clang` with `wasm32` target support, `rust-lld` |
 | Rust SDK | Rust via `rustup` with target `wasm32-unknown-unknown` |
 | `kube32` command (`python/`) | Python 3.9 or newer; `uv` to build and install the package |
@@ -31,7 +32,7 @@ cmake --build build -j8
 
 CMake embeds the files under `images/` at configure time. Re-run the `cmake -S . -B build` step after adding or removing files in `images/`.
 
-Simulator flags in `src/main_host.cpp`: `--role standalone|control-plane|worker`, `--node-name`, `--node-id`, `--port`, `--join`, `--data-dir`, `--enable-flash`, `--ipc-port`, `--ingress-port`, `--pod-port`, `--peer`, `--kubelet-name`, `--workers`, `--board`, `--worker-board`, `--token`, `--psram`, `--lease-interval`, `--not-ready-timeout`, `--eviction-timeout`, `--reconcile-interval`. Set `KUBE32_SD_ROOT=<dir>` to simulate a microSD card.
+Simulator flags in `src/main_host.cpp` include `--role standalone|control-plane|worker`, `--node-name`, `--node-id`, `--port`, `--join`, `--tls`, `--egress-ca`, `--node-ip`, `--data-dir`, `--enable-flash`, `--ipc-port`, `--ingress-port`, `--pod-port`, `--peer`, `--kubelet-name`, `--workers`, `--board`, `--worker-board`, `--token`, `--psram`, `--heap-budget`, `--system-reserved`, `--pod-cores`, `--blob-region`, `--sim-i2c`, `--sim-mic`, `--sim-devices`, `--mac-audio`/`--no-mac-audio`, `--lease-interval`, `--not-ready-timeout`, `--eviction-timeout`, `--reconcile-interval`, `--version`, plus Linux hardware flags (`--fb`, `--keyboard-dev`, `--keymap`, `--i2c-bus`, `--thermal`, `--backlight`, `--screen-owner`, `--audio-card`, `--ir-rx`, `--ir-tx`). See [docs/cli-reference.md](docs/cli-reference.md#kube32-sim) for all flags and defaults. Set `KUBE32_SD_ROOT=<dir>` to simulate a microSD card.
 
 ### Firmware
 
@@ -41,12 +42,14 @@ Build the ESP32-S3 firmware image:
 pio run -e esp32s3
 ```
 
-The pre-build script `tools/pio_embed.py` generates `src/embedded/embedded_blobs_esp.cpp` from `images/`. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/esp32s3/`. The factory application partition is 3 MB.
+The pre-build script `tools/pio_embed.py` generates `src/embedded/embedded_blobs_esp.cpp` from `images/`. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/esp32s3/`. `partitions.csv` uses two 3.25 MiB (`0x340000`) A/B OTA slots (`ota_0`, `ota_1`) on 8 MB ESP32-S3 flash; `partitions-coreboard.csv` uses two 5 MiB slots on 16 MB ESP32-S31 flash, and `partitions-kit.csv` (ESP-Mosaico) preserves the factory first 2 MiB with two 5 MiB slots starting at `0x210000`.
 
 A plain ESP-IDF build works too, from an environment set up by ESP-IDF's `export.sh`. The build directory holds its own `sdkconfig`, so one checkout can build several targets:
 
 ```bash
 idf.py -B build-esp32s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-esp32s3/sdkconfig build
+# ESP-Mosaico (flash with tools/kit_flash.py --write; scripts/flash.sh refuses partitions-kit.csv):
+idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkconfig build
 ```
 
 `tools/embed_assets.py` generates the embedded tables at configure time. ESP-IDF fails the build when the image does not fit the smallest app slot of `partitions.csv`, as `tools/pio_slot_check.py` does under PlatformIO. To build the simulator from a shell where `IDF_PATH` is set, pass `-DKUBE32_BUILD_FIRMWARE=OFF` to CMake.
@@ -92,18 +95,20 @@ Run the local test suites before opening a pull request:
 # C++ unit tests
 ctest --test-dir build --output-on-failure
 
-# Tessera native tests (db, api, web)
+# Tessera native tests (db, api, web) and model checks
 make -C apps/tessera test
+make -C models check
 
 # kube32 command tests, from the source tree (pyserial runs the gateway and console tests)
 python3 -m pytest tools/tests
 python3 -m unittest discover -s tools/tests -v
+KUBE32_SIM=build/kube32-sim python3 -m unittest discover -s tools/tests -p test_kube32_mcp_sim.py -v
 
 # the same tests against an installed kube32 package
 KUBE32_TEST_INSTALLED=1 "$(uv tool dir)/kube32/bin/python" -m unittest discover -s tools/tests -v
 
 # Rust SDK unit tests and ABI checks
-cd sdk/rust && cargo test -p kube32-sdk --locked
+cd sdk/rust && cargo test -p kube32-sdk --locked --features linalg
 for m in sdk/rust/target/wasm32-unknown-unknown/release/*.wasm; do
   python3 tools/kube32-cli check "$m"
 done
@@ -152,7 +157,7 @@ Diagnostic commands:
 - `K32_CMD:SD` prints microSD card state.
 - `K32_CMD:KEY:<text>` injects keystrokes on the Cardputer.
 
-See [docs/flashing-troubleshooting.md](docs/flashing-troubleshooting.md) for the full command list. When your change affects board behavior, include the target board profile, `generic` or `cardputer`, and console or `kubectl` output in the pull request description.
+See [docs/flashing-troubleshooting.md](docs/flashing-troubleshooting.md) for the full command list (use `tools/kit_flash.py` on ESP-Mosaico instead of `scripts/flash.sh`). When your change affects board behavior, include the target board profile (`generic`, `cardputer`, `atoms3-lite`, `s31-coreboard`, `esp-mosaico`, `cardputer-zero`, or `macos`) and console or `kubectl` output in the pull request description.
 
 ## Code style
 
@@ -177,10 +182,10 @@ type(scope[,scope]): concise description in lowercase with no trailing period
 ## Pull request checklist
 
 - [ ] Host simulator builds and all `ctest` programs pass.
-- [ ] `make -C apps/tessera test`, the `tools/tests` suite, and `cargo test -p kube32-sdk` pass.
+- [ ] `make -C apps/tessera test`, `make -C models check`, the `tools/tests` suite, and `cargo test -p kube32-sdk --locked --features linalg` pass.
 - [ ] `pio run -e esp32s3` succeeds when C++ or embedded image files change.
 - [ ] Rebuilt binaries in `images/` are included if pod or web sources changed.
-- [ ] PR description states whether the change was tested on the host simulator, ESP32-S3 boards, or both.
+- [ ] PR description states whether the change was tested on the host simulator, ESP32-S3/ESP32-S31/Linux boards, or both.
 - [ ] No credentials, MAC addresses, or local paths appear in code, logs, or documentation.
 
 ## Licensing

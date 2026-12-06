@@ -47,30 +47,43 @@ kube32 mcp --http 8765 --context kube32
 claude mcp add --transport http kube32 http://127.0.0.1:8765/mcp
 ```
 
-The server listens on `127.0.0.1` unless `--http` names a host. On any other host it needs `--token` (or `KUBE32_MCP_TOKEN`), and clients send `Authorization: Bearer <token>`. It refuses requests whose `Origin` header names another site. It answers each POST with JSON and offers no event stream.
+The server listens on `127.0.0.1` unless `--http` names a host. On any other host it needs `--token` (or `KUBE32_MCP_TOKEN`), and clients send `Authorization: Bearer <token>`. It refuses requests whose `Origin` header names another site (allowing CORS preflight `OPTIONS` -> `204` for allowed origins), answers `POST` with JSON (`202` for notifications), returns `405` on `GET` and `DELETE`, and offers no event stream.
 
-### Flags
+### Flags and environment variables
 
-| Flag | Default | Meaning |
+| Flag / Variable | Default | Meaning |
 | --- | --- | --- |
-| `--allow-writes` | off | `write_device` sends actions to Devices, within their limits. A module that imports `k32_http_call` deploys. |
+| `--allow-writes` | off | `write_device` sends actions to Devices within their limits; `call_service` and dynamic `kube32.io/mcp-tools` allow `POST`/`PUT`/`DELETE`; `deploy_code` deploys modules importing `k32_http_call`. |
 | `--allow-deploy` | off | `deploy_code` builds and deploys pods, and `delete_workload` deletes them. |
-| `-n`, `--namespace` | `default` | The namespace of the pods that the server deploys and reports. Devices come from every namespace. |
+| `-n`, `--namespace` | `default` | The namespace of the workloads, Services, and dynamic `kube32.io/mcp-tools` that the server manages. Devices come from every namespace. |
 | `--http [HOST:]PORT` | stdio | Serve streamable HTTP. |
 | `--token <token>` | `KUBE32_MCP_TOKEN` | With `--http`: the bearer token that requests must carry. |
+| `KUBE32_INGRESS_URL` | unset | Optional Ingress base URL used as a fallback by `call_service` and dynamic service tools when direct `podIP:port` is unreachable. |
+| `KUBE32_MCP_CACHE_TTL` | `300` | Cache TTL in seconds for discovered `kube32.io/mcp-tools` and resolved service/pod endpoints (`0` disables). |
+| `KUBE32_MCP_WORKLOADS_TTL` | `60` | Cache TTL in seconds for `list_workloads` (capped at `KUBE32_MCP_CACHE_TTL`). |
 | `--context`, `--kubeconfig`, `--server`, `--kubectl` | | As for the other cluster commands. |
+
+To keep polling from overwhelming a constrained control-plane board, cached service tools, endpoints, and `list_workloads` snapshots use stale-on-error fallback with a 15-second retry backoff (`ERROR_BACKOFF_S = 15.0`) on transient API errors. Calling an unknown tool name forces a refresh of `kube32.io/mcp-tools` (subject to the 15-second backoff).
 
 ## Tools
 
 | Tool | Does | Needs |
 | --- | --- | --- |
-| `list_devices` | The nodes (role, board, memory, the I2C parts each one found) and the Devices: driver, part, node, address, phase, readings with units, actions, notes and limits. Starts no driver. | |
+| `list_devices` | The nodes (`role`, `board`, `memory`, `ready`, `firmware`, `simulator`, `hardware`, `mosaico_slots`, I2C parts found), top-level `writes`/`deploy` flags, and the Devices: driver, part, node, address, phase, readings with units, actions, notes and limits. Starts no driver. | |
 | `read_device` | The latest readings of a Device, with units. Starts the driver of an `Idle` Device and waits for its first reading. With `samples` and `interval_seconds`, a table of readings over time with the minimum, maximum and change per minute of each. Flags readings outside the declared limits. | |
 | `describe_device` | The Device's reference document in Markdown: part, node and address, readings with units and latest values, actions, limits, notes and how the driver behaves. `live: false` leaves the driver stopped. | |
 | `write_device` | Sends an action to the Device's driver, such as `tare` or `led` on a scale or `set` on a switch, after the checks under [Safety](#safety). Returns the driver's answer. | `--allow-writes` |
-| `deploy_code` | Builds C source, a `.c` file, a C or Rust project directory, or takes a `.wasm` file; checks it against the pod ABI; deploys it as a Pod or Deployment; waits for its first log lines. With `device`, binds the pod to the Device (see below). | `--allow-deploy` |
-| `workload_status` | Phase, node, restarts, container state and exit reason, recent Events and the last log lines of a pod or of each pod of a Deployment. | |
+| `list_workloads` | Lists Pods (`phase`, `node`, `pod_ip`, `pod_port`, `labels`, `event_topics`, `notes`), Services (`selector`, `ports`, matching pods, `notes`, declared `mcp_tools`), and Ingresses in `namespace`, plus `writes`/`deploy` flags. Warms endpoint and dynamic tool caches. | |
+| `call_service` | Calls an HTTP endpoint (`GET`, `POST`, `PUT`, `DELETE`) on a Service or Pod (`service`, `path`, `method`, `query`, `body`), resolving `kubeletEndpoint.Port` (or container port / `7000`), trying `podIP:port` (plus `127.0.0.1:port` for local macOS/simulator nodes), retrying once on stale endpoint cache, and falling back to `KUBE32_INGRESS_URL`. | `GET` always allowed; writes need `--allow-writes` |
+| `capture_camera` | Captures a live JPEG snapshot (`quality` 10–95 default 75, optional `save_path` and `include_base64`) or triggers an AMOLED preview (`preview: true`) via `/api/v1/nodes/<node>/proxy/camera/...` on a node advertising `hardware.kube32.io/camera`. Needs no direct node reachability. | |
+| `deploy_code` | Builds C source, a `.c` file, a C or Rust project directory, or takes a `.wasm` file; checks it against the pod ABI; deploys it as a Pod or Deployment; waits up to `wait_seconds` (default `20`, 0–120) for its first log lines. With `device`, binds the pod to the Device (see below). | `--allow-deploy` |
+| `workload_status` | Phase, node, restarts, container state and exit reason, recent Events and the last log lines (`tail_lines` default `40`, `previous`) of a pod or of each pod of a Deployment. | |
+| `pod_logs` | Reads the last log lines (`tail_lines` 1–500 default `50`, `previous`) of a Pod directly via `kubectl logs`, falling back to Deployment pod lookup when needed. | |
 | `delete_workload` | Deletes a pod or Deployment that `deploy_code` created. | `--allow-deploy` |
+
+### Dynamic per-Service MCP tools (`kube32.io/mcp-tools`)
+
+Services in the server's namespace can declare custom MCP tools in a JSON array on the `kube32.io/mcp-tools` annotation. Each entry defines `name` (`[A-Za-z][A-Za-z0-9_-]{0,63}`), optional `title`, `description`, `method` (`GET`, `POST`, `PUT`, or `DELETE`, default `GET`), `path` (default `/`), JSON Schema `properties`, `required` field list, and `query_keys` (for non-`GET` calls, keys routed into URL query params rather than the JSON body). Built-in tools take precedence over dynamic tools of the same name. `GET` tools carry `readOnlyHint: true` and `idempotentHint: true`; non-`GET` tools carry `destructiveHint: true` and require `--allow-writes`.
 
 `deploy_code` builds with [`kube32 build`](cli-reference.md#app-commands) in the cache directory (`~/.cache/kube32/mcp/<name>/`, or `~/Library/Caches/kube32/mcp/<name>/` on macOS) and carries the module inline (`kube32.io/wasm-base64`). With `device`, the pod:
 
@@ -78,7 +91,7 @@ The server listens on `127.0.0.1` unless `--http` names a host. On any other hos
 - gets `DEVICE_NAME`, `DEVICE_NAMESPACE`, `DEVICE_TOPIC` and `DEVICE_URL` (`http://<device>/`),
 - runs on the Device's node with `near_device: true`, or on the node `node` names; otherwise the scheduler picks.
 
-The pod's memory limit is what the module's static data and stack use (the `__heap_base` that `kube32 build` exports), rounded up to 1 KiB, unless `memory` sets it. A module without `__heap_base` gets its declared linear memory. The guide pod below runs in 5 KiB.
+The pod's memory limit is what the module's static data and stack use (the `__heap_base` that `kube32 build` exports, when the module declares `<= 64Ki` of linear memory; otherwise its declared linear memory), rounded up to 1 KiB, unless `memory` sets it (`stack` defaults to `4Ki`). The guide pod below runs in 5 KiB.
 
 ### Resources and prompt
 
@@ -124,19 +137,19 @@ The rules fail closed. A line that does not parse, or a rule that names an actio
 ## Safety
 
 - **Read-only by default.** Without flags, the server reads, describes and reports. Reading starts an `Idle` driver, as any use does ([Activation](devices.md#activation)).
-- **Writes are opt-in.** With `--allow-writes`, `write_device` checks each action, in this order:
+- **Writes are opt-in.** With `--allow-writes`, `call_service` and dynamic `kube32.io/mcp-tools` allow `POST`, `PUT`, and `DELETE`, and `write_device` checks each action, in this order:
     1. the driver has the action, and each argument is one it takes, in its range (the driver's own `GET /describe`),
     2. the Device's `kube32.io/limits`.
 
     A refusal names the rule, its line and its reason. Rate rules count the actions that this server process sent.
 - **Every action leaves a trace.** The server writes an Event with reason `Action` on the Device (`kubectl describe device`) and a line on its standard error.
 - **Deploys are opt-in.** With `--allow-deploy`, `deploy_code` creates pods with the label `app.kubernetes.io/managed-by: kube32-mcp`. It replaces and `delete_workload` deletes only pods and Deployments that carry it.
-- **Deployed pods reach hardware through drivers.** `deploy_code` grants channel events (`ipc`) and Service calls only. It refuses a module that imports GPIO, ADC, I2C, UART or RMT functions, or that uses the display, keyboard, speaker, SD card or chip temperature: deploy those with `kube32 deploy`.
+- **Deployed pods reach hardware through drivers.** `deploy_code` grants channel events (`ipc`) and Service calls only. It refuses a module that imports GPIO, ADC, I2C, UART or RMT functions, or that uses the display, keyboard, speaker, microphone, touch, LED, SD card, chip temperature, camera, interaction module, IMU or motor: deploy those with `kube32 deploy`.
 - **Service calls count as writes.** A pod can send actions to drivers with `k32_http_call`, and these calls do not pass through the server. `deploy_code` deploys a module that imports `k32_http_call` only with `--allow-writes`. Without it, a deployed pod reads Devices through events.
 
 The limits bind the actions that this server sends. `kubectl`, `curl` to a driver and pods that other tools deploy reach drivers directly, and the API server has no RBAC ([Kubernetes API coverage](api-reference.md#limitations)). The limits guard against an agent's mistakes, not against a user with access to the cluster.
 
-Claude Code asks before each tool call unless the user allows the tool. The read tools carry `readOnlyHint`; `write_device` and `delete_workload` carry `destructiveHint`.
+Claude Code asks before each tool call unless the user allows the tool. Read tools carry `readOnlyHint: true`; `call_service` and `deploy_code` carry `readOnlyHint: false`; `write_device`, `delete_workload`, and non-`GET` dynamic service tools carry `destructiveHint: true`.
 
 ## Explore, then deploy: a BME688 example
 
@@ -255,6 +268,6 @@ The pod now runs without the agent. Other pods receive its events with `kube32.i
 
 ## Limitations
 
-- The server reads drivers at their nodes' addresses: the machine that runs it must reach them.
+- The server reads Device drivers at their nodes' addresses: the machine that runs it must reach them (`call_service` and dynamic service tools also try `127.0.0.1` for local simulator/macOS nodes and fall back to `KUBE32_INGRESS_URL`; `capture_camera` tunnels through the API server node proxy and needs no direct node reachability).
 - Rate rules count the actions of one server process, and a restart clears them.
 - Over HTTP the server sends no progress notifications; over stdio it sends them while it samples, builds and waits.

@@ -20,6 +20,10 @@ The control plane stores API objects as JSON strings in a single-process, in-mem
 | Job | `/registry/jobs/<namespace>/<name>` |
 | Lease | `/registry/leases/<namespace>/<name>` |
 | Ingress | `/registry/ingresses/<namespace>/<name>` |
+| NetworkPolicy | `/registry/networkpolicies/<namespace>/<name>` |
+| FirmwareRollout | `/registry/firmwarerollouts/<name>` |
+| Device | `/registry/devices/<namespace>/<name>` |
+| Checkpoint | `/registry/checkpoints/<namespace>/<name>` |
 | Inline image | `/images/<sha256>`, with the module in 8 KiB pieces under `/blobs/<id>/<n>` |
 
 Inline images are the modules that Pods and pod templates carry in `kube32.io/wasm-base64`. The API server stores them apart from the objects (`include/api/inline_images.hpp`), and the objects keep the digest in `kube32.io/wasm-sha256`. Keys under `/blobs/` are written to the journal like other keys. Once the journal holds a value, the value leaves RAM and reads come from flash. Without a journal, the values stay in RAM. An image is deleted with the last Pod, Deployment, DaemonSet or Job that refers to it. At boot, objects stored with their module inline give it to the image store.
@@ -39,7 +43,7 @@ Each write or delete increments a store-wide revision counter and injects the va
 
 ## Persistence journal
 
-When node storage is mounted, or when you pass `--enable-flash` to the simulator, `FlashLog` in `include/storage/flash_log.hpp` persists objects to a dedicated 1 MiB raw flash partition named `journal` (type `data`, subtype `0x40`, offset `0x6A0000`) on internal flash, or to `<root>/kube32/store/journal.img` on a microSD card or in the simulator:
+When node storage is mounted, or when you pass `--enable-flash` to the simulator, `FlashLog` in `include/storage/flash_log.hpp` persists objects to a dedicated raw flash partition named `journal` (type `data`, subtype `0x40`; `1 MiB` at `0x6A0000` on 8 MB ESP32-S3, `1 MiB` at `0xc10000` on ESP-Mosaico, `1 MiB` at `0xA20000` on ESP32-S31 CoreBoard, and `128 KiB` at `0x3D0000` on ESP32-C3) on internal flash, or to `<root>/kube32/store/journal.img` on a microSD card or in the simulator:
 
 - The journal is a preallocated ring of 4 KiB sectors with `K32L` magic and a sequence number. Each `Put`, `Delete`, or `RevisionMark` record is 4-byte aligned and carries a CRC32 over the sector sequence number, header, key, and value. The journal reclaims space from the oldest sector by re-appending live records to the head.
 - API writes (`POST`, `PUT`, `PATCH`, and `DELETE` that are not dry-run) commit to the journal before the API server responds, returning HTTP 500 if the write fails. Concurrent writers share one journal write and sync via group commit. Controller writes, along with Node labels, annotations, `spec`, or `Ready` status, batch and flush within 1 second. Node heartbeat status flushes at most every 10 minutes, and Leases and Events stay in RAM, as defined in `include/storage/persist_policy.hpp`. Pending updates to the same key coalesce, and the journal skips writes when the content outside `resourceVersion` is unchanged.

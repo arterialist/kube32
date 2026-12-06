@@ -9,7 +9,7 @@ The firewall reads `resources.requests`, or `resources.limits` when `requests` i
 | Resource | `securityContext.capabilities.add` | Grants |
 | --- | --- | --- |
 | `esp32.io/gpio-<N>: "1"` | None | Read, write, and configure GPIO pin `N` |
-| `esp32.io/gpio-input-<N>: "1"` | None | Read GPIO pin `N` and set it as an input, with or without a pull. The pod cannot drive the pin. A pod can claim GPIO `0`, the boot button, in this way |
+| `esp32.io/gpio-input-<N>: "1"` | None | Read GPIO pin `N` and set it as an input, with or without a pull. The pod cannot drive the pin. A pod can claim the boot button (`0` on ESP32-S3, `61` on ESP32-S31, `9` on ESP32-C3, `35` on ESP32-P4) or board input-only pins such as GPIO `7` (AI button) on `esp-mosaico` |
 | `esp32.io/gpio: "<count>"` | None | `<count>` free claimable GPIO pins, lowest numbers first |
 | `esp32.io/adc1-channel-<0..9>: "1"` | None | Read ADC1 channel `0..9`, which samples GPIO `channel + 1` on the ESP32-S3. The ESP32-S31 has channels `0..7`, on GPIO 42 to 49 |
 | `esp32.io/adc: "<count>"` | None | `<count>` free claimable ADC1 channels |
@@ -26,9 +26,13 @@ The firewall reads `resources.requests`, or `resources.limits` when `requests` i
 | `hardware.kube32.io/speaker: "1"` | `SPEAKER`, `AUDIO` | `k32_tone`, `k32_audio_play` |
 | `hardware.kube32.io/microphone: "1"` | `MICROPHONE`, `MIC` | `k32_mic_read` |
 | `hardware.kube32.io/led: "1"` | `LED` | `k32_led_set` |
-| `hardware.kube32.io/ipc: "1"` | `CHANNEL_IPC`, `IPC` | `k32_event_emit`, `kube32_channel_*` |
+| `hardware.kube32.io/ipc: "1"` | `CHANNEL_IPC`, `IPC` | `k32_event_emit`, `k32_publish`, `kube32_channel_*` (resource or annotation `kube32.io/ipc` also grants `CHANNEL_IPC`) |
 | `hardware.kube32.io/sd: "1"` | `SD`, `SD_CARD` | `k32_fs_*` in the pod's volume claim ([storage](storage.md)) |
 | `hardware.kube32.io/chip-temp: "1"` | `CHIP_TEMP` | `esp32_chip_temp_read` |
+| `hardware.kube32.io/camera: "1"` | `CAMERA` | `k32_camera_info`, `k32_camera_capture_jpeg`, `k32_camera_capture_tensor`, `k32_camera_preview` (preview also needs `DISPLAY`) |
+| `hardware.kube32.io/interact: "1"` | `INTERACT` | `k32_interact_read`, `k32_interact_led_set`, `k32_interact_ir_send_nec` |
+| `hardware.kube32.io/imu: "1"` | `IMU` | On-board IMU capability (on `esp-mosaico`, pods talk to BMI270 over I2C0 `0x69`) |
+| `hardware.kube32.io/motor: "1"` | `MOTOR` | On-board vibration motor capability (HAL/console `K32_CMD:MOTOR`; no dedicated Wasm import yet) |
 
 If a requested pin, channel, or bus is reserved or owned by another pod, admission fails with `CapabilityAdmissionFailed`. Ungranted calls at runtime return `K32_ERR_PERM` (`-1`) and log `[FIREWALL] denied <pod>: ...`.
 
@@ -40,7 +44,7 @@ Pods share each device that a `hardware.kube32.io/*` resource grants, and a pod 
 | --- | --- |
 | `hardware.kube32.io/ipc` | Every node |
 | `hardware.kube32.io/chip-temp` | Every node: the chip's internal sensor, a stand-in in the simulator. A node on a [Linux board](hardware-spec.md#linux-boards) reads its SoC's thermal zone and advertises the grant only when the zone can be read |
-| `hardware.kube32.io/tft-display`, `keyboard`, `speaker`, `microphone`, `touch`, `led` | Boards with the devices on board (the Cardputer profile has a display, keyboard, speaker and microphone; the `s31-coreboard` profile a speaker, microphone and RGB LED; the `atoms3-lite` profile an RGB LED; a Linux board, the framebuffer, keyboard and sound card that opened) |
+| `hardware.kube32.io/tft-display`, `keyboard`, `speaker`, `microphone`, `touch`, `led`, `camera`, `interact`, `imu`, `motor` | Boards with the devices on board (`cardputer`: display, keyboard, speaker, microphone; `s31-coreboard`: speaker, microphone, RGB LED; `atoms3-lite`: RGB LED; `esp-mosaico`: display, touch, speaker, microphone, IMU, motor, plus attached Camera and Interaction modules; Linux boards: framebuffer, keyboard, sound card; macOS `--board macos`/`--mac-audio`: CoreAudio speaker) |
 | `hardware.kube32.io/sd` | Nodes with a mounted microSD card ([storage](storage.md)) |
 
 A resource that a node no longer has (a card taken out, a board profile changed between boots) is set to `null` in the next status write and leaves the Node. The scheduler does not filter on these resources; the firewall checks the grants at admission. A [hardware-following pod](migration.md#hardware-following-pods) is the exception: the scheduler binds it to a node with the devices of its current step, and on each node the firewall grants it the devices it lists that the node has.
@@ -71,18 +75,20 @@ Error codes (`include/runtime/k32_app_abi.h`, `include/hal/hal_types.hpp`):
 
 * `K32_OK`, `0`, success
 * `K32_ERR_PERM`, `-1`, capability not granted to this pod
+* `K32_ERR_NOENT`, `-2`, entry or resource not found
 * `K32_ERR_IO`, `-5`, physical I/O error
-* `K32_ERR_TOOBIG`, `-7`, IR frame longer than the buffer
-* `K32_ERR_AGAIN`, `-11`, no IR frame queued
+* `K32_ERR_TOOBIG`, `-7`, output or IR frame longer than the buffer
+* `K32_ERR_AGAIN`, `-11`, no frame or key queued
 * `K32_ERR_NOMEM`, `-12`, out of memory
 * `K32_ERR_FAULT`, `-14`, buffer pointer and length outside linear memory
+* `K32_ERR_BUSY`, `-16`, device busy (for example, audio or camera busy)
 * `K32_ERR_NODEV`, `-19`, bus not installed or no device acknowledged
-* `K32_ERR_INVAL`, `-22`, invalid bus, port, or 7-bit address above `0x7f`; empty, overlong, or zero-duration IR frame
+* `K32_ERR_INVAL`, `-22`, invalid bus, port, parameter, or 7-bit address above `0x7f`; empty, overlong, or zero-duration IR frame
 * `K32_ERR_TIMEOUT`, `-110`, transfer timed out
 
-### Cardputer display, keypad, speaker, and microphone
+### Display, keypad, touch, speaker, and microphone
 
-Nodes running the `cardputer` board profile, selected with `K32_CMD:BOARD:cardputer`, expose the M5Stack Cardputer's built-in 240x135 ST7789 display, 56-key matrix, NS4168 I2S speaker, and SPM1423 PDM microphone (`src/runtime/app_pod.cpp`, `src/hal/tft_keyboard_hardware.cpp`). On nodes without this profile, these functions return `K32_ERR_NODEV` (`-19`). The `s31-coreboard` profile serves the speaker and microphone functions with the ESP32-S31-Function-CoreBoard-1's codec ([below](#speaker-and-microphone-on-the-esp32-s31-function-coreboard-1)). A node on a [Linux board](hardware-spec.md#linux-boards) serves the display, keyboard, speaker and microphone functions with the board's own panel, keyboard and sound card, the display at the panel's size.
+Nodes running the `cardputer` board profile (`K32_CMD:BOARD:cardputer`) expose the M5Stack Cardputer's built-in 240x135 ST7789 display, 56-key matrix, NS4168 I2S speaker, and SPM1423 PDM microphone (`src/runtime/app_pod.cpp`, `src/hal/tft_keyboard_hardware.cpp`). `esp-mosaico` exposes its 480x480 CO5300 AMOLED, 5-point CST9220 touch screen, and ES8311 speaker/microphone. The `s31-coreboard` profile serves speaker and microphone through its ES8311 codec ([below](#speaker-and-microphone-on-the-esp32-s31-function-coreboard-1)). On nodes without a requested device, these functions return `K32_ERR_NODEV` (`-19`). A node on a [Linux board](hardware-spec.md#linux-boards) serves display, keyboard, speaker and microphone with the board's own panel, keyboard and sound card, and macOS `kube32-sim` with `--board macos` or `--mac-audio` serves speaker output through CoreAudio.
 
 | Import | Wasm signature | C declaration | Behavior |
 | --- | --- | --- | --- |
@@ -91,13 +97,30 @@ Nodes running the `cardputer` board profile, selected with `K32_CMD:BOARD:cardpu
 | `k32_display_blit` | `i(iiiii)` | `int32_t k32_display_blit(int32_t x, int32_t y, int32_t w, int32_t h, const uint16_t* rgb565)` | Copies `w x h` RGB565 pixels, row after row, to `x, y`; the part outside the screen is dropped. `w` and `h` are 1 to 1024. |
 | `k32_display_blit_pal` | `i(iiiiii)` | `int32_t k32_display_blit_pal(int32_t x, int32_t y, int32_t w, int32_t h, const uint8_t* idx, const uint16_t* pal565)` | The same from 8-bit palette indices through 256 RGB565 entries: a paletted frame (such as one the [raster kernels](app-development.md#raster-kernels) draw) reaches the screen without the pod converting it. |
 | `k32_display_bar` | `i(iiiiiii)` | `int32_t k32_display_bar(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t pct, uint32_t fg565, uint32_t bg565)` | Draws a horizontal bar at `x, y, w, h` filled to `pct` from `0` to `100`. |
-| `k32_display_info` | `i(iii)` | `int32_t k32_display_info(int32_t* width, int32_t* height, int32_t* format)` | Stores the panel's size in pixels and the format the drawing calls take (`1`, RGB565). A pod that asks draws on any panel: 240x135 on the Cardputer, 320x170 on the Cardputer Zero. |
+| `k32_display_info` | `i(iii)` | `int32_t k32_display_info(int32_t* width, int32_t* height, int32_t* format)` | Stores the panel's size in pixels and the format the drawing calls take (`1`, RGB565): 240x135 on the Cardputer, 320x170 on the Cardputer Zero, 480x480 on the ESP-Mosaico. |
+| `k32_touch_read` | `i(ii)` | `int32_t k32_touch_read(k32_touch_point_t* points, uint32_t max_points)` | Reads up to `max_points` (max 10) active touch points (`x`, `y`, `id`, `pressure`) from a capacitive touch screen (`esp-mosaico` supports up to 5 points). Returns the point count or negative error. |
 | `k32_key_read` | `i()` | `int32_t k32_key_read(void)` | Pops the next key code from the 16-entry scanner queue, or `K32_ERR_AGAIN` (`-11`) when empty. Printable keys return ASCII, Enter `\n`, Backspace `\b`, Tab `\t`, Esc `27`, and the arrows `U`, `D`, `L` and `R` (Fn with `;`, `.`, `,` and `/` on the Cardputer). |
 | `k32_tone` | `i(iii)` | `int32_t k32_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t volume_pct)` | Plays a square-wave tone at `freq_hz` for `duration_ms`, capped at `2000`, at `volume_pct` (`0` to `100`) of the speaker's ceiling. |
 | `k32_audio_play` | `i(iiii)` | `int32_t k32_audio_play(const int16_t* samples, uint32_t count, uint32_t sample_rate, uint32_t volume_pct)` | Queues `count` signed 16-bit mono samples at `sample_rate` (`8000` to `48000` Hz), at most one second of them per call, at `volume_pct` of the ceiling. Returns the number queued once they are in the output buffer. |
 | `k32_mic_read` | `i(iii)` | `int32_t k32_mic_read(int16_t* out, uint32_t max_samples, uint32_t timeout_ms)` | Copies up to `max_samples` (at most `16000`) samples of 16 kHz signed 16-bit mono PCM from the microphone to `out`, waiting up to `timeout_ms` (at most `1000`). Returns the number copied. |
 
-You can test the keypad, speaker and microphone from the serial console with `K32_CMD:KEY:<text>`, `K32_CMD:KEYPOP`, `K32_CMD:TONE:<n>` and `K32_CMD:MIC:<ms>`, which records for `<ms>` milliseconds and prints the mean, RMS and peak of every 250 ms.
+You can test the keypad, touch screen, display, speaker and microphone from the serial console with `K32_CMD:KEY:<text>`, `K32_CMD:KEYPOP`, `K32_CMD:TOUCH`, `K32_CMD:DISPLAY`, `K32_CMD:TONE:<n>` and `K32_CMD:MIC[:<ms>]`, which records for `<ms>` milliseconds (500 by default) and prints the mean, RMS and peak of every 250 ms.
+
+### ESP-Mosaico expansion modules
+
+On an `esp-mosaico` node, attached Camera and Interaction expansion modules are exposed through host imports (`src/runtime/host_functions.cpp`, `src/hal/mosaico_modules.cpp`) and node HTTP proxy endpoints (`src/app/node_mosaico_api.cpp`):
+
+| Import | Wasm signature | C declaration | Behavior |
+| --- | --- | --- | --- |
+| `k32_interact_read` | `i(i)` | `int32_t k32_interact_read(k32_interact_inputs_t* out)` | Reads Interaction Module state (`left_pressed`, `right_pressed`, `motion_detected`, `light_level` 0..100, `light_raw`, `led_count` 6, `button_mode` 1=GPIO / 2=TOUCH). |
+| `k32_interact_led_set` | `i(ii)` | `int32_t k32_interact_led_set(uint32_t index, uint32_t rgb)` | Sets WS2812 LED `index` (`0..5`, or `K32_LED_ALL` `0xFFFFFFFFu`) to `0xRRGGBB`. Firmware caps brightness at 48/255. |
+| `k32_interact_ir_send_nec` | `i(ii)` | `int32_t k32_interact_ir_send_nec(uint32_t address, uint32_t command)` | Sends an 8-bit (`0..0xFF`) NEC infrared frame at 38 kHz. |
+| `k32_camera_info` | `i(i)` | `int32_t k32_camera_info(k32_camera_info_t* out)` | Stores camera `width`, `height`, `pixel_format` (V4L2 FOURCC), and `flags` (bit 0 = present). |
+| `k32_camera_capture_jpeg` | `i(iii)` | `int32_t k32_camera_capture_jpeg(void* buf, uint32_t cap, uint32_t quality)` | Captures a frame from the persistent 25 fps DVP stream and hardware-encodes JPEG (`quality` 10..95, `0` defaults to 75). Passing `buf=0, cap=0` returns the encoded byte size; returns `K32_ERR_TOOBIG` if `size > cap`. |
+| `k32_camera_capture_tensor` | `i(iiii)` | `int32_t k32_camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, uint32_t flags)` | Captures and downsamples a frame into packed HWC `int8_t` YCbCr (`K32_CAM_TENSOR_YCBCR_I8 = 0`, `[Y-128, Cb-128, Cr-128]` clamped to `[-127, 127]`) up to `320x240`, with clockwise rotation bits 4..5 (`0`/`90`/`180`/`270`). Returns `out_w * out_h * 3`. |
+| `k32_camera_preview` | `i()` | `int32_t k32_camera_preview(void)` | Blits a live UYVY frame onto the 480x480 AMOLED via PPA (270° rotate + mirror Y). Requires both `CAMERA` and `DISPLAY`. |
+
+The node HTTP server and API server node proxy also expose `GET /api/v1/nodes/<node>/proxy/modules`, `GET /api/v1/nodes/<node>/proxy/camera/snapshot[?quality=10..95]` (`image/jpeg` with `X-Camera-Width` and `X-Camera-Height` headers), and `POST /api/v1/nodes/<node>/proxy/camera/preview`.
 
 ### Speaker and microphone
 
@@ -135,7 +158,7 @@ A pod with `hardware.kube32.io/led: "1"` or the `LED` capability sets the board'
 | --- | --- | --- | --- |
 | `k32_led_set` | `i(ii)` | `int32_t k32_led_set(uint32_t index, uint32_t rgb)` | Sets LED `index` (`0` on a board with one) to the color `0xRRGGBB`, `0` for off. Returns `0`, `K32_ERR_INVAL` for an index past the board's LEDs, or `K32_ERR_NODEV` on a node without one. |
 
-The `s31-coreboard` profile has one WS2812 LED, on GPIO 60, and the `atoms3-lite` profile one WS2812C LED, on GPIO 35. The node keeps one RMT TX channel for the LED from boot, so each of these boards offers pods three RMT TX channels, and sends each color to the LED as a WS2812 frame (green, red, blue).
+The `s31-coreboard` profile has one WS2812 LED, on GPIO 60, and the `atoms3-lite` profile one WS2812C LED, on GPIO 35. The node keeps one RMT TX channel for the LED from boot, so each of these boards offers pods three RMT TX channels, and sends each color to the LED as a WS2812 frame (green, red, blue). When the Interaction Module is attached on `esp-mosaico`, `k32_interact_led_set` controls its 6 WS2812 LEDs (`0..5` or `K32_LED_ALL`, brightness-capped at 48/255) and reserves 2 RMT TX channels (1 for the LEDs, 1 for 38 kHz NEC IR TX).
 
 `apps/ledcycle` sets LED 0 to red, green, blue, white and off, one color a tick from its start, logs what each call returned, and answers the results on `GET /` (`{"step":5,"rc":[0,0,0,0,0]}` on a board with the LED):
 
@@ -168,10 +191,12 @@ When the annotation is omitted, the bus uses the board profile's default pins. C
 | --- | --- | --- |
 | `generic` | 33 GPIO, 10 ADC, 2 I2C (`0`, `1`), 2 UART (`1`, `2`) | `I2C0` SDA 8, SCL 9; `I2C1` none; `UART1` TX 17, RX 18; `UART2` none |
 | `cardputer` | 11 GPIO, 3 ADC, 1 I2C (`0`), 1 UART (`1`) | `I2C0` SDA 2, SCL 1; `UART1` TX 2, RX 1 |
+| `atoms3-lite` | 9 GPIO, 6 ADC, 1 I2C (`0`), 1 UART (`1`) | `I2C0` SDA 2, SCL 1; `UART1` TX 2, RX 1 |
 | `s31-coreboard` | 22 GPIO, 8 ADC, 2 I2C (`0`, `1`), 2 UART (`1`, `2`), 3 RMT TX | `I2C0` SDA 2, SCL 3; `I2C1` none; `UART1` TX 38, RX 39; `UART2` none |
+| `esp-mosaico` | 1 fixed I2C (`0`), 0 UART, 4 RMT TX (2 with Interaction Module) | `I2C0` borrowed BSP bus at 400 kHz (`v1.2`: SDA 56, SCL 3; `v1.0`: SDA 0, SCL 1; `0x19`, `0x5A` reserved, plus `0x50`/`0x51` on `v1.0`) |
 | `cardputer-zero` (Linux) | 1 I2C (`0`) | `I2C0` is `/dev/i2c-1`, on the pins the kernel set up |
 
-On the Cardputer, `I2C0` and `UART1` share the Grove port pins GPIO 2 and GPIO 1, so only one of the two can be claimed at a time. On a [Linux board](hardware-spec.md#linux-boards) the kernel sets each bus's pins and speed: a claim takes no pins, and a `kube32.io/i2c-bus-<n>` annotation is refused.
+On the Cardputer and AtomS3 Lite, `I2C0` and `UART1` share the Grove port pins GPIO 2 and GPIO 1, so only one of the two can be claimed at a time. On a [Linux board](hardware-spec.md#linux-boards) and on `esp-mosaico`'s fixed BSP `I2C0` (`i2c_fixed_mask`), pins and speed are fixed by the kernel or BSP, so `kube32.io/i2c-bus-<n>` annotations are refused.
 
 ### Driver lifecycle
 
@@ -179,16 +204,16 @@ Bus pins are claimed as GPIOs during admission before any generic `esp32.io/gpio
 
 After admission succeeds, `src/hal/pod_buses.cpp` installs the ESP-IDF driver on the claimed pins:
 
-* I2C uses `i2c_new_master_bus` from `driver/i2c_master.h` with internal pull-ups enabled.
+* I2C uses `i2c_new_master_bus` from `driver/i2c_master.h` with internal pull-ups enabled, except for borrowed BSP buses (`esp-mosaico` I2C0 via `set_board_i2c_bus`), which reuse the BSP's initialized bus handle.
 * UART uses `uart_driver_install`, `uart_param_config`, and `uart_set_pin`.
 
-When the pod stops or is deleted, `unregister_pod` deletes the driver with `i2c_del_master_bus` or `uart_driver_delete`, resets the GPIO pins with `gpio_reset_pin`, and releases the pin and bus claims.
+When the pod stops or is deleted, `unregister_pod` deletes the driver with `i2c_del_master_bus` or `uart_driver_delete`, resets the GPIO pins with `gpio_reset_pin`, and releases the pin and bus claims (leaving borrowed BSP I2C handles intact).
 
-After a failed I2C transfer, the driver clears the bus with `i2c_master_bus_reset` (nine SCL pulses followed by a STOP condition) so a device stuck mid-byte releases SDA before the next transfer. The node console logs `[HAL] I2C<n>: <error> talking to 0x<address>, bus cleared (<count> times)` for the first three clears after driver installation and every hundredth clear after.
+After a timed-out I2C transfer (`ESP_ERR_TIMEOUT`), the driver clears the bus with `i2c_master_bus_reset` (nine SCL pulses followed by a STOP condition) so a device stuck mid-byte releases SDA before the next transfer (ordinary NACKs do not trigger a bus reset). The node console logs `[HAL] I2C<n>: <error> talking to 0x<address>, bus cleared (<count> times)` for the first three clears after driver installation and every hundredth clear after.
 
 ### I2C address probing
 
-Calling `esp32_i2c_write(bus, addr, ptr, 0)` with `len` set to `0` probes `addr` using `i2c_master_probe` with a 50 ms timeout:
+Calling `esp32_i2c_write(bus, addr, ptr, 0)` with `len` set to `0` probes `addr` using `i2c_master_probe` with a 50 ms timeout (on ESP32-S31, any `ESP_OK` is confirmed with a second probe and a 500 µs wait follows a NACK to clear stale peripheral state):
 
 * Returns `0` (`K32_OK`) when a device at `addr` acknowledges.
 * Returns `-19` (`K32_ERR_NODEV`) when no device answers.
@@ -212,7 +237,7 @@ kubectl --context kube32 get nodes -L i2c.kube32.io/0x28
 ```
 
 * A scan runs only when no pod claims the whole controller or holds its pins. While a pod holds a bus, the node keeps the labels from the last scan. While a scan holds a free bus, pod admission waits. With a multiplexer, this takes a few hundred milliseconds. The node scans a bus that device grants share while the pods that share it run.
-* If the bus lines read low with internal pull-ups enabled, something other than an idle I2C bus drives them. The node skips the scan and reports no devices on that bus.
+* If the bus lines read low with internal pull-ups enabled, something other than an idle I2C bus drives them. The node skips the scan and reports no devices on that bus (fixed buses in `i2c_fixed_mask`, such as Linux `/dev/i2c-N` and `esp-mosaico` I2C0, skip this `lines_idle()` check).
 * The kubelet patches label changes onto its Node: it adds labels for detected devices and removes labels for devices that stop answering. When a node re-registers after a reboot, it removes `i2c.kube32.io/` labels it no longer finds.
 * As in Kubernetes, removing a label does not evict a running pod.
 
@@ -243,6 +268,8 @@ metadata:
 | `generic` | 4 RMT TX, 4 RMT RX | None | None |
 | `cardputer` | 4 RMT TX, 4 RMT RX | GPIO 44, the built-in IR LED | None |
 | `atoms3-lite` | 3 RMT TX, 4 RMT RX | GPIO 4, the built-in IR LED | None |
+| `s31-coreboard` | 3 RMT TX, 4 RMT RX | None | None |
+| `esp-mosaico` | 4 RMT TX (2 with Interaction Module), 4 RMT RX | None | None |
 | `cardputer-zero` (Linux) | 1 RMT TX, 1 RMT RX | The board's IR LED, no pin | The board's IR receiver, no pin |
 
 Channel pins are claimed like bus pins: admission fails when the chip or the board reserves the pin, when another pod holds it, or when the claim names no pin and the board has no default (`RMT RX has no default pin on the cardputer board: set annotation kube32.io/rmt-rx: "pin=<n>"`).
@@ -371,7 +398,7 @@ The ESP32-S3 provides GPIO 0 to 21 and 26 to 48. The firewall blocks claims on r
 
 An ADC1 channel `N` from `0` to `9` is claimable only when its pad, GPIO `N + 1`, is claimable by the board profile.
 
-The ESP32-S31 provides GPIO 0 to 61 except 29 and 41. Every ESP32-S31 board reserves GPIO `26` to `28` and `30` to `32` for SPI flash (the PSRAM has pins of its own), `33` and `34` for native USB, `36`, `37`, `60` and `61` for boot strapping, and `58` and `59` for the UART0 console. A pod can claim GPIO `36`, `37` and `61`, the boot button of most boards, as input pins. The `s31-coreboard` profile also reserves the Ethernet PHY's pins `4` to `19`, the codec's `50` to `57` and RGB LED pin `60`. ADC1 channel `N` from `0` to `7` samples GPIO `N + 42`.
+The ESP32-S31 provides GPIO 0 to 61 except 29 and 41. Every ESP32-S31 board reserves GPIO `26` to `28` and `30` to `32` for SPI flash (the PSRAM has pins of its own), `33` and `34` for native USB, `36`, `37`, `60` and `61` for boot strapping, and `58` and `59` for the UART0 console. A pod can claim GPIO `61` (the boot button) as an input-only pin via `KUBE32_INPUT_GPIO_MASK`; strapping pins `36` and `37` remain reserved and are rejected. The `s31-coreboard` profile also reserves the Ethernet PHY's pins `4` to `19`, the codec's `50` to `57` and RGB LED pin `60`. The `esp-mosaico` profile reserves its AMOLED, touch, codec, sensor, NAND, subboard I2C1, and attached Camera/Interaction module pins while allowing GPIO `7` (AI button) as an input-only pin. ADC1 channel `N` from `0` to `7` samples GPIO `N + 42`.
 
 ## Example: I2C bus scanner
 

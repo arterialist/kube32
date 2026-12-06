@@ -1,6 +1,6 @@
 # kube32-sdk
 
-`no_std` Rust bindings for the [kube32](https://github.com/arterialist/kube32) WebAssembly pod ABI. kube32 runs pods as WebAssembly modules on ESP32-S3 boards and in the `kube32-sim` host simulator, managed with `kubectl`.
+`no_std` Rust bindings for the [kube32](https://github.com/arterialist/kube32) WebAssembly pod ABI. kube32 runs pods as WebAssembly modules on ESP32-S3, ESP32-S31, and ESP32-C3 boards and in the `kube32-sim` host simulator, managed with `kubectl`.
 
 A request-handling pod is a function and one macro invocation:
 
@@ -29,7 +29,7 @@ RUSTFLAGS="-C link-arg=-zstack-size=16384 -C link-arg=--initial-memory=65536 -C 
 ## Features
 
 - `panic-handler` (default): a `#[panic_handler]` that logs through `k32_log` and traps.
-- `hardware`: the display, keypad, speaker, RGB LED and infrared imports, and `need` for pods that follow their hardware from node to node.
+- `hardware`: the display (`display_text`, `display_rect`, `display_bar`, `display_blit`, `display_blit_pal`), keypad, speaker, RGB LED, chip temperature (`chip_temp_milli_c`), and infrared imports, and `need` for pods that follow their hardware from node to node.
 - `fs`: the `k32_fs_*` imports for pod volumes.
 - `linalg`: native products for quantized neural networks (`k32_matvec_*`, `k32_matmul_*`, `k32_vecmat_f32_i8`, `k32_softmax_f32`) and their element-wise steps (`k32_rmsnorm_f32`, `k32_quantize_i8`, `k32_rope_f32`, `k32_swiglu_f32`, `k32_add_f32`, `k32_argmax_f32`).
 

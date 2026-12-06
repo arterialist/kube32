@@ -13,9 +13,11 @@ make -C apps/drivers        # writes images/driver-<name>.wasm (embedded as wasm
 | [`bme688`](#bme688) | Bosch BME688 or BME680 (M5Stack ENV Pro) | I2C `0x77` (`0x76`) | `temperature_c`, `pressure_hpa`, `humidity_pct`, `gas_ohms` | | 5 s |
 | [`miniscale`](#miniscale) | M5Stack Unit Mini Scales | I2C `0x26` | `weight_g`, `raw` | `tare`, `led` | 1 s |
 | [`rfid`](#rfid) | MFRC522-compatible reader (M5Stack RFID 2) | I2C `0x28` | `tag`, `present` | | 200 ms |
-| [`chip-temp`](#chip-temp) | The ESP32-S3's temperature sensor | internal | `temperature_c` | | 10 s |
+| [`chip-temp`](#chip-temp) | The chip's internal temperature sensor (ESP32-S3, ESP32-S31, Linux thermal zone) | internal | `temperature_c` | | 10 s |
 | [`button`](#button) | Push button or contact | GPIO input | `pressed`, `presses` | | 50 ms |
 | [`switch`](#switch) | Relay, MOSFET, or LED | GPIO output | `on` | `set`, `toggle` | 30 s |
+| [`mosaico-interact`](#mosaico-interact) | ESP-Mosaico right-slot Interaction Module | internal | `left_pressed`, `right_pressed`, `motion`, `light_pct`, `light_raw` | `led`, `led_clear`, `ir_nec` | 500 ms |
+| [`mosaico-camera`](#mosaico-camera) | ESP-Mosaico left-slot DVP Camera Module | internal | `present`, `width`, `height`, `last_jpeg_bytes`, `captures` | `snapshot` | 5 s |
 
 The period is the default reading period. A Device's `intervalMs` sets `DEVICE_INTERVAL_MS` and the pod's `kube32.io/tick-interval`. The node ticks the driver at that period.
 
@@ -33,8 +35,8 @@ All drivers serve the same API on port 7000:
 
 The driver sends events on `DEVICE_TOPIC` with the `GET /` body:
 
-- Each reading of `bme688`, `miniscale` and `chip-temp`.
-- Each change of `rfid`, `button` and `switch`. `button` and `switch` also send a periodic report.
+- Each reading of `bme688`, `miniscale`, `chip-temp` and `mosaico-camera`.
+- Each change of `rfid`, `button`, `switch` and `mosaico-interact` (which also publishes at least every 5 s and on `>= 3%` light change). `button` and `switch` also send a periodic report.
 - The part going silent.
 
 An event carries at most 200 bytes. If the body is longer, the driver omits `uptime_ms`, then `node`, then `device` and `driver`. The topic still names the device. To subscribe, set the pod annotation `kube32.io/event-topics: device.<name>`; the subscription keeps the driver of an `OnDemand` Device running. To stream the topic through an Ingress, use `kube32.io/event-stream`.
@@ -57,7 +59,7 @@ An I2C driver uses `esp32_i2c_write` and `esp32_i2c_read` on its address. It nev
 
 ## Memory
 
-Each driver has 3 KiB of linear memory (`memory: 3Ki`): a 512-byte stack and the static data. The build checks this size after the link step. The kubelet estimates the part of a board's pod pool that a pod uses from its module. `tests/test_drivers.cpp` prints these estimates:
+The first six drivers have 3 KiB of linear memory (`memory: 3Ki`): a 512-byte stack and the static data. `mosaico-interact` and `mosaico-camera` use 4 KiB (`memory: 4Ki`). The build checks this size after the link step. The kubelet estimates the part of a board's pod pool that a pod uses from its module. `tests/test_drivers.cpp` prints these estimates:
 
 | Driver | Wasm | Pool estimate |
 | --- | --- | --- |
@@ -67,6 +69,8 @@ Each driver has 3 KiB of linear memory (`memory: 3Ki`): a 512-byte stack and the
 | `chip-temp` | 3.8 KiB | 15.8 KiB |
 | `button` | 4.9 KiB | 19.8 KiB |
 | `switch` | 5.5 KiB | 22.0 KiB |
+| `mosaico-interact` | 6.1 KiB | (4 KiB linear memory) |
+| `mosaico-camera` | 5.2 KiB | (4 KiB linear memory) |
 
 The estimates for `bme688`, `miniscale` and `rfid` add up to about 77 KiB. On the Cardputer, the three drivers load in 69 KB. Thus an ENV Pro, a Mini Scales unit and an RFID 2 run together on one Cardputer. They fit in the 80 KiB pool block of a board without PSRAM.
 
@@ -117,7 +121,7 @@ Each tick wakes the tags in the field, reads the UID of one tag and halts that t
 
 ## chip-temp
 
-The driver reads the ESP32-S3's internal temperature sensor with `esp32_chip_temp_read`. The resource `hardware.kube32.io/chip-temp` grants this call. The sensor measures the die, which is warmer than the room while the CPU and radio work. Thus the reading tells how warm the board is. The readings have a resolution of a tenth of a degree.
+The driver reads the chip's internal temperature sensor with `esp32_chip_temp_read` (on ESP32-S3, ESP32-S31, and Linux boards with a readable thermal zone). The resource `hardware.kube32.io/chip-temp` grants this call. The sensor measures the die, which is warmer than the room while the CPU and radio work. Thus the reading tells how warm the board is. The readings have a resolution of a tenth of a degree.
 
 Each node has this sensor, so discovery does not create these Devices. Write a Device for each node that you want to read. The simulator reports 40.0 °C.
 
@@ -151,6 +155,24 @@ The driver operates a GPIO output that drives a relay, a MOSFET or an LED. It pu
 | --- | --- |
 | `{"action":"set","on":true}` | Switches on, or off with `false`. |
 | `{"action":"toggle"}` | Switches to the other state. |
+
+## mosaico-interact
+
+Operates the ESP-Mosaico right-slot Interaction Module via `k32_interact_read`, `k32_interact_led_set`, and `k32_interact_ir_send_nec` (requires `hardware.kube32.io/interact`, 4 KiB linear memory). Readings: `left_pressed`, `right_pressed`, `motion` (AS312 PIR), `light_pct` (`%`), and `light_raw` (LDR ADC). Publishes on input change (`>= 3%` light delta) or every 5 s. Example manifest: `examples/mosaico-interact-device.yaml`.
+
+| Action | Effect |
+| --- | --- |
+| `{"action":"led","index":0,"r":0,"g":64,"b":32}` | Sets WS2812 LED `index` (`0` to `5`, or omit `index` for all 6 LEDs); `r`/`g`/`b` `0` to `255` (firmware caps brightness at 48/255). |
+| `{"action":"led_clear"}` | Turns off all 6 LEDs. |
+| `{"action":"ir_nec","address":0,"command":16}` | Sends an 8-bit (`0` to `255`) NEC infrared command at 38 kHz. |
+
+## mosaico-camera
+
+Monitors the ESP-Mosaico left-slot DVP Camera Module via `k32_camera_info` and `k32_camera_capture_jpeg` (requires `hardware.kube32.io/camera`, 4 KiB linear memory). Readings: `present`, `width`, `height`, `last_jpeg_bytes`, `captures`. Full JPEG frames are served by the node proxy endpoint `GET /api/v1/nodes/<node>/proxy/camera/snapshot[?quality=10..95]` or the `capture_camera` MCP tool. Example manifest: `examples/mosaico-camera-device.yaml`.
+
+| Action | Effect |
+| --- | --- |
+| `{"action":"snapshot","quality":75}` | Triggers a hardware JPEG capture (`quality` `10` to `95`, default `75`) and updates `last_jpeg_bytes` and `captures`. |
 
 ## Writing a driver
 

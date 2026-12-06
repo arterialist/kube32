@@ -1,6 +1,6 @@
 # Storage and volumes
 
-Each node mounts one persistent storage root at boot. Kube32 uses this filesystem for the control plane object store, pod volumes, container logs, and microSD WebAssembly images.
+Each node mounts one persistent storage root at boot. Kube32 uses this filesystem for the control plane object store, pod volumes, container logs (on microSD or the host simulator), and microSD WebAssembly images.
 
 ## Node storage root and layout
 
@@ -12,7 +12,7 @@ On the host simulator, `KUBE32_SD_ROOT=/some/directory` mounts a directory as `/
 <root>/kube32/
   store/journal.img             object store journal (microSD card and simulator)
   volumes/<claim>/              one directory per volume claim
-  logs/<ns>_<pod>/<container>.log
+  logs/<ns>_<pod>/<container>.log  container logs (microSD card and simulator)
   images/<name>.wasm            wasm://sd/<name> (card only)
   images/<name>-<tag>.wasm      wasm://sd/<name>:<tag> (card only)
   images/<name>/                k32_resp_asset bundle (card only)
@@ -31,6 +31,13 @@ On the host simulator, `KUBE32_SD_ROOT=/some/directory` mounts a directory as `/
 | `storage` | `data` | `fat` | `0x7A0000` | 384 KB (`0x60000`) |
 
 One app slot holds the running firmware, and the other receives the image written by a [firmware update](firmware-updates.md). Between updates the other slot holds the node's [blobs](#blobs).
+
+On 16 MB ESP32-S31 boards:
+
+- **`partitions-coreboard.csv` / `partitions-esp32s31.csv`**: `ota_0` (5 MB at `0x20000`), `ota_1` (5 MB at `0x520000`), `journal` (1 MB at `0xA20000`), `storage` (4.88 MB, `0x4E0000`, at `0xB20000`).
+- **`partitions-kit.csv` (ESP-Mosaico)**: preserves the factory first 2 MiB (`0x0–0x200000`), then `nvs` (64 KB at `0x200000`), `ota_0` (5 MB at `0x210000`), `ota_1` (5 MB at `0x710000`), `journal` (1 MB at `0xc10000`), and `storage` (2.94 MB, `0x2f0000`, at `0xd10000`). ESP-Mosaico's SPI3 NAND flash pins (`20–25`) are reserved in hardware, and Kube32 mounts the internal SPI NOR `storage` partition at `/data`.
+
+On PSRAM boards, internal flash FAT operations (along with NVS and OTA writes) proxy through a dedicated `k32_storage` FreeRTOS task with a 16 KiB internal-RAM stack at priority 10 so tasks running on PSRAM stacks never disable flash caches while executing from PSRAM (`src/hal/node_storage.cpp`). FAT on internal flash uses 4096-byte allocation units (`use_one_fat = true`, `max_files = 4`).
 
 ### microSD hardware and mount
 
@@ -158,7 +165,7 @@ On the host simulator, pass the header `X-Kube32-Pod: default/sdnote` to route H
 
 ## Container logs
 
-Each node keeps an in-RAM log ring per pod (2 KiB on boards with PSRAM, 1 KiB without PSRAM, 16 KiB on the host simulator) and ships lines to the control plane. When the control plane has storage mounted, it also writes container logs to `<root>/kube32/logs/<namespace>_<pod>/<container>.log`.
+Each node keeps an in-RAM log ring per pod (**16 KiB** on boards with PSRAM, 1 KiB without PSRAM, 16 KiB on the host simulator; plus a **4 KiB** previous-run ring on PSRAM control planes) and ships lines to the control plane. On ESP32 boards, container logs are **not** written to internal SPI NOR flash (`/data`), preventing dual-core cache-disable flash stalls and flash wear. When the control plane has a **microSD card** mounted (or on the host simulator), it also writes container logs to `<root>/kube32/logs/<namespace>_<pod>/<container>.log`.
 
 * Each log file is capped at 32 KiB. When a file exceeds 32 KiB, the runtime trims it to the newest 16 KiB on a line boundary.
 * On container restart, the current log rotates to `<container>.log.1`. `kubectl logs --previous` serves that file.
@@ -195,7 +202,7 @@ A blob in the flash store can also be a pod's module: `spec.containers[0].image:
 
 ### The flash region
 
-The 8 MB partition table has no free space: its two 3.25 MB app slots, the 1 MB journal and the 384 KB `storage` partition fill the flash after the first 128 KB. The slot that does not run the firmware is idle between firmware updates, so it holds the blobs: 3,342,336 bytes (3264 KiB) after the directory. A custom partition table can add a `data` partition labelled `blobs` instead, which kube32 then uses and never shares with the firmware.
+The 8 MB ESP32-S3 partition table has no free space: its two 3.25 MB app slots, the 1 MB journal and the 384 KB `storage` partition fill the flash after the first 128 KB. The slot that does not run the firmware is idle between firmware updates, so it holds the blobs: 3,342,336 bytes (3264 KiB) after the 64 KiB directory. On 16 MB ESP32-S31 boards (`partitions-kit.csv`, `partitions-coreboard.csv`, `partitions-esp32s31.csv`), the two 5 MB (`0x500000`) app slots provide 5,177,344 bytes (5,056 KiB) after the 64 KiB directory. A custom partition table can add a `data` partition labelled `blobs` instead, which kube32 then uses and never shares with the firmware.
 
 On the passive app slot the firmware comes first:
 

@@ -28,7 +28,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 
 | Path | Answer |
 | --- | --- |
-| `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler and platform: `darwin/arm64`, `linux/amd64` or `freertos/xtensa`. `goVersion` is empty. `kube32Version` is the kube32 release, such as `0.4.0` |
+| `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler and platform: `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `linux/riscv64`, `freertos/xtensa`, or `freertos/riscv32`. `goVersion` is empty. `kube32Version` is the kube32 release, such as `0.4.0` |
 | `/healthz`, `/livez`, `/readyz` | `200 OK` with body `ok` |
 | `/api`, `/api/v1` | core `v1` |
 | `/apis`, `/apis/<group>`, `/apis/<group>/<version>` | `apps/v1`, `batch/v1`, `coordination.k8s.io/v1`, `discovery.k8s.io/v1`, `events.k8s.io/v1`, `networking.k8s.io/v1`, `authorization.k8s.io/v1`, `metrics.k8s.io/v1beta1`, `kube32.io/v1` |
@@ -38,9 +38,9 @@ Discovery endpoints accept `GET` and `HEAD`.
 
 | Group | Kind | Short | Verbs and subresources | Notes |
 | --- | --- | --- | --- | --- |
-| core `v1` | Pod | `po` | get, list, watch, create, update, patch, delete; `status`, `log`, `binding`, `eviction` | Graceful deletion when bound to a node, 30 s by default or `gracePeriodSeconds`. `DELETE` returns the `Pod` for bound pods and a `Status` for unbound pods. Create, update and non-status patch add 300 s `NoExecute` tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` unless already tolerated. See [Eviction](#eviction) |
-| core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE`; `PUT` accepts chunked or `Content-Length` bodies up to 8 MiB by default, writes `<path>.part` and renames it into place. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
-| core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete | Seeded at boot: `default`, `kube-system`, `kube-public`, `kube-node-lease`, `kube32-cluster` |
+| core `v1` | Pod | `po` | get, list, watch, create, update, patch, delete; `status`, `log`, `eviction` | Graceful deletion when bound to a node, 30 s by default or `gracePeriodSeconds`. `DELETE` returns the `Pod` for bound pods and a `Status` for unbound pods. Create, update and non-status patch add 300 s `NoExecute` tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` unless already tolerated. See [Eviction](#eviction) |
+| core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE` (`PUT` accepts chunked or `Content-Length` bodies up to 8 MiB on boards, 64 MiB on the simulator). `.../proxy/blobs[/<name>]` lists, reads, uploads (`PUT` requires `Content-Length` or `?size=<bytes>`), and deletes blobs ([Blobs](storage.md#blobs)). `.../proxy/modules`, `.../proxy/camera/snapshot[?quality=10..95]`, and `.../proxy/camera/preview` serve ESP-Mosaico module status and Camera frames on boards. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
+| core `v1` | Namespace | `ns` | get, list, watch, create, delete (also accepts `update`, `patch`) | Seeded at boot: `default`, `kube-system`, `kube-public`, `kube-node-lease`, `kube32-cluster` |
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Selects Running pods for Ingress, `k32_http_call` and environment variables |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
@@ -55,7 +55,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `discovery.k8s.io/v1` | EndpointSlice | | get, list | Read-only. Computed on read from Services and their pods |
 | `metrics.k8s.io/v1beta1` | NodeMetrics, PodMetrics | | get, list | Kubelet samples of every running pod, kept 30 s |
 | `authorization.k8s.io/v1` | SelfSubjectAccessReview, SelfSubjectRulesReview | | create | Always returns allowed |
-| `kube32.io/v1` | FirmwareRollout | `fwr` | get, list, watch, create, update, patch, delete | Cluster-scoped. `spec.sha256` names the staged firmware image. The rollout controller updates nodes one at a time and writes `status`. The API server serves the staged image at `/apis/kube32.io/v1/firmware`. See [Firmware updates](firmware-updates.md#api). |
+| `kube32.io/v1` | FirmwareRollout | `fwr` | get, list, watch, create, update, patch, delete | Cluster-scoped. `spec.sha256` names the staged firmware image. The rollout controller updates nodes one at a time and writes `status`. The API server serves staged firmware at `GET`/`DELETE /apis/kube32.io/v1/firmware` and `GET`/`PUT /apis/kube32.io/v1/firmware/image`. See [Firmware updates](firmware-updates.md#api). |
 | `kube32.io/v1` | Device | `dev` | get, list, watch, create, update, patch, delete; `status`; `activate` (create) | A part wired to a node. `spec.driver` must be a driver of the catalog. The API server checks I2C addresses, multiplexer channels, pins, `activation` and `idleSeconds`, and stores addresses as `"0x77"`. A write to the object keeps `status`. A write to `status` changes nothing else. The Device controller runs the driver pod and Service and writes `status`. `POST .../devices/<name>/activate` reports a use of an `OnDemand` Device and stores nothing. See [Devices](devices.md). |
 | `kube32.io/v1` | Checkpoint | `ckpt` | get, list, watch, create, update, patch, delete; `status`, `data` | A pod's snapshot. `spec.podName` is required and `spec.action` is `Save`, `Move` or `Copy`; a `Copy` names the pod it restores into in `spec.target.podName`. A write to the object keeps `status`. `GET` and `PUT` of `checkpoints/<name>/data` read and store the snapshot (`application/octet-stream`), kept in memory outside the object store. See [Pod migration](migration.md#checkpoint-objects-and-data). |
 
@@ -100,12 +100,17 @@ See [Pod migration](migration.md) for the phases and the retention of Checkpoint
 | `kube32.io/prefer-nodes` | Pod | Nodes the scheduler prefers among those that fit the pod, best first: node names or `<label>=<value>`, comma-separated. A node that matches an earlier entry wins over the other scores |
 | `kube32.io/checkpoint-interval` | Pod | Save the pod's state at this interval (`"60s"`, `"5m"`), 10 s at the least |
 | `kube32.io/restore-from` | Pod | The Checkpoint the kubelet restores the pod from. The Checkpoint controller and the node lifecycle controller set it and remove it once the pod runs |
+| `kube32.io/blobs` | Pod | Comma-separated blob names the pod may open via `k32_blob_open` |
+| `kube32.io/mcp-tools` | Service | JSON array of custom MCP tool definitions exposed by `kube32 mcp` ([MCP server](mcp.md)) |
+| `kube32.io/notes` | Device, Pod, Service | Plain-text description surfaced to AI agents by `kube32 mcp` |
+| `kube32.io/limits` | Device | Per-line safety rules enforced on Device actions and readings by `kube32 mcp` |
+| `kube32.io/on-demand-devices` | Endpoints | `<device>:<node>:<idleSeconds>[,...]` hint for `OnDemand` Device activation |
 | `kube32.io/interp-mops` | Node | Interpreter speed the node measured at boot, millions of wasm3 operations per second |
 | `kube32.io/trigger` (label) | Checkpoint | What created it: `periodic`, `eviction`, `memory-pressure`, `placement` or `hardware` |
 
 `POST /apis/kube32.io/v1/egress` is the egress gateway: it makes the `https://` calls of pods on workers, for nodes only. See [Networking](networking.md#egress-gateway).
 
-`GET /apis/kube32.io/v1/images/<sha256>` returns a module that a Pod or pod template carried inline (`application/wasm`, with `Content-Length`). A Pod, Deployment, DaemonSet or Job written with the annotation `kube32.io/wasm-base64` is stored with `kube32.io/wasm-sha256` and `kube32.io/wasm-size` in its place, and the module is stored under the digest. See [Writing app pods](app-development.md#inline-image-kube32-cli-deploy).
+`GET /apis/kube32.io/v1/images/<sha256>` returns a module that a Pod or pod template carried inline (`application/wasm`, with `Content-Length`). A Pod, Deployment, DaemonSet or Job written with the annotation `kube32.io/wasm-base64` is stored with `kube32.io/wasm-sha256` and `kube32.io/wasm-size` in its place, and the module is stored under the digest. See [Writing app pods](app-development.md#inline-image-kube32-deploy).
 
 ## Node annotations
 
@@ -113,6 +118,10 @@ See [Pod migration](migration.md) for the phases and the retention of Checkpoint
 | --- | --- | --- |
 | `kube32.io/interp-mops` | Kubelet, once at boot | The interpreter's speed: millions of wasm3 operations per second on a fixed integer kernel, timed on the stack and memory the node gives pods: the fastest of 10 runs a random 25 to 75 ms apart, by the CPU time the interpreter ran, e.g. `"6.88"` on a Cardputer |
 | `kube32.io/interp-check` | Kubelet, once at boot | `ok` when the interpreter computes 64-bit integer values right on a fixed module: a global, `i64.load` in each form, locals and arguments over a call, and a host call's result. Otherwise `failed: <step>`, and pods on the node get wrong 64-bit values |
+| `kube32.io/memory-free`, `heap-free`, `psram-free`, `system-reserved` | Kubelet, per heartbeat | Free pod-allocatable bytes, free internal heap, free PSRAM, and system-reserved bytes |
+| `kube32.io/i2c-devices` | Kubelet | JSON list of discovered I2C parts and multiplexer channels |
+| `kube32.io/firmware*` | Rollout / Kubelet | Target hash, running version/SHA-256/slot/state, and last failed image hash |
+| `kube32.io/left` | `kube32-sim` worker | Set to `"true"` while a simulator worker drains before exiting |
 
 ## Node labels and system info
 
@@ -121,10 +130,13 @@ Every kubelet sets these labels on its Node when it registers, and again over a 
 | Label | Value |
 | --- | --- |
 | `kubernetes.io/hostname` | The node's name |
-| `kubernetes.io/arch` | The CPU architecture the node's build runs on: `xtensa` (ESP32-S3), `riscv32` (ESP32-S31, ESP32-C3, ESP32-P4), `arm64` or `amd64` (`kube32-sim`) |
+| `kubernetes.io/arch` | The CPU architecture the node's build runs on: `xtensa` (ESP32-S3), `riscv32` (ESP32-S31, ESP32-C3, ESP32-P4), `arm64`, `amd64`, or `riscv64` (`kube32-sim`) |
 | `kubernetes.io/os` | `freertos` on a board, `linux` or `darwin` for `kube32-sim` by its host |
 | `node-role.kubernetes.io/control-plane`, `node-role.kubernetes.io/worker` | The node's role, empty value |
 | `kube32.io/board` | The board profile ([Board profiles and labels](hardware-spec.md#board-profiles-and-labels)) |
+| `kube32.io/simulator` | `"true"` on `kube32-sim` nodes (except Linux board mode) |
+| `i2c.kube32.io/0x<addr>` | `bus-<n>` or `bus-<n>.mux-<hh>.<channel>` for discovered I2C parts |
+| `hardware.kube32.io/camera`, `interact`, `mosaico.kube32.io/slot-left`, `slot-right` | Set on ESP-Mosaico boards when expansion modules or slot EEPROMs are present |
 
 The architecture and OS names follow Go's `GOARCH` and `GOOS` where Go has one; Xtensa and 32-bit RISC-V have none, so they are `xtensa` and `riscv32`. Heartbeats leave labels as they are, so a label a user sets stays.
 
@@ -147,7 +159,7 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
-The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, Endpoints, EndpointSlice, FirmwareRollout and Device. DaemonSets, Jobs and metrics return plain objects for client-side printing.
+The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, FirmwareRollout, Device and Checkpoint. DaemonSets, Jobs and metrics return plain objects for client-side printing.
 
 OpenAPI v3 documents advertise `fieldValidation`. When `kubectl` sends `fieldValidation=Strict`, the server rejects unknown top-level and `metadata` fields with `400 BadRequest`:
 
@@ -162,7 +174,7 @@ Write requests honour `dryRun=All` in the query string or in a `DeleteOptions` r
 
 `fieldSelector` supports `=`, `==` and `!=` on any dotted path. `labelSelector` supports `=`, `==`, `!=`, `in`, `notin`, `key` and `!key`. List endpoints honour `limit` and `continue` and set `remainingItemCount` in the list metadata. Pod list endpoints accept `?inlineImages=omit` (used by the kubelet) to omit `kube32.io/wasm-base64` annotation payloads.
 
-`GET /api/v1/namespaces/{ns}/pods/{name}/log` supports `follow`, `previous`, `timestamps`, `tailLines`, `sinceSeconds`, `limitBytes` and `container`. Logs live in a 2 KiB RAM ring per pod on the board, 1 KiB for the previous instance and 16 KiB on the simulator. Nodes with storage also write `<root>/kube32/logs/<ns>_<pod>/<container>.log`, capped at 32 KiB and rotated to `.log.1` on restart.
+`GET /api/v1/namespaces/{ns}/pods/{name}/log` supports `follow`, `previous`, `timestamps`, `tailLines`, `sinceSeconds`, `limitBytes` and `container`. Logs live in a `16 KiB` RAM ring per pod on boards with PSRAM (`4 KiB` for the previous instance on control planes), `1 KiB` without PSRAM, and `16 KiB` on the simulator. On ESP32 boards with a microSD card mounted (and on the simulator), nodes also write `<root>/kube32/logs/<ns>_<pod>/<container>.log`, capped at 32 KiB and rotated to `.log.1` on restart (internal SPI NOR flash is not written for logs).
 
 ## Watches
 
@@ -180,7 +192,7 @@ Write requests honour `dryRun=All` in the query string or in a `DeleteOptions` r
 ## Limitations
 
 - Server-side apply returns `415 UnsupportedMediaType`; use `kubectl apply` without `--server-side`.
-- Request bodies must be JSON, except `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `SelfSubjectAccessReview` and `SelfSubjectRulesReview`, which also accept protobuf (`kubectl create configmap|secret|namespace|deployment|job|service` works); other kinds in protobuf return `415 UnsupportedMediaType` with the reason.
+- Request bodies must be JSON, except `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `Eviction`, `SelfSubjectAccessReview` and `SelfSubjectRulesReview`, which also accept protobuf (`kubectl create configmap|secret|namespace|deployment|job|service` and `kubectl drain` work); other kinds in protobuf return `415 UnsupportedMediaType` with the reason.
 - A persisted create or update that exceeds the object store capacity returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`), checked before writing; shrinking writes always pass, and a lost create race returns `409 AlreadyExists`.
 - There is no RBAC; authenticated callers have full access to all resources.
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.
@@ -188,5 +200,5 @@ Write requests honour `dryRun=All` in the query string or in a `DeleteOptions` r
 - `deletecollection`, `exec`, `attach` and `portforward` are not supported.
 - `fieldValidation=Strict` checks top-level and `metadata` fields only, so unknown fields nested inside `spec` are accepted.
 - Paginated lists with `limit` and `continue` read from the current store state without a snapshot.
-- Request bodies are capped at 2 MiB, chunked request bodies return `411` (except node proxy storage uploads), and headers larger than the 4 KiB board receive buffer return `431`.
+- Request bodies are capped at 2 MiB on regular routes (which decode chunked transfer encoding; streaming storage and firmware uploads accept chunked bodies as well, while `PUT .../checkpoints/<name>/data` and `PUT .../proxy/blobs/<name>` without `?size=<bytes>` return `411`), and headers larger than the 4 KiB board receive buffer return `431`.
 - Creating an object in a non-existent namespace succeeds, and deleting a namespace does not delete the objects in it.

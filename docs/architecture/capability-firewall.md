@@ -12,16 +12,21 @@ The firewall reads `resources.requests`, or `resources.limits` if `requests` is 
 
 | Resource | `securityContext.capabilities.add` | Grants |
 | --- | --- | --- |
-| `hardware.kube32.io/ipc: "1"` | `CHANNEL_IPC`, `IPC` | `k32_event_emit`, `kube32_channel_open` |
+| `hardware.kube32.io/ipc: "1"` | `CHANNEL_IPC`, `IPC` | `k32_event_emit`, `k32_publish`, `kube32_channel_open` (resource or annotation `kube32.io/ipc` also grants `CHANNEL_IPC`) |
 | None | `SERVICE_CALL` | `k32_http_call` |
-| `hardware.kube32.io/tft-display: "1"` | `DISPLAY`, `TFT_DISPLAY` | `k32_display_text`, `k32_display_rect`, `k32_display_bar`, `k32_display_blit`, `k32_display_blit_pal` |
+| `hardware.kube32.io/tft-display: "1"` | `DISPLAY`, `TFT_DISPLAY` | `k32_display_text`, `k32_display_rect`, `k32_display_bar`, `k32_display_blit`, `k32_display_blit_pal`, `k32_display_info` |
+| `hardware.kube32.io/touch: "1"` | `TOUCH` | `k32_touch_read` |
 | `hardware.kube32.io/keyboard: "1"` | `KEYBOARD` | `k32_key_read` |
 | `hardware.kube32.io/speaker: "1"` | `SPEAKER`, `AUDIO` | `k32_tone`, `k32_audio_play` |
 | `hardware.kube32.io/microphone: "1"` | `MICROPHONE`, `MIC` | `k32_mic_read` |
 | `hardware.kube32.io/led: "1"` | `LED` | `k32_led_set` |
+| `hardware.kube32.io/camera: "1"` | `CAMERA` | `k32_camera_info`, `k32_camera_capture_jpeg`, `k32_camera_capture_tensor`, `k32_camera_preview` (`preview` also needs `DISPLAY`) |
+| `hardware.kube32.io/interact: "1"` | `INTERACT` | `k32_interact_read`, `k32_interact_led_set`, `k32_interact_ir_send_nec` |
+| `hardware.kube32.io/imu: "1"` | `IMU` | On-board IMU capability |
+| `hardware.kube32.io/motor: "1"` | `MOTOR` | On-board vibration motor capability |
 | `hardware.kube32.io/sd: "1"` plus volume claim | `SD`, `SD_CARD` | `k32_fs_*` in the pod directory, see [storage](../storage.md) |
 | `hardware.kube32.io/chip-temp: "1"` | `CHIP_TEMP` | `esp32_chip_temp_read` |
-| `esp32.io/gpio-<N>` | None | Pin N read and write, value ignored |
+| `esp32.io/gpio-<N>`, `esp32.io/gpio-input-<N>` | None | Pin N read/write, or input-only read on allowed boot/input pins |
 | `esp32.io/gpio: "<count>"` | None | Free pins, lowest numbers first |
 | `esp32.io/adc1-channel-<0..9>` or `esp32.io/adc: "<count>"` | None | ADC1 channels |
 | `esp32.io/i2c-bus-<0\|1>` or `esp32.io/i2c: "<count>"` | None | I2C buses, `esp32_i2c_read` and `esp32_i2c_write` |
@@ -51,18 +56,19 @@ RMT channels take their pin the same way, from `kube32.io/rmt-tx: "pin=<n>[,carr
 
 ## Board profiles and reserved pins
 
-The ESP32-S3 provides GPIO 0 to 21 and 26 to 48. `KUBE32_RESERVED_GPIO_MASK` in `include/hal/chip_caps.hpp` reserves pins 0, 19, 20, 26 to 32, 43, and 44 on every board for boot strapping, native USB, SPI flash, quad PSRAM, and UART0. The ESP32-S31 provides GPIO 0 to 61 except 29 and 41, and its mask reserves SPI flash pins 26 to 28 and 30 to 32, native USB 33 and 34, strapping pins 36, 37, 60 and 61, and UART0 58 and 59. `KUBE32_INPUT_GPIO_MASK` lets pods claim reserved pins as inputs (`esp32.io/gpio-input-<n>`): GPIO 0 on the ESP32-S3, and 36, 37 and 61 on the ESP32-S31.
+The ESP32-S3 provides GPIO 0 to 21 and 26 to 48. `KUBE32_RESERVED_GPIO_MASK` in `include/hal/chip_caps.hpp` reserves pins 0, 19, 20, 26 to 32, 43, and 44 on every board for boot strapping, native USB, SPI flash, quad PSRAM, and UART0. The ESP32-S31 provides GPIO 0 to 61 except 29 and 41, and its mask reserves SPI flash pins 26 to 28 and 30 to 32, native USB 33 and 34, strapping pins 36, 37, 60 and 61, and UART0 58 and 59. `KUBE32_INPUT_GPIO_MASK` lets pods claim specific reserved pins as inputs (`esp32.io/gpio-input-<n>`): GPIO `0` on ESP32-S3, GPIO `61` on ESP32-S31 (strapping pins `36` and `37` are not permitted), GPIO `9` on ESP32-C3, and GPIO `35` on ESP32-P4. Board profiles can also add pins in `BoardProfile::input_only_gpio_mask` (such as GPIO `7`, the AI button, on `esp-mosaico`).
 
-The board profile, set at boot from NVS key `board` via `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|generic`, reserves on-board peripheral pins and sets node capacity:
+The board profile, set at boot from NVS key `board` via `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|esp-mosaico|generic|auto`, reserves on-board peripheral pins and sets node capacity:
 
 | Profile | GPIO | ADC1 | I2C | UART | RMT TX / RX | Default pins |
 | --- | --- | --- | --- | --- | --- | --- |
 | `generic` | 33 | 10 | 2 | 2 | 4 / 4 | I2C0 on GPIO 8/9, UART1 on GPIO 17/18 |
 | `cardputer` | 11 | 3 | 1 | 1 | 4 / 4 | Grove port GPIO 2/1 shared by I2C0 and UART1; RMT TX on GPIO 44 (IR LED) |
 | `atoms3-lite` | 9 | 6 | 1 | 1 | 3 / 4 | Grove port GPIO 2/1 shared by I2C0 and UART1; RMT TX on GPIO 4 (IR LED) |
-| `s31-coreboard` | 22 | 8 | 2 | 2 | 3 / 4 | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
+| `s31-coreboard` | 22 (+1 input) | 8 | 2 | 2 | 3 / 4 | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
+| `esp-mosaico` | 1 input-only (GPIO 7) | 0 | 1 (fixed) | 0 | 4 (2 with Interact) / 4 | Fixed BSP I2C0 (`v1.2`: 56/3, `v1.0`: 0/1); `CAMERA`/`INTERACT` expand dynamically |
 
-The `cardputer` profile reserves pins 33 to 38 for the LCD, 41 and 42 for I2S, 3 to 9, 11, 13, and 15 for the key matrix, and 12, 14, 39, and 40 for the microSD bus. It offers GPIO 44, a UART0 pin the board wires only to its IR LED, to RMT TX channels. The `atoms3-lite` profile reserves every pin except the Grove port (1, 2), the header (5 to 8, 38, 39) and the button (41), and drives the RGB LED on 35. It offers GPIO 4, its IR LED, to RMT TX channels. The `s31-coreboard` profile (ESP32-S31) reserves the Ethernet PHY's pins 4 to 19, the codec's 50 to 57 and the RGB LED's 60, and offers the other pins on the board's header. An ADC1 channel is claimable only when its pin is claimable: `GPIO channel + 1` on the ESP32-S3, `GPIO channel + 42` on the ESP32-S31.
+The `cardputer` profile reserves pins 33 to 38 for the LCD, 41 and 42 for I2S, 3 to 9, 11, 13, and 15 for the key matrix, and 12, 14, 39, and 40 for the microSD bus. It offers GPIO 44, a UART0 pin the board wires only to its IR LED, to RMT TX channels. The `atoms3-lite` profile reserves every pin except the Grove port (1, 2), the header (5 to 8, 38, 39) and the button (41), and drives the RGB LED on 35. It offers GPIO 4, its IR LED, to RMT TX channels. The `s31-coreboard` profile (ESP32-S31) reserves the Ethernet PHY's pins 4 to 19, the codec's 50 to 57 and the RGB LED's 60, and offers the other pins on the board's header. The `esp-mosaico` profile reserves its AMOLED, touch, codec, sensor, NAND, subboard I2C1, and attached Camera/Interaction module pins while allowing GPIO 7 (AI button) as an input-only pin and sharing BSP I2C0 (`0x19` ES8311 and `0x5A` CST9220 reserved, plus `0x50`/`0x51` on `v1.0`). An ADC1 channel is claimable only when its pin is claimable: `GPIO channel + 1` on the ESP32-S3, `GPIO channel + 42` on the ESP32-S31.
 
 ### Linux boards
 

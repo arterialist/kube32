@@ -109,7 +109,7 @@ A pod publishes a message on a topic with `k32_event_emit` (up to 200 bytes, `K3
 
 ### Delivery
 
-A message of up to 224 bytes travels as one frame. A larger message travels in frames of up to 1470 bytes (UDP datagrams that fit a 1500-byte MTU, or ESP-NOW v2 frames), or of up to 546 bytes to a node that announces that limit (a board without PSRAM). The receiving node puts the fragments in place as they arrive, in any order, and delivers the message whole. When a fragment is missing 500 ms after the last one arrived, it drops the message and counts it. When sending a frame fails, the sender tries twice more, 2 ms apart.
+A message of up to 224 bytes travels as one frame. A larger message travels in frames of up to 1470 bytes (UDP datagrams that fit a 1500-byte MTU, or ESP-NOW v2 frames; boards without PSRAM keep 1470-byte frames as well to avoid overrunning lwIP's UDP receive mailbox, though the wire format also defines a 546-byte mid-frame mode). The receiving node puts the fragments in place as they arrive, in any order, and delivers the message whole. When a fragment is missing 500 ms after the last one arrived, it drops the message and counts it. When sending a frame fails, single-frame ESP-NOW `publish()` retries once (2 attempts total), while UDP and multi-frame sends try twice more (3 attempts total).
 
 Each node announces the topics it subscribes to, and the bytes a second it takes, on the topic `k32.subs` with every HELLO (every 3 s) and when its subscriptions change: its pods' `kube32.io/event-topics`, the topics of its Ingress event streams, and the channels its pods open by name. A publish goes only to the nodes that subscribe to its topic. A node that announces no subscriptions, or whose last announcement is older than 20 s, gets every topic. A publish to a node that announces a rate waits until that node's pace allows the message, at most 500 ms, so a fast publisher slows down instead of overrunning a small receiver.
 
@@ -134,12 +134,14 @@ A pod's queued event holds the received message itself, so every subscriber on t
 
 | Value | Cause |
 | --- | --- |
-| `K32_ERR_HOSTUNREACH` (`-113`) | A node's radio did not acknowledge an ESP-NOW frame, three times |
+| `K32_ERR_HOSTUNREACH` (`-113`) | A node's radio did not acknowledge an ESP-NOW frame after retries |
 | `K32_ERR_TIMEOUT` (`-110`) | A node's radio did not report the send |
 | `K32_ERR_IO` (`-5`) | The frame could not be sent (the driver's or lwIP's queue was full) |
 | `K32_ERR_AGAIN` (`-11`) | A subscriber on this node had a full queue |
 | `K32_ERR_NOMEM` (`-12`) | No memory on this node could hold the message |
 | `K32_ERR_INVAL` (`-22`) | The message is over the limit, or the topic is empty or over 64 bytes |
+| `K32_ERR_PERM` (`-1`) | The pod lacks `hardware.kube32.io/ipc` (`CHANNEL_IPC`) |
+| `K32_ERR_FAULT` (`-14`) | Topic or payload pointer outside linear memory |
 
 The console command `K32_CMD:IPC` prints the node's counters as a `K32_IPC` line and one `K32_IPC_PEER` line per peer: how long ago it was heard over ESP-NOW and over UDP, and how many topics it subscribes to. The cluster telemetry (`kube32.io/cluster-telemetry`) reports the same counters under `link`.
 
@@ -206,7 +208,7 @@ securityContext:
 
 - The node looks names up with its own resolver: lwIP and the name server from DHCP on the boards (`.local` names over mDNS), the operating system on the simulator. Name lookups are not subject to NetworkPolicy.
 - Each call opens a connection of its own with `Connection: close`. The node reads the response as it arrives and closes the connection when the response is complete, or as soon as the body exceeds `resp_cap` (`K32_ERR_TOOBIG` with the first `resp_cap` bytes copied; `k32_http_status()` then returns the response's status).
-- The host receives the `Host` header from the URL and every caller header except `X-Kube32-*` and the headers the connection owns (`Host`, `Content-Length`, `Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`). Interim `1xx` responses are skipped.
+- The host receives the `Host` header from the URL and every caller header except `X-Kube32-*` and the headers the connection owns (`Host`, `Content-Length`, `Connection`, `Proxy-Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`). Interim `1xx` responses are skipped.
 - Redirects return to the caller as they are.
 - The response head (status line and headers) may take up to 8 KiB on the control plane, which makes every `https://` connection, and up to 1 KiB on workers. A larger head fails the call with `K32_ERR_IO`.
 - Workers on the cluster access point reach hosts outside the cluster through the control plane (see [Routing for the cluster access point](#routing-for-the-cluster-access-point)).
@@ -217,7 +219,7 @@ The control plane makes every `https://` connection: directly for its own pods, 
 
 - **Certificates.** The server's certificate chain must lead to a root in the firmware's certificate bundle and name the URL's host, as a DNS name or an IPv4 address. The bundle is the ESP-IDF common CA subset of Mozilla's list, which covers nearly all public sites. Once SNTP has set the control plane's clock, certificates outside their validity dates are refused too. A refused certificate returns `K32_ERR_CERT`, and any other handshake failure returns `K32_ERR_TLS`. The control plane logs `[EGRESS] <pod> -> https://<host>:<port>: certificate rejected: <reason>` at most once per second. The simulator trusts the operating system's roots and the PEM file given with `--egress-ca`.
 - **Sessions.** TLS runs on up to two session threads with 12 KiB stacks in PSRAM, started on the first call, and mbedTLS allocates its buffers from PSRAM. The calling pod waits for its session. When both sessions are in use, the call returns `K32_ERR_BUSY` at once.
-- **Connections.** TLS 1.2. Each call opens a connection of its own and handles the request and response as a plain HTTP call to a host outside the cluster does.
+- **Connections.** TLS 1.2 on ESP32 boards (`kube32-sim` negotiates TLS 1.2 and TLS 1.3 via OpenSSL). Each call opens a connection of its own and handles the request and response as a plain HTTP call to a host outside the cluster does.
 
 #### Egress gateway
 
@@ -234,7 +236,7 @@ GET https://example.com/path HTTP/1.1
 <the pod's request body>
 ```
 
-`timeout` is what is left of the pod's `timeout_ms`, and `limit` is its `resp_cap`. The API worker hands the connection to a TLS session and goes back to serving the API. The gateway streams the host's response back with the host's status, chunked as it arrives, and stops after `limit` + 1 body bytes. Every gateway answer carries `X-Kube32-Egress-Result`: the host's status, or the `K32_ERR_*` code of a call that failed before the host answered, with an HTTP `4xx` or `5xx` status (`503` and `Retry-After: 1` when every session is in use). The worker returns that code to the pod. An API server without the gateway answers `404`, which the worker reports as `K32_ERR_NOTSUP`.
+`timeout` is what is left of the pod's `timeout_ms`, and `limit` is its `resp_cap`. The API worker hands the connection to a TLS session and goes back to serving the API. The gateway streams the host's response back with the host's status, chunked as it arrives, and stops after `limit` + 1 body bytes. Every gateway answer carries `X-Kube32-Egress-Result`: the host's status, or the `K32_ERR_*` code of a call that failed before the host answered, with an HTTP `4xx` or `5xx` status (`503` and `Retry-After: 1` when every session is in use). The worker returns that code to the pod. An API server without the gateway answers `404` (or `501` with `X-Kube32-Egress-Result: -95` when compiled without TLS), which the worker reports as `K32_ERR_NOTSUP`.
 
 The gateway makes calls only for pods, and only on behalf of nodes:
 
@@ -421,4 +423,4 @@ curl -sN http://<control-plane-ip>/echo/events
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.
 - The API server does not serve `IngressClass` objects, and the Ingress controller routes only Ingresses with `ingressClassName: kube32` or unset.
 - NetworkPolicy ingress rules are stored and not enforced.
-- `https://` calls use TLS 1.2; a host that accepts only TLS 1.3 fails with `K32_ERR_TLS`.
+- On ESP32 boards, `https://` calls use TLS 1.2; a host that accepts only TLS 1.3 fails with `K32_ERR_TLS` (`kube32-sim` supports TLS 1.3 as well).

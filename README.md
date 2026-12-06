@@ -9,14 +9,14 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 
 ## Features
 
-- Kubernetes API serving Pod, Node, Namespace, Service, Endpoints, EndpointSlice, Ingress, Deployment, DaemonSet, Job, ConfigMap, Secret, Lease, Event, and metrics for `kubectl` and k9s, including watch streams, Table output, OpenAPI v3 validation, and log tailing.
+- Kubernetes API serving Pod, Node, Namespace, Service, Endpoints, EndpointSlice, Ingress, NetworkPolicy, Deployment, DaemonSet, Job, ConfigMap, Secret, Lease, Event, Device, Checkpoint, FirmwareRollout, and metrics for `kubectl` and k9s, including watch streams, Table output, OpenAPI v3 validation, and log tailing.
 - WebAssembly pods in [wasm3](https://github.com/wasm3/wasm3) with SDKs and templates for Rust, C, and AssemblyScript, using either a request-handler ABI with `k32_handle` or an entry-point ABI with `app_main`, plus configurable memory limits and per-call gas budgets.
 - Service routing, HTTP Ingress with host and prefix rules, Server-Sent Events streams, embedded static asset bundles via `k32_resp_asset` and `StaticBundle`, and synchronous pod-to-pod HTTP calls via `k32_http_call`.
 - Persistent object store backed by a CRC-checked journal on a raw flash partition or the microSD card, plus `persistentVolumeClaim` pod volumes via `k32_fs_*` and rotated container logs for `kubectl logs --previous`.
-- Peripheral access gated per pod by a capability firewall covering GPIO pins, ADC channels, I2C and UART buses, ST7789 display, key matrix, I2S speaker, and microSD storage.
-- Devices: sensors and switches as API objects. Nodes find and identify I2C parts, also behind a PaHub multiplexer. The control plane runs each part's driver on the node that has the part. Apps on any node read the part through a Service, also from a laptop that runs `kube32-sim`.
-- AI agents: `kube32 mcp` is a Model Context Protocol server. Claude Code and other agents list, read and describe Devices, send them actions within the limits their owner declares, and build and deploy the pods they write. See [docs/mcp.md](docs/mcp.md).
-- Pod migration: a running pod moves to another node with its memory and clock, on `kube32 move`, `kubectl drain`, memory pressure or a faster node, and restores from a periodic checkpoint when its node is lost. See [docs/migration.md](docs/migration.md).
+- Peripheral access gated per pod by a capability firewall covering GPIO pins, ADC channels, I2C and UART buses, RMT/IR, display, capacitive touch, key matrix, I2S speaker and microphone, addressable RGB LED, chip temperature, ESP-Mosaico Camera and Interaction modules, IMU, vibration motor, and microSD storage, plus Linux SBC hardware and macOS CoreAudio speaker backends in `kube32-sim`.
+- Devices: sensors, actuators, and expansion modules as API objects. Nodes find and identify I2C parts (also behind a PaHub multiplexer), alongside internal (`chip-temp`, `mosaico-camera`, `mosaico-interact`) and GPIO (`button`, `switch`) drivers. The control plane runs each driver on the node with the hardware, and apps on any node read it through a Service.
+- AI agents: `kube32 mcp` is a Model Context Protocol server. Claude Code and other agents list, read and describe Devices, send them actions within owner-declared limits, inspect workloads and logs (`list_workloads`, `pod_logs`), call HTTP Services (`call_service` and dynamic `kube32.io/mcp-tools`), capture camera frames (`capture_camera`), and build and deploy pods. See [docs/mcp.md](docs/mcp.md).
+- Pod migration: a running pod moves to another node with its memory and clock, on `kube32 move`, `kubectl drain`, memory pressure, a faster node, or a hardware need (`k32_need`, `kube32.io/placement: hardware`), copies state between pods (`kube32 copy`), and restores from a periodic checkpoint when its node is lost. See [docs/migration.md](docs/migration.md).
 - Container lifecycle management with `restartPolicy` set to `Always`, `OnFailure`, or `Never`, exponential CrashLoopBackOff, and distinct exit codes for Wasm traps, gas exhaustion, and `OOMKilled`.
 - Optional bearer-token authentication and automatic self-signed ECDSA P-256 TLS on port 6443.
 - Firmware rollouts through the cluster: one node at a time, SHA-256 checked, with bootloader rollback when an image does not come up healthy.
@@ -28,8 +28,9 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 | Role | Requirements | Reference board |
 | --- | --- | --- |
 | Control plane | ESP32-S3, 8 MB flash, 2 MB or more quad SPI PSRAM | Generic ESP32-S3 devkit with 2 MB PSRAM |
-| Worker | Any ESP32-S3 with 8 MB flash | M5Stack Cardputer with ST7789 display, keypad, speaker, and microSD |
-| Control plane or worker | ESP32-S31, 16 MB flash, octal PSRAM | Espressif ESP32-S31-Function-CoreBoard-1 with speaker, microphone, and RGB LED |
+| Worker | Any ESP32-S3 with 8 MB flash | M5Stack Cardputer (`cardputer`) with ST7789 display, keypad, speaker, and microSD; M5Stack AtomS3 Lite (`atoms3-lite`) |
+| Control plane or worker | ESP32-S31, 16 MB flash, octal PSRAM | Espressif ESP32-S31-Function-CoreBoard-1 (`s31-coreboard`), ESP-Mosaico (`esp-mosaico`, 480x480 AMOLED, touch, audio, Camera/Interaction modules) |
+| Host / Linux SBC | macOS or Linux (`x86_64` / `arm64`) | `kube32-sim`, M5Stack Cardputer Zero (`--board cardputer-zero`), or macOS CoreAudio (`--board macos`) |
 
 See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets.
 
@@ -51,7 +52,7 @@ Use pods for control logic, I/O and glue code. Put heavy computation in native h
 
 ## Install
 
-- **Boards**: install the latest release from the browser at [arterialist.github.io/kube32/flash](https://arterialist.github.io/kube32/flash/), which also sets up the board's Wi-Fi.
+- **Boards**: install the latest ESP32-S3 release from the browser at [arterialist.github.io/kube32/flash](https://arterialist.github.io/kube32/flash/), which also sets up the board's Wi-Fi (ESP32-S31 boards build from source with `idf.py`).
 - **Simulator**: run the container image, then point `kubectl` at `http://127.0.0.1:6443`:
 
   ```sh
@@ -128,7 +129,7 @@ See [docs/quickstart.md](docs/quickstart.md) for full setup instructions and TLS
 
 ### From source
 
-Build the simulator with CMake and the firmware with PlatformIO:
+Build the simulator with CMake and the firmware with PlatformIO (ESP32-S3) or ESP-IDF (ESP32-S31 / C3 / P4):
 
 ```sh
 cmake -S . -B build && cmake --build build -j8
@@ -136,7 +137,7 @@ cmake -S . -B build && cmake --build build -j8
 pio run -e esp32s3 && bash scripts/flash.sh <serial-port> 921600
 ```
 
-In a checkout, `tools/kube32-cli` runs the `kube32` commands. See [CONTRIBUTING.md](CONTRIBUTING.md).
+For ESP-Mosaico (`esp32s31`), build with `idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkconfig build` and flash with `tools/kit_flash.py --build build-esp32s31 --from-console <port> --write` (use `sdkconfig.coreboard` + `scripts/flash.sh --build` for CoreBoard). In a checkout, `tools/kube32-cli` runs the `kube32` commands. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Example: Tessera
 
@@ -167,7 +168,7 @@ kubectl apply -f apps/doom/build/doom.yaml
 
 ![Player 2 in the browser with player 1 in view](docs/assets/examples/doom-two-players.jpg)
 
-Build steps and measurements: [DOOM](docs/examples/doom.md) and [wordsketch](docs/examples/wordsketch.md).
+Build steps and measurements: [DOOM](docs/examples/doom.md) and [wordsketch](docs/examples/wordsketch.md). Other examples in `apps/` and `examples/` include [`lockstep`](apps/lockstep/README.md) + [`voter`](apps/voter/README.md) (cross-architecture TMR with `Copy` repair), [`mandelbrot`](apps/mandelbrot/README.md) (cross-architecture live migration), `checkin` (hardware-following pod), [`clusterview`](apps/clusterview/README.md), and [`mosaico-verify`](apps/mosaico-verify/README.md).
 
 ## Documentation
 
@@ -178,6 +179,7 @@ Full documentation is published at [https://arterialist.github.io/kube32/](https
 - [Install from the browser](docs/flash.md)
 - [Hardware specification](docs/hardware-spec.md)
 - [Flashing and the serial console](docs/flashing-troubleshooting.md)
+- [Firmware updates](docs/firmware-updates.md)
 - [Writing app pods](docs/app-development.md)
 - [Cluster access and authentication](docs/cluster-access.md)
 - [Services, Ingress and pod-to-pod calls](docs/networking.md)

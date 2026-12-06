@@ -1,6 +1,6 @@
 # Kube32
 
-Kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 microcontrollers, written in C++17. One firmware image runs on every board, and the same sources build `kube32-sim`, a host simulator for macOS and Linux. A board with PSRAM runs the control plane, including the API server, scheduler, controllers, journaled object store, and Ingress controller. Every board runs a kubelet that executes pods as WebAssembly modules in the wasm3 interpreter, with access to storage and hardware peripherals granted per pod.
+Kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers, written in C++17. One firmware image per chip runs on every board, and the same sources build `kube32-sim`, a host simulator for macOS and Linux (including Linux SBCs with real hardware such as the Cardputer Zero, and macOS CoreAudio speaker output). A board with PSRAM runs the control plane, including the API server, scheduler, controllers, journaled object store, and Ingress controller. Every board runs a kubelet that executes pods as WebAssembly modules in the wasm3 interpreter, with access to storage and hardware peripherals granted per pod.
 
 ```mermaid
 flowchart LR
@@ -15,21 +15,26 @@ flowchart LR
 | Topic | Page |
 | --- | --- |
 | Install the `kube32` command with uv | [Install](install.md) |
-| Run the simulator or boot a two-board cluster | [Quick start](quickstart.md) |
+| Run the simulator or boot a board cluster | [Quick start](quickstart.md) |
+| Flash the latest ESP32-S3 release from the browser | [Install from the browser](flash.md) |
 | Supported boards, memory layout, and pin capacities | [Hardware specification](hardware-spec.md) |
 | Flash firmware and configure nodes over USB serial | [Flashing and the serial console](flashing-troubleshooting.md) |
+| Cluster OTA firmware rollouts and bootloader rollback | [Firmware updates](firmware-updates.md) |
 | Configure `kubectl`, k9s, TLS, and bearer tokens | [Cluster access](cluster-access.md) |
 | Build and package WebAssembly pods in C, Rust, or AssemblyScript | [Writing app pods](app-development.md) |
 | Services, Ingress routing, pod-to-pod HTTP, and event topics | [Networking and Ingress](networking.md) |
-| Control plane journal, persistent volumes, and node storage | [Storage and persistence](storage.md) |
-| Claim GPIO, I2C, UART, ADC, display, keypad, and speaker resources | [Peripherals and capabilities](peripherals.md) |
+| Control plane journal, persistent volumes, blobs, and node storage | [Storage and persistence](storage.md) |
+| Claim GPIO, I2C, UART, ADC, RMT/IR, display, touch, keypad, audio, LED, and Mosaico modules | [Peripherals and capabilities](peripherals.md) |
 | Sensors and switches as Devices: discovery, driver pods, shared I2C buses | [Devices](devices.md) |
-| Let Claude Code and other agents read Devices and deploy pods over MCP | [MCP server for agents](mcp.md) |
+| Let AI agents read Devices, inspect workloads, call Services, capture camera frames, and deploy pods over MCP | [MCP server for agents](mcp.md) |
+| Pod checkpoints, live migration, Copy checkpoints, and hardware-following pods | [Pod migration](migration.md) |
 | Four-pod issue tracker running across a devkit and Cardputer | [Tessera example](examples/tessera.md) |
 | Language models, a diffusion model, a denoiser and a keyword spotter running in pods | [Neural networks in pods](examples/models.md) |
 | A spoken word becomes a drawing and a story, three models in five pods | [wordsketch](examples/wordsketch.md) |
 | Two-player DOOM across a devkit, a Cardputer and a browser | [DOOM](examples/doom.md) |
 | Control plane, kubelet, and runtime internals | [Architecture overview](architecture/index.md) |
 | Supported Kubernetes API resources, subresources, and semantics | [Kubernetes API reference](api-reference.md) |
-| `kube32`, `kube32-sim`, and serial console commands | [CLI and serial reference](cli-reference.md) |
+| `kube32`, `kube32-sim`, `flash.sh`, `kit_flash.py`, and gateway tools | [CLI and tools reference](cli-reference.md) |
+| Release assets, container images, and release workflow | [Releases](releases.md) |
+| Interpreter speed, memory budgets, and native stack measurements | [Benchmarks](benchmarks.md) |
 

@@ -26,7 +26,7 @@ pio run -e esp32s3
 bash scripts/flash.sh <serial port> 921600
 ```
 
-`scripts/flash.sh <serial port> [baud]` defaults to `460800` baud and reads `KUBE32_SERIAL_PORT` when you omit the port argument. The script locates `pio` on `PATH`, then in `$PLATFORMIO_CORE_DIR/penv/bin` or `~/.platformio/penv/bin`. It runs `esptool` from PlatformIO's virtualenv or from a system `python3` with `esptool` installed. `scripts/flash.sh --build <directory> <serial port>` flashes an `idf.py` build instead, of any target, and takes the chip and the offsets from the build directory; the ESP32-S31 needs esptool 5.6 or later ([ESP32-S31](hardware-spec.md#esp32-s31)).
+`scripts/flash.sh <serial port> [baud]` defaults to `460800` baud and reads `KUBE32_SERIAL_PORT` when you omit the port argument. The script locates `pio` on `PATH`, then in `$PLATFORMIO_CORE_DIR/penv/bin` or `~/.platformio/penv/bin`. It runs `esptool` from PlatformIO's virtualenv or from a system `python3` with `esptool` installed. `scripts/flash.sh --build <directory> <serial port>` flashes an `idf.py` build instead (such as `esp32c3`, `esp32p4`, or an `sdkconfig.coreboard` `esp32s31` build), taking the chip and offsets from `flash_args`; the ESP32-S31 needs esptool 5.6 or later ([ESP32-S31](hardware-spec.md#esp32-s31)). `scripts/flash.sh` refuses `partitions-kit.csv` builds (the default for `sdkconfig.defaults.esp32s31` / ESP-Mosaico): use `tools/kit_flash.py` below.
 
 - Writes `bootloader.bin` at `0x0`, `partitions.bin` at `0x8000`, an erased `otadata` at `0x11000`, and `firmware.bin` into the `ota_0` app slot at `0x20000` from `.pio/build/esp32s3/` in `dio` mode with an 8 MB flash size, using the offsets from `partitions.csv`. The board boots the flashed image. This leaves NVS and the object store journal untouched. Runs `pio run` if the binaries are missing.
 - Writes 256-byte blocks with a 1.5 ms pause on CH340 USB-UART bridges, vendor ID `0x1a86`. Uses `esptool` defaults on native USB-Serial/JTAG ports.
@@ -34,6 +34,20 @@ bash scripts/flash.sh <serial port> 921600
 - Reads `KUBE32_FLASH_BEFORE` for `--before`, defaulting to `default-reset`, and `KUBE32_FLASH_AFTER` for `--after`.
 
 To enter ROM download mode from the serial console when USB auto-reset fails, send `K32_CMD:BOOTLOADER`, then flash with `KUBE32_FLASH_BEFORE=no-reset`.
+
+#### ESP-Mosaico safe flashing
+
+ESP-Mosaico builds use `partitions-kit.csv`, which preserves the factory first 2 MiB of flash (`otadata`, `phy_init`, `sysmeta`, `vibe_mode`, `coredump`). Never run `esptool erase-flash` on an ESP-Mosaico board, as that destroys factory `sysmeta` calibration and device identity at `0xc000–0x20000`. Flash with `tools/kit_flash.py` (requires `esptool >= 5.6`; prints a dry run unless `--write` is passed):
+
+```sh
+# From a running kube32 node (sends K32_CMD:BOOTLOADER and waits for ROM USB ID 303a:0020):
+tools/kit_flash.py --build build-esp32s31 --from-console <cdc-port> --write
+
+# Or when already in ROM download mode (power off, hold Boot, press Power):
+tools/kit_flash.py --build build-esp32s31 --port <rom-port> --write
+```
+
+Optional flags: `--partitions <csv>` (default `partitions-kit.csv`), `--slot <ota_0|ota_1>` (default `ota_0`), and `--esptool <path>` (or `KUBE32_ESPTOOL`). `kit_flash.py` only writes the partition table (`0x8000`) and the target app slot above `0x200000`.
 
 Each node checks at boot that its interpreter computes 64-bit integer values right: a global, loads from memory, locals and arguments over a call, and a host call's result. The boot log prints `[KUBELET] interpreter check: ok`, and the Node annotation `kube32.io/interp-check` holds `ok` or `failed: <step>`. Check it after flashing a build made with another toolchain or other compiler flags:
 
@@ -68,7 +82,7 @@ ESP-IDF drives the Puya chip as a generic chip, whose quad enable method works f
 
 `kube32 console [--port <serial port>]` opens a board's console without resetting the board. It prints what the board writes and sends each line typed.
 
-The firmware listens for newline-terminated commands up to 512 characters on USB serial at 115200 baud. Generic boards listen on both native USB-Serial/JTAG and UART0, answering on the port that received the command. The Cardputer profile listens on USB only.
+The firmware listens for newline-terminated commands up to 512 characters on USB serial at 115200 baud. Generic and `s31-coreboard` boards listen on both native USB-Serial/JTAG and UART0, answering on the port that received the command. The Cardputer profile listens on USB only. ESP-Mosaico (`sdkconfig.defaults.esp32s31`) disables USB-Serial/JTAG and listens on TinyUSB CDC-ACM (USB OTG) and UART0.
 
 After any reset other than power-on (such as a reboot, a panic, or a firmware update), the board disconnects from the USB bus for 100 ms before starting its console. This causes the host to re-enumerate the port, and programs holding the port, including `kube32 gateway`, reopen it. The board blocks on whichever console port received the last bytes and only polls the other port, so a request streaming in over USB loses no bytes while UART0 is idle.
 
@@ -81,31 +95,32 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | Command | Effect |
 | --- | --- |
 | `K32_CMD:WIFI:<ssid>:<password>` | Join a 2.4 GHz network as a station. The station picks the strongest access point with that name and roams to one at least 10 dB stronger when signal drops below -70 dBm. The SSID cannot contain `:`. `K32_CMD:WIFI:` erases credentials. |
-| `K32_CMD:API:<host>` | Set a worker's home control plane address, default `192.168.4.1`. `auto` erases it. A worker whose API server has not answered for 30 seconds dials its home address again, or the address its control plane announces in HELLO frames, once a kube32 API server answers there. It stores an address it follows beside the home address and restarts, and comes back to the home address when that answers again ([Following the network](cli-reference.md#following-the-network)). `K32_CMD:API` clears the followed address and the control plane the worker knows. |
+| `K32_CMD:API:<host>` | Set a worker's home control plane address, default `192.168.4.1`. `auto` or an empty value (`K32_CMD:API:`) erases it, clears the followed address, and forgets the control plane the worker knows (note: a trailing `:` is required; plain `K32_CMD:API` is ignored). A worker whose API server has not answered for 30 seconds dials its home address again, or the address its control plane announces in HELLO frames, once a kube32 API server answers there. It stores an address it follows beside the home address and restarts, and comes back to the home address when that answers again ([Following the network](cli-reference.md#following-the-network)). |
 | `K32_CMD:AP:off` | Disable the `Kube32-Cluster` access point on the control plane. `on` erases the setting. |
 | `K32_CMD:APPASS:<password>` | Set the `Kube32-Cluster` access point password (8 to 63 printable characters) on the control plane and on each worker that joins the access point. An empty value erases the password, and the control plane generates a replacement on its next boot. |
 | `K32_CMD:APPASS` | Print the stored access point password as `K32_APPASS <password>`. |
-| `K32_CMD:BOARD:cardputer` | Enable the Cardputer display, keypad, speaker, and microSD. `display` is an alias. `generic` erases it. |
+| `K32_CMD:BOARD:<profile>` | Set the board profile: `cardputer` (`display`), `atoms3-lite`, `s31-coreboard`, `esp-mosaico` (`kit`), or `generic` (stores `"generic"` in NVS and overrides eFuse auto-detection). `auto` or an empty value (`K32_CMD:BOARD:`) erases the setting and restores auto-detection. |
 | `K32_CMD:ROLE:control-plane` / `worker` | Override the PSRAM-based role. `auto` erases it. |
 | `K32_CMD:NAME:<name>` | Set the node name to a DNS-1123 label, up to 63 characters of `a-z`, `0-9`, and `-`. `auto` erases it and falls back to `esp32-<mac>`. |
 | `K32_CMD:TOKEN:<token>` | Set the API server and kubelet bearer token, 16 to 128 printable characters without spaces. `off` disables authentication. |
 | `K32_CMD:REBOOT` | Reboot without changing settings. |
 | `K32_CMD:BOOTLOADER` | Reboot into ROM download mode for flashing with `KUBE32_FLASH_BEFORE=no-reset`. |
-| `K32_CMD:SYSRESERVE:<size>` | Set the PSRAM that the node keeps back for the system, from 16Ki to 1Mi (for example `256Ki`), from the next boot on and reboot. `auto` returns to the default of 192 KiB on a control plane and 64 KiB on a worker. See [hardware spec](hardware-spec.md#node-and-pod-memory-figures). |
+| `K32_CMD:SYSRESERVE:<size>` | Set the PSRAM that the node keeps back for the system, from `16Ki` to `8Mi` (for example `256Ki` or `2Mi`), from the next boot on and reboot. `auto` returns to the default: 192 KiB (control plane) / 64 KiB (worker) on `< 8 MiB` PSRAM boards, or 2 MiB / 1 MiB on `>= 8 MiB` PSRAM boards. See [hardware spec](hardware-spec.md#node-and-pod-memory-figures). |
+| `K32_CMD:PODCORES:<1\|2>` | Set the number of pod worker threads/cores from the next boot on (`2` by default on boards with PSRAM). |
 | `K32_CMD:SDKHZ:<khz>` | Set the microSD card's SPI clock from the next boot on and reboot. `0` returns to the 20 MHz default. See [storage](storage.md#microsd-hardware-and-mount). |
 
 ### Diagnostics
 
 | Command | Output |
 | --- | --- |
-| `K32_CMD:STATUS` | `K32_STATUS node=... role=... mac=... free_heap=... min_free_heap=... free_psram=... uptime_ms=... pods=... storage=... auth=... tls=...` |
+| `K32_CMD:STATUS` | `K32_STATUS node=... board=... chip=... arch=... role=... mac=... free_heap=... min_free_heap=... largest_block=... pod_pool_free=... free_psram=... total_psram=... uptime_ms=... pods=... storage=... auth=... tls=...` |
 | `K32_CMD:STORE` | `K32_STORE journal=... keys=... live_bytes=... capacity_bytes=... sectors=.../... pending=... records=... bytes=... moved=... via_ram=... unchanged=... errors=... refused_full=... refused_no_space=... refused_io=... refused_oom=... last_error=... revision=...` on the control plane, or `K32_STORE journal=none`. `refused_*` count journal appends refused by cause and `last_error` names the last cause (`none`, `full`, `too-large`, `no-space`, `io`, `out-of-memory`, `unreadable`). |
 | `K32_CMD:CERT` | The API server's self-signed TLS certificate in PEM format as `K32_CERT <line>` lines followed by `K32_OK cert`. |
 | `K32_CMD:FIRMWARE` | `K32_FIRMWARE version=... sha256=... slot=... state=Confirmed\|Verifying update_slot=... staged=... staged_sha256=... staged_version=...`: reports the running image and, on the control plane, the staged image. See [Firmware updates](firmware-updates.md). |
 | `K32_CMD:SCAN` | Up to 20 `K32_AP ssid="..." rssi=... ch=... auth=...` lines for 2.4 GHz networks. |
 | `K32_CMD:TASKS` | One `K32_TASK` line per FreeRTOS task with state, priority, core, free stack high-water mark, and run time. |
 | `K32_CMD:TASKBT:<task name prefix>` | First 48 words of a blocked task's saved stack for `addr2line`. Exact name matches take precedence over prefix matches. |
-| `K32_CMD:BTALL` | Every task's backtrace for `addr2line`. |
+| `K32_CMD:BTALL` | Every task's backtrace for `addr2line` (Xtensa targets only; returns an error on RISC-V chips). |
 | `K32_CMD:THROW` | The housekeeping loop raises `std::bad_alloc` on its next pass and logs `[CLUSTER] housekeeping pass skipped: std::bad_alloc`; the node keeps running. |
 | `K32_CMD:HEAP` | `K32_HEAP used\|free <=<size> <blocks> <bytes>` lines: internal heap blocks grouped by size. |
 | `K32_CMD:HEAPMIN:start` / `K32_CMD:HEAPMIN` | `start` begins tracking the internal heap's lowest free size; `K32_CMD:HEAPMIN` prints `K32_OK heapmin <bytes>, internal free <bytes>, largest <bytes>` for the time since and stops. The `[MEM]` lines' minimum counts from boot. |
@@ -119,11 +134,19 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | `K32_CMD:SD` | microSD mount state, capacity, and files under `/sd/kube32`. See [storage](storage.md). |
 | `K32_CMD:BLOBS` | `K32_BLOBS medium=... location=... available=... capacity=... free=...` per blob store and `K32_BLOB` lines for its blobs. See [Blobs](storage.md#blobs). |
 | `K32_CMD:BLOBREAD:<name>[:<chunk>]` | `K32_BLOBREAD <name> <medium> mapped\|read chunk=... bytes=... us=... kB_per_s=... sum=...`: reads a blob natively from start to end, through its mapping or in file reads of `<chunk>` bytes (512 to 16384, default 4096), and prints the throughput and a sum of its 32-bit words. |
-| `K32_CMD:MIC:<ms>` | Records the microphone for 100 to 10000 ms and prints `K32_MIC window=... mean=... rms=... peak=...` for every 250 ms. See [Peripherals](peripherals.md#speaker-and-microphone). |
-| `K32_CMD:MICGAIN:<n>` | The microphone's digital gain factor, 1 to 64 (16 by default), until the next boot. |
+| `K32_CMD:MIC[:<ms>]` | Records the microphone for 100 to 10000 ms (`500` ms when `<ms>` is omitted) and prints `K32_MIC window=... mean=... rms=... peak=...` for every 250 ms. See [Peripherals](peripherals.md#speaker-and-microphone). |
+| `K32_CMD:MICGAIN:<n>` | The microphone's digital gain factor, 1 to 64 (`16` by default on Cardputer; `1` on ES8311 boards such as `s31-coreboard` and `esp-mosaico`), until the next boot. |
 | `K32_CMD:KEY:<text>` | Queue keystrokes `\n`, `\b`, `\t`, and characters. |
 | `K32_CMD:KEYPOP` | Pop one key from the queue. |
 | `K32_CMD:TONE:<count>` | Play 1 to 200 short tones. |
+| `K32_CMD:DISPLAY` | Draw a 4-bar RGBW test pattern (`K32_OK display <W>x<H>`). |
+| `K32_CMD:TOUCH` | Read up to 5 touch points (`K32_TOUCH id=... x=... y=... p=...`, plus `raw=... max=...` on ESP32-S31). |
+| `K32_CMD:LED:<index\|all>:<rrggbb>` | Set addressable RGB LED(s) to hex `rrggbb`. |
+| `K32_CMD:MOTOR:<pct>[:<ms>]` | Pulse the vibration motor (`pct` 0..100, `ms` default 200, max 2000). |
+| `K32_CMD:SENSORS` | (ESP32-S31 / ESP-Mosaico) Print board variant, AI/boot buttons, BMI270 IMU, dual BMM150 magnetometers, and BQ27220 battery status. |
+| `K32_CMD:MODULES` | Print left/right ESP-Mosaico slot EEPROM and attached module status. |
+| `K32_CMD:INTERACT` | Read Interaction Module buttons, PIR, LDR, LED count, and button mode. |
+| `K32_CMD:CAMERA` | Print Camera Module presence, sensor name, resolution, and V4L2 FOURCC. |
 
 ### HTTP over the console
 
@@ -151,7 +174,7 @@ The console also speaks the [Improv Wi-Fi serial protocol](https://www.improv-wi
 | Request | Answer |
 | --- | --- |
 | Current state | `Provisioned` with the API server URL when the station holds an address on the network the board has credentials for, `Ready` otherwise |
-| Device information | `kube32`, the firmware version, `ESP32-S3` and the node name |
+| Device information | `kube32`, the firmware version, the chip name (`ESP32-S3`, `ESP32-S31`, etc.), and the node name |
 | Wi-Fi networks | One result per network name in range |
 | Wi-Fi settings | Joins the network next to the cluster access point for up to 20 seconds. On success it answers `Provisioned` with `http://<ip>:6443` on a control plane (no URL on a worker), stores the credentials as `K32_CMD:WIFI` does, and reboots 3 seconds later. Otherwise it answers `Unable to connect` and returns to its previous network. |
 

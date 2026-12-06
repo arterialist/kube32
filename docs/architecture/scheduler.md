@@ -1,12 +1,14 @@
 # Scheduler and controllers
 
-Five control loops run on the control plane next to the API server:
+Seven control loops run on the control plane next to the API server:
 
 - `src/scheduler/scheduler.cpp`
 - `src/controller/node_lifecycle_controller.cpp`
 - `src/controller/deployment_controller.cpp`
 - `src/controller/workload_controller.cpp`
+- `src/controller/device_controller.cpp`
 - `src/controller/checkpoint_controller.cpp`
+- `src/controller/firmware_rollout_controller.cpp` (ticked every 3 s from the housekeeping loop)
 
 The Deployment, DaemonSet and Job, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
 
@@ -25,13 +27,15 @@ Passes are at least 3 s apart on hardware and `--reconcile-interval` apart on th
 
 Candidate nodes must pass each filter in order:
 
-1. `spec.unschedulable` is unset, status is present, and `Ready` is `True`.
-2. `nodeName` matches if specified.
-3. `nodeSelector` labels match the node labels.
-4. `requests.memory`, or `limits.memory` if requests are omitted, plus the pod's `spec.overhead.memory` fits within allocatable `memory` less what the pods bound to the node take. A pod without a memory declaration counts as 64 KiB, the one page of linear memory the kubelet gives it.
-5. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
-6. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
-7. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The filter runs after the node selector, before memory. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
+1. Excluded source node check (when selecting a migration target).
+2. `spec.unschedulable` is unset, status is present, and `Ready` is `True`.
+3. `nodeName` matches if specified.
+4. `nodeSelector` labels match the node labels.
+5. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
+6. `requests.memory`, or `limits.memory` if requests are omitted, plus the pod's `spec.overhead.memory` fits within allocatable `memory` less what the pods bound to the node take. A pod without a memory declaration counts as 64 KiB, the one page of linear memory the kubelet gives it.
+7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
+8. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
+9. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
 
 Quantities follow Kubernetes: `Ki`, `Mi`, `Gi` are binary, `k`, `M`, `G` decimal, and `m` is milli. Unrecognized suffixes count as 0.
 
@@ -39,18 +43,18 @@ Allocatable resources come from `status.allocatable` or `capacity`. Allocatable 
 
 | Node | Allocatable `memory` | Allocatable `esp32.io/psram` |
 | --- | --- | --- |
-| Board with PSRAM | The 1284 KiB pool block plus the PSRAM that was free above the system reserve when the kubelet first reported | Same as `memory`, since pods get PSRAM only |
-| Board without PSRAM | The 80 KiB pool block | not reported |
+| Board with PSRAM | The `1,284 KiB` (`< 8 MiB` PSRAM) or `4,100 KiB` (`>= 8 MiB` PSRAM) pool block (minus `kube32_pool_system_bytes()`, up to `136 KiB` for dual 68 KiB pod worker stacks) plus the PSRAM that was free above the system reserve when the kubelet first reported | Same as `memory`, since pods get PSRAM only |
+| Board without PSRAM | The `80 KiB` pool block (`56 KiB` when free internal SRAM is under 260 KiB) | not reported |
 
 As kube-scheduler does, the scheduler subtracts the requests and Pod Overhead of every pod bound to the node that is not `Succeeded` or `Failed`, whether its kubelet has started it or not. Capacity `memory` is the board's internal RAM plus its PSRAM. What pods can be given now is in the Node's `kube32.io/memory-free` annotation ([memory figures](../hardware-spec.md#node-and-pod-memory-figures)).
 
 Pin, bus and channel counts are what the kubelet reports unclaimed, so running pods are already included in them. For these, the scheduler subtracts only bound pods the report does not include yet: `Pending` pods, containers waiting to restart, and pods modified after the node's last status write.
 
-The scheduler ignores `hardware.kube32.io/*` resources, `esp32.io/gpio-<N>` pin claims, taints, affinity, and topology. The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission.
+Except for hardware-following pods (`kube32.io/placement: hardware` + `kube32.io/needs`, whose required `hardware.kube32.io/*` devices are checked by filter #9), the scheduler ignores `hardware.kube32.io/*` resources, `esp32.io/gpio-<N>` pin claims, taints, affinity, and topology. The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission.
 
 ### Scoring
 
-Passing nodes receive a score equal to the mean of two percentages: free memory after binding the pod and free GPIO count after binding the pod. The highest score wins. Ties break by alphabetically first node name.
+Passing nodes receive a score (`LeastAllocated`, the default; `BestFit` is also implemented) equal to the mean of two percentages: free memory after binding the pod and free GPIO count after binding the pod (0–100). If the pod sets `kube32.io/prefer-nodes`, matching nodes receive a preference bonus of `1000 * (64 - min(rank, 63))`, dominating resource balance. The highest score wins; ties break by alphabetically first node name.
 
 ### Unschedulable pods
 

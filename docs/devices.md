@@ -45,7 +45,7 @@ spec:
       channel: 2
   intervalMs: 5000             # reading period
   config:                      # driver settings
-    heater-temp: "320"
+    heater-c: "320"            # heater target in C (200..400); also heater-ms, gas: on|off
   activation: OnDemand         # the driver runs while the Device is in use
   idleSeconds: 300             # and this long after the last use
 ```
@@ -59,7 +59,7 @@ spec:
 | `spec.i2c.address` | 7-bit address, `"0x08"` to `"0x77"` | The driver's address |
 | `spec.i2c.mux.address` | Multiplexer address, `"0x70"` to `"0x77"` | `"0x70"` |
 | `spec.i2c.mux.channel` | Multiplexer channel, `0` to `7` | Required with `mux` |
-| `spec.pins` | GPIO drivers: pin names to GPIO numbers (`0`-`21`, `26`-`48`) | The driver's pins are required |
+| `spec.pins` | GPIO drivers: pin names to valid GPIO numbers for the board's chip (non-input drivers reject GPIO `0`) | The driver's pins are required |
 | `spec.intervalMs` | Reading period, `50` to `3600000` | The driver's period |
 | `spec.config` | Settings for the driver. Values are strings, numbers or booleans | |
 | `spec.image` | Driver image instead of the catalog's, a `wasm://` reference | `wasm://embedded/driver-<driver>` |
@@ -71,7 +71,7 @@ The API server rejects a Device in these conditions:
 - The driver is not in the catalog.
 - An I2C field is out of range, or the driver does not use I2C.
 - The address is the multiplexer's own address.
-- A pin is missing, the driver does not know the pin, or the pin is not a GPIO pad of the ESP32-S3.
+- A pin is missing, the driver does not know the pin, or the pin is not a valid GPIO pad on the target chip (or GPIO `0` for an output driver).
 - `activation` is not `OnDemand` or `Always`, or `idleSeconds` is not a whole number from `10` to `86400`.
 
 You can write an address without quotes (`address: 0x77`). The API server stores it as a string. It also stores the defaults of `activation` and, for an `OnDemand` Device, `idleSeconds`.
@@ -123,6 +123,7 @@ The controller also sets these annotations and resources:
 - A driver that only reads its pins (`button`) requests `esp32.io/gpio-input-<n>` for each pin. This resource also admits the boot button: GPIO 0 on the ESP32-S3, GPIO 61 on the ESP32-S31.
 - A driver that drives its pins (`switch`) requests `esp32.io/gpio-<n>`.
 - `chip-temp` requests `hardware.kube32.io/chip-temp`.
+- `mosaico-interact` requests `hardware.kube32.io/interact`, and `mosaico-camera` requests `hardware.kube32.io/camera`. Nodes with ESP-Mosaico modules attached advertise these resources along with `mosaico.kube32.io/slot-left` and `mosaico.kube32.io/slot-right` labels.
 
 The controller keeps the driver pod in step with the Device:
 
@@ -162,16 +163,18 @@ An `Always` Device keeps its driver pod all the time, as long as the Device exis
 
 ## Driver catalog
 
-One table in the firmware (`src/models/device.cpp`) supplies the API server's validation, the Device controller and discovery. Each driver runs from the image `wasm://embedded/driver-<driver>` with 3 KiB of linear memory.
+One table in the firmware (`src/models/device.cpp`) supplies the API server's validation, the Device controller and discovery. Each driver runs from the image `wasm://embedded/driver-<driver>` with 3 KiB of linear memory (4 KiB for `mosaico-interact` and `mosaico-camera`).
 
 | Driver | Bus | Address | Identified by | Readings / actions | Period |
 | --- | --- | --- | --- | --- | --- |
-| `bme688` | I2C | `0x77` (`0x76`) | Register `0xD0` reads `0x61` and variant register `0xF0` reads `0x01` | `temperature_c`, `pressure_hpa`, `humidity_pct`, `gas_ohms` | 5 s |
+| `bme688` | I2C | `0x77` (`0x76`) | Register `0xD0` reads `0x61` and variant register `0xF0` reads `0x01` | `temperature_c`, `pressure_hpa`, `humidity_pct`, `gas_ohms`. Config `heater-c` (200..400, default 300), `heater-ms` (1..4032, default 100), `gas` (`on`/`off`) | 5 s |
 | `miniscale` | I2C | `0x26` | Register `0xFF`, the unit's I2C address, reads `0x26`, and the button register `0x20` reads `0` or `1` | `weight_g`, `raw` / `tare`, `led` | 1 s |
 | `rfid` | I2C | `0x28` | Version register `0x37` reads `0x15` (WS1850S), `0x88` or `0xB2` (FM17522), `0x91` or `0x92` (MFRC522) | `tag`, `present`. An event for each tag | 200 ms |
 | `chip-temp` | Internal | | Not discovered | `temperature_c` of the die. It is above room temperature while the chip works | 10 s |
-| `button` | GPIO pin `pin`, read only (the boot button allowed: GPIO 0, or 61 on the ESP32-S31) | | Not discovered | `pressed`, an event on change. Config `pull` (`up`, `down`, `none`) and `active` (`low`, `high`) | 50 ms |
-| `switch` | GPIO pin `pin` | | Not discovered | `on` / `{"action":"set","on":true}` | 30 s |
+| `button` | GPIO pin `pin`, read only (the boot button allowed: GPIO 0, or 61 on the ESP32-S31) | | Not discovered | `pressed`, `presses`, an event on change. Config `pull` (`up`, `down`, `none`), `active` (`low`, `high`), `debounce-ms` (30), `report-ms` (60000) | 50 ms |
+| `switch` | GPIO pin `pin` | | Not discovered | `on` / `{"action":"set","on":true}`, `{"action":"toggle"}`. Config `initial` (`off`/`on`), `active` (`high`/`low`) | 30 s |
+| `mosaico-interact` | Internal | | Not discovered (requires manifest; `examples/mosaico-interact-device.yaml`) | `left_pressed`, `right_pressed`, `motion`, `light_pct`, `light_raw` / `led` (`index` 0..5 or omitted for all, `r`/`g`/`b` 0..255), `led_clear`, `ir_nec` (`address` 0..255, `command` 0..255) | 500 ms |
+| `mosaico-camera` | Internal | | Not discovered (requires manifest; `examples/mosaico-camera-device.yaml`) | `present`, `width`, `height`, `last_jpeg_bytes`, `captures` / `snapshot` (`quality` 10..95); JPEG bytes via `/api/v1/nodes/<node>/proxy/camera/snapshot` or `capture_camera` | 5 s |
 
 ## Driver API
 
@@ -183,7 +186,7 @@ A driver pod answers on its `http` port. Thus the Device's Service answers on po
 | `GET /describe` | `200 {"driver":"bme688","readings":{"temperature_c":"C","pressure_hpa":"hPa",...},"actions":[...]}` |
 | `POST /` with `{"action":"tare"}` | `200 {"ok":true,...}` or `400 {"ok":false,"error":...}` |
 
-Reading keys use snake case with a unit suffix: `temperature_c`, `humidity_pct`, `pressure_hpa`, `gas_ohms`, `weight_g`, `pressed`, `on`, `tag`.
+Reading keys use snake case with a unit suffix: `temperature_c`, `humidity_pct`, `pressure_hpa`, `gas_ohms`, `weight_g`, `raw`, `pressed`, `presses`, `on`, `tag`, `present`, `left_pressed`, `right_pressed`, `motion`, `light_pct`, `light_raw`, `width`, `height`, `last_jpeg_bytes`, `captures`.
 
 The driver also publishes each reading on the channel topic `device.<device>`, with the body of `GET /`. An actuator also publishes each change of its state. An event carries at most 200 bytes, so an event body can omit `uptime_ms`, `node` and `device`.
 
@@ -239,7 +242,7 @@ The node's allocatable `esp32.io/i2c` does not count a shared bus.
 
 ## Reading Devices from apps
 
-An app selects drivers by Device labels with its own Service. It calls the Service with `k32_http_call`, which needs the `SERVICE_CALL` capability:
+An app selects drivers by Device labels with its own Service (`examples/devices/kitchen-env.yaml` and `examples/devices/kitchen-air-service.yaml`). It calls the Service with `k32_http_call`, which needs the `SERVICE_CALL` capability:
 
 ```yaml
 apiVersion: v1
@@ -308,7 +311,7 @@ kube32-sim --sim-i2c pahub,bme688@2,miniscale@3,rfid@4
 
 | Where | Cost |
 | --- | --- |
-| Each driver pod | Like any pod: its 3 KiB of linear memory, its module's compiled code and the runtime's structures for the pod. The admission estimate is 16 to 29 KiB of a board's pod pool. On the Cardputer, a BME688, a Mini Scales unit and an RFID 2 reader use 69 KB together (25.4 + 20.1 + 23.5 KB). The pool has 80 KiB. The firewall keeps 6 bytes for each grant |
+| Each driver pod | Like any pod: its 3 KiB of linear memory (4 KiB for `mosaico-interact` and `mosaico-camera`), its module's compiled code and the runtime's structures for the pod. The admission estimate is 16 to 29 KiB of a board's pod pool. On the Cardputer, a BME688, a Mini Scales unit and an RFID 2 reader use 69 KB together (25.4 + 20.1 + 23.5 KB). The pool has 80 KiB. The firewall keeps 6 bytes for each grant |
 | A node with shared buses | One I2C driver for each bus, with up to four device handles for all grants. Discovery keeps about 50 bytes for each part that it finds. The node annotation uses about 70 bytes for each part |
 | An `Idle` Device | No driver pod: nothing of the pod pool and nothing of its node's internal RAM |
 | Control plane | The Device controller's thread (12 KiB stack in PSRAM). It makes a pass when a Device, a driver pod, a Service, a pod that subscribes to `device.*` topics, or what it reads of a Node changes, at most every 2 seconds, at once when an `Idle` Device gets a use, and every 30 s without a change. A Device, its pod and its Service use about 2.5 KiB of the object store. The time of the last use takes about 60 bytes for each Device |

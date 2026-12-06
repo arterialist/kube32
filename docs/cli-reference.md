@@ -6,7 +6,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | --- | --- |
 | `kube32` | Flash boards, open their serial console, run the simulator, create, build, check, deploy, embed, and push Wasm pods and node storage files, roll out firmware, checkpoint and move pods, and serve the cluster's Devices to AI agents over MCP ([Install](install.md)) |
 | `kube32-sim` | Run control-plane and worker nodes as host processes |
-| `scripts/flash.sh` | Build and flash firmware to an ESP32-S3 board from a checkout, or flash an `idf.py` build of any target |
+| `scripts/flash.sh` | Build and flash firmware to an ESP32-S3 board from a checkout, or flash a non-kit `idf.py` build (`tools/kit_flash.py` safely flashes ESP-Mosaico `partitions-kit.csv` builds) |
 | `tools/tessera_loadtest.py` | Run concurrent HTTP load tests against a Tessera ingress |
 | `tools/embed_assets.py`, `tools/pio_embed.py` | Generate embedded Wasm image and web asset tables |
 
@@ -18,24 +18,27 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | --- | --- | --- |
 | `--role <role>` | `standalone` | Node role: `standalone`, `control-plane`, or `worker`. |
 | `--port <port>` | `6443` | API server port. |
-| `--join <url>` | `""` | Worker: API server URL to register with, or `auto` for mDNS discovery. The worker follows the control plane when it moves ([below](#following-the-network)). |
+| `--join <url>` | `""` | Worker: API server URL to register with, or `""` / `auto` for mDNS discovery (falls back to `127.0.0.1:6443` after 3 s). The worker follows the control plane when it moves ([below](#following-the-network)). |
 | `--token <token>` | `$KUBE32_API_TOKEN` | API bearer token. |
 | `--tls` | off | Serve HTTPS alongside plain HTTP on `--port`; key and certificate are stored in `<data-dir>/kube32/tls/`. |
 | `--egress-ca <file>` | none | PEM roots that pods' `https://` calls trust besides the operating system's (a private CA). Control plane and standalone roles. |
 | `--data-dir <dir>` | `/tmp/kube32_<node>_data` | Object store and node storage root (unless `KUBE32_SD_ROOT` is set). Each node's firmware slots are files under this directory (`firmware/`, `firmware-<worker>/`). See [Firmware updates](firmware-updates.md#simulator). |
 | `--enable-flash` | off | Persist the object store journal in `<data-dir>/kube32/store/journal.img`. |
-| `--node-name <name>` | `esp32-master` | Control-plane or standalone node name. |
+| `--node-name <name>` | `esp32-master` | Control-plane, standalone, or worker (`--role worker`) node name. |
 | `--kubelet-name <name>` | `esp32-node-01` | Kubelet node name in `standalone` mode. |
-| `--workers <a,b,...>` | `esp32-node-02`, none on a [Linux board](#linux-boards) | In-process worker node names in `standalone` mode; pass `""` for a single control-plane node with no in-process workers (for a separate worker process or a physical board). |
-| `--board <board>` | `generic` | `kube32.io/board` label for this process's kubelet. On Linux, `cardputer-zero` also gives the process's nodes that board's devices ([below](#linux-boards)). |
+| `--workers <a,b,...>` | `esp32-node-02`, none on a [Linux board](#linux-boards) or with macOS CoreAudio active | In-process worker node names in `standalone` mode; pass `""` for a single control-plane node with no in-process workers (for a separate worker process or a physical board). |
+| `--board <board>` | `generic` | `kube32.io/board` label for this process's kubelet. On Linux, `cardputer-zero` uses that board's devices ([below](#linux-boards)); on macOS, `macos` enables real CoreAudio speaker output (`--mac-audio`) unless `--no-mac-audio` is passed. |
 | `--worker-board <board>` | `cardputer` | `kube32.io/board` label for in-process workers. |
 | `--node-ip <ip\|auto>` | `auto` for a worker whose API server is not on this host, else `127.0.0.1` | Address the nodes report, which is the pod IP other nodes dial; pass a LAN address so physical boards can reach pods on the simulator. `auto` is the local address that the system uses to reach the API server, kept current when the network changes ([below](#following-the-network)). |
 | `--psram <size>` | `1284Ki`; workers reserve none | PSRAM pool to model (for example `8Mi`). Passing `0` explicitly models a board without PSRAM (see below). |
 | `--heap-budget <size>` | `51Ki` | General heap available to pods and the system when `--psram 0` is set. With `--psram`, the board's PSRAM besides the pool block (not modelled unless set). |
-| `--pod-cores <n>` | `2` (`1` with `--psram 0`) | [Pod workers](architecture/wasm-runtime.md#pod-workers) that tick pods and deliver their events in parallel, as on a board with PSRAM. `1` runs one tick loop and one event thread, as a board without PSRAM. |
+| `--blob-region <size>` | `3328Ki` | Size of `<data-dir>/blobs.img` flash blob region (`0` disables). |
+| `--pod-cores <n>` | `2` (`1` with `--psram 0`) | [Pod workers](architecture/wasm-runtime.md#pod-workers) (`1` or `2`) that tick pods and deliver their events in parallel, as on a board with PSRAM. `1` runs one tick loop and one event thread, as a board without PSRAM. |
 | `--system-reserved <size>` | `16Ki` (`24Ki` with `--psram 0`) | Memory the modelled heap keeps back for the system, the equivalent of a board's `K32_CMD:SYSRESERVE`. Pods are never given it: allocatable `memory` and `esp32.io/psram` leave it out, and the Node reports it in the `kube32.io/system-reserved` annotation. It takes effect with `--heap-budget` or `--psram 0`. A control plane board keeps `192Ki`. |
 | `--sim-i2c <parts>` | none | Simulated I2C parts on bus 0 of this process's node, for example `pahub,bme688@2,miniscale@3,rfid@4`. The format is `<part>[:0x<address>][@<PaHub channel>]`, and the parts are `pahub`, `bme688`, `miniscale` and `rfid`. Discovery finds them and drivers read them ([Devices](devices.md#compute-on-a-laptop)). |
-| `--sim-devices <list>` | none | On-board devices this process's nodes offer pods, from `tft-display`, `keyboard`, `touch`, `speaker`, `microphone` and `led`, comma-separated. The Node advertises their `hardware.kube32.io/*` grants and stand-ins serve the calls: the display and the speaker print what pods do, the LED prints its color and the keyboard has no keys. A cluster of such workers models boards with different hardware for [hardware-following pods](migration.md#hardware-following-pods). Not with a Linux board's own devices. |
+| `--sim-devices <list>` | none | On-board devices this process's nodes offer pods, from `tft-display`, `keyboard`, `touch`, `speaker`, `microphone`, `led`, `camera`, `interact`, `imu`, `motor` (plus capability aliases), comma-separated. The Node advertises their `hardware.kube32.io/*` grants and stand-ins serve the calls: the display and the speaker print what pods do, the LED prints its color and the keyboard has no keys. A cluster of such workers models boards with different hardware for [hardware-following pods](migration.md#hardware-following-pods). Not with a Linux board's own devices. |
+| `--mac-audio` | off (auto with `--board macos`) | macOS only: open a real CoreAudio AudioQueue speaker (48 kHz mono 16-bit, 12-voice mixer) for `k32_tone` and `k32_audio_play` and advertise `hardware.kube32.io/speaker`. Suppresses default in-process workers in `standalone` mode unless `--workers` is given. |
+| `--no-mac-audio` | off | macOS only: keep CoreAudio speaker disabled even with `--board macos`. |
 | `--sim-mic <file>` | none | What `k32_mic_read` hears on this process's nodes: 16 kHz mono 16-bit PCM, raw or WAV. The file plays in real time from the first read and loops; as on the board, the microphone keeps the last 64 ms between reads and starts afresh after a read with no samples asked for or a second without reads. |
 | `--fb <device>` | none | Linux: the framebuffer pods draw on, at 16 or 32 bits a pixel ([below](#linux-boards)). |
 | `--keyboard-dev <device>` | none | Linux: the evdev keyboard `k32_key_read` reads. |
@@ -56,7 +59,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | `--not-ready-timeout <ms>` | `15000` | Mark a node `NotReady` after this many milliseconds without a heartbeat. |
 | `--eviction-timeout <ms>` | `30000` | Add `node.kubernetes.io/unreachable:NoExecute` after this many milliseconds without a heartbeat; pods are evicted once their matching `tolerationSeconds` (default `300` s) elapses. |
 | `--reconcile-interval <ms>` | `1000` | Shortest time between two passes of a controller or the scheduler, in milliseconds. They run a pass after a change and every 30 s without one. |
-| `-h`, `--help` | | Print all options with defaults and exit `0`. |
+| `-h`, `--help`, `--version` | | Print all options with defaults (`--help`) or firmware version (`--version`) and exit `0`. |
 
 ### Linux boards
 
@@ -99,7 +102,7 @@ The simulator is a 64-bit host build where `wasm3` runtime structures are about 
 
 ## kube32
 
-`uv tool install kube32` installs the `kube32` command, also under the name `kube32-cli` ([Install](install.md)). In a checkout of the repository, `tools/kube32-cli` runs the same commands from `python/src` with Python 3.9 or newer; the board commands there need `pyserial` and `esptool`. See [Writing app pods](app-development.md) for usage walkthroughs.
+`uv tool install kube32` installs the `kube32` command, also under the name `kube32-cli` ([Install](install.md)). Pass `--version` at top level to print the CLI version and exit. In a checkout of the repository, `tools/kube32-cli` runs the same commands from `python/src` with Python 3.9 or newer; the board commands there need `pyserial` and `esptool`. See [Writing app pods](app-development.md) for usage walkthroughs.
 
 ### Board and simulator commands
 
@@ -118,12 +121,13 @@ The simulator is a 64-bit host build where `wasm3` runtime structures are about 
 | Command | Description |
 | --- | --- |
 | `new <dir> --lang c\|rust` | Create an app project in the new directory `<dir>`, whose name names the app, the module and the crate. C: a `Makefile` that compiles every `.c` file with `clang --target=wasm32 -Oz` and links `build/<name>.wasm` with `wasm-ld` or `rust-lld`, a request pod in `main.c`, and the ABI header in `include/runtime/k32_app_abi.h`. Rust: a `cdylib` crate with the counter example in `src/lib.rs`, depending on `kube32-sdk` of the same release, and `.cargo/config.toml` with the link flags. Flags: `--lang`, default `c`, `--sdk-path <dir>` (Rust: depend on the `kube32-sdk` crate in `<dir>`). A development build depends on the SDK in the Git repository. |
-| `build [<dir>]` | Compile a C, Rust, or AssemblyScript directory, default the current one, to `.wasm` and check it. A C module exports `__heap_base`, the end of its static data and stack. Runs `make` for a directory with a `Makefile` and `cargo build --release --target <triple>` for a crate. Flags: `--lang c\|c-make\|rust\|assemblyscript`, `--name <name>`, `-o <path>`, `--artifact <path>`, `--memory <qty>`, default `64Ki`, `--stack <qty>`, default `16Ki`, `--target <triple>`, default `wasm32-unknown-unknown`, `-v`. |
+| `build [<dir>]` | Compile a C, Rust, or AssemblyScript directory, default the current one, to `.wasm` and check it. A C module exports `__heap_base`, the end of its static data and stack. Runs `make` for a directory with a `Makefile` and `cargo build --release --target <triple>` for a crate. Flags: `--lang c\|c-make\|rust\|assemblyscript`, `--name <name>`, `-o`/`--out <path>`, `--artifact <path>`, `--memory <qty>`, default `64Ki`, `--stack <qty>`, default `16Ki`, `--target <triple>`, default `wasm32-unknown-unknown`, `-v`/`--verbose`. |
 | `check <file>` | Validate a `.wasm` module against the app ABI and the wasm3 opcode set. Flag: `--memory <qty>`. |
-| `deploy <file>` | Create a Pod via `kubectl create`, carrying the module in `kube32.io/wasm-base64` unless `--image` is set. The API server stores the module apart from the Pod, which keeps `kube32.io/wasm-sha256`. Flags: `--name <name>`, `--node <node>`, `--namespace <ns>`, default `default`, `--memory <qty>`, default `64Ki`, `--psram <qty>`, `--hardware <list>`, `--sd-claim <claim>`, `--env K=V`, `--image <wasm://...>`, `--port <port>`, default `7000`, `--replace`, `--timeout <sec>`, default `60`, `--dry-run`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. |
+| `deploy <file>` | Create a Pod via `kubectl create`, carrying the module in `kube32.io/wasm-base64` unless `--image` is set. The API server stores the module apart from the Pod, which keeps `kube32.io/wasm-sha256`. Flags: `--name <name>`, `--node <node>`, `--namespace <ns>`, default `default`, `--memory <qty>`, default `64Ki`, `--psram <qty>`, `--hardware <list>` (adds `camera`, `interact`, `imu`, `motor`), `--sd-claim <claim>`, `--env K=V`, `--image <wasm://...>` (supports `wasm://blob/<name>`, `wasm://sd/...`, `wasm://embedded/...`), `--port <port>`, default `7000`, `--replace`, `--timeout <sec>`, default `60`, `--dry-run`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. |
 | `embed <file>` | Copy a checked module to `images/<name>.wasm` of the kube32 checkout that contains the current directory, for `wasm://embedded/<name>:v1` in the next firmware or simulator build. Flags: `--name <name>`, `--force`, `--images-dir <dir>`. |
 | `sd-push <file> (--to <mount point> \| --node <node>)` | Copy a checked module to `kube32/images/<name>[-<tag>].wasm` for `wasm://sd/<name>[:<tag>]`, either to a locally mounted card with `--to <dir>` or over the network to a node's storage with `--node <node>`. Flags: `--to <dir>`, `--node <node>`, `--name <name>`, `--tag <tag>`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. |
-| `mcp` | Serve the Model Context Protocol to an AI agent such as Claude Code, on stdio or, with `--http [HOST:]PORT`, at `http://HOST:PORT/mcp`: tools that list, read and describe Devices, send them actions within their `kube32.io/limits`, and build, deploy, inspect and delete pods. Read-only unless `--allow-writes` (Device actions) and `--allow-deploy` (pods). Flags: `--allow-writes`, `--allow-deploy`, `-n <ns>`, `--http [HOST:]PORT`, `--token <token>`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. See [MCP server for agents](mcp.md). |
+| `devices [<name>...]` | List the Devices of a namespace (`-n`, default `default`, or `-A`), or the named ones, with the latest reading of each driver. The command reads it with `GET /` from the driver pod's node, at its pod IP and `http` port. Thus this machine must be able to reach the node. A reading is a use: the command reports one for each `OnDemand` Device (the `activate` subresource) and waits for the drivers of `Idle` ones to start ([Activation](devices.md#activation)). Flags: `--timeout <s>` for each reading, default `3`; `--activation-timeout <s>`, default `10`; `--no-activate` lists without starting drivers. |
+| `mcp` | Serve the Model Context Protocol to an AI agent such as Claude Code, on stdio or, with `--http [HOST:]PORT`, at `http://HOST:PORT/mcp`: tools that list, read and describe Devices, inspect workloads and logs (`list_workloads`, `pod_logs`), call HTTP Services (`call_service` and dynamic `kube32.io/mcp-tools`), capture camera frames (`capture_camera`), send actions within `kube32.io/limits`, and build, deploy and delete pods. Read-only unless `--allow-writes` and `--allow-deploy`. Flags: `--allow-writes`, `--allow-deploy`, `-n <ns>`, `--http [HOST:]PORT`, `--token <token>`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. Env: `KUBE32_INGRESS_URL`, `KUBE32_MCP_CACHE_TTL`, `KUBE32_MCP_WORKLOADS_TTL`. See [MCP server for agents](mcp.md). |
 | `push <file\|dir> --node <node> [--path <path>]` | Upload a file or directory tree over the network to `<storage-root>/kube32/<path>` via `kubectl replace --raw /api/v1/nodes/<node>/proxy/storage/<path>` (kubeconfig credentials apply). Default `--path` is `images/<filename>` for a file or `images` for a directory, uploading files recursively to `<path>/<relative-path>`. Prints one line per file plus a directory total, stops at the first error, and exits `1` if a directory is empty. Flags: `--node <node>`, `--path <path>`, `--context`, `--kubeconfig`, `--server`, `--kubectl`. |
 
 Firmware commands (see [Firmware updates](firmware-updates.md)) reach the API server through `kubectl --raw` (kubeconfig credentials apply) and accept `--context`, `--kubeconfig`, `--server`, and `--kubectl`:
@@ -134,8 +138,8 @@ Firmware commands (see [Firmware updates](firmware-updates.md)) reach the API se
 | `firmware rollout` | Create the `FirmwareRollout` `firmware` for the staged image, replacing a finished one, and print progress until it completes or fails. Flags: `--sha256 <hex>` (refuses unless it matches the staged image), `--node-timeout <s>`, `--no-wait`, `--timeout <s>`, default `3600`, `--interval <s>`, default `5`. |
 | `firmware status` | Print the staged image, the rollout, and a node table showing version, image, slot, confirmation state, target, and `FirmwareUpdate` condition. |
 | `firmware abort` | Delete the rollout. Nodes that have not switched keep their running firmware. |
+| `firmware discard` | Send `DELETE /apis/kube32.io/v1/firmware` to forget the staged image and free the passive slot for blobs (refused with `409 Conflict` if a rollout is active). |
 | `firmware info <firmware.bin>` | Print the version and SHA-256 of an image file. |
-| `devices [<name>...]` | List the Devices of a namespace (`-n`, default `default`, or `-A`), or the named ones, with the latest reading of each driver. The command reads it with `GET /` from the driver pod's node, at its pod IP and `http` port. Thus this machine must be able to reach the node. A reading is a use: the command reports one for each `OnDemand` Device (the `activate` subresource) and waits for the drivers of `Idle` ones to start ([Activation](devices.md#activation)). Flags: `--timeout <s>` for each reading, default `3`; `--activation-timeout <s>`, default `10`; `--no-activate` lists without starting drivers. |
 
 Pod migration commands (see [Pod migration](migration.md)) create and read Checkpoints through `kubectl --raw` (kubeconfig credentials apply) and accept `--context`, `--kubeconfig`, `--server`, and `--kubectl`:
 
@@ -157,7 +161,7 @@ Exit codes:
 | 4 | `kubectl` failed |
 | 5 | Pod already exists during `deploy` (pass `--replace`), or a firmware rollout is in progress during `firmware rollout` |
 | 6 | The firmware rollout failed or did not finish within `--timeout` |
-| 7 | A checkpoint or move failed or did not finish within `--timeout` |
+| 7 | A `checkpoint`, `copy`, or `move` failed or did not finish within `--timeout` |
 
 ## flash.sh
 
@@ -171,8 +175,12 @@ scripts/flash.sh --build <idf.py build directory> <serial port> [baud]
 - Uses `<serial port>` or `KUBE32_SERIAL_PORT`, and defaults to `460800` baud.
 - Locates `pio` on `PATH` or in `${PLATFORMIO_CORE_DIR:-~/.platformio}/penv/bin`. Runs `esptool` from the first of `$KUBE32_PYTHON`, PlatformIO's virtualenv and system `python3` whose esptool is new enough for the chip: 5.6 or later for the ESP32-S31.
 - Without `--build`, runs `pio run -e esp32s3` if `bootloader.bin`, `partitions.bin`, or `firmware.bin` is missing from `.pio/build/esp32s3/`, then writes the bootloader at `0x0`, the partition table at `0x8000`, an erased `otadata`, and the firmware into the first app slot, at the offsets in `partitions.csv`.
-- With `--build`, flashes the `idf.py` build in that directory for the target it was built for: the parts and offsets its `flash_args` lists, the same set (on the ESP32-S31, the bootloader at `0x2000`).
+- With `--build`, flashes the `idf.py` build in that directory for the target it was built for: the parts and offsets its `flash_args` lists, the same set (on the ESP32-S31, the bootloader at `0x2000`). It refuses `partitions-kit.csv` builds (ESP-Mosaico) and directs you to `tools/kit_flash.py`.
 - Writes 256-byte paced blocks on CH340 bridges, vendor ID `0x1a86`. Uses `KUBE32_FLASH_BEFORE`, default `default-reset`, and `KUBE32_FLASH_AFTER`, default `watchdog-reset` on an ESP32-S3's native USB and `hard-reset` otherwise.
+
+## tools/kit_flash.py
+
+Flashes ESP-Mosaico (`partitions-kit.csv`) builds safely without touching the retained factory first 2 MiB (`bootloader`, `otadata`, `sysmeta`, `vibe_mode`, `coredump`). Dry-run by default; pass `--write` to flash (`--build`, `--port` or `--from-console`, `--slot ota_0|ota_1`, `--partitions`, `--esptool`). Requires `esptool >= 5.6`. See [ESP-Mosaico safe flashing](flashing-troubleshooting.md#esp-mosaico-safe-flashing).
 
 ## kube32 gateway
 
@@ -184,11 +192,11 @@ kube32 gateway [--port <serial port>] [--map <local>:<device>]...
 
 In a checkout, `tools/kube32_serial_gateway.py` runs it from the source tree with `pyserial` installed.
 
-- Without `--port`, the gateway reads `KUBE32_SERIAL_PORT`, or queries each native USB-Serial/JTAG device (vendor ID `0x303a`) and CH340 bridge (vendor ID `0x1a86`) for its role and selects the control plane.
+- Without `--port`, the gateway reads `KUBE32_SERIAL_PORT`, or scans native USB-Serial/JTAG devices (`0x303a`), CH340 bridges (`0x1a86`), and any `usbmodem`/`ttyACM`/`ttyUSB` ports, selecting the control plane (or falling back to the first answering worker if no control plane answers).
 - Default port mappings are `6443:6443` for the API server and `8080:80` for the ingress, on `127.0.0.1`.
 - A worker forwards streams to the control plane over Wi-Fi.
 - The gateway opens the port without resetting the board.
-- If a board specified with `--port` does not respond because it is still booting, the gateway retries up to six times at 3-second intervals.
+- If a board specified with `--port` does not respond because it is still booting, the gateway retries every 3 seconds until it answers (printing a status note on the sixth try).
 - The gateway prints device output to stdout and sends lines from stdin to the console, such as `K32_CMD:STATUS`.
 - When the board restarts, the gateway ends open streams and holds new requests until the board answers again. When the port disappears, the gateway reopens it.
 - The gateway forwards chunked request bodies to the board with a `Content-Length` header, and responds with `413` to requests of 60 KiB or more.

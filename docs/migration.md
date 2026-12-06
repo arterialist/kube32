@@ -27,8 +27,8 @@ A move that cannot happen is refused. The Checkpoint turns `Failed`, `status.blo
 
 | Blocker | Found by | Cause |
 | --- | --- | --- |
-| `grant <resource>` | Control plane, from the pod spec | A request or limit for a hardware resource: `hardware.kube32.io/*` other than `ipc`, or `esp32.io/*`. The on-board device grants of a [hardware-following pod](#hardware-following-pods) are not blockers |
-| `grant capability <NAME>` | Control plane | `securityContext.capabilities.add` names `DISPLAY`, `KEYBOARD`, `SPEAKER`, `SD` or `CHIP_TEMP`. For a hardware-following pod, only `SD` |
+| `grant <resource>` | Control plane, from the pod spec | A request or limit for a hardware resource: `hardware.kube32.io/*` other than `ipc`, or `esp32.io/*` / `esp.io/*`. The on-board device grants of a [hardware-following pod](#hardware-following-pods) are not blockers |
+| `grant capability <NAME>` | Control plane | `securityContext.capabilities.add` names `DISPLAY` (`TFT_DISPLAY`), `KEYBOARD`, `SPEAKER` (`AUDIO`), `SD` (`SD_CARD`) or `CHIP_TEMP`. For a hardware-following pod, only `SD` (`SD_CARD`) |
 | `grant kube32.io/i2c-device` | Control plane | The pod has an I2C device grant |
 | `volume claim <claim> on node storage` | Control plane | A `persistentVolumeClaim` or `kube32.io/sd` volume |
 | `annotation kube32.io/migration: Never` | Control plane | The pod opts out |
@@ -121,7 +121,7 @@ spec:
 The Checkpoint controller carries out the copy:
 
 1. It checks both pods. The source can be checkpointed, and the target can move: neither has a [blocker](#what-keeps-a-pod-from-moving). The target runs the same module (the same `kube32.io/wasm-sha256` for an inline image, else the same image) and is not being deleted.
-2. It picks the target pod's node. The target stays on its node while that node is Ready and `spec.target` names no node. Otherwise it goes to `spec.target.nodeName`, or to the node the scheduler picks with `spec.target.nodeSelector` added to the pod's own, never to its own node when that node is not Ready.
+2. It picks the target pod's node. The target stays on its node while that node is Ready, schedulable (`!unschedulable`), and `spec.target` names no node. Otherwise it goes to `spec.target.nodeName`, or to the node the scheduler picks with `spec.target.nodeSelector` added to the pod's own, never to its own node when that node is not Ready or unschedulable.
 3. It asks the source's kubelet for a snapshot with the pod left running and stores the bytes as the Checkpoint's data.
 4. It replaces the target pod in one write, as a move replaces a pod: the same name, spec, labels and owners, a new uid, `spec.nodeName` set to the node of step 2 and `kube32.io/restore-from` naming the Checkpoint. The target's kubelet stops the old instance and the node it is bound to restores the copy. `k32_restored` runs there.
 5. Once the target runs, the copy is `Completed` and the annotation is removed. A `RestoreError`, a `Failed` pod or no `Running` within 60 s starts the target afresh where it is bound, and the copy is `Failed`.
@@ -191,11 +191,11 @@ spec:
           hardware.kube32.io/led: "1"
 ```
 
-The spec lists every on-board device the pod uses over its life: `hardware.kube32.io/tft-display`, `keyboard`, `touch`, `speaker`, `microphone`, `led` and `chip-temp`, as resources or as their capabilities in `securityContext.capabilities.add`. These grants follow the pod and do not keep it from moving. The other grants still do: pins and buses (`esp32.io/*`), I2C device grants and volumes name the wiring or the storage of one node.
+The spec lists every on-board device the pod uses over its life: `hardware.kube32.io/tft-display`, `keyboard`, `touch`, `speaker`, `microphone`, `led`, `chip-temp`, `camera`, `interact`, `imu` and `motor`, as resources or as their capabilities in `securityContext.capabilities.add`. These grants follow the pod and do not keep it from moving. The other grants still do: pins and buses (`esp32.io/*`), I2C device grants and volumes name the wiring or the storage of one node.
 
 ### The need
 
-The pod tells its node what its current step needs with `k32_need`, a comma-separated list of device names: resource names (`hardware.kube32.io/speaker`), the part after `hardware.kube32.io/` (`speaker`) or capabilities (`SPEAKER`). An empty list is a step without hardware.
+The pod tells its node what its current step needs with `k32_need`, a comma-separated list of device names: resource names (`hardware.kube32.io/speaker`), the part after `hardware.kube32.io/` (`speaker`) or capabilities (`SPEAKER`, `TFT_DISPLAY`, `AUDIO`, `MIC`). An empty list is a step without hardware.
 
 ```c
 int32_t k32_need(const char* resources, uint32_t len);
@@ -238,7 +238,7 @@ kube32-sim --role worker --node-name bell --node-id 2 --join http://192.0.2.10:6
 
 ### Example
 
-`apps/checkin` with `examples/checkin.yaml` is a check-in job of four steps. The weight and the label are globals in its linear memory, so they travel with it:
+`apps/checkin` with `examples/checkin.yaml` is a check-in job of four steps (`GET /`, `GET /probe`, and `POST /again` inspect and restart it). The weight and the label are globals in its linear memory, so they travel with it:
 
 | Step | Needs | Runs on | Why there |
 | --- | --- | --- | --- |
@@ -246,6 +246,8 @@ kube32-sim --role worker --node-name bell --node-id 2 --join http://192.0.2.10:6
 | 2 label | display and keyboard | a Cardputer (Xtensa) | Typing is a loop of key reads and redraws: a function call each on the board with the keys |
 | 3 confirm | speaker and LED | an ESP32-S31 CoreBoard (RISC-V) | The tones keep their spacing only on a local speaker; the LED flash is on the same board |
 | 4 log | nothing | where step 3 ran | The record goes to the pod's log |
+
+See also [`apps/mandelbrot`](https://github.com/arterialist/kube32/tree/main/apps/mandelbrot) (`examples/mandelbrot.yaml`) for cross-architecture live migration with `kube32 move`, and [`apps/lockstep`](https://github.com/arterialist/kube32/tree/main/apps/lockstep) + [`apps/voter`](https://github.com/arterialist/kube32/tree/main/apps/voter) (`examples/lockstep.yaml`, `examples/voter.yaml`, `examples/lockstep-injector.yaml`) for triple-modular redundancy repaired with `Copy` checkpoints.
 
 ## Periodic checkpoints and node loss
 
@@ -265,7 +267,7 @@ The label `kube32.io/trigger` tells what created a Checkpoint: `periodic`, `evic
 
 A snapshot holds the state of a request pod between two host calls. No Wasm frame is live at that point, so the state of the module is its linear memory, its mutable globals and its tables. The snapshot also holds what the node keeps for the pod: its clock, the channels it opened and the events that arrived while it was frozen. The compiled code is not part of it. The destination instantiates the same module again and writes the state back.
 
-The format is `K32S`, version 1. All numbers are little-endian. No field has the size of a pointer, so the same bytes restore on the ESP32-S3, arm64 and x86_64.
+The format is `K32S`, version 1. All numbers are little-endian. No field has the size of a pointer, so the same bytes restore on the ESP32-S3 (`xtensa`), ESP32-S31 (`riscv32`), `arm64` and `x86_64`.
 
 | Part | Layout |
 | --- | --- |
@@ -341,8 +343,8 @@ A pod with the annotation `kube32.io/restore-from: <checkpoint>` starts from tha
 | `spec.containerName` | Its container. Default: the only container |
 | `spec.action` | `Save` (the default), `Move` or `Copy` |
 | `spec.target` | For `Move`: `nodeName` or `nodeSelector`. For `Copy`: `podName`, the pod that takes the state (required), and optionally `nodeName` or `nodeSelector` |
-| `status.phase` | `Pending`, `Saving`, `Saved`, `Moving`, `Completed` or `Failed` |
-| `status.nodeName`, `status.takenAt` | Where and when the snapshot was taken |
+| `status.phase` | `Pending`, `Saving`, `Saved`, `Moving`, `Copying`, `Completed` or `Failed` |
+| `status.nodeName`, `status.takenAt`, `status.finishedAt` | Where and when the snapshot was taken, and when the checkpoint completed or failed |
 | `status.sizeBytes`, `status.snapshotSha256`, `status.imageSha256`, `status.podTimeMs` | Facts of the stored snapshot |
 | `status.targetNode`, `status.newPodName`, `status.message`, `status.blockers` | The outcome of a move |
 
@@ -357,7 +359,7 @@ PUT /apis/kube32.io/v1/namespaces/<namespace>/checkpoints/<name>/data
 
 `PUT` takes the snapshot as `application/octet-stream` with a `Content-Length`. The API server checks its magic, version and trailer and answers `422` when they are wrong. It then sets `status.sizeBytes`, `status.snapshotSha256`, `status.imageSha256` and `status.podTimeMs` from the snapshot and answers the Checkpoint. `GET` answers the snapshot, or `404` while the Checkpoint has none.
 
-Snapshot data lives in the control plane's memory, outside the object store, up to 256 KiB for all snapshots on the board and 16 MiB in the simulator. It is pod state, so it takes the control plane's pod pool block first, and the kubelet's admission and the node's `kube32.io/memory-free` annotation count it. When the block is full it takes PSRAM above the system reserve. Storing a snapshot that does not fit drops the oldest other snapshots first. A snapshot larger than the whole space gets `413`, and one the memory cannot hold gets `507`. Deleting a Checkpoint drops its data. A control plane restart loses the data and keeps the Checkpoint objects. A snapshot holds whatever the pod holds, environment values included, so the data has the same access rules as a Secret.
+Snapshot data lives in the control plane's memory, outside the object store, up to `256 KiB` for all snapshots on boards with `< 8 MiB` PSRAM, `1 MiB` on boards with `>= 8 MiB` PSRAM (such as ESP32-S31 / ESP-Mosaico), and `16 MiB` in the simulator. It is pod state, so it takes the control plane's pod pool block first, and the kubelet's admission and the node's `kube32.io/memory-free` annotation count it. When the block is full it takes PSRAM above the system reserve. Storing a snapshot that does not fit drops the oldest other snapshots first. A snapshot larger than the whole space gets `413`, and one the memory cannot hold gets `507`. Deleting a Checkpoint drops its data. A control plane restart loses the data and keeps the Checkpoint objects. A snapshot holds whatever the pod holds, environment values included, so the data has the same access rules as a Secret.
 
 `kubectl get checkpoints` prints `NAME`, `POD`, `ACTION`, `PHASE`, `NODE`, `SIZE` and `AGE`. `-o wide` adds `TARGET`, `NEW POD` and `MESSAGE`.
 
@@ -371,7 +373,7 @@ The Checkpoint controller carries out `Save`, `Move` and `Copy` Checkpoints, see
 - The cooldowns of the `Auto` policy live in memory: a control plane restart clears them. So does the record of the needs a `MoveFailed` event named, which the next pass names again.
 - A hardware-following pod's step runs where its node has the step's devices. Devices the Node does not advertise (a part on a GPIO pin, an I2C part) are reached through their [Device](devices.md) Service, not followed.
 - A moved pod has a new uid and creation time, so `kubectl get pods` shows its age from the move.
-- Checkpoint data lives in the control plane's memory, 256 KiB on the board, and counts against the memory the control plane offers pods. The oldest data goes first when the space is full, and a control plane restart loses it. A restore from a Checkpoint without data fails, and the pod starts afresh.
+- Checkpoint data lives in the control plane's memory (`256 KiB` on `< 8 MiB` PSRAM boards, `1 MiB` on `>= 8 MiB` PSRAM boards), and counts against the memory the control plane offers pods. The oldest data goes first when the space is full, and a control plane restart loses it. A restore from a Checkpoint without data fails, and the pod starts afresh.
 - A pod moves only to a node with room for it. A pod with one 64 KiB page does not fit a Cardputer that runs three drivers.
 
 ## Measured times

@@ -64,7 +64,7 @@ K32_OK cert
 
 Strip the `K32_CERT ` prefix and save the PEM block to a file such as `kube32-ca.pem`.
 
-On the host simulator, pass `kube32-sim --tls` to enable TLS on port 6443 (compiled in by default when OpenSSL 3 is found on the host). The simulator stores its key and self-signed certificate under `<data-dir>/kube32/tls/`.
+On the host simulator, pass `kube32-sim --tls` to enable TLS on port 6443 (compiled in by default when OpenSSL 3 is found on the host). The simulator writes DER-encoded `key.der` and `cert.der` under `<data-dir>/kube32/tls/`, with `127.0.0.1` as its only IP SAN (omitting `--node-ip`), so LAN connections require `--tls-server-name=kube32-apiserver`.
 
 ### Configuring kubeconfig for TLS and token auth
 

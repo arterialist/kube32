@@ -2,15 +2,15 @@
 
 ## Supported versions
 
-Until the first tagged release, only the `main` branch receives security updates.
+Only the latest release (`v0.1.0`) and the `main` branch receive security updates.
 
 | Version | Supported |
 | --- | --- |
-| `main` | Yes |
+| `main`, `v0.1.0` | Yes |
 
 ## Deployment model
 
-The API server and ingress serve plain HTTP. Bearer-token authentication is available for the API server and is disabled by default. Run kube32 clusters on trusted networks only.
+The API server (port 6443) serves automatic self-signed ECDSA P-256 TLS multiplexed with plain HTTP (boards enable TLS automatically; `kube32-sim` enables it with `--tls`). Bearer-token authentication is available for the API server and is disabled by default (`K32_CMD:TOKEN:<token>`). The Ingress (port 80) serves plain HTTP. Run kube32 clusters on trusted networks only.
 
 ## Reporting a vulnerability
 

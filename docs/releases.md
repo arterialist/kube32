@@ -15,7 +15,7 @@ Each kube32 release `X.Y.Z` publishes prebuilt firmware, simulators, SDKs and a 
 
 Each image and archive has a `.sha256` file next to it, in the format `sha256sum -c` reads. The firmware reports `X.Y.Z` as its version in `GET /version` (`kube32Version`), `K32_CMD:FIRMWARE` and the node's `osImage`.
 
-The app image is also what [firmware rollouts](firmware-updates.md) install over the network (`kube32-cli firmware push`). With `esptool`, a first install writes the merged image, and an update writes the parts:
+The app image is also what [firmware rollouts](firmware-updates.md) install over the network (`kube32 firmware push`). With `esptool`, a first install writes the merged image, and an update writes the parts:
 
 ```sh
 # First install: erases the stored settings
@@ -73,11 +73,12 @@ The tag starts `.github/workflows/release.yml`:
 | Job | Work |
 | --- | --- |
 | Version and release notes | Takes `X.Y.Z` from the tag and the notes from the `CHANGELOG.md` section, and fails when the section is missing |
-| Firmware | `pio run -e esp32s3` with `KUBE32_VERSION=X.Y.Z`, then `scripts/release/package-firmware.py`: merged image, parts, `flash.json`, manifest, checksums |
+| Firmware | `pio run -e esp32s3` with `KUBE32_VERSION=X.Y.Z`, then `scripts/release/package-firmware.py`: merged image, parts, `flash.json`, manifest, checksums (ESP32-S3 releases; ESP32-S31 images are built from source / CI) |
 | Simulator | `kube32-sim` for each platform: macOS builds against a static OpenSSL (`scripts/release/build-openssl-macos.sh`), Linux builds are the Dockerfile's static musl build on native runners. Each binary starts and serves the API as `X.Y.Z` (`scripts/release/smoke-sim.sh`) |
 | C SDK | `scripts/release/package-c-sdk.sh`, then builds the example from the archive |
 | Container image | Puts the Linux binaries into the image for both platforms, checks it, and pushes `X.Y.Z` and `latest` |
 | Rust crate | Sets the crate version to `X.Y.Z` and runs `cargo publish` |
+| Python package | `.github/workflows/publish-python.yml` builds the wheel/sdist of `kube32` and publishes to PyPI via OIDC trusted publishing when the GitHub release is published |
 | GitHub Release | Checks every checksum, creates release `vX.Y.Z` with the assets, and starts the docs workflow, which copies the merged image and manifest to the site for the browser installer |
 
 Nothing is published until the firmware, simulator and C SDK jobs succeed. A tag with a suffix, such as `v0.5.0-rc.1`, makes a prerelease: no `latest` image tag, and the browser installer keeps the previous release.

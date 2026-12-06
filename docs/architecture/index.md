@@ -2,7 +2,7 @@
 
 Kube32 is a C++17 codebase built for two targets:
 
-- `pio run -e esp32s3` builds firmware for the ESP32-S3 on ESP-IDF 5.5.3 and FreeRTOS (`src/main_esp32.cpp`).
+- `pio run -e esp32s3` builds firmware for the ESP32-S3 on ESP-IDF 5.5.3 and FreeRTOS (`src/main_esp32.cpp`), and `idf.py` builds for ESP32-S31 (CoreBoard and ESP-Mosaico, flashed with `tools/kit_flash.py`), ESP32-C3, and ESP32-P4.
 - CMake builds the host simulator for macOS or Linux on POSIX threads and sockets (`src/main_host.cpp`).
 
 Both targets share the code under `src/`. The OS abstraction layer in `src/osal/` wraps threads, mutexes, timers, and sockets.
@@ -13,7 +13,7 @@ flowchart TB
         API["API server :6443<br/>src/api"]
         STORE["Object store<br/>src/storage"]
         SCHED["Scheduler<br/>src/scheduler"]
-        CTRL["Controllers<br/>Node, Deployment, DaemonSet, Job"]
+        CTRL["Controllers<br/>Node, Deployment, DaemonSet, Job,<br/>Device, Checkpoint, FirmwareRollout"]
         KL1["Kubelet"]
         RT1["wasm3 runtime + app ABI"]
         ING["Ingress controller :80<br/>src/app"]
@@ -49,14 +49,14 @@ See the detailed pages for each subsystem:
 
 `app_main` initializes NVS and starts the `k32_cluster` task (`cluster_task` in `src/main_esp32.cpp`), which runs these steps in order:
 
-1. Read node identity from hardware and NVS. A board with PSRAM becomes the control plane, and any other board becomes a worker, unless overridden by `K32_CMD:ROLE:control-plane|worker|auto`. The node name comes from `K32_CMD:NAME:<name>` or defaults to `esp32-` plus the last three Wi-Fi MAC bytes in hex. `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|generic` selects the peripheral profile.
-2. Reserve pod memory while the heap is unfragmented. Boards without PSRAM reserve 80 KiB of internal RAM for pods and their 28 KiB interpreter stack, and 1 KiB log rings. Boards with PSRAM reserve one 1,284 KiB PSRAM block for one large pod.
-3. Initialize peripherals and storage. On the `cardputer` profile, this starts the ST7789 display, I2S speaker, and key-matrix scanner. The node mounts its storage root on the microSD card (`/sd`) if present, or on the internal flash FAT partition (`/data`). It then configures the [capability firewall](capability-firewall.md) with the board profile's available pins and buses. It also reads its running firmware image: version, SHA-256, app slot, and whether it booted from an unconfirmed update ([firmware updates](../firmware-updates.md)).
+1. Read node identity from hardware and NVS. A board with PSRAM becomes the control plane, and any other board becomes a worker, unless overridden by `K32_CMD:ROLE:control-plane|worker|auto`. The node name comes from `K32_CMD:NAME:<name>` or defaults to `esp32-` plus the last three Wi-Fi MAC bytes in hex. `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|esp-mosaico|generic|auto` selects the peripheral profile (`esp-mosaico` auto-detects from eFuse on ESP32-S31 when unset).
+2. Reserve pod memory while the heap is unfragmented. Boards without PSRAM reserve `80 KiB` of internal RAM (`56 KiB` when free internal SRAM is under 260 KiB, such as ESP32-C3) for pods, a separate `28 KiB` interpreter stack, and `1 KiB` log rings. Boards with PSRAM reserve one `1,284 KiB` (`< 8 MiB` PSRAM) or `4,100 KiB` (`>= 8 MiB` PSRAM) block, a `64 KiB` shared interpreter stack, and `16 KiB` log rings (`4 KiB` previous-run ring on control planes).
+3. Initialize peripherals and storage. On `cardputer` or `esp-mosaico`, this initializes display, audio, touch/keypad, and any attached expansion modules. The node mounts its storage root on the microSD card (`/sd`) if present, or on the internal flash FAT partition (`/data`). It then configures the [capability firewall](capability-firewall.md) with the board profile's available pins and buses. It also reads its running firmware image: version, SHA-256, app slot, and whether it booted from an unconfirmed update ([firmware updates](../firmware-updates.md)).
 4. Start Wi-Fi. With credentials from `K32_CMD:WIFI:<ssid>:<password>`, the board joins that network as a station and waits up to 10 s for SNTP time sync. The control plane notes on its uptime clock when each object created before clock sync came into being (up to 256 objects), and once the clock synchronizes it stamps the object with that moment (an Event with its first and last occurrence). Objects from an earlier boot that have no timestamp keep none, and `kubectl` shows their age as `<unknown>`. A control plane also runs the `Kube32-Cluster` access point unless `K32_CMD:AP:off` is set. Without stored credentials, the control plane runs only the access point, and workers join it using the password set by `K32_CMD:APPASS`. A control plane without a stored password generates one at boot.
 5. Start [event channels](espnow-ipc.md) over ESP-NOW and UDP port 7400, with peer discovery every 3 s.
 6. Register embedded Wasm images compiled from `images/*.wasm`.
-7. Start role services. The control plane recovers the [object store](radix-store.md), starts the node lifecycle, [scheduler, Deployment, DaemonSet, and Job controllers](scheduler.md), starts the API server on port 6443 (serving HTTP and TLS on the same port), starts a local kubelet pointing to `127.0.0.1:6443`, and starts the Ingress controller on port 80. A worker starts its kubelet pointing to `K32_CMD:API:<host>` (default `192.168.4.1`) and, if the board has PSRAM, starts a pod HTTP server on port 7000.
-8. Start the serial console task, the pod workers (one per core on boards with PSRAM, a single tick thread without; each calls its pods' `k32_tick` once per `kube32.io/tick-interval`, 1 s by default, or after 10 ms when a tick returns pending work, see [pod workers](wasm-runtime.md#pod-workers)), and the 1 s housekeeping loop (flushing batched controller and deferred node heartbeat store writes, ticking the Ingress controller, running the firmware rollout controller every 3 s, and seeding UDP peers from node `InternalIP` addresses every 10 s).
+7. Start role services. The control plane recovers the [object store](radix-store.md), starts the node lifecycle, [scheduler, Deployment, DaemonSet, Job](scheduler.md), Device, Checkpoint, and FirmwareRollout controllers, starts the API server on port 6443 (serving HTTP and TLS on the same port), starts a local kubelet pointing to `127.0.0.1:6443`, starts the pod HTTP server on port 7000, and starts the Ingress controller on port 80. A worker starts its kubelet pointing to `K32_CMD:API:<host>` (default `192.168.4.1`) and starts a pod HTTP server on port 7000 (on all workers, with or without PSRAM).
+8. Start the serial console task, the pod workers (one per core on boards with PSRAM, a single tick thread without; each calls its pods' `k32_tick` once per `kube32.io/tick-interval`, 1 s by default, or every 10 ms with zero-gap scheduling on workers when a tick returns pending work, see [pod workers](wasm-runtime.md#pod-workers)), and the 1 s housekeeping loop (flushing batched controller and deferred node heartbeat store writes, ticking the Ingress controller, running the firmware rollout controller every 3 s, and seeding UDP peers from node `InternalIP` addresses every 10 s).
 
 Run `K32_CMD:TASKS` on the serial console to inspect the live task table and stack high-water marks.
 
@@ -79,13 +79,13 @@ The Ingress controller on the control plane listens on port 80 (`src/app/ingress
 
 ## Persistence
 
-Each board mounts one node storage root: `/sd` when a microSD card is inserted, or `/data` on the 384 KB internal flash FAT partition (with wear levelling).
+Each board mounts one node storage root: `/sd` when a microSD card is inserted, or `/data` on the internal flash FAT `storage` partition (`384 KiB` on 8 MB ESP32-S3, `2.94 MiB` on ESP-Mosaico, `4.88 MiB` on S31 CoreBoard, `64 KiB` on ESP32-C3, with wear levelling).
 
 | Path under `<root>/kube32/` | Contents |
 | --- | --- |
-| `store/journal.img` (microSD) or raw `journal` partition (internal flash) | Control-plane [object store](radix-store.md) log-structured journal with CRC-checked records (1 MiB in the `journal` partition at `0x6A0000` on internal flash, 4 MiB on microSD). API writes commit before the server responds; controller writes flush within 1 s, node heartbeats flush at most every 10 min, and Leases and Events stay in RAM. |
+| `store/journal.img` (microSD) or raw `journal` partition (internal flash) | Control-plane [object store](radix-store.md) log-structured journal with CRC-checked records (`1 MiB` on S3/S31 or `128 KiB` on C3 in the `journal` partition, `4 MiB` on microSD). API writes commit before the server responds; controller writes flush within 1 s, node heartbeats flush at most every 10 min, and Leases and Events stay in RAM. |
 | `volumes/<claim>` | Pod directories mounted from a `persistentVolumeClaim` (`claimName: <claim>`) and accessed via the `k32_fs_*` ABI. |
-| `logs/<ns>_<pod>/<container>.log` | Container logs (capped at 32 KiB, rotated to `.log.1` on restart, and served by `kubectl logs --previous`). Deleted when the pod is deleted. |
+| `logs/<ns>_<pod>/<container>.log` | Container logs on microSD and the host simulator (capped at 32 KiB, rotated to `.log.1` on restart, and served by `kubectl logs --previous`; deleted when the pod is deleted). On ESP32 boards without a microSD card, logs stay in in-RAM rings (`16 KiB` active / `4 KiB` previous with PSRAM, `1 KiB` without PSRAM) and are never written to internal flash. |
 | `images/<name>.wasm` | Wasm binaries loaded via `wasm://sd/<name>` (microSD only) and optional static assets under `images/<name>/` served by `k32_resp_asset`. |
 
 You can upload, list, read, or delete files on any node's storage over the API node proxy subresource `/api/v1/nodes/<node>/proxy/storage/<path>` or with `kube32 push <file> --node <node> --path <path>`.
@@ -94,8 +94,8 @@ You can upload, list, read, or delete files on any node's storage over the API n
 
 - `--role standalone` (the default) runs the API server, controllers, and simulated kubelets (`--kubelet-name`, default `esp32-node-01`, and `--workers`, default `esp32-node-02`) in one process. Nodes report host OS and CPU figures, a host memory block set by `--psram` (default `1284Ki` on the control plane, `0` on workers), and the memory that `--psram` and `--heap-budget` model ([CLI reference](../cli-reference.md#modeling-boards-with-psram)).
 - The Ingress controller is disabled by default; pass `--ingress-port <port>` to enable it. All simulated nodes run the pod HTTP server on `--pod-port` (default `7000`).
-- Pods are ticked once a second, never every 10 ms. Per-pod in-RAM log rings are 16 KiB.
+- Pod workers tick pods at `kube32.io/tick-interval` (1 s by default), or every 10 ms with zero-gap scheduling while `k32_tick` returns `> 0`. Per-pod in-RAM log rings are 16 KiB.
 - Event channels use UDP only on `--ipc-port` (default `7400` plus `--node-id`).
-- Display, keypad, and speaker calls log to stdout, and `k32_key_read` returns no keys.
+- By default display, keypad, and speaker calls log to stdout; on macOS `--board macos` / `--mac-audio` drives a real CoreAudio speaker, on Linux `--board cardputer-zero` (and device flags) drives real framebuffer, evdev, ALSA, I2C, thermal, and LIRC hardware, and `--sim-mic` feeds real 16 kHz PCM/WAV audio.
 - The object store stays in RAM unless `--enable-flash` is passed, which writes `kube32/store/journal.img` under `--data-dir` (or `$KUBE32_SD_ROOT` when set).
 - Separate worker processes (`--role worker`) locate the API server via `--join <url>` or UDP discovery on port 5354 (`_kube32-api._tcp`), which the firmware does not use.
