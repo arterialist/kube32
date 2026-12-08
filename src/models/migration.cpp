@@ -36,6 +36,7 @@ constexpr DeviceName kDevices[] = {
     {hal::KUBE32_CAP_INTERACT, "interact", "INTERACT", nullptr},
     {hal::KUBE32_CAP_IMU, "imu", "IMU", nullptr},
     {hal::KUBE32_CAP_MOTOR, "motor", "MOTOR", nullptr},
+    {hal::KUBE32_CAP_QR_SCANNER, "qr-scanner", "QR_SCANNER", nullptr},
 };
 
 std::string_view trim(std::string_view s) {

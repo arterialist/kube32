@@ -141,7 +141,7 @@ uint8_t kit_touch_last_raw_points();
 // NVS ("board" = "cardputer" enables the ST7789 display, matrix keyboard and
 // I2S speaker). Both can be set over the console:
 //   K32_CMD:ROLE:control-plane|worker|auto
-//   K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|generic
+//   K32_CMD:BOARD:cardputer|atoms3-lite|atoms3r-cam|s31-coreboard|generic
 
 namespace {
 
@@ -1409,7 +1409,7 @@ void console_task(void* arg) {
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
             } else if (line.rfind("K32_CMD:BOARD:", 0) == 0 || line.rfind("K32_CMD:ROLE:", 0) == 0 || line.rfind("K32_CMD:AP:", 0) == 0 || line.rfind("K32_CMD:API:", 0) == 0) {
-                // Profile keys: board=<esp-mosaico|cardputer|atoms3-lite|s31-coreboard|generic|auto>, role=<auto|worker>, ap=<on|off>, api=<control plane host|auto>
+                // Profile keys: board=<esp-mosaico|cardputer|atoms3-lite|atoms3r-cam|s31-coreboard|generic|auto>, role=<auto|worker>, ap=<on|off>, api=<control plane host|auto>
                 bool is_board = line.rfind("K32_CMD:BOARD:", 0) == 0;
                 bool is_ap = line.rfind("K32_CMD:AP:", 0) == 0;
                 bool is_api = line.rfind("K32_CMD:API:", 0) == 0;
@@ -1845,6 +1845,61 @@ void console_task(void* arg) {
                                             ci.present ? 1 : 0, ci.sensor, (unsigned)ci.width, (unsigned)ci.height, (unsigned)ci.pixel_format)
                                  : snprintf(l, sizeof(l), "K32_ERR camera=%d\n", (int)rc);
                     con.write(l, static_cast<size_t>(ll));
+                });
+            } else if (line == "K32_CMD:QR") {
+                console_run_deep(con, [&] {
+                    if (!s_board) {
+                        con.write("K32_ERR qr=-19\n", 15);
+                        return;
+                    }
+                    char buf[256] = {};
+                    int32_t rc = s_board->qr_scan(buf, sizeof(buf) - 1, 1000);
+                    char l[300];
+                    int ll = rc > 0
+                                 ? snprintf(l, sizeof(l), "K32_QR len=%d data=%.*s\n", (int)rc, (int)rc, buf)
+                                 : snprintf(l, sizeof(l), "K32_QR status=%d\n", (int)rc);
+                    con.write(l, static_cast<size_t>(ll));
+                });
+            } else if (line == "K32_CMD:CAMSNAP") {
+                console_run_deep(con, [&] {
+                    if (!s_board) {
+                        con.write("K32_ERR camsnap=-19\n", 20);
+                        return;
+                    }
+                    std::vector<uint8_t> jpg;
+                    int32_t rc = s_board->camera_snapshot_jpeg(jpg, 75);
+                    if (rc != kube32::hal::HAL_OK || jpg.empty()) {
+                        char l[64];
+                        int ll = snprintf(l, sizeof(l), "K32_ERR camsnap=%d\n", (int)rc);
+                        con.write(l, static_cast<size_t>(ll));
+                        return;
+                    }
+                    char hdr[64];
+                    int hl = snprintf(hdr, sizeof(hdr), "K32_CAMSNAP_BEGIN len=%u\n", static_cast<unsigned>(jpg.size()));
+                    con.write(hdr, static_cast<size_t>(hl));
+                    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    char chunk[78];
+                    size_t col = 0;
+                    for (size_t i = 0; i < jpg.size(); i += 3) {
+                        uint32_t v = static_cast<uint32_t>(jpg[i]) << 16;
+                        if (i + 1 < jpg.size()) v |= static_cast<uint32_t>(jpg[i + 1]) << 8;
+                        if (i + 2 < jpg.size()) v |= static_cast<uint32_t>(jpg[i + 2]);
+                        chunk[col++] = kB64[(v >> 18) & 0x3F];
+                        chunk[col++] = kB64[(v >> 12) & 0x3F];
+                        chunk[col++] = (i + 1 < jpg.size()) ? kB64[(v >> 6) & 0x3F] : '=';
+                        chunk[col++] = (i + 2 < jpg.size()) ? kB64[v & 0x3F] : '=';
+                        if (col >= 76) {
+                            chunk[col++] = '\n';
+                            con.write(chunk, col);
+                            col = 0;
+                            vTaskDelay(pdMS_TO_TICKS(2));
+                        }
+                    }
+                    if (col > 0) {
+                        chunk[col++] = '\n';
+                        con.write(chunk, col);
+                    }
+                    con.write("K32_CAMSNAP_END\n", 16);
                 });
             } else if (line == "K32_CMD:REBOOT") {
                 con.write("K32_OK rebooting\n", 17);

@@ -4,3 +4,8 @@ dependencies:
     version: "~2.4.0"
     rules:
       - if: "$CONFIG{KUBE32_CONSOLE_USB_OTG} == True"
+  # M5Stack ATOMS3R-CAM GC0308 camera driver (CONFIG_KUBE32_BOARD_ATOMS3R_CAM)
+  espressif/esp32-camera:
+    version: "^2.0.14"
+    rules:
+      - if: "$CONFIG{KUBE32_BOARD_ATOMS3R_CAM} == True"

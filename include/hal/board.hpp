@@ -12,6 +12,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace kube32::hal {
 
@@ -58,6 +59,12 @@ public:
     virtual int32_t led_set(uint32_t, uint32_t) { return HAL_ERR_NODEV; }
     // Sets vibration motor strength (0..100%)
     virtual int32_t motor_set(uint32_t) { return HAL_ERR_NODEV; }
+    // Pops the next decoded QR payload into out[0..out_cap), waiting up to
+    // timeout_ms (0 for non-blocking poll). Returns byte length (>0),
+    // HAL_ERR_AGAIN when nothing is queued, HAL_ERR_TOOBIG, or HAL_ERR_NODEV.
+    virtual int32_t qr_scan(char*, uint32_t, uint32_t) { return HAL_ERR_NODEV; }
+    // Captures the latest camera frame as JPEG into `out` (HAL_OK or HAL_ERR_*).
+    virtual int32_t camera_snapshot_jpeg(std::vector<uint8_t>&, uint8_t = 75) { return HAL_ERR_NODEV; }
 };
 
 #if defined(KUBE32_TARGET_ESP32)

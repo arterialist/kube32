@@ -559,6 +559,7 @@ K32_IMPORT("k32_raster_spans") int32_t k32_raster_spans(uint8_t* dst, uint32_t d
  *   hardware.kube32.io/microphone: "1"   -> k32_mic_read
  *   hardware.kube32.io/touch: "1"        -> k32_touch_read
  *   hardware.kube32.io/led: "1"          -> k32_led_set
+ *   hardware.kube32.io/qr-scanner: "1"   -> k32_qr_scan
  * Calls without the grant return K32_ERR_PERM and are logged as violations.
  *
  * The speaker plays at most K32_SPEAKER_MAX_PCT percent of full scale:
@@ -607,6 +608,12 @@ K32_IMPORT("k32_touch_read")   int32_t k32_touch_read(k32_touch_point_t* points,
  * K32_ERR_INVAL for an index past the board's LEDs, K32_ERR_BUSY while pods
  * hold every RMT TX channel, or K32_ERR_NODEV on a node without one. */
 K32_IMPORT("k32_led_set")      int32_t k32_led_set(uint32_t index, uint32_t rgb);
+/* Pops the next decoded QR payload into out[0..out_cap), waiting up to
+ * timeout_ms (0 for non-blocking poll, clamped to 5000 ms). Returns byte
+ * length (>0), K32_ERR_AGAIN when nothing is queued, K32_ERR_TOOBIG when the
+ * payload exceeds out_cap, K32_ERR_PERM without hardware.kube32.io/qr-scanner,
+ * or K32_ERR_NODEV on a node without a QR scanner. */
+K32_IMPORT("k32_qr_scan")      int32_t k32_qr_scan(char* out, uint32_t out_cap, uint32_t timeout_ms);
 
 /* ---- Hardware-following pods (docs/migration.md) ----------------------
  * A pod with the annotations kube32.io/migration: Auto and

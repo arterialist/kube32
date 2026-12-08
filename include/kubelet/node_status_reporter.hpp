@@ -63,6 +63,7 @@ struct NodeTelemetry {
     bool has_interact{false};
     bool has_imu{false};
     bool has_motor{false};
+    bool has_qr_scanner{false};
     // Ready condition, from the kubelet's own health (Kubelet::fill_ready_condition).
     // Fixed storage: telemetry is collected every heartbeat.
     bool ready{false};

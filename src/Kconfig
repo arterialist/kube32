@@ -32,4 +32,13 @@ menu "Kube32"
             port open the newest output stays here for the next host: the
             boot log, for one. Internal RAM.
 
+    config KUBE32_BOARD_ATOMS3R_CAM
+        bool "Enable M5Stack ATOMS3R-CAM GC0308 camera and native quirc QR scanner"
+        default n
+        depends on IDF_TARGET_ESP32S3
+        help
+            Compiles the GC0308 DVP camera driver and native quirc QR decoder
+            for the M5Stack ATOMS3R-CAM (ESP32-S3-PICO-1-N8R8, 8 MB Octal PSRAM)
+            and exposes hardware.kube32.io/qr-scanner (k32_qr_scan) to pods.
+
 endmenu

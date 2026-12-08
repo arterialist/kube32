@@ -79,6 +79,20 @@ int main() {
     fw.set_board_profile(hal::BoardProfile{});
     assert(reporter.build_registration_json(reporter.collect_telemetry()).find("hardware.kube32.io/led") == std::string::npos);
 
+    // QR scanner resource grant and node advertisement (hardware.kube32.io/qr-scanner)
+    const std::string qr_pod = R"({"spec":{"containers":[{"name":"c","resources":{"requests":{"hardware.kube32.io/qr-scanner":"1"}}}]}})";
+    assert(fw.register_pod("default/qr-res", qr_pod, err));
+    assert(fw.check_permission("default/qr-res", hal::PeripheralType::QrScanner, 0, hal::AccessMode::Read));
+    assert(!fw.check_permission("default/qr-res", hal::PeripheralType::Led, 0, hal::AccessMode::Write));
+    fw.unregister_pod("default/qr-res");
+
+    hal::BoardProfile qr_profile;
+    qr_profile.onboard_devices = hal::KUBE32_CAP_QR_SCANNER;
+    fw.set_board_profile(qr_profile);
+    assert(reporter.build_registration_json(reporter.collect_telemetry()).find("\"hardware.kube32.io/qr-scanner\":\"4\"") != std::string::npos);
+    fw.set_board_profile(hal::BoardProfile{});
+    assert(reporter.build_registration_json(reporter.collect_telemetry()).find("hardware.kube32.io/qr-scanner") == std::string::npos);
+
     std::cout << "board API ok" << std::endl;
     return 0;
 }

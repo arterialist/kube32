@@ -785,7 +785,7 @@ int main(int argc, char* argv[]) {
         // stand-ins print what pods do, the keyboard has no keys
         uint32_t devices = 0;
         if (linux_board || !kube32::models::parse_devices(opts.sim_devices, devices)) {
-            std::cerr << "kube32-sim: --sim-devices: " << (linux_board ? "the board's own devices serve this process" : "a list of tft-display, keyboard, touch, speaker, microphone, led")
+            std::cerr << "kube32-sim: --sim-devices: " << (linux_board ? "the board's own devices serve this process" : "a list of tft-display, keyboard, touch, speaker, microphone, led, qr-scanner")
                       << std::endl;
             return 2;
         }
@@ -799,6 +799,13 @@ int main(int argc, char* argv[]) {
                 std::printf("[LED] #%06x\n", static_cast<unsigned>(rgb));
                 std::fflush(stdout);   // as the other stand-ins print: whole lines, at once
                 return kube32::hal::HAL_OK;
+            };
+            kube32::runtime::set_app_platform_hooks(hooks);
+        }
+        if (devices & kube32::hal::KUBE32_CAP_QR_SCANNER) {
+            kube32::runtime::AppPlatformHooks hooks = kube32::runtime::app_platform_hooks();
+            hooks.qr_scan = [](char*, uint32_t, uint32_t) -> int32_t {
+                return kube32::hal::HAL_ERR_AGAIN;
             };
             kube32::runtime::set_app_platform_hooks(hooks);
         }

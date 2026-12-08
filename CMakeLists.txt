@@ -26,6 +26,16 @@ if(KUBE32_BUILD_FIRMWARE)
     if(NOT DEFINED EXTRA_COMPONENT_DIRS)
         set(EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/src)
     endif()
+    if(NOT "$ENV{IDF_TARGET}" STREQUAL "esp32s31" AND NOT "${IDF_TARGET}" STREQUAL "esp32s31")
+        list(APPEND EXCLUDE_COMPONENTS
+            esp-mosaico-bsp
+            mosaico_module_mgr
+            mosaico_module_camera
+            mosaico_module_interact
+            mosaico_nand_storage
+            touch_button
+        )
+    endif()
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
     project(kube32)
     message(STATUS "[Kube32] Building for Target: ${IDF_TARGET} (ESP-IDF / FreeRTOS)")

@@ -147,6 +147,8 @@ struct AppPlatformHooks {
     std::function<int32_t(hal::TouchPoint* out, uint32_t max)> touch_read;
     // k32_led_set: LED `index` of the board to 0xRRGGBB
     std::function<int32_t(uint32_t index, uint32_t rgb)> led_set;
+    // k32_qr_scan: pop the next decoded QR payload into out[0..out_cap)
+    std::function<int32_t(char* out, uint32_t out_cap, uint32_t timeout_ms)> qr_scan;
     std::function<uint32_t()> random;
     std::function<int32_t(const std::string& pod_id, std::string_view topic, const uint8_t* data, size_t len)> event_emit;
     // k32_http_call: resolves the Service and performs the call. Returns the

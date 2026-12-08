@@ -3,6 +3,7 @@
 #if defined(KUBE32_TARGET_ESP32)
 
 #include "hal/addressable_led.hpp"
+#include "hal/atoms3r_cam_qr.hpp"
 #include "hal/sd_card.hpp"
 #include "hal/tft_keyboard_hardware.hpp"
 
@@ -121,6 +122,49 @@ private:
     bool led_ok_{false};
 };
 
+// The M5Stack ATOMS3R-CAM (ESP32-S3-PICO-1-N8R8, 8 MB QIO Flash + 8 MB Octal PSRAM):
+// GC0308 DVP camera on GPIO 3,4,9,10,11,12,13,14,17,18,21,40,42,46,48 with native
+// quirc QR decoding (hardware.kube32.io/qr-scanner -> k32_qr_scan).
+// Exposes Grove (GPIO 1, 2), bottom expansion pins (5, 6, 7, 8, 38, 39), and button (41).
+class AtomS3RCamBoard final : public Board {
+public:
+    const char* name() const override { return "atoms3r-cam"; }
+
+    bool init() override {
+        qr_ok_ = qr_.init();
+        return true;
+    }
+
+    void shutdown() override {
+        qr_.shutdown();
+    }
+
+    void describe(BoardProfile& profile) const override {
+        constexpr uint64_t reachable = (1ULL << 1) | (1ULL << 2) | (1ULL << 5) | (1ULL << 6) | (1ULL << 7) |
+                                       (1ULL << 8) | (1ULL << 38) | (1ULL << 39) | (1ULL << 41);
+        profile.name = name();
+        profile.reserved_gpio_mask = KUBE32_CHIP_GPIO_MASK & ~reachable;
+        profile.i2c_bus_mask = 0x1;
+        profile.i2c_pins[0] = {2, 1};     // Grove SDA, SCL
+        profile.i2c_pins[1] = {};
+        profile.uart_port_mask = 0x2;
+        profile.uart_pins[1] = {2, 1};    // Grove TX, RX
+        profile.onboard_devices = qr_ok_ ? KUBE32_CAP_QR_SCANNER : 0;
+    }
+
+    int32_t qr_scan(char* out, uint32_t out_cap, uint32_t timeout_ms) override {
+        return qr_ok_ ? qr_.scan(out, out_cap, timeout_ms) : HAL_ERR_NODEV;
+    }
+
+    int32_t camera_snapshot_jpeg(std::vector<uint8_t>& out, uint8_t quality = 75) override {
+        return qr_ok_ ? qr_.snapshot_jpeg(out, quality) : HAL_ERR_NODEV;
+    }
+
+private:
+    AtomS3RCamQr qr_;
+    bool qr_ok_{false};
+};
+
 #if CONFIG_IDF_TARGET_ESP32S31
 // The Espressif ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3 module): an
 // ES8311 codec with an NS4150B amplifier and an on-board microphone, a WS2812
@@ -186,11 +230,13 @@ Board* kit_board_detect();
 Board* board_for(std::string_view name) {
     static CardputerBoard cardputer;
     static AtomS3LiteBoard atoms3_lite;
+    static AtomS3RCamBoard atoms3r_cam;
 #if CONFIG_IDF_TARGET_ESP32S31
     if (name == "esp-mosaico" || name == "kit") return kit_board();
 #endif
     if (name == "cardputer" || name == "display") return &cardputer;
     if (name == "atoms3-lite") return &atoms3_lite;
+    if (name == "atoms3r-cam") return &atoms3r_cam;
 #if CONFIG_IDF_TARGET_ESP32S31
     static S31CoreBoard s31_coreboard;
     if (name == "s31-coreboard") return &s31_coreboard;
@@ -201,6 +247,8 @@ Board* board_for(std::string_view name) {
 Board* default_board() {
 #if CONFIG_IDF_TARGET_ESP32S31
     return kit_board_detect();
+#elif defined(CONFIG_KUBE32_BOARD_ATOMS3R_CAM)
+    return board_for("atoms3r-cam");
 #else
     return nullptr;
 #endif

@@ -764,6 +764,9 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                     else if (key == "hardware.kube32.io/motor") {
                         if (val_str != "0") grant.capabilities_mask |= KUBE32_CAP_MOTOR;
                     }
+                    else if (key == "hardware.kube32.io/qr-scanner") {
+                        if (val_str != "0") grant.capabilities_mask |= KUBE32_CAP_QR_SCANNER;
+                    }
                     else if (key == "hardware.kube32.io/chip-temp") {
                         if (val_str != "0") grant.capabilities_mask |= KUBE32_CAP_CHIP_TEMP;
                     }
@@ -797,6 +800,7 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                     else if (name == "INTERACT") grant.capabilities_mask |= KUBE32_CAP_INTERACT;
                     else if (name == "IMU") grant.capabilities_mask |= KUBE32_CAP_IMU;
                     else if (name == "MOTOR") grant.capabilities_mask |= KUBE32_CAP_MOTOR;
+                    else if (name == "QR_SCANNER") grant.capabilities_mask |= KUBE32_CAP_QR_SCANNER;
                     else if (name == "SD" || name == "SD_CARD") sd_requested = true;
                     else if (name == "SERVICE_CALL") grant.capabilities_mask |= KUBE32_CAP_SERVICE_CALL;
                     else if (name == "CHIP_TEMP") grant.capabilities_mask |= KUBE32_CAP_CHIP_TEMP;
@@ -1429,6 +1433,9 @@ bool CapabilityFirewall::check_permission(const std::string& pod_id, PeripheralT
             break;
         case PeripheralType::Motor:
             permitted = grant.has_capability(KUBE32_CAP_MOTOR);
+            break;
+        case PeripheralType::QrScanner:
+            permitted = grant.has_capability(KUBE32_CAP_QR_SCANNER);
             break;
         case PeripheralType::SdCard:
             permitted = grant.has_capability(KUBE32_CAP_SD);

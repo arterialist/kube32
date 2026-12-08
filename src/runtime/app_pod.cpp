@@ -189,6 +189,9 @@ void set_board_hooks(AppPlatformHooks& hooks, hal::Board& board) {
     };
     hooks.mic_read = [b](int16_t* out, uint32_t max, uint32_t timeout_ms) -> int32_t { return b->mic_read(out, max, timeout_ms); };
     hooks.led_set = [b](uint32_t index, uint32_t rgb) -> int32_t { return b->led_set(index, rgb); };
+    hooks.qr_scan = [b](char* out, uint32_t out_cap, uint32_t timeout_ms) -> int32_t {
+        return b->qr_scan(out, out_cap, timeout_ms);
+    };
 }
 
 // -----------------------------------------------------------------------------
@@ -768,6 +771,34 @@ static const void* raw_led_set(IM3Runtime rt, IM3ImportContext ictx, uint64_t* s
     return m3Err_none;
 }
 
+// k32_qr_scan(out, out_cap, timeout_ms) -> byte length or K32_ERR_*
+static const void* raw_qr_scan(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
+    int32_t& ret = *reinterpret_cast<int32_t*>(sp);
+    const std::string& pod_id = pod_for(rt, ictx);
+    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::QrScanner, 0, hal::AccessMode::Read)) {
+        ret = hal::HAL_ERR_PERM;
+        return m3Err_none;
+    }
+    const uint32_t off = static_cast<uint32_t>(sp[1]);
+    uint32_t cap = static_cast<uint32_t>(sp[2]);
+    uint32_t timeout_ms = static_cast<uint32_t>(sp[3]);
+    if (cap == 0) {
+        ret = K32_ERR_INVAL;
+        return m3Err_none;
+    }
+    if (cap > 512) cap = 512;
+    if (timeout_ms > 5000) timeout_ms = 5000;
+    if (!guest_range_ok(mem, off, cap)) {
+        ret = K32_ERR_FAULT;
+        return m3Err_none;
+    }
+    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;
+    ret = s_hooks.qr_scan
+        ? s_hooks.qr_scan(static_cast<char*>(mem) + off, cap, timeout_ms)
+        : hal::HAL_ERR_NODEV;
+    return m3Err_none;
+}
+
 // k32_need(resources, len) -> K32_OK, K32_NEED_MOVING or K32_ERR_*
 static const void* raw_need(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
     const uint32_t off = static_cast<uint32_t>(sp[1]), len = static_cast<uint32_t>(sp[2]);
@@ -926,6 +957,7 @@ void link_app_host_functions(IM3Module module, const std::string& pod_id) {
     m3_LinkRawFunction(module, "env", "k32_display_info", "i(iii)",     &raw_display_info);
     m3_LinkRawFunction(module, "env", "k32_touch_read",   "i(ii)",      &raw_touch_read);
     m3_LinkRawFunction(module, "env", "k32_led_set",      "i(ii)",      &raw_led_set);
+    m3_LinkRawFunction(module, "env", "k32_qr_scan",      "i(iii)",     &raw_qr_scan);
     m3_LinkRawFunction(module, "env", "k32_need",         "i(ii)",      &raw_need);
     m3_LinkRawFunction(module, "env", "k32_fs_open",      "i(iii)",     &raw_fs_open);
     m3_LinkRawFunction(module, "env", "k32_fs_read",      "i(iii)",     &raw_fs_read);

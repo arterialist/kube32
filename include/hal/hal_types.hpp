@@ -40,7 +40,8 @@ enum class PeripheralType : uint8_t {
     Camera   = 16,  // Mosaico camera module (hardware.kube32.io/camera)
     Interact = 17,  // Mosaico interaction module (hardware.kube32.io/interact)
     Imu      = 18,  // On-board IMU (hardware.kube32.io/imu)
-    Motor    = 19   // On-board vibration motor (hardware.kube32.io/motor)
+    Motor    = 19,  // On-board vibration motor (hardware.kube32.io/motor)
+    QrScanner = 20  // On-board native QR scanner (hardware.kube32.io/qr-scanner)
 };
 
 enum class AccessMode : uint8_t {
@@ -79,6 +80,7 @@ constexpr uint32_t KUBE32_CAP_CAMERA   = (1U << 12);  // camera snapshot / previ
 constexpr uint32_t KUBE32_CAP_INTERACT = (1U << 13);  // interaction module inputs / IR
 constexpr uint32_t KUBE32_CAP_IMU      = (1U << 14);  // on-board BMI270 IMU
 constexpr uint32_t KUBE32_CAP_MOTOR    = (1U << 15);  // on-board vibration motor
+constexpr uint32_t KUBE32_CAP_QR_SCANNER = (1U << 16); // k32_qr_scan (native QR decoder)
 
 // A board's display, reported by k32_display_info (width 0: none)
 constexpr int32_t KUBE32_DISPLAY_RGB565 = 1;

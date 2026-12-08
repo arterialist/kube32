@@ -69,6 +69,7 @@ set(KUBE32_APP_SRCS
     hal/pod_rmt.cpp
     hal/tft_keyboard_hardware.cpp
     hal/board.cpp
+    hal/atoms3r_cam_qr.cpp
     hal/board_kit.cpp
     hal/mosaico_modules.cpp
     hal/es8311_audio.cpp
@@ -162,11 +163,24 @@ if(kube32_target STREQUAL "esp32s31")
     )
 endif()
 
+set(QUIRC_SRCS)
+set(QUIRC_INC_DIRS)
+if(CONFIG_KUBE32_BOARD_ATOMS3R_CAM)
+    set(QUIRC_SRCS
+        ${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc/decode.c
+        ${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc/identify.c
+        ${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc/quirc.c
+        ${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc/version_db.c
+    )
+    set(QUIRC_INC_DIRS "${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc")
+endif()
+
 idf_component_register(
-    SRCS ${KUBE32_APP_SRCS} ${WASM3_SRCS}
+    SRCS ${KUBE32_APP_SRCS} ${WASM3_SRCS} ${QUIRC_SRCS}
     INCLUDE_DIRS 
         "${CMAKE_CURRENT_LIST_DIR}/../include"
         "${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source"
+        ${QUIRC_INC_DIRS}
     REQUIRES
         freertos
         esp_timer
@@ -210,6 +224,8 @@ endif()
 
 # The USB OTG console needs TinyUSB, fetched only when it is on (idf_component.yml)
 idf_component_optional_requires(PRIVATE espressif__esp_tinyusb)
+# ATOMS3R-CAM GC0308 camera driver, fetched only when CONFIG_KUBE32_BOARD_ATOMS3R_CAM is on
+idf_component_optional_requires(PRIVATE espressif__esp32-camera)
 
 # What the firmware needs from every build system: PlatformIO adds the same
 # from platformio.ini, a plain idf.py build gets them from here.
