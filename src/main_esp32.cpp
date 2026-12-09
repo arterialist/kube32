@@ -2265,8 +2265,8 @@ void cluster_task(void* pv) {
     kubelet_cfg.node_name = ident.name;
     kubelet_cfg.node_ip = ip;
     kubelet_cfg.node_ip_provider = [nm = net_mgr.get()]() { return nm->get_ip_address(); };
-    kubelet_cfg.heartbeat_interval_ms = 5000;
-    kubelet_cfg.sync_frequency_ms = 2000;
+    kubelet_cfg.heartbeat_interval_ms = ident.is_control_plane ? 5000 : 15000;
+    kubelet_cfg.sync_frequency_ms = ident.is_control_plane ? 2000 : 8000;
     // The kubelet task parses manifests and loads and compiles Wasm modules;
     // k32_init runs on the shared interpreter stack.
     kubelet_cfg.task_stack_size = kube32_interp_stack_active() ? (ident.has_psram ? 24576 : 12288) : 65536;
@@ -2671,6 +2671,13 @@ void cluster_task(void* pv) {
         auto api_get = [](const std::string& path, std::string& body) { return svc_api->get(path, body); };
         kubelet_cfg.network_policies = std::make_shared<kube32::net::NodeNetworkPolicies>();
         kube32::app::ServiceClientOptions sc_opts;
+        if (ident.has_psram) {
+            static std::unique_ptr<kube32::osal::TlsClient> worker_egress_tls = []() {
+                std::string err;
+                return kube32::osal::TlsClient::create("", err);
+            }();
+            sc_opts.tls = worker_egress_tls.get();
+        }
         sc_opts.gateway_host = api_host;
         sc_opts.gateway_port = 6443;
         if (s_api_token_set) sc_opts.gateway_token = api_token;

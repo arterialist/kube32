@@ -732,6 +732,11 @@ void Kubelet::sync_assigned_pods() {
                 LocalPodRecord& rec = it->second;
                 rec.listed_pass = pass;
                 const PodExecutionPhase phase = rec.execution_phase;
+                if (phase == PodExecutionPhase::Running && e.phase != "Running") {
+                    // Reconcile status drift if the initial Running PATCH dropped
+                    // or the API server still shows Pending.
+                    rec.running_status_synced = false;
+                }
                 if (!rec.uid.empty() && !e.uid.empty() && rec.uid != e.uid) {
                     start = true;   // deleted and created again under the same name
                 } else if ((phase == PodExecutionPhase::CrashLoopBackOff || phase == PodExecutionPhase::CreateContainerConfigError ||
@@ -1504,6 +1509,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     rec.started_at_ms = osal::System::get_uptime_ms();
     rec.started_at = now;
     rec.start_time_set = rec.start_time_set || send_start_time;
+    rec.running_status_synced = false;
     active_pods_[pod_key] = rec;
 
     std::string status_patch;
@@ -1529,7 +1535,10 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     status_patch += "}]";
     status_patch += "}}";
 
-    api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+    const bool patched = api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+    if (auto it = active_pods_.find(pod_key); it != active_pods_.end()) {
+        it->second.running_status_synced = patched;
+    }
     return true;
 }
 
@@ -1701,6 +1710,37 @@ void Kubelet::monitor_and_report_pod_statuses() {
                 handle_container_exit(pod_key, rec, cs.exit_code,
                                       cs.exit_code == 0 ? "Completed" : (cs.termination_reason.empty() ? "Error" : cs.termination_reason),
                                       cs.exit_message);
+            } else if (!rec.running_status_synced) {
+                // Retry/reconcile Running status until the API server reflects it
+                const std::string started = !rec.started_at.empty() ? rec.started_at : models::now_rfc3339();
+                const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key);
+                const char* ready_st = frozen ? "False" : "True";
+                std::string patch;
+                patch.reserve(512);
+                patch += "{\"status\":{";
+                patch += "\"phase\":\"Running\",";
+                patch += "\"podIP\":\"" + rec.pod_ip + "\",";
+                patch += "\"hostIP\":\"" + config_.node_ip + "\",";
+                if (!started.empty()) patch += "\"startTime\":\"" + started + "\",";
+                patch += "\"conditions\":[";
+                patch += "{\"type\":\"PodScheduled\",\"status\":\"True\"},";
+                patch += "{\"type\":\"Initialized\",\"status\":\"True\"},";
+                patch += std::string("{\"type\":\"ContainersReady\",\"status\":\"") + ready_st + "\"},";
+                patch += std::string("{\"type\":\"Ready\",\"status\":\"") + ready_st + "\"}],";
+                patch += "\"containerStatuses\":[{";
+                patch += "\"name\":\"" + (rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
+                patch += "\"image\":\"" + rec.image + "\",";
+                patch += std::string("\"ready\":") + (frozen ? "false" : "true") + ",";
+                patch += "\"started\":true,";
+                patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
+                patch += "\"state\":{\"running\":{" + (started.empty() ? std::string() : "\"startedAt\":\"" + started + "\"") + "}}";
+                patch += last_state_json(rec);
+                patch += "}]";
+                patch += "}}";
+                if (api_client_->patch_pod_status(rec.namespace_name, rec.name, patch)) {
+                    rec.running_status_synced = true;
+                    rec.frozen = frozen;
+                }
             } else if (const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key); frozen != rec.frozen) {
                 // Frozen for a checkpoint (or a move): not Ready, so Services
                 // stop sending it requests; Ready again once thawed

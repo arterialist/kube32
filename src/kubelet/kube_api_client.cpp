@@ -2,9 +2,11 @@
 #include "osal/sha256.hpp"
 #include "osal/socket.hpp"
 #include "osal/system.hpp"
+#include "osal/tls.hpp"
 #include "models/kube_models.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <sstream>
 #include <iostream>
 #include <cstdio>
@@ -227,22 +229,60 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
     if (out_content_length) *out_content_length = -1;
     if (path.empty()) return 0;
     const auto server = endpoint();
+    bool use_tls = false;
+    std::string host = server->host;
+    uint16_t port = server->port;
+    if (host.rfind("https://", 0) == 0) {
+        use_tls = true;
+        host = host.substr(8);
+        port = 443;
+    } else if (host.rfind("http://", 0) == 0) {
+        host = host.substr(7);
+    }
+    while (!host.empty() && host.back() == '/') host.pop_back();
+    const size_t colon = host.rfind(':');
+    if (colon != std::string::npos && host.find(']') == std::string::npos) {
+        const unsigned long parsed_port = std::strtoul(host.c_str() + colon + 1, nullptr, 10);
+        if (parsed_port > 0 && parsed_port <= 65535) {
+            port = static_cast<uint16_t>(parsed_port);
+            host = host.substr(0, colon);
+        }
+    }
+    if (port == 443) use_tls = true;
+    const bool omit_port = (use_tls && port == 443) || (!use_tls && port == 80);
+    char host_hdr[160];
+    if (omit_port) {
+        snprintf(host_hdr, sizeof(host_hdr), "%s", host.c_str());
+    } else {
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host.c_str(), static_cast<unsigned>(port));
+    }
+
     char buf[1024];
     int head_len = snprintf(buf, sizeof(buf),
-                            "%s %.*s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: kubelet/v1.33.0\r\nAccept: application/json\r\n"
+                            "%s %.*s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kubelet/v1.33.0\r\nAccept: application/json\r\n"
                             "Content-Type: %s\r\nContent-Length: %u\r\n%s%s%sConnection: close\r\n\r\n",
-                            method, static_cast<int>(path.size()), path.data(), server->host.c_str(), static_cast<unsigned>(server->port),
+                            method, static_cast<int>(path.size()), path.data(), host_hdr,
                             content_type, static_cast<unsigned>(body.size()), token_.empty() ? "" : "Authorization: Bearer ", token_.c_str(),
                             token_.empty() ? "" : "\r\n");
     if (head_len <= 0 || static_cast<size_t>(head_len) >= sizeof(buf)) return 0;
 
     osal::Socket sock;
     if (!sock.create(osal::SocketType::Tcp)) return 0;
-    sock.set_timeout(timeout_ms_, timeout_ms_);
+    const uint32_t effective_timeout = (use_tls && timeout_ms_ < 8000) ? 8000 : timeout_ms_;
+    sock.set_timeout(effective_timeout, effective_timeout);
     // Head and body leave as two writes; without Nagle the body does not
     // wait for the server to acknowledge the head
     sock.set_tcp_nodelay(true);
-    if (!sock.connect(server->host.c_str(), server->port)) return 0;
+    if (!sock.connect(host.c_str(), port, effective_timeout)) return 0;
+    if (use_tls) {
+        static std::unique_ptr<osal::TlsClient> tls_client = []() {
+            std::string err;
+            return osal::TlsClient::create("", err);
+        }();
+        if (!tls_client) return 0;
+        auto never_stop = []() -> bool { return false; };
+        if (sock.tls_connect(*tls_client, host, effective_timeout, never_stop) != osal::TlsStatus::Ok) return 0;
+    }
     if (!sock.send_all(buf, static_cast<size_t>(head_len))) return 0;
     if (!body.empty() && !sock.send_all(body.data(), body.size())) return 0;
 
@@ -284,11 +324,21 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
             }
         }
     };
+    auto recv_retry = [&](char* dst, size_t cap) -> int {
+        const uint64_t deadline = osal::System::get_uptime_ms() + effective_timeout;
+        while (true) {
+            int n = sock.recv(dst, cap);
+            if (n >= 0) return n;
+            if (errno != EAGAIN && errno != EINTR) return n;
+            if (osal::System::get_uptime_ms() >= deadline) return -1;
+        }
+    };
+
     // The response head is collected in `buf` (the request is gone)
     size_t have = 0;
     while (status == 0) {
         if (have == sizeof(buf)) return 0;   // head larger than the buffer
-        int n = sock.recv(buf + have, sizeof(buf) - have);
+        int n = recv_retry(buf + have, sizeof(buf) - have);
         if (n <= 0) return 0;
         have += static_cast<size_t>(n);
         const std::string_view head(buf, have);
@@ -308,7 +358,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
         if (have > end + 4) feed(buf + end + 4, have - end - 4);
     }
     while (!done && !stop) {
-        int n = sock.recv(buf, sizeof(buf));
+        int n = recv_retry(buf, sizeof(buf));
         if (n <= 0) break;
         feed(buf, static_cast<size_t>(n));
     }
@@ -316,7 +366,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
     // close it (Connection: close) so the close here is the passive one, and
     // the connection is not kept in TIME_WAIT on this node
     if (done) {
-        while (sock.recv(buf, sizeof(buf)) > 0) {}
+        while (recv_retry(buf, sizeof(buf)) > 0) {}
     }
     return status;
 }

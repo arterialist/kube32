@@ -980,70 +980,13 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
     const uint16_t default_port = t.https ? 443 : 80;
     const uint16_t port = t.port ? t.port : default_port;
 
-    uint32_t ip = t.ip;
-    if (ip == 0) {
-        const int rc = opts_.resolve_host ? opts_.resolve_host(t.host, left_ms(), ip)
-                                          : osal::Socket::resolve_ipv4(t.host.c_str(), left_ms(), stop, ip);
-        if (rc == ETIMEDOUT) return fail(K32_ERR_TIMEOUT);
-        if (rc == ECANCELED) return fail(K32_ERR_IO);
-        if (rc != 0 || ip == 0) return fail(K32_ERR_NOENT);
-    }
-    std::string where = t.host + ":" + std::to_string(port);
-    if (t.ip == 0) where += " (" + net::format_ipv4(ip) + ")";
-    if (egress_) {
-        EgressScope scope;
-        if (!egress_scope(req, scope, where)) return K32_ERR_PERM;
-        net::EgressTarget target;
-        target.ip = ip;
-        target.port = port;
-        if (!net::egress_allowed(scope.selecting, namespace_of(req.caller_pod), target, []() -> const net::PeerPod* { return nullptr; })) {
-            log_denied(req.caller_pod, where, "no NetworkPolicy egress rule allows it");
-            stats_.denied.fetch_add(1, std::memory_order_relaxed);
-            return fail(K32_ERR_PERM);
-        }
-    }
-
-    osal::Socket sock;
-    if (!sock.create(osal::SocketType::Tcp)) return fail(K32_ERR_IO);
-    const uint32_t ct = left_ms();
-    if (ct == 0) return fail(K32_ERR_TIMEOUT);
-    const int err = sock.connect_within(ip, port, ct, stop);
-    if (err != 0) return fail(err == ECANCELED ? K32_ERR_IO : connect_error(err));
-    sock.set_tcp_nodelay(true);
-
-    if (t.https) {
-        if (!opts_.tls) return fail(K32_ERR_NOTSUP);
-        stats_.https.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t started = osal::System::get_uptime_ms();
-        std::string why;
-        const osal::TlsStatus st = sock.tls_connect(*opts_.tls, t.host, left_ms(), stop, &why);
-        switch (st) {
-            case osal::TlsStatus::Ok:
-                break;
-            case osal::TlsStatus::Certificate:
-                log_tls(req.caller_pod, where, "certificate rejected: " + why);
-                return fail(K32_ERR_CERT);
-            case osal::TlsStatus::Handshake:
-                log_tls(req.caller_pod, where, "handshake failed: " + why);
-                return fail(K32_ERR_TLS);
-            case osal::TlsStatus::Timeout:
-                return fail(K32_ERR_TIMEOUT);
-            case osal::TlsStatus::Cancelled:
-                return fail(K32_ERR_IO);
-        }
-        // The first sessions say what one costs
-        if (sessions_logged_.fetch_add(1, std::memory_order_relaxed) < 2) {
-            printf("[EGRESS] TLS session to %s in %llu ms (free: internal %u bytes, PSRAM %u bytes)\n", where.c_str(),
-                   static_cast<unsigned long long>(osal::System::get_uptime_ms() - started),
-                   static_cast<unsigned>(osal::System::get_free_heap_bytes()), static_cast<unsigned>(osal::System::get_free_psram_bytes()));
-        }
-    }
+    const std::string pool_key = (t.https ? "https://" : "http://") + t.host;
 
     std::string head;
     head.reserve(128 + t.path.size() + t.host.size() + req.headers.size());
     head.append(req.method.data(), req.method.size()).append(" ").append(t.path).append(" HTTP/1.1\r\nHost: ").append(t.host);
     if (t.port && t.port != default_port) head.append(":").append(std::to_string(t.port));
-    head.append("\r\nContent-Length: ").append(std::to_string(req.body.size())).append("\r\nConnection: close\r\n");
+    head.append("\r\nContent-Length: ").append(std::to_string(req.body.size())).append("\r\nConnection: keep-alive\r\n");
     each_header(req.headers, [&](std::string_view name, std::string_view value) {
         if (!header_allowed(name)) return;
         head.append(name.data(), name.size()).append(": ").append(value.data(), value.size()).append("\r\n");
@@ -1052,14 +995,87 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
     const size_t buf_size = opts_.response_head_bytes > kRecvBuf ? opts_.response_head_bytes : kRecvBuf;
     std::unique_ptr<char[]> buf(new (std::nothrow) char[buf_size]);
     if (!buf) return fail(K32_ERR_NOMEM);
-    sock.set_timeout(250, left_ms() ? left_ms() : 1);
-    if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
-        return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = false;
+        osal::Socket sock = (attempt == 0) ? take_idle(pool_key, port, reused) : osal::Socket();
+        if (!reused) {
+            uint32_t ip = t.ip;
+            if (ip == 0) {
+                const int rc = opts_.resolve_host ? opts_.resolve_host(t.host, left_ms(), ip)
+                                                  : osal::Socket::resolve_ipv4(t.host.c_str(), left_ms(), stop, ip);
+                if (rc == ETIMEDOUT) return fail(K32_ERR_TIMEOUT);
+                if (rc == ECANCELED) return fail(K32_ERR_IO);
+                if (rc != 0 || ip == 0) return fail(K32_ERR_NOENT);
+            }
+            std::string where = t.host + ":" + std::to_string(port);
+            if (t.ip == 0) where += " (" + net::format_ipv4(ip) + ")";
+            if (egress_) {
+                EgressScope scope;
+                if (!egress_scope(req, scope, where)) return K32_ERR_PERM;
+                net::EgressTarget target;
+                target.ip = ip;
+                target.port = port;
+                if (!net::egress_allowed(scope.selecting, namespace_of(req.caller_pod), target, []() -> const net::PeerPod* { return nullptr; })) {
+                    log_denied(req.caller_pod, where, "no NetworkPolicy egress rule allows it");
+                    stats_.denied.fetch_add(1, std::memory_order_relaxed);
+                    return fail(K32_ERR_PERM);
+                }
+            }
+
+            if (!sock.create(osal::SocketType::Tcp)) return fail(K32_ERR_IO);
+            const uint32_t ct = left_ms();
+            if (ct == 0) return fail(K32_ERR_TIMEOUT);
+            const int err = sock.connect_within(ip, port, ct, stop);
+            if (err != 0) return fail(err == ECANCELED ? K32_ERR_IO : connect_error(err));
+            sock.set_tcp_nodelay(true);
+
+            if (t.https) {
+                if (!opts_.tls) return fail(K32_ERR_NOTSUP);
+                stats_.https.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t started = osal::System::get_uptime_ms();
+                std::string why;
+                const osal::TlsStatus st = sock.tls_connect(*opts_.tls, t.host, left_ms(), stop, &why);
+                switch (st) {
+                    case osal::TlsStatus::Ok:
+                        break;
+                    case osal::TlsStatus::Certificate:
+                        log_tls(req.caller_pod, where, "certificate rejected: " + why);
+                        return fail(K32_ERR_CERT);
+                    case osal::TlsStatus::Handshake:
+                        log_tls(req.caller_pod, where, "handshake failed: " + why);
+                        return fail(K32_ERR_TLS);
+                    case osal::TlsStatus::Timeout:
+                        return fail(K32_ERR_TIMEOUT);
+                    case osal::TlsStatus::Cancelled:
+                        return fail(K32_ERR_IO);
+                }
+                // The first sessions say what one costs
+                if (sessions_logged_.fetch_add(1, std::memory_order_relaxed) < 2) {
+                    printf("[EGRESS] TLS session to %s in %llu ms (free: internal %u bytes, PSRAM %u bytes)\n", where.c_str(),
+                           static_cast<unsigned long long>(osal::System::get_uptime_ms() - started),
+                           static_cast<unsigned>(osal::System::get_free_heap_bytes()), static_cast<unsigned>(osal::System::get_free_psram_bytes()));
+                }
+            }
+        } else {
+            stats_.reused.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        sock.set_timeout(250, left_ms() ? left_ms() : 1);
+        if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
+            sock.close();
+            if (reused) continue;   // pooled keep-alive connection was closed by server; reconnect once
+            return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
+        }
+        bool reusable = false;
+        const int32_t rc = read_response(sock, req, out, deadline, reused, true, buf.get(), buf_size, reusable);
+        if (rc == kStale) { sock.close(); continue; }
+        if (rc < 0) { sock.close(); return fail(rc); }
+        if (reusable) put_idle(std::move(sock), pool_key, port);
+        else sock.close();
+        return rc;
     }
-    bool reusable = false;
-    const int32_t rc = read_response(sock, req, out, deadline, false, true, buf.get(), buf_size, reusable);
-    sock.close();
-    return rc < 0 ? fail(rc) : rc;
+    return fail(K32_ERR_IO);
 }
 
 // The call as an HTTP message (the request line with the absolute URL, the

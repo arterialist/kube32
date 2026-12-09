@@ -155,8 +155,8 @@ static void qr_decode_task(void* /*arg*/) {
             quirc_end(q);
         }
 
-        // Yield briefly (~15-20 fps decode cadence without starving Core 1)
-        vTaskDelay(pdMS_TO_TICKS(25));
+        // Yield briefly (~25-30 fps decode cadence without starving Core 1)
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     heap_caps_free(code);

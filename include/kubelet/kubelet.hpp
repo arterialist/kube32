@@ -74,6 +74,7 @@ struct LocalPodRecord {
     uint64_t last_cpu_busy_us{0};
     uint64_t last_cpu_wall_us{0};
     bool frozen{false};                      // reported not Ready while frozen for a checkpoint
+    bool running_status_synced{false};       // API server acknowledged phase=Running for this container
     std::string restored_from;               // the Checkpoint the container started from
 };
 
