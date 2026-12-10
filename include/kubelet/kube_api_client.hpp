@@ -4,6 +4,7 @@
 #include "mem/function_ref.hpp"
 #include "runtime/image_registry.hpp"
 #include "osal/mutex.hpp"
+#include "osal/socket.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -175,8 +176,20 @@ private:
     };
     std::shared_ptr<const Endpoint> endpoint() const;
 
+    struct IdleConn {
+        osal::Socket sock;
+        std::string host;
+        uint16_t port{0};
+        bool tls{false};
+    };
+    osal::Socket take_idle(const std::string& host, uint16_t port, bool tls, bool& reused);
+    void put_idle(osal::Socket sock, const std::string& host, uint16_t port, bool tls);
+    void clear_idle();
+
     mutable osal::Mutex endpoint_mutex_;
     std::shared_ptr<const Endpoint> endpoint_;
+    osal::Mutex pool_mutex_;
+    std::vector<IdleConn> idle_;
     std::string node_filter_;
     std::string token_;
     size_t max_body_{0};

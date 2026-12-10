@@ -29,9 +29,43 @@ std::shared_ptr<const HttpKubeClient::Endpoint> HttpKubeClient::endpoint() const
 bool HttpKubeClient::set_server(const std::string& host, uint16_t port) {
     if (host.empty()) return false;
     auto next = std::make_shared<const Endpoint>(Endpoint{host, port});
-    osal::LockGuard guard(endpoint_mutex_);
-    endpoint_ = std::move(next);
+    {
+        osal::LockGuard guard(endpoint_mutex_);
+        endpoint_ = std::move(next);
+    }
+    clear_idle();
     return true;
+}
+
+osal::Socket HttpKubeClient::take_idle(const std::string& host, uint16_t port, bool tls, bool& reused) {
+    osal::LockGuard guard(pool_mutex_);
+    for (size_t i = idle_.size(); i > 0; --i) {
+        auto& entry = idle_[i - 1];
+        if (entry.host == host && entry.port == port && entry.tls == tls) {
+            osal::Socket s = std::move(entry.sock);
+            idle_.erase(idle_.begin() + static_cast<long>(i - 1));
+            reused = true;
+            return s;
+        }
+    }
+    reused = false;
+    return osal::Socket();
+}
+
+void HttpKubeClient::put_idle(osal::Socket sock, const std::string& host, uint16_t port, bool tls) {
+    osal::LockGuard guard(pool_mutex_);
+    constexpr size_t kMaxIdle = 2;
+    while (idle_.size() >= kMaxIdle) {
+        idle_.front().sock.close();
+        idle_.erase(idle_.begin());
+    }
+    idle_.push_back(IdleConn{std::move(sock), host, port, tls});
+}
+
+void HttpKubeClient::clear_idle() {
+    osal::LockGuard guard(pool_mutex_);
+    for (auto& entry : idle_) entry.sock.close();
+    idle_.clear();
 }
 
 bool HttpKubeClient::is_chunked_transfer_encoding(std::string_view headers) {
@@ -257,118 +291,185 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
         snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host.c_str(), static_cast<unsigned>(port));
     }
 
-    char buf[1024];
-    int head_len = snprintf(buf, sizeof(buf),
+    const char* conn_hdr = use_tls ? "keep-alive" : "close";
+    char req_buf[1024];
+    int head_len = snprintf(req_buf, sizeof(req_buf),
                             "%s %.*s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kubelet/v1.33.0\r\nAccept: application/json\r\n"
-                            "Content-Type: %s\r\nContent-Length: %u\r\n%s%s%sConnection: close\r\n\r\n",
+                            "Content-Type: %s\r\nContent-Length: %u\r\n%s%s%sConnection: %s\r\n\r\n",
                             method, static_cast<int>(path.size()), path.data(), host_hdr,
                             content_type, static_cast<unsigned>(body.size()), token_.empty() ? "" : "Authorization: Bearer ", token_.c_str(),
-                            token_.empty() ? "" : "\r\n");
-    if (head_len <= 0 || static_cast<size_t>(head_len) >= sizeof(buf)) return 0;
+                            token_.empty() ? "" : "\r\n", conn_hdr);
+    if (head_len <= 0 || static_cast<size_t>(head_len) >= sizeof(req_buf)) return 0;
 
-    osal::Socket sock;
-    if (!sock.create(osal::SocketType::Tcp)) return 0;
     const uint32_t effective_timeout = (use_tls && timeout_ms_ < 8000) ? 8000 : timeout_ms_;
-    sock.set_timeout(effective_timeout, effective_timeout);
-    // Head and body leave as two writes; without Nagle the body does not
-    // wait for the server to acknowledge the head
-    sock.set_tcp_nodelay(true);
-    if (!sock.connect(host.c_str(), port, effective_timeout)) return 0;
-    if (use_tls) {
-        static std::unique_ptr<osal::TlsClient> tls_client = []() {
-            std::string err;
-            return osal::TlsClient::create("", err);
-        }();
-        if (!tls_client) return 0;
-        auto never_stop = []() -> bool { return false; };
-        if (sock.tls_connect(*tls_client, host, effective_timeout, never_stop) != osal::TlsStatus::Ok) return 0;
-    }
-    if (!sock.send_all(buf, static_cast<size_t>(head_len))) return 0;
-    if (!body.empty() && !sock.send_all(body.data(), body.size())) return 0;
+    char buf[1024];
 
-    int status = 0;
-    bool chunked = false;
-    // Chunked decoding: bytes left in the current chunk, or reading a size line
-    size_t chunk_left = 0;
-    bool in_size_line = true;
-    bool skip_crlf = false;
-    char size_line[20];
-    size_t size_len = 0;
-    bool done = false;
-    bool stop = false;
-    auto feed = [&](const char* p, size_t len) {
-        if (!chunked) {
-            if (!on_data(p, len)) stop = true;
-            return;
-        }
-        while (len > 0 && !done && !stop) {
-            if (skip_crlf) {
-                if (*p == '\n') skip_crlf = false;
-                ++p; --len;
-            } else if (in_size_line) {
-                char c = *p++; --len;
-                if (c == '\n') {
-                    size_line[size_len] = '\0';
-                    chunk_left = std::strtoul(size_line, nullptr, 16);
-                    size_len = 0;
-                    in_size_line = false;
-                    if (chunk_left == 0) done = true;
-                } else if (size_len + 1 < sizeof(size_line)) {
-                    size_line[size_len++] = c;
-                }
-            } else {
-                size_t take = len < chunk_left ? len : chunk_left;
-                if (!on_data(p, take)) { stop = true; return; }
-                p += take; len -= take; chunk_left -= take;
-                if (chunk_left == 0) { in_size_line = true; skip_crlf = true; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = false;
+        osal::Socket sock = (use_tls && attempt == 0) ? take_idle(host, port, use_tls, reused) : osal::Socket();
+        if (!reused) {
+            if (!sock.create(osal::SocketType::Tcp)) return 0;
+            sock.set_timeout(effective_timeout, effective_timeout);
+            // Head and body leave as two writes; without Nagle the body does not
+            // wait for the server to acknowledge the head
+            sock.set_tcp_nodelay(true);
+            if (!sock.connect(host.c_str(), port, effective_timeout)) return 0;
+            if (use_tls) {
+                static std::unique_ptr<osal::TlsClient> tls_client = []() {
+                    std::string err;
+                    return osal::TlsClient::create("", err);
+                }();
+                if (!tls_client) return 0;
+                auto never_stop = []() -> bool { return false; };
+                if (sock.tls_connect(*tls_client, host, effective_timeout, never_stop) != osal::TlsStatus::Ok) return 0;
             }
+        } else {
+            sock.set_timeout(effective_timeout, effective_timeout);
         }
-    };
-    auto recv_retry = [&](char* dst, size_t cap) -> int {
-        const uint64_t deadline = osal::System::get_uptime_ms() + effective_timeout;
-        while (true) {
-            int n = sock.recv(dst, cap);
-            if (n >= 0) return n;
-            if (errno != EAGAIN && errno != EINTR) return n;
-            if (osal::System::get_uptime_ms() >= deadline) return -1;
-        }
-    };
 
-    // The response head is collected in `buf` (the request is gone)
-    size_t have = 0;
-    while (status == 0) {
-        if (have == sizeof(buf)) return 0;   // head larger than the buffer
-        int n = recv_retry(buf + have, sizeof(buf) - have);
-        if (n <= 0) return 0;
-        have += static_cast<size_t>(n);
-        const std::string_view head(buf, have);
-        const size_t end = head.find("\r\n\r\n");
-        if (end == std::string_view::npos) continue;
-        const size_t sp = head.find(' ');
-        if (sp == std::string_view::npos || sp > end) return 0;
-        status = std::atoi(buf + sp + 1);
-        if (status <= 0) return 0;
-        chunked = is_chunked_transfer_encoding(head.substr(0, end));
-        if (on_head && !(*on_head)(status, head.substr(0, end))) return status;
-        if (out_content_length) {
-            const std::string_view cl = header_value(head.substr(0, end + 2), "content-length");
-            if (!cl.empty()) *out_content_length = std::strtol(cl.data(), nullptr, 10);   // ends at the "\r"
+        if (!sock.send_all(req_buf, static_cast<size_t>(head_len)) ||
+            (!body.empty() && !sock.send_all(body.data(), body.size()))) {
+            sock.close();
+            if (reused) continue;   // pooled keep-alive socket was closed by server; reconnect once
+            return 0;
         }
-        // Body bytes that arrived with the head
-        if (have > end + 4) feed(buf + end + 4, have - end - 4);
+
+        int status = 0;
+        bool chunked = false;
+        bool server_close = !use_tls;
+        long content_length = -1;
+        size_t body_read = 0;
+        // Chunked decoding: bytes left in the current chunk, or reading a size line / trailer
+        size_t chunk_left = 0;
+        bool in_size_line = true;
+        bool skip_crlf = false;
+        bool in_trailer = false;
+        size_t trailer_line_len = 0;
+        char size_line[20];
+        size_t size_len = 0;
+        bool done = false;
+        bool stop = false;
+        auto feed = [&](const char* p, size_t len) {
+            if (!chunked) {
+                size_t take = len;
+                if (content_length >= 0) {
+                    const size_t rem = (body_read < static_cast<size_t>(content_length))
+                                           ? (static_cast<size_t>(content_length) - body_read)
+                                           : 0;
+                    if (take > rem) take = rem;
+                }
+                if (take > 0 && !on_data(p, take)) { stop = true; return; }
+                body_read += take;
+                if (content_length >= 0 && body_read >= static_cast<size_t>(content_length)) done = true;
+                return;
+            }
+            while (len > 0 && !done && !stop) {
+                if (in_trailer) {
+                    char c = *p++; --len;
+                    if (c == '\n') {
+                        if (trailer_line_len == 0) done = true;
+                        trailer_line_len = 0;
+                    } else if (c != '\r') {
+                        ++trailer_line_len;
+                    }
+                } else if (skip_crlf) {
+                    if (*p == '\n') skip_crlf = false;
+                    ++p; --len;
+                } else if (in_size_line) {
+                    char c = *p++; --len;
+                    if (c == '\n') {
+                        size_line[size_len] = '\0';
+                        chunk_left = std::strtoul(size_line, nullptr, 16);
+                        size_len = 0;
+                        in_size_line = false;
+                        if (chunk_left == 0) {
+                            in_trailer = true;
+                            trailer_line_len = 0;
+                        }
+                    } else if (size_len + 1 < sizeof(size_line)) {
+                        size_line[size_len++] = c;
+                    }
+                } else {
+                    size_t take = len < chunk_left ? len : chunk_left;
+                    if (!on_data(p, take)) { stop = true; return; }
+                    p += take; len -= take; chunk_left -= take;
+                    if (chunk_left == 0) { in_size_line = true; skip_crlf = true; }
+                }
+            }
+        };
+        auto recv_retry = [&](char* dst, size_t cap) -> int {
+            const uint64_t deadline = osal::System::get_uptime_ms() + effective_timeout;
+            while (true) {
+                int n = sock.recv(dst, cap);
+                if (n >= 0) return n;
+                if (errno != EAGAIN && errno != EINTR) return n;
+                if (osal::System::get_uptime_ms() >= deadline) return -1;
+            }
+        };
+
+        // The response head is collected in `buf`
+        size_t have = 0;
+        bool stale = false;
+        while (status == 0) {
+            if (have == sizeof(buf)) { sock.close(); return 0; }   // head larger than the buffer
+            int n = recv_retry(buf + have, sizeof(buf) - have);
+            if (n <= 0) {
+                if (have == 0 && reused) { stale = true; break; }
+                sock.close();
+                return 0;
+            }
+            have += static_cast<size_t>(n);
+            const std::string_view head(buf, have);
+            const size_t end = head.find("\r\n\r\n");
+            if (end == std::string_view::npos) continue;
+            const size_t sp = head.find(' ');
+            if (sp == std::string_view::npos || sp > end) { sock.close(); return 0; }
+            status = std::atoi(buf + sp + 1);
+            if (status <= 0) { sock.close(); return 0; }
+            const std::string_view hdrs = head.substr(0, end + 2);
+            chunked = is_chunked_transfer_encoding(head.substr(0, end));
+            const std::string_view cl = header_value(hdrs, "content-length");
+            if (!cl.empty()) {
+                content_length = std::strtol(cl.data(), nullptr, 10);
+                if (out_content_length) *out_content_length = content_length;
+            }
+            const std::string_view conn = header_value(hdrs, "connection");
+            if (conn.size() >= 5 && strncasecmp(conn.data(), "close", 5) == 0) {
+                server_close = true;
+            }
+            if (on_head && !(*on_head)(status, head.substr(0, end))) { sock.close(); return status; }
+            if ((!chunked && content_length == 0) || status == 204 || status == 304 || std::strcmp(method, "HEAD") == 0) {
+                done = true;
+            }
+            // Body bytes that arrived with the head
+            if (!done && have > end + 4) feed(buf + end + 4, have - end - 4);
+        }
+        if (stale) {
+            sock.close();
+            continue;
+        }
+        while (!done && !stop) {
+            int n = recv_retry(buf, sizeof(buf));
+            if (n <= 0) {
+                server_close = true;
+                break;
+            }
+            feed(buf, static_cast<size_t>(n));
+        }
+        const bool reusable = use_tls && !server_close && done && !stop && (chunked || content_length >= 0);
+        if (reusable) {
+            put_idle(std::move(sock), host, port, use_tls);
+        } else {
+            // A chunked body on Connection: close ends before the connection does:
+            // let the server close passively when not keeping alive.
+            if (!use_tls && done) {
+                while (recv_retry(buf, sizeof(buf)) > 0) {}
+            }
+            sock.close();
+        }
+        return status;
     }
-    while (!done && !stop) {
-        int n = recv_retry(buf, sizeof(buf));
-        if (n <= 0) break;
-        feed(buf, static_cast<size_t>(n));
-    }
-    // A chunked body ends before the connection does: wait for the server to
-    // close it (Connection: close) so the close here is the passive one, and
-    // the connection is not kept in TIME_WAIT on this node
-    if (done) {
-        while (recv_retry(buf, sizeof(buf)) > 0) {}
-    }
-    return status;
+    return 0;
 }
 
 int HttpKubeClient::exchange(const char* method, std::string_view path, std::string_view body, BodyStart* start, const char* content_type) {
