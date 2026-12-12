@@ -4,8 +4,9 @@
 namespace kube32::storage {
 
 PersistClass persist_class(const std::string& key) {
-    if (key.find("/registry/leases/") != std::string::npos || key.find("/registry/events/") != std::string::npos ||
-        key.find("/heartbeat") != std::string::npos || key.find("/telemetry") != std::string::npos) {
+    // Only the resource prefix identifies an ephemeral collection.
+    // Namespaces and workloads can themselves be named telemetry or heartbeat.
+    if (key.rfind("/registry/leases/", 0) == 0 || key.rfind("/registry/events/", 0) == 0) {
         return PersistClass::Ephemeral;
     }
     if (key.rfind("/registry/nodes/", 0) == 0) return PersistClass::Deferred;

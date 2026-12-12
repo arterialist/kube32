@@ -101,6 +101,9 @@ static void test_store_survives_restart() {
         assert(store->put("/registry/pods/default/web", pod_json("web", "v1"), false).ok());
         assert(store->put("/registry/deployments/default/api", "{\"kind\":\"Deployment\",\"metadata\":{\"name\":\"api\"}}", false).ok());
         assert(store->put("/registry/pods/default/gone", pod_json("gone", "x"), false).ok());
+        assert(store->put("/registry/pods/default/heartbeat", pod_json("heartbeat", "v1"), false).ok());
+        assert(store->put("/registry/configmaps/telemetry/site", config_map("site", "station-a"), false).ok());
+        assert(store->put("/registry/jobs/default/telemetry-upload", R"({"metadata":{"name":"telemetry-upload"}})", false).ok());
         // Leases and Events never reach flash, but they take revisions
         for (int i = 0; i < 50; ++i) {
             assert(store->put("/registry/leases/kube-node-lease/n1", "{\"metadata\":{\"name\":\"n1\"},\"spec\":{\"i\":" + std::to_string(i) + "}}", true).ok());
@@ -113,7 +116,7 @@ static void test_store_survives_restart() {
         version_before = store->current_version();
         PersistenceStats ps;
         assert(store->persistence_stats(ps));
-        assert(ps.live_keys == 2);
+        assert(ps.live_keys == 5);
         assert(ps.pending_keys == 0);
     }
     auto store = create_radix_store(log_options(flash));
@@ -122,6 +125,9 @@ static void test_store_survives_restart() {
     assert(store->get("/registry/pods/default/web", json).ok());
     assert(json.find("\"v2\"") != std::string::npos);
     assert(store->get("/registry/deployments/default/api", json).ok());
+    assert(store->get("/registry/pods/default/heartbeat", json).ok() && spec_x(json) == "v1");
+    assert(store->get("/registry/configmaps/telemetry/site", json).ok() && json.find("station-a") != std::string::npos);
+    assert(store->get("/registry/jobs/default/telemetry-upload", json).ok());
     assert(store->get("/registry/pods/default/gone", json).code == StatusCode::NotFound);
     assert(store->get("/registry/leases/kube-node-lease/n1", json).code == StatusCode::NotFound);
     assert(store->get("/registry/events/default/e1", json).code == StatusCode::NotFound);
