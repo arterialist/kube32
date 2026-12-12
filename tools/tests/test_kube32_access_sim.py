@@ -139,10 +139,10 @@ class ServiceAccountAccess(Simulator):
         token = self.kubectl("create", "token", "observer").strip()
         self.sim.kill()
         self.sim.wait(timeout=10)
-        tls = self.api
-        self.api = self.plain
         self.start()
-        self.api = tls
+        self.plain = self.api
+        self.api = self.api.replace("http://", "https://")
+        self.client(self.admin)
         self.request("/api", token, 401)
         self.assertIn("observer", self.kubectl("get", "serviceaccounts"))
 

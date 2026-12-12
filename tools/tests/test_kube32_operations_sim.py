@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -29,21 +30,32 @@ class Simulator(unittest.TestCase):
         self.env = dict(os.environ, KUBECONFIG=os.path.join(tmp.name, "kubeconfig"), HOME=tmp.name)
         self.env.pop("KUBE32_API_TOKEN", None)
         self.env.pop("KUBE32_SD_ROOT", None)
-        self.port = free_port()
         self.pod_port = free_port()
-        self.api = "http://127.0.0.1:%d" % self.port
         self.log = open(os.path.join(tmp.name, "sim.log"), "w+b")
         self.addCleanup(self.log.close)
-        self.command = [find_sim(), "--role", "standalone", "--workers", self.workers, "--port", str(self.port),
+        self.command = [find_sim(), "--role", "standalone", "--workers", self.workers, "--port", "0",
                         "--ipc-port", str(free_port()), "--pod-port", str(self.pod_port), "--reconcile-interval", "200",
                         "--enable-flash", "--data-dir", os.path.join(tmp.name, "data"), *self.extra_args]
         self.addCleanup(self.stop)
         self.start()
 
     def start(self):
+        # Read only the current boot, without moving the child's log offset.
+        offset = self.log.seek(0, os.SEEK_END)
         self.sim = subprocess.Popen(self.command, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 20
+        self.port = None
         while time.monotonic() < deadline and self.sim.poll() is None:
+            if self.port is None:
+                with open(self.log.name, "rb") as reader:
+                    reader.seek(offset)
+                    ready = re.search(rb"\[READY\] Kube32 API Server listening on http://0\.0\.0\.0:(\d+)\r?\n", reader.read())
+                if not ready:
+                    time.sleep(0.05)
+                    continue
+                self.port = int(ready.group(1))
+                self.assertGreater(self.port, 0)
+                self.api = "http://127.0.0.1:%d" % self.port
             try:
                 with urllib.request.urlopen(self.api + "/readyz", timeout=2) as res:
                     if res.status == 200:

@@ -336,7 +336,7 @@ static void print_sim_usage(std::ostream& out) {
            "\n"
            "Cluster:\n"
            "  --role <role>               standalone (default), control-plane or worker\n"
-           "  --port <port>               API server port (default 6443)\n"
+           "  --port <port>               API server port (default 6443, 0 selects a free port)\n"
            "  --join <url>                worker: API server to register with; the worker follows the control\n"
            "                              plane's announced API address when the server stays silent for 30 s\n"
            "  --token <token>             API bearer token (also KUBE32_API_TOKEN)\n"
@@ -1257,7 +1257,6 @@ int main(int argc, char* argv[]) {
             }, err);
         if (tls) {
             http_opts.tls = tls.get();
-            std::cout << "[TLS] https://127.0.0.1:" << opts.port << " (tls-server-name kube32-apiserver)" << std::endl;
         } else {
             std::cerr << "[TLS] off: " << err << std::endl;
         }
@@ -1307,16 +1306,6 @@ int main(int argc, char* argv[]) {
         return true;
     };
     server->route_handler().set_device_activator([&devices](const std::string& ns, const std::string& name) { devices.activate(ns, name); });
-    // Checkpoints and moves of pods: snapshots go from the kubelets to this
-    // API server's checkpoint data
-    kube32::controller::CheckpointControllerConfig ck_cfg;
-    ck_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
-    ck_cfg.stack_bytes = 65536;
-    ck_cfg.api_port = opts.port;
-    ck_cfg.token = opts.token;
-    kube32::controller::CheckpointController checkpoints(*store, scheduler.get(), ck_cfg);
-    diagnostics.check(ReadyCheck::Checkpoints, checkpoints.start());
-
     // k32_http_call: Services and NetworkPolicies read from the store; https://
     // calls made here, for this process's pods and through the egress gateway
     // for workers' pods, trusting the system's roots and --egress-ca
@@ -1350,6 +1339,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Let the kernel choose the port atomically for parallel test clusters.
+    // Every local client and the discovery records need the actual port.
+    if (!opts.port) opts.port = server->local_port();
+    kube32::controller::CheckpointControllerConfig ck_cfg;
+    ck_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
+    ck_cfg.stack_bytes = 65536;
+    ck_cfg.api_port = opts.port;
+    ck_cfg.token = opts.token;
+    kube32::controller::CheckpointController checkpoints(*store, scheduler.get(), ck_cfg);
+    diagnostics.check(ReadyCheck::Checkpoints, checkpoints.start());
+    if (tls) std::cout << "[TLS] https://127.0.0.1:" << opts.port << " (tls-server-name kube32-apiserver)" << std::endl;
     std::cout << "[READY] Kube32 API Server listening on http://0.0.0.0:" << opts.port << std::endl;
 
     // Start ZeroConf mDNS announcement
