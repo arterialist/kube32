@@ -809,27 +809,21 @@ static void test_out_of_memory_writes_change_nothing() {
     auto store = create_radix_store(log_options(flash));
     assert(store->recover().ok());
     std::vector<std::string> seen;
-    bool fail = false;
     store->watch("/registry/", [&](const WatchEvent& ev) { seen.push_back(ev.key); });
-    // A watcher whose callback cannot be copied while `fail` is set: the
-    // copy the store makes before a change runs out of memory
-    struct Thrower {
-        bool* fail;
-        explicit Thrower(bool* f) : fail(f) {}
-        Thrower(const Thrower& o) : fail(o.fail) { if (*fail) throw std::bad_alloc(); }
-        void operator()(const WatchEvent&) const {}
-    };
-    store->watch("/registry/", Thrower(&fail));
+    // Collecting 81 subscriptions takes more than one 512-byte block on
+    // both 32- and 64-bit builds. Callbacks themselves are no longer copied.
+    for (int i = 0; i < 80; ++i) store->watch("/registry/", [](const WatchEvent&) {});
     assert(store->put("/registry/pods/default/a", pod_json("a", "1"), false).ok());
     const uint64_t v0 = store->current_version();
-    fail = true;
-    bool threw = false;
-    try { store->put("/registry/pods/default/b", pod_json("b", "1"), false); } catch (const std::bad_alloc&) { threw = true; }
-    assert(threw);
-    threw = false;
-    try { store->remove("/registry/pods/default/a"); } catch (const std::bad_alloc&) { threw = true; }
-    assert(threw);
-    fail = false;
+    {
+        LargestBlock heap(512);
+        bool threw = false;
+        try { store->put("/registry/pods/default/b", pod_json("b", "1"), false); } catch (const std::bad_alloc&) { threw = true; }
+        assert(threw);
+        threw = false;
+        try { store->remove("/registry/pods/default/a"); } catch (const std::bad_alloc&) { threw = true; }
+        assert(threw);
+    }
     std::string got;
     assert(store->get("/registry/pods/default/b", got).code == StatusCode::NotFound);
     assert(store->get("/registry/pods/default/a", got).ok());

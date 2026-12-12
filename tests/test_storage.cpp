@@ -8,6 +8,7 @@
 #include <vector>
 #include <string>
 #include <atomic>
+#include <thread>
 #include <cstdlib>
 #include <unistd.h>
 
@@ -265,6 +266,62 @@ void test_store_watch_multiplexer() {
     std::cout << "[PASS] test_store_watch_multiplexer" << std::endl;
 }
 
+void test_watch_cancellation() {
+    StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = create_radix_store(opts);
+    const std::string prefix = "/registry/configmaps/default/";
+    uint32_t first = 0, second = 0;
+    int calls = 0;
+    first = store->watch(prefix, [&](const WatchEvent&) {
+        ++calls;
+        store->unwatch(second);
+        store->unwatch(first);
+        assert(store->put(prefix + "nested", "{}", false).ok());
+    });
+    second = store->watch(prefix, [&](const WatchEvent&) { ++calls; });
+    assert(store->put(prefix + "start", "{}", false).ok());
+    assert(calls == 1);  // second was already in the writer's callback list
+
+    // Hold two calls inside the same subscription. Observe its removal
+    // using another writer, without racing the test against a fixed sleep.
+    std::atomic<int> entered{0}, completed{0}, probes{0};
+    std::atomic<bool> release{false}, detached{false};
+    auto id = store->watch(prefix, [&](const WatchEvent& event) {
+        if (event.key == prefix + "probe") {
+            ++probes;
+            return;
+        }
+        ++entered;
+        while (!release.load()) std::this_thread::yield();
+        std::string read;
+        assert(store->get(event.key, read).ok());
+        ++completed;
+    });
+    auto write = [&](const char* name) { assert(store->put(prefix + name, "{}", false).ok()); };
+    std::thread a(write, "a"), b(write, "b");
+    while (entered.load() != 2) std::this_thread::yield();
+    std::thread closer([&] {
+        store->unwatch(id);
+        assert(completed.load() == 2);
+        detached = true;
+    });
+    for (;;) {
+        const int before = probes.load();
+        assert(store->put(prefix + "probe", "{}", true).ok());
+        if (before == probes.load()) break;
+        std::this_thread::yield();
+    }
+    assert(!detached.load());
+    release = true;
+    a.join();
+    b.join();
+    closer.join();
+    assert(detached.load() && entered.load() == 2);
+    assert(store->remove(prefix + "a").ok());
+    assert(entered.load() == 2);
+}
+
 void test_store_concurrency() {
     std::cout << "[RUN] test_store_concurrency" << std::endl;
     std::string test_dir = "/tmp/kube32_store_conc_" + std::to_string(Thread::get_time_us());
@@ -325,6 +382,7 @@ int main() {
     test_store_crud_and_occ();
     test_store_selective_persistence_and_recovery();
     test_store_watch_multiplexer();
+    test_watch_cancellation();
     test_store_concurrency();
     std::cout << "=== All Storage Tests Passed Successfully ===" << std::endl;
     return 0;

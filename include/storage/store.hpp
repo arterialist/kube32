@@ -159,7 +159,12 @@ public:
     virtual Status visit_versioned(const std::string& prefix, VersionedVisitor fn) {
         return visit(prefix, [&](const std::string& key, const std::string& json) { return fn(key, json, 0); });
     }
+    // Notifications run on the writer after it releases the tree lock.
+    // Multiple writers may call the same subscription concurrently.
     virtual uint32_t watch(const std::string& prefix, WatchCallback cb) = 0;
+    // Cancel pending notifications. Outside a callback this also waits
+    // for running calls to finish, so the subscriber can release its state.
+    // Inside a callback cancellation never waits for another callback.
     virtual void unwatch(uint32_t watch_id) = 0;
     virtual uint64_t current_version() const = 0;
 

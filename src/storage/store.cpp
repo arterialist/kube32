@@ -89,7 +89,22 @@ static uint64_t steady_ms() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// A callback can remove itself, a later callback in the same notification,
+// or a callback running in a different writer. Never wait in such a cycle.
+static thread_local bool in_callback = false;
+
 class RadixStore : public Store {
+    struct Watcher {
+        Watcher(uint32_t i, const std::string& p, WatchCallback cb)
+            : id(i), prefix(p), callback(std::move(cb)) {}
+        uint32_t id;
+        std::string prefix;
+        WatchCallback callback;
+        std::atomic<bool> cancelled{false};
+        std::atomic<uint32_t> active{0};
+    };
+    using Watchers = std::vector<std::shared_ptr<Watcher>>;
+
 public:
     explicit RadixStore(StoreOptions options = {})
         : options_(std::move(options)),
@@ -114,7 +129,7 @@ public:
             return Status::InvalidArgument("Storage key cannot be empty");
         }
 
-        std::vector<WatchCallback> pending_callbacks;
+        Watchers pending_callbacks;
         WatchEvent pending_event;
         bool has_event = false;
 
@@ -286,7 +301,7 @@ public:
             return Status::InvalidArgument("Storage key cannot be empty");
         }
 
-        std::vector<WatchCallback> pending_callbacks;
+        Watchers pending_callbacks;
         WatchEvent pending_event;
         bool has_event = false;
 
@@ -413,17 +428,28 @@ public:
     uint32_t watch(const std::string& prefix, WatchCallback cb) override {
         std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
         uint32_t id = ++next_watch_id_;
-        watchers_.emplace_back(Watcher{id, prefix, std::move(cb)});
+        watchers_.push_back(std::make_shared<Watcher>(id, prefix, std::move(cb)));
         return id;
     }
 
     void unwatch(uint32_t watch_id) override {
-        std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-        watchers_.erase(std::remove_if(watchers_.begin(), watchers_.end(),
-            [watch_id](const Watcher& w) { return w.id == watch_id; }), watchers_.end());
+        std::shared_ptr<Watcher> subscription;
+        {
+            std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+            auto it = std::find_if(watchers_.begin(), watchers_.end(), [watch_id](const auto& w) { return w->id == watch_id; });
+            if (it == watchers_.end()) return;
+            subscription = std::move(*it);
+            subscription->cancelled.store(true);
+            watchers_.erase(it);
+        }
+        // A callback may need to read the tree before it can return.
+        if (in_callback || !subscription->active.load()) return;
+        std::unique_lock<std::mutex> lock(watch_mutex_);
+        watch_cv_.wait(lock, [&] { return !subscription->active.load(); });
     }
 
     uint64_t current_version() const override {
+        std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
         return current_version_;
     }
 
@@ -495,11 +521,6 @@ public:
     }
 
 private:
-    struct Watcher {
-        uint32_t id;
-        std::string prefix;
-        WatchCallback callback;
-    };
     struct Pending {
         uint64_t due;     // steady_ms() by which the change is written
         bool deferred;    // Node heartbeat churn only: commit() leaves it
@@ -538,7 +559,9 @@ private:
     FlashLog::Error last_refusal_{FlashLog::Error::None};
     uint64_t current_version_{0};
     uint32_t next_watch_id_{0};
-    std::vector<Watcher> watchers_;
+    Watchers watchers_;
+    std::mutex watch_mutex_;
+    std::condition_variable watch_cv_;
 
     // Bytes a put record of this key and a value of `value_bytes` takes in the journal
     static size_t journal_record_bytes(const std::string& key, size_t value_bytes) {
@@ -752,22 +775,36 @@ private:
         return val == 0 ? 1 : val;
     }
 
-    std::vector<WatchCallback> collect_matching_watchers(const std::string& key) const {
-        std::vector<WatchCallback> callbacks;
+    Watchers collect_matching_watchers(const std::string& key) const {
+        Watchers callbacks;
         for (const auto& w : watchers_) {
-            if (key.rfind(w.prefix, 0) == 0) {
-                callbacks.push_back(w.callback);
-            }
+            if (key.rfind(w->prefix, 0) == 0) callbacks.push_back(w);
         }
         return callbacks;
     }
 
-    static void notify_watchers(const std::vector<WatchCallback>& callbacks, 
-                                const WatchEvent& event) {
-        for (const auto& cb : callbacks) {
-            if (cb) {
-                cb(event);
+    struct Delivery {
+        RadixStore& store;
+        Watcher& watcher;
+        bool nested{in_callback};
+        ~Delivery() {
+            in_callback = nested;
+            if (watcher.active.fetch_sub(1) == 1 && watcher.cancelled.load()) {
+                std::lock_guard<std::mutex> lock(store.watch_mutex_);
+                store.watch_cv_.notify_all();
             }
+        }
+    };
+
+    void notify_watchers(const Watchers& callbacks, const WatchEvent& event) {
+        for (const auto& w : callbacks) {
+            // Acquire before checking cancellation so unwatch either sees
+            // this call in flight or prevents it from entering user code.
+            w->active.fetch_add(1);
+            Delivery delivery{*this, *w};
+            if (w->cancelled.load() || !w->callback) continue;
+            in_callback = true;
+            w->callback(event);
         }
     }
 };

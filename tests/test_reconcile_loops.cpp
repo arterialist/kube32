@@ -160,8 +160,8 @@ void test_time_sync_races() {
     assert(real->get(key, stored).ok() && parse(stored).get("spec")->get_bool("suspend"));
     assert(parse(stored).get("metadata")->get_string("creationTimestamp") == "2026-11-02T12:00:00Z");
 
-    // The store copies both callbacks before running the first one. Its
-    // second callback may therefore run after the last backfill is gone.
+    // The store has collected both listeners when the first one removes
+    // the second. No notification may reach the destroyed backfill.
     backfill.reset();
     auto watch = real->watch(key, [&](const storage::WatchEvent&) { backfill.reset(); });
     backfill = std::make_unique<api::TimestampBackfill>(*real);
