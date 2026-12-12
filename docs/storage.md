@@ -168,9 +168,10 @@ On the host simulator, pass the header `X-Kube32-Pod: default/sdnote` to route H
 Each node keeps an in-RAM log ring per pod (**16 KiB** on boards with PSRAM, 1 KiB without PSRAM, 16 KiB on the host simulator; plus a **4 KiB** previous-run ring on PSRAM control planes) and ships lines to the control plane. On ESP32 boards, container logs are **not** written to internal SPI NOR flash (`/data`), preventing dual-core cache-disable flash stalls and flash wear. When the control plane has a **microSD card** mounted (or on the host simulator), it also writes container logs to `<root>/kube32/logs/<namespace>_<pod>/<container>.log`.
 
 * Each log file is capped at 32 KiB. When a file exceeds 32 KiB, the runtime trims it to the newest 16 KiB on a line boundary.
-* The control plane batches up to 4 KiB per Pod and collects quiet logs after about 10 seconds. It also sends pending lines to the writer before evicting a ring.
+* The control plane sends batches to the writer once they reach 4 KiB per Pod. It collects quiet logs after about 10 seconds and sends pending lines before evicting a ring.
 * A slow card can queue up to 32 KiB of log data in 24 operations. The writer discards the oldest queued batches first. Live rings continue to serve logs. Monitor `kube32_log_dropped_bytes_total` and `kube32_log_storage_errors_total` on `/metrics`.
 * On container restart, the current log rotates to `<container>.log.1`. `kubectl logs --previous` serves that file.
+* The `pod.uid` file records the Pod UID, worker session and restart count. A replacement Pod never inherits the log of a Pod with the same name. Back up older logs before upgrading if you need them. The API skips files without this marker and the first new write replaces them.
 * Deleting a pod removes its `<namespace>_<pod>` log directory.
 
 To see only new lines from the current instance, run `kubectl --context kube32 logs -f --tail=0 <pod>`. Use `--since=5m` for a relative window or `--since-time=2026-01-01T08:00:00+08:00` for an absolute start time. An absolute filter skips records from boards that lacked wall-clock time when they wrote the line. Relative queries keep those records.

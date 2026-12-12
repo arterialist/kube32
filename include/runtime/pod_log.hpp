@@ -123,7 +123,8 @@ public:
     bool read_after(const std::string& pod_key, uint64_t after_seq, std::vector<PodLogRecord>& out, size_t max_records = 0) const;
     bool tail(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out) const;
     // The previous container instance's log; false when there is none.
-    bool tail_previous(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out) const;
+    bool tail_previous(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out,
+                       std::string_view pod_uid = {}) const;
     // Read the initial tail and take its cursor under the same lock.
     // A tail of zero starts at the end, SIZE_MAX includes the entire ring.
     LogRead snapshot(const std::string& key, PodLogCursor& cursor, size_t tail, std::vector<PodLogRecord>& out) const;
@@ -145,9 +146,9 @@ public:
     // Lines of a container's log file: the running instance's, or with
     // `previous` the one before it. False when there is no such file.
     bool read_persisted(const std::string& pod_key, const std::string& container, bool previous, size_t tail,
-                        std::vector<PodLogRecord>& out);
+                        std::vector<PodLogRecord>& out, const std::string& pod_uid = {});
     // Deletes the pod's log directory (the pod object was deleted).
-    void remove_persisted(const std::string& pod_key);
+    void remove_persisted(const std::string& pod_key, const std::string& pod_uid = {});
     // Writes every buffered line and waits for the writer to finish.
     void flush_persisted();
 

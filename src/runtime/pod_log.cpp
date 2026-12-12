@@ -80,9 +80,13 @@ public:
         cv_.wait(lock, [this]() { return !running_; });
     }
 
-    void append(const std::string& dir, const std::string& file, std::string text) { push(Op{Op::Append, dir, file, std::move(text), nullptr}); }
-    void rotate(const std::string& dir, const std::string& file) { push(Op{Op::Rotate, dir, file, {}, nullptr}); }
-    void remove_dir(const std::string& dir) { push(Op{Op::RemoveDir, dir, {}, {}, nullptr}); }
+    void append(const std::string& dir, const std::string& file, const std::string& uid, uint64_t epoch,
+                uint32_t instance, std::string text) {
+        push(Op{Op::Append, dir, file, std::move(text), nullptr, uid, epoch, instance});
+    }
+    void remove_dir(const std::string& dir, const std::string& uid) {
+        push(Op{Op::RemoveDir, dir, {}, {}, nullptr, uid});
+    }
     // Starts the writer when it is not running (it collects buffered lines)
     void kick() { push_locked_start(); }
     // The node has a storage root right now
@@ -105,12 +109,12 @@ public:
     }
 
     // Reads `dir/file` on the writer thread. False when it does not exist.
-    bool read(const std::string& dir, const std::string& file, size_t tail, std::string& out) {
+    bool read(const std::string& dir, const std::string& file, const std::string& uid, size_t tail, std::string& out) {
         // The writer holds the slot too: a read that gives up returns while
         // the operation may still be queued or running
         auto slot = std::make_shared<ReadSlot>();
         slot->tail = tail;
-        if (!push(Op{Op::Read, dir, file, {}, slot})) return false;
+        if (!push(Op{Op::Read, dir, file, {}, slot, uid})) return false;
         osal::UniqueLock<osal::Mutex> lock(mutex_);
         cv_.wait_for(lock, 5000, [&slot]() { return slot->done; });
         if (!slot->done) { slot->abandoned = true; ++stats_.errors; return false; }
@@ -133,15 +137,18 @@ private:
         std::string data;
     };
     struct Op {
-        enum Kind { Append, Rotate, RemoveDir, Read } kind;
+        enum Kind { Append, RemoveDir, Read } kind;
         std::string dir;
         std::string file;
         std::string text;
         std::shared_ptr<ReadSlot> slot;
+        std::string uid;
+        uint64_t epoch{0};
+        uint32_t instance{0};
     };
 
     // A slow card must not turn a stream of log lines into an unbounded
-    // allocation. Keep the newest batches, preserve reads and rotations in
+    // allocation. Keep the newest batches, preserve reads and removals in
     // order, and never evict data just to satisfy another log reader.
     static constexpr size_t kQueueBytes = 32 * 1024;
     static constexpr size_t kQueueOps = 24;
@@ -155,7 +162,8 @@ private:
         {
             osal::LockGuard guard(mutex_);
             const size_t bytes = op.text.size();
-            if (!valid_component(op.dir) || (op.kind != Op::RemoveDir && !valid_component(op.file))) {
+            if (!valid_component(op.dir) || (op.kind != Op::RemoveDir && !valid_component(op.file)) ||
+                op.uid.size() > 128 || op.uid.find('\n') != std::string::npos) {
                 stats_.dropped_bytes += bytes;
                 ++stats_.errors;
                 return false;
@@ -250,6 +258,7 @@ private:
                 if (op.kind == Op::Append) {
                     while (!ops_.empty() && ops_.front().kind == Op::Append &&
                            ops_.front().dir == op.dir && ops_.front().file == op.file &&
+                           ops_.front().uid == op.uid && ops_.front().epoch == op.epoch && ops_.front().instance == op.instance &&
                            op.text.size() + ops_.front().text.size() <= limit_) {
                         try {
                             op.text += ops_.front().text;
@@ -402,26 +411,58 @@ private:
         return ::rmdir(dir.c_str()) == 0 || errno == ENOENT;
     }
 
+    // The ring is only a cache. The card might have been absent when the
+    // resource was deleted or the API server might have just restarted.
+    // Check the on-disk owner before reading, rotating or removing files.
+    Result prepare(const Op& op, const std::string& root, const std::string& dir, const std::string& path) {
+        const std::string marker = dir + "/pod.uid";
+        char buf[176];
+        std::string_view saved;
+        struct stat st;
+        if (::stat(marker.c_str(), &st) == 0) {
+            if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= sizeof(buf)) {
+                int fd = ::open(marker.c_str(), O_RDONLY);
+                if (fd < 0) return Result::Error;
+                const auto size = static_cast<size_t>(st.st_size);
+                bool ok = read_at(fd, 0, buf, size);
+                ::close(fd);
+                if (!ok) return Result::Error;
+                saved = std::string_view(buf, size);
+            }
+        } else if (errno != ENOENT) return Result::Error;
+
+        const size_t newline = saved.find('\n');
+        const bool same = newline != std::string_view::npos && saved.substr(0, newline) == op.uid;
+        if (op.kind != Op::Append)
+            return same || op.uid.empty() ? Result::Ok : Result::Missing;
+
+        const auto identity = op.uid + "\n" + std::to_string(op.epoch) + ":" + std::to_string(op.instance);
+        if (saved == identity) return Result::Ok;
+        // Late lines for the previous run cannot establish a new owner.
+        if (op.file.size() >= 2 && op.file.compare(op.file.size() - 2, 2, ".1") == 0) return Result::Error;
+        if (!same) {
+            if (!remove_directory(dir) || !make_dirs(root, op.dir)) return Result::Error;
+        } else {
+            const std::string prev = path + ".1";
+            if (!remove_file(prev)) return Result::Error;
+            if (::rename(path.c_str(), prev.c_str()) != 0 && errno != ENOENT) return Result::Error;
+        }
+        int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        return fd >= 0 && write_all(fd, identity) ? Result::Ok : Result::Error;
+    }
+
     Result execute(Op& op) {
         const std::string root = root_ ? root_() : std::string();
         if (root.empty()) return op.kind == Op::Read ? Result::Missing : Result::Error;
         const std::string dir = root + "/kube32/logs/" + op.dir;
         const std::string path = dir + "/" + op.file;
+        if (auto result = prepare(op, root, dir, path); result != Result::Ok) return result;
         switch (op.kind) {
             case Op::Append: {
                 int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-                if (fd < 0 && errno == ENOENT) {
-                    if (!make_dirs(root, op.dir)) return Result::Error;
-                    fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-                }
                 if (fd < 0 || !write_all(fd, op.text)) return Result::Error;
                 op.text.clear();  // a failed trim did not drop the append
                 return trim(path) ? Result::Ok : Result::Error;
-            }
-            case Op::Rotate: {
-                const std::string prev = path + ".1";
-                if (!remove_file(prev)) return Result::Error;
-                return ::rename(path.c_str(), prev.c_str()) == 0 || errno == ENOENT ? Result::Ok : Result::Error;
             }
             case Op::RemoveDir:
                 return remove_directory(dir) ? Result::Ok : Result::Error;
@@ -502,7 +543,8 @@ PodLogDiskStats PodLogStore::persistence_stats() const {
 
 void PodLogStore::hand_to_disk_locked(const std::string& pod_key, Entry& e) {
     if (!disk_ || e.disk_pending.empty()) return;
-    disk_->append(log_dir_name(pod_key), log_file_name(pod_key, e.container), std::move(e.disk_pending));
+    disk_->append(log_dir_name(pod_key), log_file_name(pod_key, e.container), e.pod_uid, e.shipped_epoch,
+                  e.instance, std::move(e.disk_pending));
     e.disk_pending.clear();
 }
 
@@ -524,15 +566,15 @@ void PodLogStore::flush_persisted() {
     if (disk) disk->sync();
 }
 
-void PodLogStore::remove_persisted(const std::string& pod_key) {
+void PodLogStore::remove_persisted(const std::string& pod_key, const std::string& pod_uid) {
     osal::LockGuard guard(mutex_);
     if (!disk_) return;
     auto it = rings_.find(pod_key);
-    if (it != rings_.end()) it->second.disk_pending.clear();
-    if (disk_->available()) disk_->remove_dir(log_dir_name(pod_key));
+    if (it != rings_.end() && (pod_uid.empty() || it->second.pod_uid == pod_uid)) it->second.disk_pending.clear();
+    if (disk_->available()) disk_->remove_dir(log_dir_name(pod_key), pod_uid);
 }
 
-// Parse the exact +seconds.mmms uptime format emitted below.
+// Parse uptime with exactly three decimal places, as emitted below.
 // A damaged line from a removable card is left as plain text.
 static bool parse_uptime(std::string_view stamp, uint64_t& ms) {
     if (stamp.size() < 7 || stamp.front() != '+' || stamp.back() != 's' || stamp[stamp.size() - 5] != '.') return false;
@@ -548,7 +590,7 @@ static bool parse_uptime(std::string_view stamp, uint64_t& ms) {
 }
 
 bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& container, bool previous, size_t tail,
-                                 std::vector<PodLogRecord>& out) {
+                                 std::vector<PodLogRecord>& out, const std::string& pod_uid) {
     std::shared_ptr<PodLogDisk> disk;
     {
         osal::LockGuard guard(mutex_);
@@ -558,7 +600,8 @@ bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& 
     }
     if (!disk || !disk->available()) return false;
     std::string data;
-    if (!disk->read(log_dir_name(pod_key), log_file_name(pod_key, container) + (previous ? ".1" : ""), tail, data)) return false;
+    if (!disk->read(log_dir_name(pod_key), log_file_name(pod_key, container) + (previous ? ".1" : ""), pod_uid, tail, data))
+        return false;
     // Lines as format_log_line(rec, true) wrote them: "<RFC 3339 or +uptime> text"
     uint64_t seq = 0;
     size_t pos = 0;
@@ -630,10 +673,7 @@ void PodLogStore::set_previous_capacity(size_t bytes) {
 // to the previous budget); the new current log continues the sequence so log
 // followers see one gapless stream.
 void PodLogStore::start_instance_locked(const std::string& pod_key, Entry& e, uint32_t instance) {
-    if (disk_) {
-        hand_to_disk_locked(pod_key, e);
-        if (disk_->available()) disk_->rotate(log_dir_name(pod_key), log_file_name(pod_key, e.container));
-    }
+    hand_to_disk_locked(pod_key, e);  // rotate on the first write with the new instance
     auto prev = std::make_unique<PodLogRing>(previous_capacity_);
     std::vector<PodLogRecord> recs;
     e.ring.read_after(0, recs);
@@ -654,7 +694,6 @@ bool PodLogStore::accept_shipped(const std::string& pod_key, uint64_t epoch, con
         // A new pod object under this name: nothing kept so far is its log
         if (!e.pod_uid.empty()) {
             e.disk_pending.clear();
-            if (disk_ && disk_->available()) disk_->remove_dir(log_dir_name(pod_key));
             e.ring = PodLogRing(e.ring.capacity(), e.ring.last_seq() + 1);
             e.previous.reset();
             e.container = std::string(container);
@@ -679,8 +718,13 @@ bool PodLogStore::accept_shipped(const std::string& pod_key, uint64_t epoch, con
     e.last_write_ms = osal::System::get_uptime_ms();
     if (instance < e.instance) {
         // A late line of the container that ran before the restart
-        if (e.previous) e.previous->append(rec.text, rec.unix_ms, rec.uptime_ms, e.previous->last_seq() + 1);
-        if (disk_ && disk_->available()) disk_->append(log_dir_name(pod_key), log_file_name(pod_key, e.container) + ".1", format_log_line(rec, true));
+        if (e.previous && epoch == e.previous_epoch && instance == e.previous_instance)
+            e.previous->append(rec.text, rec.unix_ms, rec.uptime_ms, e.previous->last_seq() + 1);
+        if (disk_ && disk_->available() && instance + 1 == e.instance) {
+            hand_to_disk_locked(pod_key, e);
+            disk_->append(log_dir_name(pod_key), log_file_name(pod_key, e.container) + ".1", e.pod_uid,
+                          e.shipped_epoch, e.instance, format_log_line(rec, true));
+        }
         return true;
     }
     // The mirror assigns its own sequence so followers see a gapless stream
@@ -715,10 +759,11 @@ bool PodLogStore::tail(const std::string& pod_key, size_t count, std::vector<Pod
     return true;
 }
 
-bool PodLogStore::tail_previous(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out) const {
+bool PodLogStore::tail_previous(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out,
+                                std::string_view pod_uid) const {
     osal::LockGuard guard(mutex_);
     auto it = rings_.find(pod_key);
-    if (it == rings_.end() || !it->second.previous) return false;
+    if (it == rings_.end() || !it->second.previous || (!pod_uid.empty() && it->second.pod_uid != pod_uid)) return false;
     it->second.previous->tail(count, out);
     return true;
 }

@@ -714,13 +714,50 @@ void test_persisted_container_logs() {
     r = handler.handle_request(get, arena);
     assert(r.status_code == 200 && r.body == "bulk line 198\nbulk line 199\n");
 
+    // A control-plane restart forgot the active instance. The card still
+    // distinguishes a resumed stream from a subsequent container restart.
+    ship_lines(224, 1, 1, "resumed ");
+    mirror.flush_persisted();
+    mirror.clear();
+    ship_lines(225, 1, 2, "third-run ");
+    get.query_string = "previous=true&tailLines=2";
+    r = handler.handle_request(get, arena);
+    assert(r.status_code == 200 && r.body == "bulk line 199\nresumed 0\n");
+    mirror.clear();
+
+    // A removable card can retain another Pod's files under the same name.
+    const std::string key = "/registry/pods/default/disk";
+    const std::string replacement = R"({"kind":"Pod","metadata":{"name":"disk","namespace":"default","uid":"d-2"},
+        "spec":{"containers":[{"name":"worker"}]},"status":{"phase":"Running"}})";
+    assert(store->put(key, replacement, true).ok());
+    get.query_string = "";
+    r = handler.handle_request(get, arena);
+    assert(r.status_code == 200 && r.body.empty());
+    get.query_string = "previous=true";
+    assert(handler.handle_request(get, arena).status_code == 400);
+    ship_lines(1, 1, 0, "new object ");
+    mirror.flush_persisted();
+    mirror.clear();
+    assert(handler.handle_request(get, arena).status_code == 400);
+    get.query_string = "";
+    assert(handler.handle_request(get, arena).body == "new object 0\n");
+
+    // A controller can delete a Pod without going through the HTTP route.
+    assert(store->remove(key).ok());
+    mirror.flush_persisted();
+    struct stat st;
+    assert(::stat(dir.c_str(), &st) != 0);
+    assert(store->put(key, replacement, true).ok());
+    ship_lines(1, 1, 0, "restored ");
+    mirror.flush_persisted();
+    assert(::stat(dir.c_str(), &st) == 0);
+
     // Deleting the pod deletes its log directory
     api::HttpRequest del;
     del.method = api::HttpMethod::Delete;
     del.path = "/api/v1/namespaces/default/pods/disk";
     assert(handler.handle_request(del, arena).status_code == 200);
     mirror.flush_persisted();
-    struct stat st;
     assert(::stat(dir.c_str(), &st) != 0);
 
     mirror.enable_persistence(runtime::pod_log_storage_root);

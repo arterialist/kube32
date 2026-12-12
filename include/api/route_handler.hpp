@@ -139,7 +139,7 @@ struct ResourceInfo {
 class RouteHandler {
 public:
     explicit RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler = nullptr);
-    ~RouteHandler() = default;
+    ~RouteHandler();
 
     void set_scheduler(scheduler::Scheduler* scheduler) { scheduler_ = scheduler; }
     // Bearer token every request must present (Authorization: Bearer <token>),
@@ -188,6 +188,7 @@ private:
     // ?dryRun=All its writes are validated and dropped (see route_handler.cpp).
     std::unique_ptr<storage::Store> dry_run_view_;
     storage::Store& store_;
+    uint32_t log_watch_{0};
     scheduler::Scheduler* scheduler_{nullptr};
     std::string bearer_token_;
     WatchHub* watch_hub_{nullptr};

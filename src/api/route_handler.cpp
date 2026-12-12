@@ -408,6 +408,25 @@ RouteHandler::RouteHandler(storage::Store& store, scheduler::Scheduler* schedule
     seed_namespaces();
     // Objects stored with their module inline give it to the image store
     images_->migrate();
+    // Controller garbage collection, evictions and direct deletes all go
+    // through the store. Keep the RAM tail for followers already draining.
+    log_watch_ = store_.watch("/registry/pods/", [](const storage::WatchEvent& ev) {
+        if (ev.type != storage::WatchEventType::Deleted) return;
+        try {
+            auto& logs = runtime::PodLogStore::apiserver();
+            if (!logs.persistence_enabled()) return;
+            models::JsonValue doc;
+            std::string err;
+            if (models::parse_json(ev.json, doc, err) && doc.get("metadata"))
+                logs.remove_persisted(ev.key.substr(sizeof("/registry/pods/") - 1), doc.get("metadata")->get_string("uid"));
+        } catch (const std::bad_alloc&) {
+            // The delete already committed. UID checks still isolate the files.
+        }
+    });
+}
+
+RouteHandler::~RouteHandler() {
+    store_.unwatch(log_watch_);
 }
 
 RouteMatch RouteHandler::match_route(std::string_view path) {
@@ -2349,9 +2368,6 @@ HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& 
         return resp;
     }
     if (!dry_run()) metrics_.forget_pod(ns, name);
-    // The log mirror stays readable for followers draining the last lines;
-    // the store evicts it by LRU. Its files go with the pod.
-    if (!dry_run()) runtime::PodLogStore::apiserver().remove_persisted(ns + "/" + name);
     return make_status(200, "Success", "pods \"" + name + "\" deleted");
 }
 
@@ -3684,8 +3700,8 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
     if (previous) {
         // A previous container has ended, so its stream never follows.
         if (ring == runtime::LogRead::Ended ||
-            (!logs.read_persisted(pod_key, container_name, true, count ? count : 1, recs) &&
-             !logs.tail_previous(pod_key, count ? count : 1, recs))) {
+            (!logs.read_persisted(pod_key, container_name, true, count ? count : 1, recs, spec.cursor.pod_uid) &&
+             !logs.tail_previous(pod_key, count ? count : 1, recs, spec.cursor.pod_uid))) {
             return make_status(400, "BadRequest", "previous terminated container \"" + (container_name.empty() ? name : container_name) +
                                "\" in pod \"" + name + "\" not found");
         }
@@ -3693,7 +3709,7 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         // A file can supply the initial output after a reboot. Its local
         // line numbers are unrelated to the live ring's sequence.
         const bool on_disk = ring == runtime::LogRead::Missing && count &&
-                             logs.read_persisted(pod_key, container_name, false, count, recs);
+                             logs.read_persisted(pod_key, container_name, false, count, recs, spec.cursor.pod_uid);
         if (!on_disk && (phase == "Pending" || phase.empty())) {
             return make_status(400, "BadRequest", "container \"" + (container_name.empty() ? name : container_name) + "\" in pod \"" +
                                name + "\" is waiting to start: ContainerCreating");

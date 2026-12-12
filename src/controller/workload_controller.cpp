@@ -9,7 +9,6 @@
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
 #include "runtime/wasm_runtime.hpp"
-#include "runtime/pod_log.hpp"
 #include "osal/system.hpp"
 
 #include <algorithm>
@@ -161,9 +160,7 @@ void WorkloadController::record(const std::string& kind, const std::string& api,
 }
 
 bool WorkloadController::remove_pod(const PodView& pod) {
-    if (!pod.version || !store_.remove(pod.key, pod.version).ok()) return false;
-    runtime::PodLogStore::apiserver().remove_persisted(pod.key.substr(sizeof("/registry/pods/") - 1));
-    return true;
+    return pod.version && store_.remove(pod.key, pod.version).ok();
 }
 
 bool WorkloadController::delete_pod(const PodView& pod) {
