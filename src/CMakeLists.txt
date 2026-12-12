@@ -246,20 +246,24 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format -Wno-missing-field-initializers)
 
-# Control plane, object store and kubelet code runs on requests and changes,
-# not per Wasm instruction: compile it for size. The interpreter, runtime,
-# HAL and IPC keep -O2.
+# Keep control-plane code small even on targets built with -O2.
 set(KUBE32_SIZE_SRCS ${KUBE32_APP_SRCS})
 list(FILTER KUBE32_SIZE_SRCS INCLUDE REGEX "^(api|controller|scheduler|storage|kubelet)/|^main_esp32\\.cpp$")
-# Every request parses and writes JSON and Tables: keep those at -O2.
+# Leave these on the target's default optimization level.
 list(FILTER KUBE32_SIZE_SRCS EXCLUDE REGEX "^api/(http_server|table_serializer|protobuf_body)\\.cpp$")
 set_source_files_properties(${KUBE32_SIZE_SRCS} PROPERTIES COMPILE_OPTIONS "-Os")
 # The cores load and store at any address in hardware: a Wasm memory access
 # is one instruction instead of a byte-wise copy
 set_source_files_properties(${WASM3_SRCS} PROPERTIES COMPILE_OPTIONS "-mno-strict-align")
+# The S3 uses -Os to fit the OTA layout. Keep instruction dispatch and
+# arithmetic kernels optimized for speed on the small boards too.
+if(kube32_target STREQUAL "esp32s3")
+    set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_exec.c
+                 runtime/pod_raster.cpp APPEND PROPERTY COMPILE_OPTIONS "-O2")
+endif()
 # The pods' linear algebra computes the bits kube32-sim computes: no fused
 # multiply-adds (the FPUs have fmadd)
-set_source_files_properties(runtime/pod_linalg.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+set_source_files_properties(runtime/pod_linalg.cpp PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off")
 
 # Build identity for GET /version (commit, tree state, build time); see
 # cmake/kube32_build_info.cmake. Regenerated when a source file or the git

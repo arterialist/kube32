@@ -244,7 +244,8 @@ jobs:
           # No ESP-IDF release supports the ESP32-S31 yet: master at a fixed commit
           - { target: esp32s31, idf: master, image: latest, idf_ref: 7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe }
     env:
-      IDF_COMPONENT_MANAGER: "0"
+      # The S31 BSP needs managed drivers (camera, touch, codecs, LED strip).
+      IDF_COMPONENT_MANAGER: ${{ matrix.target == 'esp32s31' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: ESP-IDF at ${{ matrix.idf_ref }}

@@ -34,6 +34,9 @@ if(KUBE32_BUILD_FIRMWARE)
             mosaico_module_interact
             mosaico_nand_storage
             touch_button
+            espressif__esp_lcd_touch_cst9220
+            espressif__spi_nand_flash
+            espressif__dhara
         )
     endif()
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
