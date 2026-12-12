@@ -26,14 +26,14 @@ Without authentication, use `http://<control-plane-ip>:6443` and no credentials.
 
 ## Discovery
 
-Discovery endpoints accept `GET` and `HEAD`.
+Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the entire API with two requests. Send `Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json` to `/api` for core resources and `/apis` for named groups. Both return [aggregated discovery](https://kubernetes.io/docs/concepts/overview/kubernetes-api/#aggregated-discovery) with scopes, verbs, kinds, short names and subresources. The board also accepts `profile=nopeer`. Ordinary JSON requests still return `APIVersions` and `APIGroupList`.
 
 | Path | Answer |
 | --- | --- |
 | `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler and platform: `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `linux/riscv64`, `freertos/xtensa`, or `freertos/riscv32`. `goVersion` is empty. `kube32Version` is the kube32 release, such as `0.4.0` |
 | `/livez` | Liveness ping |
 | `/readyz`, `/healthz` | [Readiness checks](operations.md#probes), 200 or 503. Use `?verbose` or a named check such as `/readyz/storage`. |
-| `/metrics` | [Prometheus metrics](operations.md#scraping-prometheus-metrics) with the same authentication as object requests |
+| `/metrics` | [Prometheus metrics](operations.md#scraping-prometheus-metrics). Requires the administrator when authentication is enabled |
 | `/api`, `/api/v1` | core `v1` |
 | `/apis`, `/apis/<group>`, `/apis/<group>/<version>` | `apps/v1`, `batch/v1`, `policy/v1`, `coordination.k8s.io/v1`, `discovery.k8s.io/v1`, `events.k8s.io/v1`, `networking.k8s.io/v1`, `authentication.k8s.io/v1`, `authorization.k8s.io/v1`, `rbac.authorization.k8s.io/v1`, `metrics.k8s.io/v1beta1`, `kube32.io/v1` |
 | `/openapi/v3`, `/openapi/v3/<group version>` | OpenAPI v3 index and per-group documents listing the `fieldValidation` parameter without schemas. `/openapi/v2` and unknown groups return 404 |
@@ -312,7 +312,9 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
-The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
+The client can send `Accept: application/json;as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, ReplicaSet, Event, Namespace, ResourceQuota, LimitRange, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
+
+HTTP/1.1 clients must read through the final chunk of a list or discovery reply before reusing the TLS connection. A disconnected stream can leave a partial JSON document. Start that request again if the final chunk is missing.
 
 OpenAPI v3 documents advertise `fieldValidation`. When `kubectl` sends `fieldValidation=Strict`, the server rejects unknown top-level and `metadata` fields with `400 BadRequest`:
 

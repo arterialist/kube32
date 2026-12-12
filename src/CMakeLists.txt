@@ -36,6 +36,7 @@ set(KUBE32_APP_SRCS
     api/http_server.cpp
     api/route_handler.cpp
     api/access_control.cpp
+    api/discovery.cpp
     api/diagnostics.cpp
     api/table_serializer.cpp
     api/selectors.cpp

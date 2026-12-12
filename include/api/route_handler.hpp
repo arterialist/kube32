@@ -30,8 +30,8 @@ enum class RouteCategory {
     DiscoveryApi,
     DiscoveryApis,
     DiscoveryApiV1,
-    DiscoveryApisAppsV1,
-    DiscoveryApisEventsV1,
+    DiscoveryGroup,
+    DiscoveryGroupVersion,
     DiscoveryOpenApiV3,
     NodesCollection,
     NodeItem,
@@ -47,12 +47,6 @@ enum class RouteCategory {
     ReplicaSetsNsCollection,
     ReplicaSetItem,
     ReplicaSetStatus,
-    DiscoveryApisCoordinationV1,
-    DiscoveryApisAuthorizationV1,
-    DiscoveryAuthenticationGroup,
-    DiscoveryAuthenticationV1,
-    DiscoveryRbacGroup,
-    DiscoveryRbacV1,
     ServiceAccountsCollection,
     ServiceAccountItem,
     ServiceAccountToken,
@@ -61,7 +55,6 @@ enum class RouteCategory {
     RoleBindingsCollection,
     RoleBindingItem,
     SelfSubjectReviews,
-    DiscoveryApisBatchV1,
     SelfSubjectAccessReviews,
     SelfSubjectRulesReviews,
     NamespacesCollection,
@@ -79,10 +72,6 @@ enum class RouteCategory {
     CronJobItem,
     CronJobStatus,
     // Added for kubectl/k9s parity
-    DiscoveryApisAppsGroup,
-    DiscoveryApisEventsGroup,
-    DiscoveryApisMetricsGroup,
-    DiscoveryApisMetricsV1beta1,
     NamespaceItem,
     NamespaceFinalize,
     EventsCollection,        // core/v1 or events.k8s.io/v1 (see RouteMatch::api_group)
@@ -101,8 +90,6 @@ enum class RouteCategory {
     SecretItem,
     PodLog,
     PodEviction,
-    DiscoveryApisPolicyGroup,
-    DiscoveryApisPolicyV1,
     PodDisruptionBudgetsCollection,
     PodDisruptionBudgetItem,
     PodDisruptionBudgetStatus,
@@ -110,8 +97,6 @@ enum class RouteCategory {
     MetricsNodeItem,
     MetricsPods,
     MetricsPodItem,
-    DiscoveryApisNetworkingGroup,
-    DiscoveryApisNetworkingV1,
     IngressesCollection,
     IngressItem,
     NetworkPoliciesCollection,
@@ -119,14 +104,10 @@ enum class RouteCategory {
     // Computed from Services and their pods on every read (read-only)
     EndpointsCollection,
     EndpointsItem,
-    DiscoveryApisDiscoveryGroup,
-    DiscoveryApisDiscoveryV1,
     EndpointSlicesCollection,
     EndpointSliceItem,
     // kube32.io/v1 FirmwareRollouts (the staged image itself is served by
     // api/firmware_api.hpp) and Devices
-    DiscoveryApisKube32Group,
-    DiscoveryApisKube32V1,
     FirmwareRolloutsCollection,
     FirmwareRolloutItem,
     DevicesCollection,
@@ -253,7 +234,7 @@ private:
     HttpResponse handle_image(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
 
     // Endpoint dispatchers
-    HttpResponse handle_discovery(const HttpRequest& req, RouteCategory category);
+    HttpResponse handle_discovery(const HttpRequest& req, RouteCategory category, osal::Socket* socket);
     HttpResponse handle_nodes(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_pods(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_deployments(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);

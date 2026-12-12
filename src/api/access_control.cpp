@@ -85,14 +85,7 @@ bool review_resource(const ResourceAccess& a) {
 bool discovery(Cat c) {
     switch (c) {
         case Cat::DiscoveryVersion: case Cat::DiscoveryApi: case Cat::DiscoveryApis: case Cat::DiscoveryApiV1:
-        case Cat::DiscoveryApisAppsV1: case Cat::DiscoveryApisEventsV1: case Cat::DiscoveryOpenApiV3:
-        case Cat::DiscoveryApisCoordinationV1: case Cat::DiscoveryApisAuthorizationV1: case Cat::DiscoveryApisBatchV1:
-        case Cat::DiscoveryApisAppsGroup: case Cat::DiscoveryApisEventsGroup: case Cat::DiscoveryApisMetricsGroup:
-        case Cat::DiscoveryApisMetricsV1beta1: case Cat::DiscoveryApisPolicyGroup: case Cat::DiscoveryApisPolicyV1:
-        case Cat::DiscoveryApisNetworkingGroup: case Cat::DiscoveryApisNetworkingV1: case Cat::DiscoveryApisDiscoveryGroup:
-        case Cat::DiscoveryApisDiscoveryV1: case Cat::DiscoveryApisKube32Group: case Cat::DiscoveryApisKube32V1:
-        case Cat::DiscoveryAuthenticationGroup: case Cat::DiscoveryAuthenticationV1:
-        case Cat::DiscoveryRbacGroup: case Cat::DiscoveryRbacV1: case Cat::Health:
+        case Cat::DiscoveryGroup: case Cat::DiscoveryGroupVersion: case Cat::DiscoveryOpenApiV3: case Cat::Health:
             return true;
         default: return false;
     }

@@ -128,6 +128,8 @@ struct HttpResponse {
     // log follow); the server must not touch the connection again.
     bool socket_taken{false};
     bool no_store{false};       // credentials must never be cached or omitted
+    bool chunk_keep_alive{false}; // writer completed a reusable HTTP/1.1 response
+    bool vary_accept{false};
 };
 
 // URL Normalization helper: strips query string and trailing slashes

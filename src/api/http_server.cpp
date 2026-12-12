@@ -916,9 +916,10 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
             }
             // Kubernetes responses close the connection, except over TLS: a
             // kept-alive session spares kubectl and k9s a handshake per call.
-            // Streamed lists announce Connection: close themselves.
-            if (!sock.is_tls() || !req.keep_alive || resp.is_chunked) conn.set_close();
+            // A stream may opt into reuse only after its final chunk.
+            if (!sock.is_tls() || !req.keep_alive || (resp.is_chunked && !resp.chunk_keep_alive)) conn.set_close();
             if (resp.is_chunked) conn.mark_responded(resp.status_code);
+            else if (resp.vary_accept) conn.send_simple(resp.status_code, resp.content_type, resp.body, "Vary: Accept\r\n");
             else if (resp.no_store) conn.send_simple(resp.status_code, resp.content_type, resp.body, "Cache-Control: no-store\r\n");
             else if (req.return_minimal && (resp.status_code == 200 || resp.status_code == 201)) {
                 // The handler has finished the journal commit. Keep its

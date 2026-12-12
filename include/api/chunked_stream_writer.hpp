@@ -45,13 +45,13 @@ class ChunkedStreamWriter {
 public:
     static constexpr size_t CHUNK_CAPACITY = 512;
 
-    explicit ChunkedStreamWriter(osal::Socket& socket)
-        : socket_sink_(&socket), sink_(&socket_sink_), pos_(0), finished_(false), has_error_(false) {}
+    explicit ChunkedStreamWriter(osal::Socket& socket, bool keep_alive = false, bool vary_accept = false)
+        : socket_sink_(&socket), sink_(&socket_sink_), keep_alive_(keep_alive), vary_accept_(vary_accept) {}
 
     explicit ChunkedStreamWriter(ISink& sink)
         : socket_sink_(nullptr), sink_(&sink), pos_(0), finished_(false), has_error_(false) {}
 
-    // Reuse the same serializers for buffered TLS responses, pages and
+    // Reuse the same serializers for in-process responses, pages and
     // watch events. Only the payload belongs in these bodies.
     explicit ChunkedStreamWriter(std::string& body) : body_(&body) {}
 
@@ -83,8 +83,9 @@ public:
                            "HTTP/1.1 %d %s\r\n"
                            "Content-Type: %s\r\n"
                            "Transfer-Encoding: chunked\r\n"
-                           "Connection: close\r\n\r\n",
-                           status_code, status_text, content_type);
+                           "%sConnection: %s\r\n\r\n",
+                           status_code, status_text, content_type, vary_accept_ ? "Vary: Accept\r\n" : "",
+                           keep_alive_ ? "keep-alive" : "close");
         if (len <= 0 || static_cast<size_t>(len) >= sizeof(header_buf)) {
             has_error_ = true;
             return false;
@@ -235,6 +236,8 @@ private:
     size_t pos_{0};
     bool finished_{false};
     bool has_error_{false};
+    bool keep_alive_{false};
+    bool vary_accept_{false};
     char buffer_[kPrefix + CHUNK_CAPACITY + kSuffix];
 };
 

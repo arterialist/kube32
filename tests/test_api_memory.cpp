@@ -703,6 +703,20 @@ static void test_list_under_memory_pressure(uint16_t port) {
         const std::string body = inline_pod("list-" + std::to_string(i), m);
         assert(call(port, "POST", "/api/v1/namespaces/default/pods", &body).status == 201);
     }
+    // Both aggregated documents exceed the largest available allocation.
+    // A cold client must still be able to discover every group.
+    constexpr auto accept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json";
+    for (const auto* path : {"/api", "/apis"}) {
+        board::limit(1024, 2048);
+        auto start = board::mark();
+        auto reply = call(port, "GET", path, nullptr, "application/json", accept);
+        auto window = board::since(start);
+        board::unlimit();
+        std::printf("  %s discovery: %zu bytes transferred, peak %zu, largest block %zu\n",
+                    path, reply.bytes, window.peak_total, window.largest);
+        assert(reply.status == 200 && reply.bytes > 3072 && window.peak_total <= 3072);
+        assert(std::strstr(reply.start, "APIGroupDiscoveryList"));
+    }
     size_t complete = 0, refused = 0;
     // Even the former minimum of 2 KiB now suffices for this list.
     for (size_t budget = 128; budget <= 96 * 1024; budget += budget < 2048 ? 128 : 2048) {
@@ -1225,7 +1239,7 @@ static void routing_memory() {
     reply = handler.handle_request(req, arena);
     const auto full = board::since(mark);
     assert(reply.status_code == 200 && reply.body.find("pod-63") != std::string::npos);
-    // A buffered TLS response needs the output bytes and handles into
+    // An in-process response needs the output bytes and handles into
     // the immutable store, even when it lists every Pod on the board.
     assert(full.peak_total <= reply.body.size() + 12 * 1024);
     reply = {};

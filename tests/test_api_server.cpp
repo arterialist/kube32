@@ -64,7 +64,7 @@ void test_route_pattern_matching() {
     assert(RouteHandler::match_route("/api").category == RouteCategory::DiscoveryApi);
     assert(RouteHandler::match_route("/apis").category == RouteCategory::DiscoveryApis);
     assert(RouteHandler::match_route("/api/v1").category == RouteCategory::DiscoveryApiV1);
-    assert(RouteHandler::match_route("/apis/apps/v1").category == RouteCategory::DiscoveryApisAppsV1);
+    assert(RouteHandler::match_route("/apis/apps/v1").category == RouteCategory::DiscoveryGroupVersion);
     assert(RouteHandler::match_route("/openapi/v3").category == RouteCategory::DiscoveryOpenApiV3);
 
     assert(RouteHandler::match_route("/api/v1/nodes").category == RouteCategory::NodesCollection);

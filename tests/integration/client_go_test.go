@@ -4,7 +4,9 @@ package integration
 
 import (
 	"context"
+	"net/http"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +22,76 @@ import (
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
+
+type countRequests struct {
+	http.RoundTripper
+	calls atomic.Int32
+}
+
+func (c *countRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return c.RoundTripper.RoundTrip(r)
+}
+
+func TestAggregatedDiscovery(t *testing.T) {
+	server := os.Getenv("KUBE32_TEST_API")
+	if server == "" {
+		t.Skip("set KUBE32_TEST_API to a disposable kube32-sim URL")
+	}
+	counter := &countRequests{}
+	cfg := &rest.Config{Host: server, Timeout: 10 * time.Second, WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+		counter.RoundTripper = rt
+		return counter
+	}}
+	client, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, lists, err := client.ServerGroupsAndResources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := counter.calls.Load(); n != 2 {
+		t.Fatalf("cold discovery took %d requests, want only /api and /apis", n)
+	}
+	if len(groups) < 13 || len(lists) < len(groups) {
+		t.Fatalf("incomplete discovery: %d groups, %d versions", len(groups), len(lists))
+	}
+	// Cross-group subresources retain their own response kind and
+	// inherit scope from their parent, including on a fresh RESTMapper.
+	found := map[string]metav1.APIResource{}
+	for _, list := range lists {
+		for _, r := range list.APIResources {
+			key := list.GroupVersion + "/" + r.Name
+			if _, exists := found[key]; exists {
+				t.Fatalf("duplicate resource %s", key)
+			}
+			found[key] = r
+		}
+	}
+	for _, tc := range []struct {
+		path, group, version, kind string
+		namespaced                 bool
+	}{
+		{"v1/nodes", "", "v1", "Node", false},
+		{"v1/pods/log", "", "v1", "Pod", true},
+		{"v1/pods/eviction", "policy", "v1", "Eviction", true},
+		{"v1/serviceaccounts/token", "authentication.k8s.io", "v1", "TokenRequest", true},
+		{"apps/v1/deployments/scale", "autoscaling", "v1", "Scale", true},
+		{"batch/v1/cronjobs", "batch", "v1", "CronJob", true},
+		{"metrics.k8s.io/v1beta1/pods", "metrics.k8s.io", "v1beta1", "PodMetrics", true},
+		{"kube32.io/v1/firmwarerollouts", "kube32.io", "v1", "FirmwareRollout", false},
+	} {
+		r := found[tc.path]
+		if r.Kind != tc.kind || r.Group != tc.group || r.Version != tc.version || r.Namespaced != tc.namespaced || len(r.Verbs) == 0 {
+			t.Errorf("%s: unexpected resource %+v", tc.path, r)
+		}
+	}
+}
 
 func typedClient(t *testing.T) *kubernetes.Clientset {
 	t.Helper()

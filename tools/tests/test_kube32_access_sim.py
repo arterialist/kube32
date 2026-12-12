@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 from pathlib import Path
 import ssl
@@ -180,3 +181,37 @@ class ServiceAccountAccess(Simulator):
 
         with ThreadPoolExecutor(max_workers=len(paths)) as pool:
             list(pool.map(discover, paths))
+
+    def test_discovery_and_lists_share_one_tls_session(self):
+        sample = "kube32" * 512
+        for i in range(12):
+            self.request(self.config, self.admin, 201, method="POST", body={
+                "metadata": {"name": f"sample-{i}"}, "data": {"sample": sample},
+            })
+        api = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=10)
+        self.addCleanup(api.close)
+        api.connect()
+        session = api.sock
+        v2 = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+        table = "application/json;as=Table;v=v1;g=meta.k8s.io"
+        for path, accept, kind in [
+            ("/api", v2, "APIGroupDiscoveryList"),
+            ("/apis", v2, "APIGroupDiscoveryList"),
+            (self.config, "application/json", "ConfigMapList"),
+            (self.config + "?limit=3", table, "Table"),
+            ("/api", "application/json", "APIVersions"),
+        ]:
+            api.request("GET", path, headers={"Authorization": "Bearer " + self.admin, "Accept": accept})
+            response = api.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), accept)
+            self.assertEqual(response.getheader("Vary"), "Accept")
+            self.assertTrue(response.chunked)
+            obj = json.loads(response.read())
+            self.assertEqual(obj["kind"], kind)
+            if kind == "ConfigMapList":
+                self.assertEqual([cm["data"]["sample"] for cm in obj["items"]], [sample] * 12)
+            if kind == "Table":
+                self.assertEqual(len(obj["rows"]), 3)
+                self.assertTrue(obj["metadata"]["continue"])
+            self.assertIs(api.sock, session)

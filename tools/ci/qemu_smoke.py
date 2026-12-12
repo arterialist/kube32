@@ -802,13 +802,17 @@ def check_credentials(control, serial, admin):
     context = ssl.create_default_context(cadata=pem)
     api = http.client.HTTPSConnection("127.0.0.1", API_PORT, context=context, timeout=25)
 
-    def call(path, token, status=200, method="GET", body=None):
+    def call(path, token, status=200, method="GET", body=None, accept=None):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if accept:
+            headers["Accept"] = accept + ",application/json"
         api.request(method, path, json.dumps(body) if body is not None else None, headers)
         reply = api.getresponse()
         payload = reply.read()
         if reply.status != status:
             raise RuntimeError(f"{method} {path} expected {status}, got {reply.status}")
+        if accept and (reply.getheader("Content-Type") != accept or reply.getheader("Vary") != "Accept"):
+            raise RuntimeError(f"Unexpected discovery headers for {path}")
         return json.loads(payload) if payload else None
 
     try:
@@ -825,6 +829,18 @@ def check_credentials(control, serial, admin):
         token = call(accounts + "/monitor/token", admin, 201, "POST", {
             "kind": "TokenRequest", "apiVersion": "authentication.k8s.io/v1", "spec": {"expirationSeconds": 600}
         })["status"]["token"]
+        v2 = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+        core = call("/api", token, accept=v2)
+        session = api.sock
+        other = call("/apis", token, accept=v2)
+        if session is None or api.sock is not session:
+            raise RuntimeError("S3 dropped the TLS session between discovery requests")
+        if (core["kind"] != "APIGroupDiscoveryList" or len(core["items"]) != 1
+                or core["items"][0]["metadata"]["name"] != "" or other["kind"] != "APIGroupDiscoveryList"
+                or not {"apps", "batch", "kube32.io", "rbac.authorization.k8s.io"}.issubset(
+                    item["metadata"]["name"] for item in other["items"])):
+            raise RuntimeError("Incomplete S3 API discovery")
+        print("S3 streamed core and named discovery over one verified TLS connection", flush=True)
         if call(PODS, token)["kind"] != "PodList":
             raise RuntimeError("ServiceAccount could not list Pods")
         call("/api/v1/pods", token, 403)

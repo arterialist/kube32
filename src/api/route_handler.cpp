@@ -8,6 +8,7 @@
 #include "api/selectors.hpp"
 #include "api/watch_hub.hpp"
 #include "api/version_info.hpp"
+#include "api/discovery.hpp"
 #include "controller/disruption_budget.hpp"
 #include "controller/local_volume.hpp"
 #include "controller/namespace_controller.hpp"
@@ -565,29 +566,9 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::DiscoveryApiV1;
         return match;
     }
-    if (path == "/apis/apps/v1") {
-        match.category = RouteCategory::DiscoveryApisAppsV1;
-        return match;
-    }
-    if (path == "/apis/events.k8s.io/v1") {
-        match.category = RouteCategory::DiscoveryApisEventsV1;
-        return match;
-    }
-    if (path == "/apis/apps") {
-        match.category = RouteCategory::DiscoveryApisAppsGroup;
-        return match;
-    }
-    if (path == "/apis/events.k8s.io") {
-        match.category = RouteCategory::DiscoveryApisEventsGroup;
-        return match;
-    }
-    if (path == "/apis/metrics.k8s.io") {
-        match.category = RouteCategory::DiscoveryApisMetricsGroup;
-        return match;
-    }
-    if (path == "/apis/metrics.k8s.io/v1beta1") {
-        match.category = RouteCategory::DiscoveryApisMetricsV1beta1;
-        return match;
+    if (path.rfind("/apis/", 0) == 0) {
+        match.category = group_discovery_route(path);
+        if (match.category != RouteCategory::NotFound) return match;
     }
     static constexpr std::string_view kMetricsPrefix = "/apis/metrics.k8s.io/v1beta1/";
     if (path.rfind(kMetricsPrefix, 0) == 0) {
@@ -668,26 +649,6 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::DeploymentsNsCollection;
         return match;
     }
-    if (path == "/apis/coordination.k8s.io" || path == "/apis/coordination.k8s.io/v1") {
-        match.category = RouteCategory::DiscoveryApisCoordinationV1;
-        return match;
-    }
-    if (path == "/apis/authorization.k8s.io" || path == "/apis/authorization.k8s.io/v1") {
-        match.category = RouteCategory::DiscoveryApisAuthorizationV1;
-        return match;
-    }
-    if (path == "/apis/batch" || path == "/apis/batch/v1") {
-        match.category = RouteCategory::DiscoveryApisBatchV1;
-        return match;
-    }
-    if (path == "/apis/authentication.k8s.io" || path == "/apis/authentication.k8s.io/v1") {
-        match.category = path.back() == '1' ? RouteCategory::DiscoveryAuthenticationV1 : RouteCategory::DiscoveryAuthenticationGroup;
-        return match;
-    }
-    if (path == "/apis/rbac.authorization.k8s.io" || path == "/apis/rbac.authorization.k8s.io/v1") {
-        match.category = path.back() == '1' ? RouteCategory::DiscoveryRbacV1 : RouteCategory::DiscoveryRbacGroup;
-        return match;
-    }
     static constexpr std::string_view kRbac = "/apis/rbac.authorization.k8s.io/v1/";
     if (path.rfind(kRbac, 0) == 0) {
         auto rest = path.substr(kRbac.size());
@@ -732,14 +693,6 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     // Endpoints (core/v1) and EndpointSlices (discovery.k8s.io/v1)
     if (path == "/api/v1/endpoints") {
         match.category = RouteCategory::EndpointsCollection;
-        return match;
-    }
-    if (path == "/apis/discovery.k8s.io") {
-        match.category = RouteCategory::DiscoveryApisDiscoveryGroup;
-        return match;
-    }
-    if (path == "/apis/discovery.k8s.io/v1") {
-        match.category = RouteCategory::DiscoveryApisDiscoveryV1;
         return match;
     }
     if (path == "/apis/discovery.k8s.io/v1/endpointslices") {
@@ -1063,14 +1016,6 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     }
 
     // 7. kube32.io FirmwareRollouts (cluster-scoped) and Devices (namespaced)
-    if (path == "/apis/kube32.io") {
-        match.category = RouteCategory::DiscoveryApisKube32Group;
-        return match;
-    }
-    if (path == "/apis/kube32.io/v1") {
-        match.category = RouteCategory::DiscoveryApisKube32V1;
-        return match;
-    }
     static constexpr std::string_view kRolloutsPrefix = "/apis/kube32.io/v1/firmwarerollouts";
     if (path.rfind(kRolloutsPrefix, 0) == 0) {
         std::string_view rest = path.substr(kRolloutsPrefix.size());
@@ -1152,10 +1097,6 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         }
     }
 
-    if (path == "/apis/policy" || path == "/apis/policy/v1") {
-        match.category = path == "/apis/policy" ? RouteCategory::DiscoveryApisPolicyGroup : RouteCategory::DiscoveryApisPolicyV1;
-        return match;
-    }
     if (path == "/apis/policy/v1/poddisruptionbudgets") {
         match.category = RouteCategory::PodDisruptionBudgetsCollection;
         match.api_group = "policy";
@@ -1185,14 +1126,6 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     }
 
     // 8. networking.k8s.io Ingresses and NetworkPolicies
-    if (path == "/apis/networking.k8s.io") {
-        match.category = RouteCategory::DiscoveryApisNetworkingGroup;
-        return match;
-    }
-    if (path == "/apis/networking.k8s.io/v1") {
-        match.category = RouteCategory::DiscoveryApisNetworkingV1;
-        return match;
-    }
     if (path == "/apis/networking.k8s.io/v1/ingresses") {
         match.category = RouteCategory::IngressesCollection;
         match.api_group = "networking.k8s.io";
@@ -1264,8 +1197,8 @@ static std::string scale_json(const std::string& name, const std::string& ns, co
            "\"status\":{\"replicas\":" + std::to_string(observed) + "}}";
 }
 
-// Plain connections can send one chunk at a time. TLS keeps the session
-// alive between requests, so it gets a Content-Length response.
+// On both transports stream one chunk at a time. Only an in-process
+// caller without a socket needs the entire serialized response in RAM.
 static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& info, JsonRows jsons,
                                   const ListMetadata& meta, osal::Socket* sock = nullptr) {
     const std::string_view kind(info.kind);
@@ -1274,6 +1207,7 @@ static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& in
     HttpResponse resp;
     resp.status_code = 200;
     resp.content_type = table ? "application/json;as=Table;v=v1;g=meta.k8s.io" : "application/json";
+    resp.vary_accept = true;
     if (req.method == HttpMethod::Head) return resp;
 
     auto write = [&](ChunkedStreamWriter& writer) {
@@ -1283,11 +1217,13 @@ static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& in
         if (kind == "Deployment") return TableSerializer::serialize_deployments_table_from_json(writer, jsons, meta);
         return TableSerializer::serialize_generic_table(writer, kind, jsons, meta);
     };
-    if (sock && !sock->is_tls()) {
+    if (sock) {
         resp.is_chunked = true;
         try {
-            ChunkedStreamWriter writer(*sock);
-            if (!write(writer)) resp.status_code = 503;
+            const bool keep_alive = sock->is_tls() && req.keep_alive;
+            ChunkedStreamWriter writer(*sock, keep_alive, resp.vary_accept);
+            if (write(writer)) resp.chunk_keep_alive = keep_alive;
+            else resp.status_code = 503;
         } catch (const std::bad_alloc&) {
             // Every serializer writes its headers before parsing any rows.
             // Close an incomplete chunked response without a second status line.
@@ -1508,33 +1444,14 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
     }
 
     switch (match.category) {
-        case RouteCategory::DiscoveryApisAppsGroup:
-        case RouteCategory::DiscoveryApisEventsGroup:
-        case RouteCategory::DiscoveryApisMetricsGroup:
-        case RouteCategory::DiscoveryApisMetricsV1beta1:
         case RouteCategory::DiscoveryVersion:
         case RouteCategory::DiscoveryApi:
         case RouteCategory::DiscoveryApis:
         case RouteCategory::DiscoveryApiV1:
-        case RouteCategory::DiscoveryApisAppsV1:
-        case RouteCategory::DiscoveryApisEventsV1:
-        case RouteCategory::DiscoveryApisCoordinationV1:
-        case RouteCategory::DiscoveryApisAuthorizationV1:
-        case RouteCategory::DiscoveryRbacGroup:
-        case RouteCategory::DiscoveryRbacV1:
-        case RouteCategory::DiscoveryAuthenticationGroup:
-        case RouteCategory::DiscoveryAuthenticationV1:
-        case RouteCategory::DiscoveryApisBatchV1:
-        case RouteCategory::DiscoveryApisPolicyGroup:
-        case RouteCategory::DiscoveryApisPolicyV1:
-        case RouteCategory::DiscoveryApisNetworkingGroup:
-        case RouteCategory::DiscoveryApisNetworkingV1:
-        case RouteCategory::DiscoveryApisDiscoveryGroup:
-        case RouteCategory::DiscoveryApisDiscoveryV1:
-        case RouteCategory::DiscoveryApisKube32Group:
-        case RouteCategory::DiscoveryApisKube32V1:
+        case RouteCategory::DiscoveryGroup:
+        case RouteCategory::DiscoveryGroupVersion:
         case RouteCategory::DiscoveryOpenApiV3:
-            return handle_discovery(req, match.category);
+            return handle_discovery(req, match.category, client_sock);
 
         case RouteCategory::ClaimsCollection:
         case RouteCategory::ClaimItem:
@@ -1699,268 +1616,20 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
     }
 }
 
-HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategory category) {
-    if (req.method != HttpMethod::Get && req.method != HttpMethod::Head) {
-        if (category == RouteCategory::DiscoveryApis) {
-            return make_status(405, "MethodNotAllowed", "DELETE not allowed on root APIGroupList /apis");
-        }
-        return make_status(405, "MethodNotAllowed", 
+HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategory category, osal::Socket* socket) {
+    if (req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+        return make_status(405, "MethodNotAllowed",
                            std::string(http_method_str(req.method)) + " not allowed on discovery endpoint " + req.path);
-    }
-
     HttpResponse resp;
-    resp.status_code = 200;
-    resp.content_type = "application/json";
-
-    switch (category) {
-        case RouteCategory::DiscoveryVersion:
-            resp.body = version_json();
-            break;
-
-        case RouteCategory::DiscoveryApi:
-            resp.body = "{\"kind\":\"APIVersions\",\"versions\":[\"v1\"],"
-                        "\"serverAddressByClientCIDRs\":[{\"clientCIDR\":\"0.0.0.0/0\",\"serverAddress\":\"127.0.0.1:6443\"}]}";
-            break;
-
-        case RouteCategory::DiscoveryApis:
-            resp.body = "{\"kind\":\"APIGroupList\",\"apiVersion\":\"v1\",\"groups\":["
-                        R"({"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},)"
-                        R"({"name":"authentication.k8s.io","versions":[{"groupVersion":"authentication.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"authentication.k8s.io/v1","version":"v1"}},)"
-                        "{\"name\":\"authorization.k8s.io\",\"versions\":[{\"groupVersion\":\"authorization.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"authorization.k8s.io/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"apps\",\"versions\":[{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"batch\",\"versions\":[{\"groupVersion\":\"batch/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"batch/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"policy\",\"versions\":[{\"groupVersion\":\"policy/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"policy/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"events.k8s.io\",\"versions\":[{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"coordination.k8s.io\",\"versions\":[{\"groupVersion\":\"coordination.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"coordination.k8s.io/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"networking.k8s.io\",\"versions\":[{\"groupVersion\":\"networking.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"networking.k8s.io/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"discovery.k8s.io\",\"versions\":[{\"groupVersion\":\"discovery.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"discovery.k8s.io/v1\",\"version\":\"v1\"}},"
-                        "{\"name\":\"metrics.k8s.io\",\"versions\":[{\"groupVersion\":\"metrics.k8s.io/v1beta1\",\"version\":\"v1beta1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"metrics.k8s.io/v1beta1\",\"version\":\"v1beta1\"}},"
-                        "{\"name\":\"kube32.io\",\"versions\":[{\"groupVersion\":\"kube32.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"kube32.io/v1\",\"version\":\"v1\"}}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisAppsGroup:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"apps\","
-                        "\"versions\":[{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisEventsGroup:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"events.k8s.io\","
-                        "\"versions\":[{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisMetricsGroup:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"metrics.k8s.io\","
-                        "\"versions\":[{\"groupVersion\":\"metrics.k8s.io/v1beta1\",\"version\":\"v1beta1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"metrics.k8s.io/v1beta1\",\"version\":\"v1beta1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisMetricsV1beta1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"metrics.k8s.io/v1beta1\",\"resources\":["
-                        "{\"name\":\"nodes\",\"singularName\":\"\",\"namespaced\":false,\"kind\":\"NodeMetrics\",\"verbs\":[\"get\",\"list\"]},"
-                        "{\"name\":\"pods\",\"singularName\":\"\",\"namespaced\":true,\"kind\":\"PodMetrics\",\"verbs\":[\"get\",\"list\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApiV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"v1\",\"resources\":["
-                        R"({"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]},)"
-                        R"({"name":"serviceaccounts/token","singularName":"","namespaced":true,"kind":"TokenRequest","group":"authentication.k8s.io","version":"v1","verbs":["create"]},)"
-                        "{\"name\":\"nodes\",\"singularName\":\"node\",\"namespaced\":false,\"kind\":\"Node\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"no\"]},"
-                        "{\"name\":\"nodes/status\",\"singularName\":\"node\",\"namespaced\":false,\"kind\":\"Node\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]},"
-                        "{\"name\":\"pods\",\"singularName\":\"pod\",\"namespaced\":true,\"kind\":\"Pod\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"po\"],\"categories\":[\"all\"]},"
-                        "{\"name\":\"pods/status\",\"singularName\":\"pod\",\"namespaced\":true,\"kind\":\"Pod\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]},"
-                        "{\"name\":\"services\",\"singularName\":\"service\",\"namespaced\":true,\"kind\":\"Service\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"svc\"],\"categories\":[\"all\"]},"
-                        "{\"name\":\"pods/log\",\"singularName\":\"pod\",\"namespaced\":true,\"kind\":\"Pod\","
-                        "\"verbs\":[\"get\"]},"
-                        "{\"name\":\"pods/eviction\",\"singularName\":\"pod\",\"namespaced\":true,\"group\":\"policy\",\"version\":\"v1\","
-                        "\"kind\":\"Eviction\",\"verbs\":[\"create\"]},"
-                        "{\"name\":\"namespaces\",\"singularName\":\"namespace\",\"namespaced\":false,\"kind\":\"Namespace\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ns\"]},"
-                        "{\"name\":\"namespaces/finalize\",\"singularName\":\"\",\"namespaced\":false,\"kind\":\"Namespace\","
-                        "\"verbs\":[\"update\"]},"
-                        "{\"name\":\"events\",\"singularName\":\"event\",\"namespaced\":true,\"kind\":\"Event\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"patch\",\"update\",\"delete\"],\"shortNames\":[\"ev\"]},"
-                        "{\"name\":\"configmaps\",\"singularName\":\"configmap\",\"namespaced\":true,\"kind\":\"ConfigMap\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"cm\"]},"
-                        R"({"name":"resourcequotas","singularName":"resourcequota","namespaced":true,"kind":"ResourceQuota",)"
-                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["quota"]},)"
-                        R"({"name":"resourcequotas/status","singularName":"","namespaced":true,"kind":"ResourceQuota","verbs":["get"]},)"
-                        R"({"name":"limitranges","singularName":"limitrange","namespaced":true,"kind":"LimitRange",)"
-                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["limits"]},)"
-                        "{\"name\":\"persistentvolumeclaims\",\"singularName\":\"persistentvolumeclaim\",\"namespaced\":true,"
-                        "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"pvc\"]},"
-                        "{\"name\":\"persistentvolumeclaims/status\",\"singularName\":\"\",\"namespaced\":true,"
-                        "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\"]},"
-                        "{\"name\":\"secrets\",\"singularName\":\"secret\",\"namespaced\":true,\"kind\":\"Secret\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"]},"
-                        "{\"name\":\"endpoints\",\"singularName\":\"endpoints\",\"namespaced\":true,\"kind\":\"Endpoints\","
-                        "\"verbs\":[\"get\",\"list\"],\"shortNames\":[\"ep\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisAppsV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"apps/v1\",\"resources\":["
-                        "{\"name\":\"deployments\",\"singularName\":\"deployment\",\"namespaced\":true,\"kind\":\"Deployment\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"deploy\"],\"categories\":[\"all\"]},"
-                        R"({"name":"replicasets","singularName":"replicaset","namespaced":true,"kind":"ReplicaSet","verbs":["get","list","watch"],"shortNames":["rs"],"categories":["all"]},)"
-                        R"({"name":"replicasets/status","singularName":"","namespaced":true,"kind":"ReplicaSet","verbs":["get"]},)"
-                        "{\"name\":\"daemonsets\",\"singularName\":\"daemonset\",\"namespaced\":true,\"kind\":\"DaemonSet\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ds\"],\"categories\":[\"all\"]},"
-                        R"({"name":"daemonsets/status","singularName":"","namespaced":true,"kind":"DaemonSet","verbs":["get"]},)"
-                        "{\"name\":\"deployments/status\",\"singularName\":\"deployment\",\"namespaced\":true,\"kind\":\"Deployment\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]},"
-                        "{\"name\":\"deployments/scale\",\"singularName\":\"deployment\",\"namespaced\":true,\"group\":\"autoscaling\",\"version\":\"v1\",\"kind\":\"Scale\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisPolicyGroup:
-            resp.body = R"({"kind":"APIGroup","apiVersion":"v1","name":"policy","versions":[{"groupVersion":"policy/v1","version":"v1"}],"preferredVersion":{"groupVersion":"policy/v1","version":"v1"}})";
-            break;
-
-        case RouteCategory::DiscoveryApisPolicyV1:
-            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"policy/v1","resources":[)"
-                        R"({"name":"poddisruptionbudgets","singularName":"poddisruptionbudget","namespaced":true,"kind":"PodDisruptionBudget",)"
-                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["pdb"]},)"
-                        R"({"name":"poddisruptionbudgets/status","singularName":"","namespaced":true,"kind":"PodDisruptionBudget","verbs":["get"]}]})";
-            break;
-
-        case RouteCategory::DiscoveryApisNetworkingGroup:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"networking.k8s.io\","
-                        "\"versions\":[{\"groupVersion\":\"networking.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"networking.k8s.io/v1\",\"version\":\"v1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisNetworkingV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"networking.k8s.io/v1\",\"resources\":["
-                        "{\"name\":\"ingresses\",\"singularName\":\"ingress\",\"namespaced\":true,\"kind\":\"Ingress\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ing\"]},"
-                        "{\"name\":\"networkpolicies\",\"singularName\":\"networkpolicy\",\"namespaced\":true,\"kind\":\"NetworkPolicy\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"netpol\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisDiscoveryGroup:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"discovery.k8s.io\","
-                        "\"versions\":[{\"groupVersion\":\"discovery.k8s.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"discovery.k8s.io/v1\",\"version\":\"v1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisDiscoveryV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"discovery.k8s.io/v1\",\"resources\":["
-                        "{\"name\":\"endpointslices\",\"singularName\":\"endpointslice\",\"namespaced\":true,\"kind\":\"EndpointSlice\","
-                        "\"verbs\":[\"get\",\"list\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisKube32Group:
-            resp.body = "{\"kind\":\"APIGroup\",\"apiVersion\":\"v1\",\"name\":\"kube32.io\","
-                        "\"versions\":[{\"groupVersion\":\"kube32.io/v1\",\"version\":\"v1\"}],"
-                        "\"preferredVersion\":{\"groupVersion\":\"kube32.io/v1\",\"version\":\"v1\"}}";
-            break;
-
-        case RouteCategory::DiscoveryApisKube32V1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"kube32.io/v1\",\"resources\":["
-                        "{\"name\":\"firmwarerollouts\",\"singularName\":\"firmwarerollout\",\"namespaced\":false,\"kind\":\"FirmwareRollout\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"fwr\"]},"
-                        "{\"name\":\"devices\",\"singularName\":\"device\",\"namespaced\":true,\"kind\":\"Device\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"dev\"]},"
-                        "{\"name\":\"devices/status\",\"singularName\":\"device\",\"namespaced\":true,\"kind\":\"Device\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]},"
-                        "{\"name\":\"devices/activate\",\"singularName\":\"device\",\"namespaced\":true,\"kind\":\"Status\","
-                        "\"verbs\":[\"create\"]},"
-                        "{\"name\":\"checkpoints\",\"singularName\":\"checkpoint\",\"namespaced\":true,\"kind\":\"Checkpoint\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ckpt\"]},"
-                        "{\"name\":\"checkpoints/status\",\"singularName\":\"checkpoint\",\"namespaced\":true,\"kind\":\"Checkpoint\","
-                        "\"verbs\":[\"get\",\"patch\",\"update\"]},"
-                        "{\"name\":\"checkpoints/data\",\"singularName\":\"checkpoint\",\"namespaced\":true,\"kind\":\"Checkpoint\","
-                        "\"verbs\":[\"get\",\"update\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisBatchV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"batch/v1\",\"resources\":["
-                        "{\"name\":\"jobs\",\"singularName\":\"job\",\"namespaced\":true,\"kind\":\"Job\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"job\"],\"categories\":[\"all\"]},"
-                        R"({"name":"jobs/status","singularName":"","namespaced":true,"kind":"Job","verbs":["get"]},)"
-                        R"({"name":"cronjobs","singularName":"cronjob","namespaced":true,"kind":"CronJob",)"
-                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cj"],"categories":["all"]},)"
-                        R"({"name":"cronjobs/status","singularName":"","namespaced":true,"kind":"CronJob","verbs":["get"]})"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisEventsV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"events.k8s.io/v1\",\"resources\":["
-                        "{\"name\":\"events\",\"singularName\":\"event\",\"namespaced\":true,\"kind\":\"Event\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"patch\",\"update\",\"delete\"],\"shortNames\":[\"ev\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisCoordinationV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"coordination.k8s.io/v1\",\"resources\":["
-                        "{\"name\":\"leases\",\"singularName\":\"lease\",\"namespaced\":true,\"kind\":\"Lease\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryApisAuthorizationV1:
-            resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"authorization.k8s.io/v1\",\"resources\":["
-                        "{\"name\":\"selfsubjectaccessreviews\",\"singularName\":\"selfsubjectaccessreview\",\"namespaced\":false,\"kind\":\"SelfSubjectAccessReview\",\"verbs\":[\"create\"]},"
-                        "{\"name\":\"selfsubjectrulesreviews\",\"singularName\":\"selfsubjectrulesreview\",\"namespaced\":false,\"kind\":\"SelfSubjectRulesReview\",\"verbs\":[\"create\"]}"
-                        "]}";
-            break;
-
-        case RouteCategory::DiscoveryAuthenticationGroup:
-        case RouteCategory::DiscoveryRbacGroup: {
-            std::string group = category == RouteCategory::DiscoveryRbacGroup ? models::kRbacGroup : "authentication.k8s.io";
-            const auto version = R"({"groupVersion":")" + group + R"(/v1","version":"v1"})";
-            resp.body = R"({"kind":"APIGroup","apiVersion":"v1","name":")" + group +
-                        R"(","versions":[)" + version + R"(],"preferredVersion":)" + version + "}";
-            break;
-        }
-
-        case RouteCategory::DiscoveryRbacV1:
-            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[)"
-                        R"({"name":"roles","singularName":"role","namespaced":true,"kind":"Role","verbs":["get","list","watch","create","update","patch","delete"]},)"
-                        R"({"name":"rolebindings","singularName":"rolebinding","namespaced":true,"kind":"RoleBinding","verbs":["get","list","watch","create","update","patch","delete"]}]})";
-            break;
-
-        case RouteCategory::DiscoveryAuthenticationV1:
-            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"authentication.k8s.io/v1","resources":[)"
-                        R"({"name":"selfsubjectreviews","singularName":"selfsubjectreview","namespaced":false,"kind":"SelfSubjectReview","verbs":["create"]}]})";
-            break;
-
-        case RouteCategory::DiscoveryOpenApiV3:
-            resp.body = openapi_v3_document(req.path);
-            if (resp.body.empty()) return make_status(404, "NotFound", "no OpenAPI document for " + req.path);
-            break;
-
-        default:
-            return make_status(404, "NotFound", "Endpoint not found: " + req.path);
+    if (category == RouteCategory::DiscoveryVersion) {
+        if (req.method != HttpMethod::Head) resp.body = version_json();
+    } else if (category == RouteCategory::DiscoveryOpenApiV3) {
+        resp.body = openapi_v3_document(req.path);
+        if (resp.body.empty()) return make_status(404, "NotFound", "no OpenAPI document for " + req.path);
+        if (req.method == HttpMethod::Head) resp.body.clear();
+    } else {
+        return serve_discovery(req, category, socket);
     }
-
-    if (req.method == HttpMethod::Head) {
-        resp.body = "";
-    }
-
     return resp;
 }
 
