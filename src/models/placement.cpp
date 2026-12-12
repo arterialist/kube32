@@ -1,4 +1,5 @@
 #include "models/placement.hpp"
+#include "models/label_selector.hpp"
 #include "models/tolerations.hpp"
 
 #include <charconv>
@@ -47,6 +48,60 @@ std::string check_tolerations(const JsonValue& list) {
                 seconds->num_val != std::trunc(seconds->num_val))
                 return "tolerations.tolerationSeconds must be an integer";
         }
+    }
+    return {};
+}
+
+// These keys refine the selector with labels from the incoming Pod, such
+// as pod-template-hash. A key can participate in only one requirement.
+std::string check_selector_keys(const JsonValue& term, const JsonValue* selector, const char* key) {
+    const auto* keys = field(term, key);
+    if (!keys) return {};
+    if (!keys->is_array()) return std::string(key) + " must be a list";
+    if (!keys->arr_val.empty() && !selector) return std::string(key) + " requires labelSelector";
+    for (const auto& k : keys->arr_val) {
+        if (!k.is_string() || k.str_val.empty()) return std::string(key) + " must contain nonempty label keys";
+        if (selector_has_key(*selector, k.str_val)) return std::string(key) + " conflicts with labelSelector for " + k.str_val;
+        for (const auto& prev : keys->arr_val) {
+            if (&prev == &k) break;
+            if (k.str_val == prev.str_val) return std::string(key) + " must contain unique keys";
+        }
+    }
+    return {};
+}
+
+bool positive_int(const JsonValue* v) {
+    return v && v->is_number() && v->num_val >= 1 && v->num_val <= INT32_MAX && v->num_val == std::trunc(v->num_val);
+}
+
+std::string check_spread(const JsonValue& list) {
+    if (!list.is_array()) return "topologySpreadConstraints must be an array";
+    size_t i = 0;
+    for (const auto& rule : list.arr_val) {
+        const std::string path = "topologySpreadConstraints[" + std::to_string(i++) + "].";
+        const auto key = rule.get_string("topologyKey");
+        if (key.empty()) return path + "topologyKey is required";
+        if (!positive_int(rule.get("maxSkew"))) return path + "maxSkew must be a positive integer";
+        const auto action = rule.get_string("whenUnsatisfiable");
+        if (action != "DoNotSchedule" && action != "ScheduleAnyway")
+            return path + "whenUnsatisfiable must be DoNotSchedule or ScheduleAnyway";
+        if (const auto* min = field(rule, "minDomains")) {
+            if (!positive_int(min)) return path + "minDomains must be a positive integer";
+            if (action != "DoNotSchedule") return path + "minDomains requires DoNotSchedule";
+        }
+        for (const auto* policy : {"nodeTaintsPolicy", "nodeAffinityPolicy"}) {
+            if (const auto* v = field(rule, policy); v && v->str_val != "Honor" && v->str_val != "Ignore")
+                return path + policy + " must be Honor or Ignore";
+        }
+        for (const auto& prev : list.arr_val) {
+            if (&prev == &rule) break;
+            if (key == prev.get_string("topologyKey") && action == prev.get_string("whenUnsatisfiable"))
+                return path + "topologyKey and whenUnsatisfiable must be unique together";
+        }
+        const auto* selector = field(rule, "labelSelector");
+        std::string why;
+        if (!validate_label_selector(selector, path + "labelSelector", why)) return why;
+        if (why = check_selector_keys(rule, selector, "matchLabelKeys"); !why.empty()) return path + why;
     }
     return {};
 }
@@ -155,6 +210,9 @@ std::string validate_pod_placement(const JsonValue& spec) {
     }
     if (const auto* list = field(spec, "tolerations")) {
         if (auto why = check_tolerations(*list); !why.empty()) return why;
+    }
+    if (const auto* spread = field(spec, "topologySpreadConstraints")) {
+        if (auto why = check_spread(*spread); !why.empty()) return why;
     }
     const auto* affinity = field(spec, "affinity");
     if (!affinity) return {};

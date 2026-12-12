@@ -91,6 +91,7 @@ set(KUBE32_APP_SRCS
     models/kube_models.cpp
     models/deployment.cpp
     models/json_patch.cpp
+    models/label_selector.cpp
     models/placement.cpp
     models/tolerations.cpp
     models/device.cpp
@@ -137,6 +138,7 @@ set(KUBE32_APP_SRCS
     app/improv_serial.cpp
     embedded/embedded_blobs_esp.cpp
     scheduler/scheduler.cpp
+    scheduler/topology.cpp
     storage/littlefs_journal.cpp
     storage/flash_log.cpp
     storage/blob_store.cpp

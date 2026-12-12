@@ -1,0 +1,16 @@
+#pragma once
+
+#include "models/kube_models.hpp"
+
+namespace kube32::models {
+
+// metav1.LabelSelector, shared by network policy and workload placement.
+// An absent selector matches nothing. An empty object matches every label set.
+bool validate_label_selector(const JsonValue* selector, const std::string& field, std::string& error);
+bool matches_labels(const JsonValue* selector, const JsonValue* labels);
+
+// A selector key bound to the incoming Pod's value must not also appear
+// explicitly in the selector.
+bool selector_has_key(const JsonValue& selector, std::string_view key);
+
+} // namespace kube32::models

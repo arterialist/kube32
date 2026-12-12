@@ -129,7 +129,7 @@ def control_ready():
         return node
 
 
-def exercise(control, worker):
+def exercise(control, worker, cp):
     node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
@@ -207,6 +207,44 @@ def exercise(control, worker):
     wait_for("NoExecute eviction and a Pending replacement", replaced, control, worker)
     request(DEPLOYMENTS + "/probe", "DELETE")
     wait_for("the worker to release the last pod", lambda: not request(PODS)["items"], control, worker)
+
+    # The S3 has room for both replicas. Require independent hosts, then
+    # make the scheduler re-evaluate the pending replica on the C3.
+    labels = {"app": "distributed"}
+    template["metadata"]["labels"] = labels
+    del template["spec"]["affinity"]
+    template["spec"]["topologySpreadConstraints"] = [
+        {"maxSkew": 1, "minDomains": 2, "topologyKey": "kubernetes.io/hostname",
+         "nodeTaintsPolicy": "Honor", "whenUnsatisfiable": "DoNotSchedule",
+         "labelSelector": {"matchLabels": labels}}
+    ]
+    request(DEPLOYMENTS, "POST", {
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "distributed"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": labels}, "template": template},
+    })
+
+    def waiting_for_host():
+        pods = request(PODS)["items"]
+        if len(pods) != 2:
+            return False
+        bound = [p for p in pods if p["spec"].get("nodeName")]
+        if len(bound) > 1:
+            raise RuntimeError("The S3 accepted both replicas despite minDomains=2")
+        return (len(bound) == 1 and bound[0]["spec"]["nodeName"] == cp and ready(bound[0])
+                and any("topology spread" in c.get("message", "") for p in pods
+                        for c in p["status"].get("conditions", [])))
+
+    wait_for("one S3 replica and a second replica waiting for a host", waiting_for_host, control, worker)
+    request(worker_path, "PATCH", {"spec": {"taints": None}})
+
+    def distributed():
+        pods = request(PODS)["items"]
+        return (len(pods) == 2 and all(ready(p) for p in pods)
+                and {p["spec"].get("nodeName") for p in pods} == {cp, node})
+
+    wait_for("two Ready replicas on separate boards", distributed, control, worker)
+    request(DEPLOYMENTS + "/distributed", "DELETE")
+    wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
 
 
 def serve_local(control, node):
@@ -290,7 +328,7 @@ def main():
         with process("esp32s3", control_cmd, work) as control:
             cp = wait_for("the FreeRTOS/xtensa control plane", control_ready, control, timeout=150)
             with process("esp32c3", worker_cmd, work) as worker:
-                exercise(control, worker)
+                exercise(control, worker, cp)
                 pod_uid = serve_local(control, cp)
             # Stop the VM immediately after the acknowledgement. No graceful
             # shutdown or final flush. Keep the same emulated flash and eFuses.

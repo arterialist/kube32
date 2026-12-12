@@ -81,7 +81,7 @@ uint64_t parse_quantity(const std::string& val) {
 // JsonValue Methods
 // =============================================================================
 
-const JsonValue* JsonValue::get(const std::string& key) const {
+const JsonValue* JsonValue::get(std::string_view key) const {
     if (type != JsonType::Object) return nullptr;
     for (const auto& kv : obj_val) {
         if (kv.first == key) return &kv.second;
@@ -89,7 +89,7 @@ const JsonValue* JsonValue::get(const std::string& key) const {
     return nullptr;
 }
 
-JsonValue* JsonValue::get_mut(const std::string& key) {
+JsonValue* JsonValue::get_mut(std::string_view key) {
     if (type != JsonType::Object) return nullptr;
     for (auto& kv : obj_val) {
         if (kv.first == key) return &kv.second;
@@ -122,13 +122,13 @@ bool JsonValue::remove(const std::string& key) {
     return false;
 }
 
-std::string JsonValue::get_string(const std::string& key, const std::string& def) const {
+std::string JsonValue::get_string(std::string_view key, const std::string& def) const {
     const JsonValue* v = get(key);
     if (v && v->is_string()) return v->str_val;
     return def;
 }
 
-int64_t JsonValue::get_int(const std::string& key, int64_t def) const {
+int64_t JsonValue::get_int(std::string_view key, int64_t def) const {
     const JsonValue* v = get(key);
     if (!v || !v->is_number() || std::isnan(v->num_val)) return def;
     // Numbers outside int64_t clamp to its range: casting them is undefined.
@@ -137,7 +137,7 @@ int64_t JsonValue::get_int(const std::string& key, int64_t def) const {
     return static_cast<int64_t>(v->num_val);
 }
 
-bool JsonValue::get_bool(const std::string& key, bool def) const {
+bool JsonValue::get_bool(std::string_view key, bool def) const {
     const JsonValue* v = get(key);
     if (v && v->is_bool()) return v->bool_val;
     return def;

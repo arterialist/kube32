@@ -38,14 +38,14 @@ struct JsonValue {
     bool is_array() const { return type == JsonType::Array; }
     bool is_object() const { return type == JsonType::Object; }
 
-    const JsonValue* get(const std::string& key) const;
-    JsonValue* get_mut(const std::string& key);
+    const JsonValue* get(std::string_view key) const;
+    JsonValue* get_mut(std::string_view key);
     void set(const std::string& key, JsonValue val);
     bool remove(const std::string& key);
 
-    std::string get_string(const std::string& key, const std::string& def = "") const;
-    int64_t get_int(const std::string& key, int64_t def = 0) const;
-    bool get_bool(const std::string& key, bool def = false) const;
+    std::string get_string(std::string_view key, const std::string& def = "") const;
+    int64_t get_int(std::string_view key, int64_t def = 0) const;
+    bool get_bool(std::string_view key, bool def = false) const;
 
     std::string to_string(bool pretty = false, int indent_level = 0) const;
 };

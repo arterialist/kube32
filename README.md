@@ -9,7 +9,7 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 
 ## Features
 
-- [Schedule pods on specific boards](docs/architecture/scheduler.md#reserve-a-board) with node selectors, required and weighted node affinity, taints and tolerations. [Roll out Deployments](docs/deployments.md) with availability budgets, readiness delays and progress deadlines.
+- [Schedule pods on specific boards](docs/architecture/scheduler.md#reserve-a-board) with node selectors, required and weighted node affinity, taints and tolerations. [Spread replicas across boards or zones](docs/architecture/scheduler.md#spread-replicas-across-boards) and [roll out Deployments](docs/deployments.md) with availability budgets, readiness delays and progress deadlines.
 - Kubernetes API serving Pod, Node, Namespace, Service, Endpoints, EndpointSlice, Ingress, NetworkPolicy, Deployment, DaemonSet, Job, ConfigMap, Secret, Lease, Event, Device, Checkpoint, FirmwareRollout, and metrics for `kubectl` and k9s, including watch streams, Table output, OpenAPI v3 validation, and log tailing.
 - WebAssembly pods in [wasm3](https://github.com/wasm3/wasm3) with SDKs and templates for Rust, C, and AssemblyScript, using either a request-handler ABI with `k32_handle` or an entry-point ABI with `app_main`, plus configurable memory limits and per-call gas budgets.
 - Service routing, HTTP Ingress with host and prefix rules, Server-Sent Events streams, embedded static asset bundles via `k32_resp_asset` and `StaticBundle`, and synchronous pod-to-pod HTTP calls via `k32_http_call`.

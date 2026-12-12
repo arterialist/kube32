@@ -1,4 +1,5 @@
 #include "scheduler/scheduler.hpp"
+#include "topology.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "models/kube_models.hpp"
@@ -196,6 +197,7 @@ static bool container_running(const models::JsonValue* status) {
 struct NodeUse {
     uint64_t version{0};
     ResourceSpec allocated;
+    size_t index{0};
 };
 using NodeUsage = std::map<std::string, NodeUse>;
 
@@ -211,7 +213,9 @@ using NodeUsage = std::map<std::string, NodeUse>;
 //   (Pending), containers waiting to restart, and pods that started after
 //   the node's last status write (the store's resourceVersion is one global
 //   counter, so a pod written after the node is newer than its report).
-static void account_pods(storage::Store& store, NodeUsage& nodes, const std::string& exclude_pod_key) {
+static void account_pods(storage::Store& store, NodeUsage& nodes, const std::string& exclude_pod_key,
+                         Topology* topology = nullptr, const models::JsonValue* preview = nullptr) {
+    const auto* moving = preview ? preview->get("uid") : nullptr;
     // Each pod is read in place and parsed once
     store.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
         if (!exclude_pod_key.empty() && key == exclude_pod_key) return true;
@@ -222,6 +226,14 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
 
         const models::JsonValue* spec = doc.get("spec");
         if (!spec || !spec->is_object()) return true;
+        // A checkpoint preview transfers the same Pod. Counting its old
+        // binding would make a move look like an additional replica.
+        if (moving && moving->is_string() && !moving->str_val.empty()) {
+            const auto* meta = doc.get("metadata");
+            const auto* uid = meta ? meta->get("uid") : nullptr;
+            if (uid && uid->str_val == moving->str_val && meta->get_string("name") == preview->get_string("name") &&
+                meta->get_string("namespace", "default") == preview->get_string("namespace", "default")) return true;
+        }
 
         auto node = nodes.find(spec->get_string("nodeName", ""));
         if (node == nodes.end()) return true;
@@ -230,6 +242,7 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
         const models::JsonValue* status = doc.get("status");
         std::string phase = status ? status->get_string("phase", "") : "";
         if (phase == "Succeeded" || phase == "Failed") return true;
+        if (topology && !topology->empty()) topology->account(node->second.index, doc);
         node->second.allocated.pods++;   // a pod count is not in any report: every bound pod counts
 
         ResourceSpec req = pod_resource_requests(doc);
@@ -823,10 +836,14 @@ private:
                 models::JsonValue doc;
                 if (models::parse_json(json, doc, err)) version = resource_version_of(doc);
             }
-            nodes[key.substr(sizeof(prefix) - 1)].version = version;
+            const size_t index = nodes.size();
+            auto& usage = nodes[key.substr(sizeof(prefix) - 1)];
+            usage.version = version;
+            usage.index = index;
             return true;
         });
-        account_pods(store_, nodes, exclude_pod_key);
+        Topology topology(pod_doc, nodes.size());
+        account_pods(store_, nodes, exclude_pod_key, &topology, event ? nullptr : pod_doc.get("metadata"));
 
         // Score one node at a time outside the store lock. Reuse its parsed
         // fields for all built-in filters. Map order breaks ties by name.
@@ -834,9 +851,23 @@ private:
         const auto* pod_spec = pod_doc.get("spec");
         int best_rank = 0;
         int64_t best_score = 0;
+        auto consider = [&](const std::string& name, int priority, int64_t score) {
+            if (winner.empty() || priority > best_rank || (priority == best_rank && score > best_score)) {
+                best_rank = priority;
+                winner = name;
+                best_score = score;
+            }
+        };
+        struct Candidate {
+            const std::string* name;
+            size_t index;
+            int priority;
+            int64_t score;
+        };
+        std::vector<Candidate> candidates;
+        if (!topology.empty()) candidates.reserve(nodes.size());
         std::map<std::string, size_t> reasons;
         for (const auto& [name, usage] : nodes) {
-            if (name == exclude_node) { ++reasons["node(s) were the node the pod leaves"]; continue; }
             std::string n_json;
             models::JsonValue n_doc;
             if (!store_.get(prefix + name, n_json).ok() || !models::parse_json(n_json, n_doc, err) ||
@@ -845,11 +876,16 @@ private:
                 continue;
             }
             std::string reason;
-            if (!schedulable(n_doc, pod_spec, reason) || !matches_pin(pod_doc, name, reason) || !matches_selector(pod_doc, n_doc, reason)) {
+            const bool selected = matches_selector(pod_doc, n_doc, reason);
+            const auto taints = pod_spec ? models::match_taints(*pod_spec, n_doc) : models::TaintMatch{};
+            // Inclusion in a topology's distribution is independent of
+            // feasibility (a full board still contributes to the skew).
+            if (!topology.empty()) topology.group(usage.index, n_doc, selected, !taints.blocking);
+            if (name == exclude_node) { ++reasons["node(s) were the node the pod leaves"]; continue; }
+            if (!schedulable(n_doc, pod_spec, reason) || !matches_pin(pod_doc, name, reason) || !selected) {
                 ++reasons[reason];
                 continue;
             }
-            const auto taints = pod_spec ? models::match_taints(*pod_spec, n_doc) : models::TaintMatch{};
             if (const auto* t = taints.blocking) {
                 ++reasons["node(s) had untolerated taint {" + t->get_string("key") + ": " + t->get_string("value") + "}"];
                 continue;
@@ -878,10 +914,15 @@ private:
             for (const auto& [scorer, weight] : scorers_) {
                 score += static_cast<int64_t>(scorer->score(in_out_pod_json, n_json, pod_req, node_alloc, node_used) * weight);
             }
-            if (winner.empty() || priority > best_rank || (priority == best_rank && score > best_score)) {
-                best_rank = priority;
-                winner = name;
-                best_score = score;
+            if (topology.empty()) consider(name, priority, score);
+            else candidates.push_back({&name, usage.index, priority, score});
+        }
+        if (!candidates.empty()) {
+            topology.finish();
+            for (auto& c : candidates) {
+                std::string reason;
+                if (topology.evaluate(c.index, c.score, reason)) consider(*c.name, c.priority, c.score);
+                else ++reasons[reason];
             }
         }
 

@@ -1,0 +1,87 @@
+#include "models/label_selector.hpp"
+
+namespace kube32::models {
+
+bool validate_label_selector(const JsonValue* sel, const std::string& field, std::string& why) {
+    auto fail = [](std::string& error, std::initializer_list<std::string_view> parts) {
+        error.clear();
+        for (auto part : parts) error.append(part);
+        return false;
+    };
+    if (!sel || sel->is_null()) return true;
+    if (!sel->is_object()) return fail(why, {field, ": must be an object"});
+    if (const JsonValue* ml = sel->get("matchLabels"); ml && !ml->is_null()) {
+        if (!ml->is_object()) return fail(why, {field, ".matchLabels: must be an object"});
+        for (const auto& kv : ml->obj_val) {
+            if (kv.first.empty()) return fail(why, {field, ".matchLabels: empty key"});
+            if (!kv.second.is_string()) return fail(why, {field, ".matchLabels[", kv.first, "]: must be a string"});
+        }
+    }
+    if (const JsonValue* me = sel->get("matchExpressions"); me && !me->is_null()) {
+        if (!me->is_array()) return fail(why, {field, ".matchExpressions: must be a list"});
+        for (size_t i = 0; i < me->arr_val.size(); ++i) {
+            const JsonValue& e = me->arr_val[i];
+            const std::string at = field + ".matchExpressions[" + std::to_string(i) + "]";
+            const std::string op = e.get_string("operator", "");
+            const JsonValue* values = e.get("values");
+            if (values && !values->is_null()) {
+                if (!values->is_array()) return fail(why, {at, ".values: must be a list"});
+                for (const auto& value : values->arr_val) {
+                    if (!value.is_string()) return fail(why, {at, ".values: must contain strings"});
+                }
+            }
+            const size_t n = (values && values->is_array()) ? values->arr_val.size() : 0;
+            if (e.get_string("key", "").empty()) return fail(why, {at, ".key: Required value"});
+            if (op == "In" || op == "NotIn") {
+                if (n == 0) return fail(why, {at, ".values: Required value: must be specified when `operator` is 'In' or 'NotIn'"});
+            } else if (op == "Exists" || op == "DoesNotExist") {
+                if (n != 0) return fail(why, {at, ".values: Forbidden: may not be specified when `operator` is 'Exists' or 'DoesNotExist'"});
+            } else {
+                return fail(why, {at, ".operator: Invalid value: \"", op, "\": not a valid selector operator"});
+            }
+        }
+    }
+    return true;
+}
+
+bool selector_has_key(const JsonValue& selector, std::string_view key) {
+    if (const auto* pairs = selector.get("matchLabels"); pairs && pairs->get(key)) return true;
+    if (const auto* expr = selector.get("matchExpressions")) {
+        for (const auto& e : expr->arr_val) if (e.get_string("key") == key) return true;
+    }
+    return false;
+}
+
+bool matches_labels(const JsonValue* selector, const JsonValue* labels) {
+    if (!selector || !selector->is_object()) return false;
+    if (const auto* pairs = selector->get("matchLabels")) {
+        for (const auto& [key, want] : pairs->obj_val) {
+            const auto* v = labels ? labels->get(key) : nullptr;
+            if (!v || !v->is_string() || !want.is_string() || v->str_val != want.str_val) return false;
+        }
+    }
+    if (const auto* expr = selector->get("matchExpressions")) {
+        for (const auto& e : expr->arr_val) {
+            const auto* key = e.get("key");
+            if (!key || !key->is_string()) return false;
+            const auto* v = labels ? labels->get(key->str_val) : nullptr;
+            const auto op = e.get_string("operator");
+            if (op == "Exists" || op == "DoesNotExist") {
+                if ((op == "Exists") != (v != nullptr)) return false;
+            } else if (op == "In" || op == "NotIn") {
+                const auto* list = e.get("values");
+                if (!list || list->arr_val.empty()) return false;
+                bool found = false;
+                if (v && v->is_string()) {
+                    for (const auto& item : list->arr_val) {
+                        if (item.is_string() && item.str_val == v->str_val) { found = true; break; }
+                    }
+                }
+                if ((op == "In") != found) return false;
+            } else return false;
+        }
+    }
+    return true;
+}
+
+} // namespace kube32::models

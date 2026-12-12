@@ -25,7 +25,7 @@ The scheduling loop handles unbound pods and pods whose node was deleted. It ski
 
 Passes are at least 3 s apart on hardware and `--reconcile-interval` apart on the simulator. An attempt that ends with the same verdict leaves the pod unchanged and records a `FailedScheduling` event.
 
-Each decision keeps just the name, revision and allocation counters for each Node. It reads bound Pods in one pass, then parses and scores one Node at a time. Run `build/test_api_memory --placement` after a host build to measure the temporary heap used by one decision. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods. It excludes the storage for the cluster itself. Larger individual manifests can require more space.
+Each decision reads bound Pods in one pass, then parses and scores one Node at a time. For topology rules the scheduler keeps counts per board and domain. Run `build/test_api_memory --placement` after a host build to measure the temporary heap used by one decision. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods, or 32 KiB with two spread constraints. It excludes the storage for the cluster itself. Larger individual manifests or more rules can require more space.
 
 ### Filters
 
@@ -40,6 +40,7 @@ Candidate nodes must pass each filter in order:
 7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
 8. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
 9. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
+10. The placement satisfies every hard topology spread constraint.
 
 Quantities follow Kubernetes: `Ki`, `Mi`, `Gi` are binary, `k`, `M`, `G` decimal, and `m` is milli. Unrecognized suffixes count as 0.
 
@@ -54,7 +55,27 @@ As kube-scheduler does, the scheduler subtracts the requests and Pod Overhead of
 
 Pin, bus and channel counts are what the kubelet reports unclaimed, so running pods are already included in them. For these, the scheduler subtracts only bound pods the report does not include yet: `Pending` pods, containers waiting to restart, and pods modified after the node's last status write.
 
-The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission. Outside the hardware-following case, the scheduler leaves individual `hardware.kube32.io/*` devices and `esp32.io/gpio-<N>` pin claims to the kubelet. Inter-pod affinity and topology spread are unsupported.
+The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission. Outside the hardware-following case, the scheduler leaves individual `hardware.kube32.io/*` devices and `esp32.io/gpio-<N>` pin claims to the kubelet. Inter-pod affinity is unsupported.
+
+### Spread replicas across boards
+
+On a cluster with at least three Ready boards, try the [three-replica Deployment](https://github.com/arterialist/kube32/blob/main/examples/spread.yaml).
+
+```sh
+kubectl apply -f examples/spread.yaml
+kubectl rollout status deployment/distributed --timeout=90s
+kubectl get pods -l app=distributed -o wide
+kubectl delete -f examples/spread.yaml
+```
+
+Each replica needs a different `kubernetes.io/hostname`. If a board picks up an untolerated `NoExecute` taint and only two boards remain eligible, the third replica waits. Inspect the Pending Pod with `kubectl describe pod`. Removing the taint lets the replacement start. For independent power supplies or sites, label the boards consistently and change `topologyKey` to that label.
+
+[Pod topology spread constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) in `spec.topologySpreadConstraints` apply at scheduling time. Label changes leave bound Pods in place.
+
+- Each distinct topology label value defines a domain. The scheduler counts non-terminating, unfinished Pods bound in the incoming Pod's namespace that match `labelSelector`. An empty selector `{}` matches all. An omitted selector matches none. Add `matchLabelKeys: [pod-template-hash]` to count each Deployment revision separately.
+- With `DoNotSchedule`, the projected count in the chosen domain may exceed the least populated domain by at most `maxSkew`. If the number of domains is below `minDomains` (default 1), that minimum is zero. A board missing a required topology label cannot take the Pod.
+- With `ScheduleAnyway`, each rule adds up to 100 points in favor of less populated domains. A board missing an optional key receives no spread preference. `minDomains` applies only to hard constraints.
+- By default the domain count respects the Pod's node selector and node affinity (`nodeAffinityPolicy: Honor`) and includes tainted boards (`nodeTaintsPolicy: Ignore`). Both policies support `Honor` and `Ignore`. They affect counting only. A full board can still contribute to the distribution.
 
 ### Reserve a board
 

@@ -9,11 +9,13 @@ import time
 import unittest
 import urllib.request
 
-from kube32_under_test import find_sim, free_port
+from kube32_under_test import REPO, find_sim, free_port
 
 
 @unittest.skipUnless(find_sim() and shutil.which("kubectl"), "requires kube32-sim and kubectl")
-class Operations(unittest.TestCase):
+class Simulator(unittest.TestCase):
+    workers = ""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="kube32-operations-")
         self.addCleanup(tmp.cleanup)
@@ -23,7 +25,7 @@ class Operations(unittest.TestCase):
         self.api = "http://127.0.0.1:%d" % self.port
         self.log = open(os.path.join(tmp.name, "sim.log"), "w+b")
         self.addCleanup(self.log.close)
-        self.command = [find_sim(), "--role", "standalone", "--workers", "", "--port", str(self.port),
+        self.command = [find_sim(), "--role", "standalone", "--workers", self.workers, "--port", str(self.port),
                         "--ipc-port", str(free_port()), "--pod-port", str(free_port()), "--reconcile-interval", "200",
                         "--enable-flash", "--data-dir", os.path.join(tmp.name, "data")]
         self.addCleanup(self.stop)
@@ -59,6 +61,47 @@ class Operations(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr if not success else result.stdout
 
+
+class MultiBoard(Simulator):
+    workers = "board-b,board-c"
+
+    def test_replica_spread(self):
+        sample = os.path.join(REPO, "examples", "spread.yaml")
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("apply", "-f", sample)
+        watch = ("rollout", "status", "deployment/distributed", "--timeout=25s")
+
+        def replicas():
+            return json.loads(self.kubectl("get", "pods", "-l", "app=distributed", "-o", "json"))["items"]
+
+        def running(pods):
+            return {p["spec"]["nodeName"]: p["metadata"]["uid"] for p in pods
+                    if p["status"]["phase"] == "Running" and "deletionTimestamp" not in p["metadata"]}
+
+        self.kubectl(*watch)
+        before = running(replicas())
+        self.assertEqual(len(before), 3)
+        evicted = before.pop("board-b")
+        self.kubectl("taint", "node", "board-b", "example.com/service=repair:NoExecute")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            pods = replicas()
+            pending = [p for p in pods if not p["spec"].get("nodeName")]
+            if len(pods) == 3 and len(pending) == 1 and running(pods) == before:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail(f"expected two surviving replicas and a pending replacement, got {pods}")
+        replacement = pending[0]
+        self.assertNotEqual(replacement["metadata"]["uid"], evicted)
+        self.assertIn("topology spread", str(replacement["status"]["conditions"]))
+        self.kubectl("taint", "node", "board-b", "example.com/service:NoExecute-")
+        self.kubectl(*watch)
+        self.assertEqual(running(replicas()), {**before, "board-b": replacement["metadata"]["uid"]})
+        self.kubectl("delete", "-f", sample)
+
+
+class Operations(Simulator):
     def test_probes_metrics_and_durable_acknowledgement(self):
         def inspect():
             self.assertEqual(self.kubectl("get", "--raw", "/livez"), "ok")

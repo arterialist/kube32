@@ -148,6 +148,7 @@ else()
         src/models/deployment.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp
+        src/models/label_selector.cpp
         src/models/placement.cpp
         src/models/tolerations.cpp
         src/models/device.cpp
@@ -180,6 +181,7 @@ else()
         src/api/checkpoint_api.cpp
         src/api/inline_images.cpp
         src/scheduler/scheduler.cpp
+        src/scheduler/topology.cpp
         src/hal/capability_firewall.cpp
         src/hal/sd_card.cpp
         src/hal/node_storage.cpp
@@ -393,6 +395,10 @@ else()
     )
     target_link_libraries(test_scheduler PRIVATE kube32_core)
     add_test(NAME test_scheduler COMMAND test_scheduler)
+
+    add_executable(test_topology tests/test_topology.cpp)
+    target_link_libraries(test_topology PRIVATE kube32_core)
+    add_test(NAME test_topology COMMAND test_topology)
 
     # 8. Scheduler quantity parsing, capacity boundaries and OCC binding
     add_executable(test_scheduler_edge_cases

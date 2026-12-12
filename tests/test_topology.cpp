@@ -1,0 +1,186 @@
+// Topology and label selection on a cluster small enough to fit a board.
+#include "api/route_handler.hpp"
+#include "mem/monotonic_arena.hpp"
+#include "models/placement.hpp"
+#include "scheduler/scheduler.hpp"
+
+#include <cassert>
+#include <iostream>
+#include <string>
+
+using namespace kube32;
+
+namespace {
+
+models::JsonValue parse(const std::string& json) {
+    models::JsonValue result;
+    std::string error;
+    const auto ok = models::parse_json(json, result, error);
+    if (!ok) std::cerr << error << ": " << json << std::endl;
+    assert(ok);
+    return result;
+}
+
+const std::string app = R"({"app":"probe","revision":"blue"})";
+const std::string selector = R"({"matchLabels":{"app":"probe"}})";
+
+std::string rule(const std::string& key = "zone", const std::string& action = "DoNotSchedule",
+                 const std::string& extra = "", const std::string& match = selector) {
+    return R"({"maxSkew":1,"topologyKey":")" + key + R"(","whenUnsatisfiable":")" + action +
+           R"(","labelSelector":)" + match + extra + "}";
+}
+
+std::string manifest(const std::string& rules, const std::string& extra = "", const std::string& labels = app,
+                     const std::string& ns = "default") {
+    return R"({"metadata":{"name":"new","namespace":")" + ns + R"(","labels":)" + labels +
+           R"(},"spec":{"containers":[{"name":"c","image":"wasm://embedded/echo:v1"}],"topologySpreadConstraints":[)" +
+           rules + "]" + extra + "}}";
+}
+
+struct Cluster {
+    std::unique_ptr<storage::Store> store = storage::create_radix_store(storage::StoreOptions{"", false});
+    std::unique_ptr<scheduler::Scheduler> scheduler = scheduler::create_scheduler(*store);
+
+    void node(const std::string& name, const std::string& zone, const std::string& spec = "{}", int memory = 1024) {
+        std::string json = R"({"metadata":{"name":")" + name + R"(","labels":{"kubernetes.io/hostname":")" + name +
+                           "\"" + (zone.empty() ? "" : R"(,"zone":")" + zone + "\"") + R"(}},"spec":)" + spec +
+                           R"(,"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"memory":")" +
+                           std::to_string(memory) + "Ki\"}}}";
+        assert(store->put("/registry/nodes/" + name, json, true).ok());
+    }
+
+    void bound(const std::string& name, const std::string& board, const std::string& labels = app,
+               const std::string& ns = "default", const std::string& phase = "Running", bool deleting = false,
+               const std::string& extra = "") {
+        const auto pod = R"({"metadata":{"name":")" + name + R"(","namespace":")" + ns + R"(","labels":)" + labels +
+                         (deleting ? R"(,"deletionTimestamp":"2026-01-02T03:04:05Z")" : "") +
+                         R"(},"spec":{"nodeName":")" + board + R"(","containers":[{}])" + extra +
+                         R"(},"status":{"phase":")" + phase + "\"}}";
+        assert(store->put("/registry/pods/" + ns + "/" + name, pod, true).ok());
+    }
+
+    scheduler::ScheduleResult pick(const std::string& pod) {
+        const auto doc = parse(pod);
+        assert(models::validate_pod_placement(*doc.get("spec")).empty());
+        return scheduler->pick_node(pod, "");
+    }
+};
+
+void spread_across_zones() {
+    Cluster c;
+    c.node("a", "west");
+    c.node("b", "west");
+    c.node("c", "east");
+    c.node("d", "");
+    c.bound("first", "a", app, "default", "Pending");
+    c.bound("wrong-app", "c", R"({"app":"clock"})");
+    c.bound("other-ns", "c", app, "tools");
+    c.bound("old", "c", app, "default", "Succeeded");
+    c.bound("stopping", "c", app, "default", "Running", true);
+    const auto pod = manifest(rule());
+    assert(c.pick(pod).target_node == "c");
+    // A full zone still counts. An unlabeled board cannot satisfy a hard key.
+    c.node("c", "east", "{}", 64);
+    const auto blocked = c.pick(pod);
+    assert(!blocked.scheduled);
+    assert(blocked.failure_reason.find("2 node(s) didn't match pod topology spread constraints") != std::string::npos);
+    assert(blocked.failure_reason.find("missing required label") != std::string::npos);
+    assert(blocked.failure_reason.find("Insufficient memory") != std::string::npos);
+    assert(c.pick(manifest(rule("zone", "ScheduleAnyway"))).target_node == "b");
+
+    // Two hard constraints: count all replicas in the zone and also
+    // spread within each zone. The board without a zone never contributes.
+    c.node("c", "east");
+    c.bound("second", "c");
+    assert(c.pick(manifest(rule() + "," + rule("kubernetes.io/hostname"))).target_node == "b");
+    c.bound("third", "b");
+    c.node("d", "east");
+    assert(c.pick(manifest(rule() + "," + rule("kubernetes.io/hostname"))).target_node == "d");
+}
+
+void domain_inclusion() {
+    Cluster c;
+    c.node("a", "west");
+    c.bound("first", "a");
+    assert(c.pick(manifest(rule())).target_node == "a");
+    assert(!c.pick(manifest(rule("zone", "DoNotSchedule", R"(,"minDomains":2)"))).scheduled);
+    c.node("b", "east", R"({"taints":[{"key":"reserve","effect":"NoSchedule"}]})");
+    // The default includes tainted boards in the skew calculation.
+    assert(!c.pick(manifest(rule())).scheduled);
+    assert(c.pick(manifest(rule("zone", "DoNotSchedule", R"(,"nodeTaintsPolicy":"Honor")"))).target_node == "a");
+    const std::string pin = R"(,"nodeSelector":{"zone":"west"})";
+    assert(c.pick(manifest(rule(), pin)).target_node == "a");
+    assert(!c.pick(manifest(rule("zone", "DoNotSchedule", R"(,"nodeAffinityPolicy":"Ignore")"), pin)).scheduled);
+    assert(c.pick(manifest(rule(), R"(,"tolerations":[{"operator":"Exists"}])")).target_node == "b");
+    // If the incoming Pod doesn't match its selector it won't add to the skew.
+    assert(c.pick(manifest(rule(), "", R"({"app":"clock"})")).target_node == "a");
+}
+
+void soft_and_revisions() {
+    Cluster c;
+    c.node("a", "west");
+    c.node("b", "east");
+    c.bound("blue", "a");
+    c.bound("green", "b", R"({"app":"probe","revision":"green"})");
+    const std::string match = R"({"matchExpressions":[{"key":"app","operator":"In","values":["probe","sensor"]},
+        {"key":"test","operator":"DoesNotExist"},{"key":"other","operator":"NotIn","values":["stale"]}]})";
+    const auto grouped = rule("zone", "ScheduleAnyway", R"(,"matchLabelKeys":["revision","absent"])", match);
+    assert(c.pick(manifest(grouped)).target_node == "b");
+    assert(c.pick(manifest(rule("zone", "ScheduleAnyway"))).target_node == "a");
+    assert(c.pick(manifest(rule("zone", "DoNotSchedule", R"(,"matchLabelKeys":["revision"])", match))).target_node == "b");
+    c.node("b", "east", R"({"unschedulable":true})");
+    assert(c.pick(manifest(grouped)).target_node == "a");
+}
+
+void preview_move() {
+    Cluster c;
+    c.node("a", "west");
+    c.node("b", "east");
+    c.bound("other", "b");
+    auto pod = parse(manifest(rule()));
+    auto& meta = *pod.get_mut("metadata");
+    meta.set("uid", parse(R"("original")"));
+    pod.get_mut("spec")->set("nodeName", parse(R"("a")"));
+    assert(c.store->put("/registry/pods/default/new", pod.to_string(), true).ok());
+    pod.get_mut("spec")->set("nodeName", parse(R"("")"));
+    // Removing the west binding would leave all replicas in east.
+    assert(!c.scheduler->pick_node(pod.to_string(), "a").scheduled);
+    // A new UID must still see both existing reservations.
+    meta.set("uid", parse(R"("new")"));
+    assert(c.scheduler->pick_node(pod.to_string(), "a").target_node == "b");
+}
+
+void validation() {
+    Cluster c;
+    api::RouteHandler api(*c.store, c.scheduler.get());
+    auto create = [&](const std::string& rules) {
+        mem::MonotonicArena arena;
+        api::HttpRequest req;
+        req.method = api::HttpMethod::Post;
+        req.path = "/api/v1/namespaces/default/pods";
+        req.body = manifest(rules);
+        return api.handle_request(req, arena);
+    };
+    for (const auto& bad : {rule(""), rule("zone", "BestEffort"), rule() + "," + rule(),
+                            rule("zone", "ScheduleAnyway", R"(,"minDomains":1)"),
+                            rule("zone", "DoNotSchedule", R"(,"minDomains":1.2)"),
+                            rule("zone", "DoNotSchedule", R"(,"nodeTaintsPolicy":"bad")"),
+                            rule("zone", "DoNotSchedule", R"(,"matchLabelKeys":["app"])"),
+                            rule("zone", "DoNotSchedule", "", R"({"matchExpressions":[{"key":"app","operator":"In","values":[3]}]})"),
+                            std::string(R"({"maxSkew":0,"topologyKey":"zone","whenUnsatisfiable":"DoNotSchedule"})")}) {
+        const auto response = create(bad);
+        assert(response.status_code == 422 && response.body.find("topologySpreadConstraints") != std::string::npos);
+    }
+    assert(create(rule() + "," + rule("zone", "ScheduleAnyway")).status_code == 201);
+}
+
+} // namespace
+
+int main() {
+    spread_across_zones();
+    domain_inclusion();
+    soft_and_revisions();
+    preview_move();
+    validation();
+    std::cout << "Topology placement tests passed" << std::endl;
+}

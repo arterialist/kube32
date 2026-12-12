@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: distributed
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: distributed
+  template:
+    metadata:
+      labels:
+        app: distributed
+    spec:
+      topologySpreadConstraints:
+        - topologyKey: kubernetes.io/hostname
+          maxSkew: 1
+          minDomains: 3
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: distributed
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: echo
+          image: wasm://embedded/echo:v1
+          resources:
+            requests:
+              memory: 32Ki
+            limits:
+              memory: 32Ki

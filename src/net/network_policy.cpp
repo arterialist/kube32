@@ -1,5 +1,6 @@
 #include "net/network_policy.hpp"
 #include "models/kube_models.hpp"
+#include "models/label_selector.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -72,36 +73,6 @@ std::string item(const std::string& field, size_t i) {
 
 constexpr const char* kBadCidr = "\": must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)";
 
-bool validate_selector(const models::JsonValue* sel, const std::string& field, std::string& why) {
-    if (!sel || sel->is_null()) return true;
-    if (!sel->is_object()) return fail(why, {field, ": must be an object"});
-    if (const models::JsonValue* ml = sel->get("matchLabels"); ml && !ml->is_null()) {
-        if (!ml->is_object()) return fail(why, {field, ".matchLabels: must be an object"});
-        for (const auto& kv : ml->obj_val) {
-            if (!kv.second.is_string()) return fail(why, {field, ".matchLabels[", kv.first, "]: must be a string"});
-        }
-    }
-    if (const models::JsonValue* me = sel->get("matchExpressions"); me && !me->is_null()) {
-        if (!me->is_array()) return fail(why, {field, ".matchExpressions: must be a list"});
-        for (size_t i = 0; i < me->arr_val.size(); ++i) {
-            const models::JsonValue& e = me->arr_val[i];
-            const std::string at = item(field + ".matchExpressions", i);
-            const std::string op = e.get_string("operator", "");
-            const models::JsonValue* values = e.get("values");
-            const size_t n = (values && values->is_array()) ? values->arr_val.size() : 0;
-            if (e.get_string("key", "").empty()) return fail(why, {at, ".key: Required value"});
-            if (op == "In" || op == "NotIn") {
-                if (n == 0) return fail(why, {at, ".values: Required value: must be specified when `operator` is 'In' or 'NotIn'"});
-            } else if (op == "Exists" || op == "DoesNotExist") {
-                if (n != 0) return fail(why, {at, ".values: Forbidden: may not be specified when `operator` is 'Exists' or 'DoesNotExist'"});
-            } else {
-                return fail(why, {at, ".operator: Invalid value: \"", op, "\": not a valid selector operator"});
-            }
-        }
-    }
-    return true;
-}
-
 bool validate_peers(const models::JsonValue* peers, const std::string& field, std::string& why) {
     if (!peers || peers->is_null()) return true;
     if (!peers->is_array()) return fail(why, {field, ": must be a list"});
@@ -115,7 +86,7 @@ bool validate_peers(const models::JsonValue* peers, const std::string& field, st
         const bool has_ib = ib && !ib->is_null();
         if (!has_sel && !has_ib) return fail(why, {at, ": Required value: must specify a peer"});
         if (has_sel && has_ib) return fail(why, {at, ": Forbidden: may not specify both ipBlock and another peer"});
-        if (!validate_selector(ps, at + ".podSelector", why) || !validate_selector(ns, at + ".namespaceSelector", why)) return false;
+        if (!models::validate_label_selector(ps, at + ".podSelector", why) || !models::validate_label_selector(ns, at + ".namespaceSelector", why)) return false;
         if (!has_ib) continue;
         const std::string cidr = ib->get_string("cidr", "");
         uint32_t net = 0, mask = 0;
@@ -381,7 +352,7 @@ bool validate_network_policy(const models::JsonValue& doc, std::string& why) {
     const models::JsonValue* spec = doc.get("spec");
     if (!spec || spec->is_null()) return true;
     if (!spec->is_object()) { why = "spec: must be an object"; return false; }
-    if (!validate_selector(spec->get("podSelector"), "spec.podSelector", why)) return false;
+    if (!models::validate_label_selector(spec->get("podSelector"), "spec.podSelector", why)) return false;
     if (const models::JsonValue* types = spec->get("policyTypes"); types && !types->is_null()) {
         if (!types->is_array() || types->arr_val.size() > 2) { why = "spec.policyTypes: Invalid value: may not have more than 2 values"; return false; }
         for (size_t i = 0; i < types->arr_val.size(); ++i) {
