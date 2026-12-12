@@ -10,7 +10,9 @@
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
-#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cassert>
 #include <cstdio>
 #include <functional>
@@ -31,22 +33,6 @@ static std::vector<uint8_t> corespin() {
 static long json_num(const std::string& body, const std::string& key) {
     const size_t p = body.find("\"" + key + "\":");
     return p == std::string::npos ? -1 : std::strtol(body.c_str() + p + key.size() + 3, nullptr, 10);
-}
-
-// The [start, end] times of the pod's last ticks
-static std::vector<std::pair<long, long>> spans(const std::string& body) {
-    std::vector<std::pair<long, long>> out;
-    size_t p = body.find("\"spans\":[");
-    if (p == std::string::npos) return out;
-    p += 9;
-    while ((p = body.find('[', p)) != std::string::npos) {
-        char* end = nullptr;
-        const long a = std::strtol(body.c_str() + p + 1, &end, 10);
-        const long b = std::strtol(end + 1, nullptr, 10);
-        out.emplace_back(a, b);
-        p = static_cast<size_t>(end - body.c_str());
-    }
-    return out;
 }
 
 static std::string stats(const std::string& pod) { return k32test::call_pod(pod, "/stats").body; }
@@ -70,33 +56,33 @@ static runtime::DeploySpec spec(std::vector<std::pair<std::string, std::string>>
     return s;
 }
 
-// Two busy pods, one a core: their ticks overlap, and together they tick
-// for longer than the time that passed
+// Both workers must reach a service call from inside their first tick
+// before either call can finish. A single worker cannot pass this barrier,
+// regardless of how much CPU time the test process gets on the host.
+static int32_t rendezvous(const runtime::ServiceCallRequest& req, runtime::BufferResponseSink& sink) {
+    static std::mutex mu;
+    static std::condition_variable cv;
+    static unsigned arrived = 0;
+    std::unique_lock<std::mutex> lock(mu);
+    assert(req.caller_pod == "default/par-a" || req.caller_pod == "default/par-b");
+    arrived |= (req.caller_pod == "default/par-a") ? 1 : 2;
+    cv.notify_all();
+    assert(cv.wait_for(lock, std::chrono::milliseconds(req.timeout_ms), [] { return arrived == 3; }));
+    sink.begin(200, "");
+    sink.end();
+    return 200;
+}
+
 static void test_parallel(runtime::WasmRuntime& rt, const std::vector<uint8_t>& wasm) {
     std::cout << "=== two busy pods on two workers ===" << std::endl;
-    k32test::deploy(rt, "default/par-a", wasm, 65536, "", spec({{"SPIN_MS", "100"}}, 0));
-    k32test::deploy(rt, "default/par-b", wasm, 65536, "", spec({{"SPIN_MS", "100"}}, 1));
-    assert(AppPodHost::instance().pod_core("default/par-a") == 0);
-    assert(AppPodHost::instance().pod_core("default/par-b") == 1);
-    assert(wait_for([] { return json_num(stats("default/par-a"), "ticks") >= 16 && json_num(stats("default/par-b"), "ticks") >= 16; }, 10000));
-    const auto a = spans(stats("default/par-a")), b = spans(stats("default/par-b"));
-    long busy = 0, first = a[0].first, last = a[0].second, overlaps = 0;
-    for (const auto& s : a) {
-        busy += s.second - s.first;
-        first = std::min(first, s.first);
-        last = std::max(last, s.second);
-        for (const auto& t : b) overlaps += (s.first < t.second && t.first < s.second) ? 1 : 0;
+    for (int core = 0; core < 2; ++core) {
+        const std::string pod = core ? "default/par-b" : "default/par-a";
+        k32test::deploy(rt, pod, wasm, 65536, "\"SERVICE_CALL\"",
+                        spec({{"SPIN_MS", "100"}, {"CALL", "http://rendezvous/tick"}}, core));
+        assert(AppPodHost::instance().pod_core(pod) == core);
     }
-    for (const auto& s : b) {
-        busy += s.second - s.first;
-        first = std::min(first, s.first);
-        last = std::max(last, s.second);
-    }
-    std::cout << "ticks overlapping: " << overlaps << ", ticking " << busy << " ms in " << (last - first) << " ms" << std::endl;
-    assert(overlaps > 0);
-    // One worker ticks at most as long as the time that passed; a loaded
-    // host leaves gaps between ticks, so the margin stays below 2x
-    assert(busy * 100 > (last - first) * 125);
+    assert(wait_for([] { return json_num(stats("default/par-a"), "calls_ok") >= 16 &&
+                               json_num(stats("default/par-b"), "calls_ok") >= 16; }, 10000));
     assert(rt.terminate("default/par-a"));
     assert(rt.terminate("default/par-b"));
 }
@@ -181,6 +167,7 @@ int main() {
     // In-process Service calls: http://<pod name>/<path> reaches pod default/<pod name>
     runtime::AppPlatformHooks hooks;
     hooks.service_call = [](const runtime::ServiceCallRequest& req, runtime::BufferResponseSink& sink) -> int32_t {
+        if (req.url == "http://rendezvous/tick") return rendezvous(req, sink);
         const std::string url(req.url);
         const size_t host = url.find("//") + 2, path = url.find('/', host);
         runtime::AppRequest r;
