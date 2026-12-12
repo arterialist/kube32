@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -271,6 +272,8 @@ struct SimCard : AudioCard {
     std::mutex mu;
     std::vector<float> played;            // channel 0, int16 scale
     std::atomic<uint64_t> played_frames{0};
+    std::function<void(uint64_t)> on_write;
+    std::function<void()> on_close;
     double mic_amp = 2000, mic_dc = -1650, mic_hz = 1000;
 
     bool has_playback() const override { return playback; }
@@ -284,7 +287,10 @@ struct SimPlayback : PcmStream {
     uint64_t written = 0;
     bool started = false;
     explicit SimPlayback(SimCard& c) : card(c) {}
-    ~SimPlayback() override { ++card.out_closes; }
+    ~SimPlayback() override {
+        if (card.on_close) card.on_close();
+        ++card.out_closes;
+    }
     const PcmFormat& format() const override { return card.out_fmt; }
     uint64_t played(Clock::time_point now) const {
         return started ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count()) * card.out_fmt.rate / 1000000 : 0;
@@ -309,6 +315,7 @@ struct SimPlayback : PcmStream {
         }
         written += n;
         card.played_frames = std::min(played(Clock::now()), written);
+        if (card.on_write) card.on_write(written);
         return static_cast<int32_t>(n);
     }
     int32_t read(uint8_t*, uint32_t, int) override { return -EINVAL; }
@@ -438,15 +445,27 @@ static void test_lead_in() {
     LinuxAudioConfig cfg = sim_config();
     cfg.speaker_lead_in_ms = 150;
     cfg.speaker_hold_ms = 400;
+    // Stop the simulated card at the first period, then 50 ms into the
+    // trailing silence. Neither assertion depends on how quickly the test
+    // thread gets CPU time relative to the playback thread.
+    std::promise<void> allow_sound, held_open, resume;
+    auto begin = allow_sound.get_future();
+    auto next = resume.get_future();
+    card.on_write = [&](uint64_t frames) {
+        if (begin.valid()) begin.get();
+        if (frames >= 400 * 48 && next.valid()) {
+            held_open.set_value();
+            next.get();
+        }
+    };
     LinuxAudio audio(cfg, std::move(owned));
     std::string why;
     assert(audio.open(why));
 
-    auto t0 = Clock::now();
-    assert(audio.tone(1000, 200, 10) == HAL_OK);
-    const long took = since_ms(t0);
-    std::cout << "a 200 ms tone after a 150 ms lead-in: the call took " << took << " ms" << std::endl;
-    assert(took < 100);   // the Cardputer's takes about 104 ms
+    auto tone = std::async(std::launch::async, [&] { return audio.tone(1000, 200, 10); });
+    assert(tone.wait_for(milliseconds(3000)) == std::future_status::ready);
+    assert(tone.get() == HAL_OK);
+    allow_sound.set_value();
 
     auto sound_span = [&](size_t& first, size_t& last) {
         std::lock_guard<std::mutex> lk(card.mu);
@@ -460,7 +479,7 @@ static void test_lead_in() {
         }
         return any;
     };
-    wait_for([&] { size_t f, l; return sound_span(f, l) && card.played.size() > l + 4800; }, 1500);
+    assert(held_open.get_future().wait_for(milliseconds(3000)) == std::future_status::ready);
     size_t first = 0, last = 0;
     assert(sound_span(first, last));
     std::cout << "sound from frame " << first << " to " << last << std::endl;
@@ -468,18 +487,39 @@ static void test_lead_in() {
     assert(last - first > 9400 && last - first < 9700);
 
     // Held open: the next sound needs no lead-in
-    std::this_thread::sleep_for(milliseconds(150));
     assert(card.out_opens == 1 && card.out_closes == 0);
     {
         std::lock_guard<std::mutex> lk(card.mu);
         card.played.clear();
     }
     assert(audio.tone(1000, 50, 10) == HAL_OK);
-    wait_for([&] { size_t f, l; return sound_span(f, l) && card.played.size() > l + 480; }, 1000);
+    resume.set_value();
+    wait_for([&] { return card.out_closes == 1; }, 3000);
     assert(sound_span(first, last));
-    assert(card.out_opens == 1 && first < 2400);
-    wait_for([&] { return card.out_closes == 1; }, 1500);
-    assert(card.out_closes == 1);
+    assert(card.out_opens == 1 && card.out_closes == 1 && first < 2400);
+}
+
+static void test_play_during_close() {
+    auto owned = std::make_unique<SimCard>();
+    SimCard& card = *owned;
+    std::promise<void> closing, release;
+    auto wait = release.get_future();
+    card.on_close = [&] {
+        if (!wait.valid()) return;
+        closing.set_value();
+        wait.get();
+    };
+    LinuxAudio audio(sim_config(), std::move(owned));
+    std::string why;
+    assert(audio.open(why));
+    assert(audio.tone(500, 30, 10) == HAL_OK);
+    assert(closing.get_future().wait_for(milliseconds(3000)) == std::future_status::ready);
+    auto tone = std::async(std::launch::async, [&] { return audio.tone(1000, 50, 10); });
+    assert(tone.wait_for(milliseconds(50)) == std::future_status::timeout);
+    release.set_value();
+    assert(tone.get() == HAL_OK);
+    wait_for([&] { return card.out_closes == 2; }, 3000);
+    assert(card.out_opens == 2 && card.out_closes == 2);
 }
 
 // Another process holding the device, and a board without one
@@ -615,6 +655,7 @@ int main() {
     test_control_values();
     test_play();
     test_lead_in();
+    test_play_during_close();
     test_busy_and_missing();
     test_mic();
     test_turns();

@@ -441,6 +441,16 @@ void LinuxAudio::Impl::speaker_loop() {
     std::vector<float> chunk;
     std::vector<uint8_t> frames;
     std::unique_lock<std::mutex> lk(smu);
+    auto close_stream = [&]() {
+        // Releasing a PCM stream may block. While the mutex is free a
+        // caller must not queue samples on the stream being released.
+        s_state = Stream::Closing;
+        lk.unlock();
+        out.reset();
+        lk.lock();
+        s_state = Stream::Closed;
+        s_change.notify_all();
+    };
     auto write = [&](size_t n, bool sound) -> bool {
         const bool last = sound && fifo.empty() && !s_calling;
         lk.unlock();
@@ -454,12 +464,8 @@ void LinuxAudio::Impl::speaker_loop() {
             std::cout << "[AUDIO] speaker: write failed (" << std::strerror(-rc) << ")" << std::endl;
             s_failed = true;
             fifo.clear();
-            lk.unlock();
-            out.reset();
-            lk.lock();
-            s_state = Stream::Closed;
+            close_stream();
             written_until = sound_until = now;
-            s_change.notify_all();
             return false;
         }
         // What the stream holds plays within its length from now
@@ -515,11 +521,7 @@ void LinuxAudio::Impl::speaker_loop() {
             continue;
         }
         if (idle && now >= sound_until + hold) {
-            lk.unlock();
-            out.reset();
-            lk.lock();
-            s_state = Stream::Closed;
-            s_change.notify_all();
+            close_stream();
             continue;
         }
         if (fifo.empty() && low && s_running) {
@@ -546,6 +548,8 @@ void LinuxAudio::Impl::speaker_loop() {
 int32_t LinuxAudio::Impl::speaker_play(const int16_t* samples, uint32_t count, uint32_t rate, int32_t gain_q15) {
     if (!cfg.full_duplex) mic_stop();   // the speaker comes first: playback stops a recording
     std::unique_lock<std::mutex> lk(smu);
+    s_change.wait(lk, [&] { return s_state != Stream::Closing || quit; });
+    if (quit) return HAL_ERR_IO;
     // Marked first: a stream opened for this call stays open until its
     // samples have come
     s_calling = true;
@@ -553,7 +557,7 @@ int32_t LinuxAudio::Impl::speaker_play(const int16_t* samples, uint32_t count, u
     if (s_state == Stream::Closed) {
         s_state = Stream::Opening;
         s_wake.notify_all();
-        s_change.wait(lk, [&] { return s_state != Stream::Opening; });
+        s_change.wait(lk, [&] { return s_state != Stream::Opening || quit; });
         if (s_state != Stream::Open) {
             s_calling = false;
             return open_error(s_err);
