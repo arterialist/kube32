@@ -619,6 +619,9 @@ typedef struct M3Runtime {
     // fails); the embedder clears it to scope it to a call. Lets the host tell
     // a program that aborted after hitting the memory limit from other traps.
     M3Result       lastMemoryGrowError;
+    // Kube32: use the alignment gap before the 64-bit limits on 32-bit
+    // boards. Only the interpreter writes gasRemaining.
+    u32            stopRequested;
     u64            tableElementsLimit;
     u64            tableElementsUsed;
 

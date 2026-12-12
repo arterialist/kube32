@@ -193,6 +193,16 @@ int main() {
     test_balance(rt, wasm);
     test_calls(rt, wasm);
 
+    {
+        runtime::WasmRuntime temporary;
+        k32test::deploy(temporary, "default/last", wasm, 65536, "", spec({}));
+        assert(AppPodHost::instance().has_pod("default/last"));
+        std::string why;
+        assert(!temporary.deploy_workload_ex("default/last", wasm.data(), wasm.size(), spec({}), why));
+        assert(!why.empty() && AppPodHost::instance().has_pod("default/last"));
+    }
+    assert(!AppPodHost::instance().has_pod("default/last"));
+
     AppPodHost::instance().stop_workers();
     assert(AppPodHost::instance().worker_count() == 0);
     ch.shutdown();

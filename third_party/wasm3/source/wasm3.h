@@ -272,6 +272,7 @@ d_m3ErrorConst(trapStackOverflow,              "[trap] stack overflow")
 // as opposed to the native stack the interpreter runs on
 d_m3ErrorConst(trapWasmStackOverflow,          "[trap] wasm stack exhausted")
 d_m3ErrorConst(trapOutOfGas,                   "[trap] out of gas")
+d_m3ErrorConst(trapInterrupted,                "[trap] interrupted")
 d_m3ErrorConst(trapUncaughtException,          "[trap] uncaught exception")
 d_m3ErrorConst(trapContinuationConsumed,       "[trap] continuation already consumed")
 d_m3ErrorConst(trapNullContinuationRef,        "[trap] null continuation reference")

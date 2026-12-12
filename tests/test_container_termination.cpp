@@ -126,6 +126,37 @@ void test_lingering_container_is_reaped() {
     std::cout << "[PASS] test_lingering_container_is_reaped" << std::endl;
 }
 
+// Runtime shutdown can destroy the last owner while its entry is still
+// using the module and the container state from inside a native callback.
+void test_runtime_shutdown_in_host_call() {
+    static std::atomic<bool> entered{false};
+    static std::atomic<bool> returned{false};
+    AppPlatformHooks hooks;
+    hooks.tone = [](uint32_t, uint32_t, uint32_t) -> int32_t {
+        entered = true;
+        osal::Thread::sleep_ms(800);
+        returned = true;
+        return 0;
+    };
+    set_app_platform_hooks(hooks);
+    DeviceGrant grant;
+    grant.capabilities_mask = KUBE32_CAP_SPEAKER;
+    std::string err;
+    assert(CapabilityFirewall::instance().grant_capabilities("shutdown", grant, err));
+    auto rt = create_wasm_runtime();
+    assert(rt->deploy_workload("shutdown", wasm_tone_loop, sizeof(wasm_tone_loop), 64 * 1024));
+    assert(rt->start("shutdown"));
+    for (int i = 0; i < 200 && !entered; ++i) osal::Thread::sleep_ms(5);
+    assert(entered);
+    assert(!rt->start("shutdown"));
+    assert(!rt->deploy_workload("shutdown", wasm_infinite_loop, sizeof(wasm_infinite_loop), 64 * 1024));
+    rt.reset();
+    assert(returned);
+    set_app_platform_hooks(AppPlatformHooks{});
+    CapabilityFirewall::instance().reset();
+    std::cout << "[PASS] test_runtime_shutdown_in_host_call" << std::endl;
+}
+
 // =============================================================================
 // Uncooperative Guest Wasm Termination & Teardown Verification
 // =============================================================================
@@ -188,6 +219,7 @@ void test_stress_repeated_termination_and_destruction() {
         ContainerConfig cfg;
         cfg.pod_id = "loop-stress-" + std::to_string(cycle);
         cfg.container_name = "stress-worker";
+        if (cycle % 2 == 0) cfg.gas_budget_per_call = 0;
         cfg.memory_limit_bytes = 64 * 1024;
         cfg.restart_policy = RestartPolicy::Never;
 
@@ -205,6 +237,7 @@ void test_stress_repeated_termination_and_destruction() {
 
         assert(ok);
         assert(dt < 500);
+        assert(!ctrl->lingering());
 
         ContainerStatus st = ctrl->get_status();
         assert(st.phase == ContainerPhase::Failed);
@@ -513,6 +546,7 @@ int main() {
     test_stop_interrupts_blocking_host_call();
     test_entry_point_thread_cpu_time();
     test_lingering_container_is_reaped();
+    test_runtime_shutdown_in_host_call();
 
     // Generic Pin Rollback on Multi-Resource Allocation Failure
     test_generic_pin_rollback_on_i2c_overflow();

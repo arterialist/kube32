@@ -47,10 +47,23 @@ struct WasmRuntime::Impl {
 
 WasmRuntime::WasmRuntime() : impl_(std::make_unique<Impl>()) {}
 
-WasmRuntime::~WasmRuntime() = default;
+static void remove_host_bindings(const std::string& pod_id) {
+    AppPodHost::instance().unregister_pod(pod_id);
+    PodFs::instance().release_pod(pod_id);
+    PodBlobs::instance().forget_pod(pod_id);
+    ipc::ChannelManager::instance().close_all(pod_id);
+}
+
+WasmRuntime::~WasmRuntime() {
+    // Wake blocked guests together before draining requests. No worker
+    // may retain a route to a controller after its last owner goes away.
+    for (auto& kv : impl_->containers) kv.second->request_stop();
+    for (const auto& kv : impl_->containers) remove_host_bindings(kv.first);
+}
 
 bool WasmRuntime::deploy_workload(const std::string& pod_id, const uint8_t* wasm_bytes, size_t len, uint32_t memory_limit_bytes) {
     osal::LockGuard guard(impl_->mutex);
+    if (impl_->containers.count(pod_id)) return false;
 
     ContainerConfig config;
     config.pod_id = pod_id;
@@ -81,6 +94,10 @@ bool WasmRuntime::deploy_impl(const std::string& pod_id, const uint8_t* wasm_byt
     out_error.clear();
     osal::LockGuard guard(impl_->mutex);
     impl_->reap_locked();   // memory a stopped container held may be free now
+    if (impl_->containers.count(pod_id)) {
+        out_error = "the previous container must be terminated before deploying a replacement";
+        return false;
+    }
 
     ContainerConfig config;
     config.pod_id = pod_id;
@@ -156,10 +173,7 @@ bool WasmRuntime::deploy_impl(const std::string& pod_id, const uint8_t* wasm_byt
 #endif
         if (init_rc != 0) {
             out_error = spec.restore_from ? why : "k32_init returned " + std::to_string(init_rc);
-            AppPodHost::instance().unregister_pod(pod_id);
-            PodFs::instance().release_pod(pod_id);
-            PodBlobs::instance().forget_pod(pod_id);
-            ipc::ChannelManager::instance().close_all(pod_id);
+            remove_host_bindings(pod_id);
             auto it = impl_->containers.find(pod_id);
             if (it != impl_->containers.end()) {
                 std::unique_ptr<ContainerLifecycleController> dead = std::move(it->second);
@@ -207,12 +221,10 @@ bool WasmRuntime::terminate(const std::string& pod_id) {
         // the in-flight call unregister_pod waits for
         osal::LockGuard guard(impl_->mutex);
         auto it = impl_->containers.find(pod_id);
-        if (it != impl_->containers.end()) it->second->request_stop();
+        if (it == impl_->containers.end()) return false;
+        it->second->request_stop();
     }
-    AppPodHost::instance().unregister_pod(pod_id);
-    PodFs::instance().release_pod(pod_id);
-    PodBlobs::instance().forget_pod(pod_id);
-    ipc::ChannelManager::instance().close_all(pod_id);
+    remove_host_bindings(pod_id);
     {
         osal::LockGuard guard(impl_->mutex);
         auto it = impl_->containers.find(pod_id);

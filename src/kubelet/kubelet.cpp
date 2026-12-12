@@ -1444,7 +1444,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         spec.restore_from = app::checkpoint_data_stream(*api_client_, pod.namespace_name, it->second);
     }
     // kube32.io/execution-budget: wasm3 gas units per call, or "off" for an
-    // unmetered (faster, uninterruptible) pod. Default: metered.
+    // unmetered pod. The worker always checks for cancellation.
     {
         auto it = pod.annotations.find("kube32.io/execution-budget");
         if (it != pod.annotations.end()) {

@@ -2,6 +2,7 @@
 """Exercise an ESP32-S3 production build, both OTA slots and its serial API in esp-emu."""
 
 import argparse
+import base64
 import hashlib
 import http.client
 import io
@@ -48,7 +49,7 @@ class Board:
         self.sock = sock
         self.reader = reader
 
-    def until(self, token):
+    def until(self, token, tasks=None):
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             line = self.reader.readline()
@@ -59,9 +60,19 @@ class Board:
                 raise RuntimeError(line.decode(errors="replace").strip())
             if b"[FIRMWARE]" in line or b"[STORE] journal" in line:
                 print(line.decode(errors="replace").strip(), flush=True)
+            if tasks is not None and line.startswith(b"K32_TASK "):
+                tasks.add(line.split()[1])
             if token in line:
                 return line.split(token, 1)[1]
         raise TimeoutError(f"Missing UART output {token!r}")
+
+    def tasks(self):
+        self.sock.sendall(b"K32_CMD:TASKS\n")
+        tasks = set()
+        self.until(b"K32_OK tasks", tasks)
+        if not any(name.startswith(b"k32_kubelet") for name in tasks):
+            raise RuntimeError(f"Incomplete FreeRTOS task snapshot: {tasks}")
+        return tasks
 
     def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False, pod=None):
         target = ""
@@ -147,6 +158,30 @@ class Board:
 
 def ready(obj):
     return any(c.get("type") == "Ready" and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
+
+
+def interrupt_guest(board):
+    # (module (func (export "app_main") (result i32) (loop br 0) i32.const 0))
+    # There is no native import to wake or gas check to trip.
+    code = bytes.fromhex("0061736d01000000 0105016000017f 03020100 070c01086170705f6d61696e0000"
+                         " 0a0b01090003400c000b41000b")
+    board.request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "spin", "annotations": {"kube32.io/execution-budget": "off",
+                                                      "kube32.io/wasm-base64": base64.b64encode(code).decode()}},
+        "spec": {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1,
+                 "containers": [{"name": "spin", "image": "wasm://inline/spin",
+                                 "resources": {"limits": {"memory": "16Ki"}}}]},
+    }, expected=201)
+    path = PODS + "/spin"
+    board.wait("the unmetered Wasm loop", path, ready)
+    worker = next((name for name in board.tasks() if name.startswith(b"pod_default/sp")), None)
+    if not worker:
+        raise RuntimeError("The loop did not start a Pod task")
+    board.request(path, "DELETE")
+    board.wait("the Pod and its FreeRTOS task to exit", PODS,
+               lambda obj: not obj["items"] and worker not in board.tasks())
+    print("Unmetered Pod removed and FreeRTOS task reclaimed", flush=True)
 
 
 def indexed_job(board):
@@ -263,6 +298,7 @@ def exercise(board, initial, upgrade):
     node_path = "/api/v1/nodes/" + node["name"]
     if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
         raise RuntimeError("Unexpected initial firmware")
+    interrupt_guest(board)
     indexed_job(board)
     failed_probe(board)
     temperature_daemonset(board, node["name"])

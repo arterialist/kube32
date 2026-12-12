@@ -52,9 +52,8 @@ struct ContainerConfig {
     ProbeSpec liveness_probe;
     ProbeSpec readiness_probe;
     // wasm3 gas units each host-initiated call may spend (k32_init, k32_handle,
-    // k32_tick, k32_event, k32_alloc). 0 turns metering off for this pod: its
-    // code compiles without gas checks (faster) and a call cannot be
-    // interrupted, so deleting the pod waits for the running call to return.
+    // k32_tick, k32_event, k32_alloc). 0 turns off gas accounting.
+    // Guest loops and calls still observe kubelet cancellation.
     uint64_t gas_budget_per_call{kDefaultGasBudgetPerCall};
     static constexpr uint64_t kDefaultGasBudgetPerCall = 4000000000ULL;
 };
@@ -110,7 +109,7 @@ bool compile_scratch_lent();
 
 // True once the container owning this wasm3 runtime is being stopped. Host
 // calls that wait (sleeps, channel receives, tones) check it and return early,
-// so the guest gets back to metered code and takes the stop trap.
+// so the guest can take the stop trap promptly.
 bool runtime_stop_requested(const void* m3_runtime);
 
 // While alive, what the runtime allocates on this thread is charged to a
@@ -191,6 +190,7 @@ public:
 private:
     static void worker_thread_entry(void* arg);
     void worker_thread_main();
+    void join_worker();
     void run_entry_point();
     void on_trap_caught_locked(const std::string& trap_message, int32_t exit_code, const std::string& reason);
     uint64_t held_bytes_locked() const;   // mutex_ held by caller
@@ -230,7 +230,6 @@ private:
 
     std::string thread_name_;
     std::unique_ptr<osal::Thread> worker_thread_;
-    std::atomic<bool> thread_detached_{false};
     std::atomic<bool> worker_done_{false};     // worker_thread_main returned
     std::atomic<bool> stop_gave_up_{false};    // stop() returned while the worker was still running
     std::atomic<uint32_t> worker_stack_bytes_{0};   // the worker thread's stack while it exists

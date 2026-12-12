@@ -206,6 +206,7 @@ void test_trap_report_mapping() {
     check(m3Err_trapUnsupportedInstruction, 132, "Error");
     check(m3Err_mallocFailed, 137, "OOMKilled");
     check(m3Err_memoryLimitExceeded, 137, "OOMKilled");
+    assert(check(m3Err_trapInterrupted, 137, "Error").message == "stopped by the kubelet");
     // Out of gas: the kubelet stopping the container (SIGKILL), or a call
     // spending its whole execution budget (SIGXCPU)
     ctx.stop_requested = true;

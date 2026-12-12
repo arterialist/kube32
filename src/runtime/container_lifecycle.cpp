@@ -296,21 +296,15 @@ private:
     void* memory_{nullptr};
 };
 
-// Runtimes of containers being stopped (see runtime_stop_requested)
-static std::mutex s_stopping_mutex;
-static std::vector<const void*> s_stopping;
-
-static void set_stopping(const void* rt, bool stopping) {
+static void set_stopping(void* rt, bool stopping) {
     if (!rt) return;
-    std::lock_guard<std::mutex> lock(s_stopping_mutex);
-    auto it = std::find(s_stopping.begin(), s_stopping.end(), rt);
-    if (stopping && it == s_stopping.end()) s_stopping.push_back(rt);
-    if (!stopping && it != s_stopping.end()) s_stopping.erase(it);
+    auto* runtime = static_cast<IM3Runtime>(rt);
+    __atomic_store_n(&runtime->stopRequested, stopping ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
 bool runtime_stop_requested(const void* m3_runtime) {
-    std::lock_guard<std::mutex> lock(s_stopping_mutex);
-    return std::find(s_stopping.begin(), s_stopping.end(), m3_runtime) != s_stopping.end();
+    auto* runtime = static_cast<const M3Runtime*>(m3_runtime);
+    return runtime && __atomic_load_n(&runtime->stopRequested, __ATOMIC_RELAXED);
 }
 
 TrapReport describe_trap(const char* trap, const TrapContext& ctx) {
@@ -325,6 +319,11 @@ TrapReport describe_trap(const char* trap, const TrapContext& ctx) {
         t.exit_code = 137;
         t.reason = "OOMKilled";
         t.message = "runtime out of memory: " + what + " (pod memory limit " + limit + ")";
+        return t;
+    }
+    if (trap == m3Err_trapInterrupted) {
+        t.exit_code = 137;
+        t.message = "stopped by the kubelet";
         return t;
     }
     if (trap == m3Err_trapOutOfGas) {
@@ -396,16 +395,19 @@ ContainerLifecycleController::ContainerLifecycleController(const ContainerConfig
 
 ContainerLifecycleController::~ContainerLifecycleController() {
     stop(100);
-    if (lingering()) {
-        // Still inside a host call: the thread keeps using the runtime, its
-        // stack and the thread object, so all of them are left to it.
-        worker_thread_->detach();
-        (void)worker_thread_.release();
-        pod_stack_ = nullptr;
-        thread_detached_.store(true);
-    }
+    // Normal termination puts a slow guest on WasmRuntime's reap list.
+    // At shutdown there is no next pass. The returning handler still uses
+    // this controller, its bytecode and its memory account.
+    if (worker_thread_) join_worker();
     cleanup_runtime();
     kube32_pod_account_close(memory_account_);
+}
+
+void ContainerLifecycleController::join_worker() {
+    worker_thread_->join();
+    worker_thread_.reset();
+    worker_stack_bytes_.store(0);
+    if (pod_stack_) { kube32_pool_stack_free(pod_stack_); pod_stack_ = nullptr; }
 }
 
 bool ContainerLifecycleController::lingering() const {
@@ -419,13 +421,6 @@ void ContainerLifecycleController::request_stop() {
 
 void ContainerLifecycleController::cleanup_runtime() {
     osal::LockGuard<osal::RecursiveMutex> global_guard(s_wasm3_global_mutex);
-    if (thread_detached_.load()) {
-        // Runaway guest thread was detached; preserve runtime allocation to prevent Use-After-Free
-        m3_runtime_ = nullptr;
-        m3_module_ = nullptr;
-        m3_env_ = nullptr;
-        return;
-    }
     if (m3_runtime_) {
         set_stopping(m3_runtime_, false);
         unlink_app_host_functions(reinterpret_cast<IM3Runtime>(m3_runtime_));
@@ -442,6 +437,7 @@ void ContainerLifecycleController::cleanup_runtime() {
 bool ContainerLifecycleController::deploy(ModuleBytes&& wasm_bytes) {
     {
         osal::LockGuard guard(mutex_);
+        if (worker_thread_) return false;
         wasm_bytecode_ = std::move(wasm_bytes);
         wasm_bytecode_.charge_to(memory_account_);   // read before the pod's account opened
     }
@@ -464,6 +460,7 @@ bool ContainerLifecycleController::deploy(const uint8_t* wasm_bytes, size_t len)
     CompileScratchLoan scratch;
     osal::LockGuard call_guard(call_mutex_);
     osal::LockGuard guard(mutex_);
+    if (worker_thread_) return false;
     osal::LockGuard<osal::RecursiveMutex> global_guard(s_wasm3_global_mutex);
     PodMemoryScope charged(memory_account_);
 
@@ -530,9 +527,7 @@ bool ContainerLifecycleController::deploy(const uint8_t* wasm_bytes, size_t len)
     m3_runtime_ = m3_NewRuntime(reinterpret_cast<IM3Environment>(m3_env_), first_stack, nullptr);
     // wasm3 compiles functions lazily and only emits gas checks into code
     // compiled while a gas limit is set. A metered pod is armed now so every
-    // function is metered: that lets stop() interrupt a guest loop
-    // (gasRemaining = -1) and bounds each call. Unmetered pods never get a
-    // limit and run without the checks.
+    // function is metered. All pods check the independent stop flag.
     if (m3_runtime_ && config_.gas_budget_per_call > 0) m3_SetResourceLimit(reinterpret_cast<IM3Runtime>(m3_runtime_), c_m3Limit_GasUnits, static_cast<uint64_t>(INT64_MAX));
     if (!m3_runtime_) {
         status_.phase = ContainerPhase::Failed;
@@ -693,8 +688,6 @@ void ContainerLifecycleController::run_entry_point() {
             status_.exit_message = "entry point returned " + std::to_string(ret);
             status_.ready = false;
         } else {
-            // The entry point runs under an unbounded gas limit, so running out
-            // of gas here means stop() interrupted it.
             TrapContext ctx;
             ctx.stop_requested = stop_requested_.load();
             ctx.memory_grow_error = runtime->lastMemoryGrowError;
@@ -734,12 +727,11 @@ void ContainerLifecycleController::on_trap_caught(const std::string& trap_messag
 bool ContainerLifecycleController::start() {
     osal::LockGuard guard(mutex_);
 
-    if (!m3_runtime_) return false;
+    if (!m3_runtime_ || worker_thread_) return false;
 
     stop_requested_.store(false);
     set_stopping(m3_runtime_, false);
     pause_requested_.store(false);
-    thread_detached_.store(false);
     worker_done_.store(false);
     stop_gave_up_.store(false);
     status_.phase = ContainerPhase::Running;
@@ -825,85 +817,35 @@ bool ContainerLifecycleController::stop(uint32_t grace_period_ms) {
     request_stop();
 
     if (worker_thread_) {
-        // Already given up on: the thread is still in its host call
+        // The stop flag stays set until the worker actually exits. Even
+        // with a zero grace period allow a scheduling window to take the
+        // trap. A paused worker can still be inside a native call.
         if (stop_gave_up_.load() && !worker_done_.load()) return true;
-        uint64_t start_t = osal::System::get_uptime_ms();
-
-        // Phase 1: Wait up to grace_period_ms for worker to finish cooperatively
-        while (worker_thread_->is_joinable() && (osal::System::get_uptime_ms() - start_t < grace_period_ms)) {
-            {
-                osal::LockGuard guard(mutex_);
-                if (status_.phase != ContainerPhase::Running) {
-                    break;
-                }
-            }
+        const auto start = osal::System::get_uptime_ms();
+        const auto window = std::max<uint32_t>(grace_period_ms, 250);
+        while (!worker_done_.load() && osal::System::get_uptime_ms() - start < window)
             osal::Thread::sleep_ms(10);
-        }
-
-        // Phase 2: If still running, abort guest loop via gas metering trap
-        bool still_running = false;
-        {
+        if (!worker_done_.load()) {
+            std::printf("[RUNTIME] %s: guest did not stop within %u ms; its memory is released when the host call it is in returns\n",
+                        config_.pod_id.c_str(), static_cast<unsigned>(window));
+            PodLogStore::runtime().append(config_.pod_id, "[kube32] container did not stop within the grace period (Error, exit code 137)");
+            stop_gave_up_.store(true);
             osal::LockGuard guard(mutex_);
-            still_running = (status_.phase == ContainerPhase::Running);
+            status_.phase = ContainerPhase::Failed;
+            status_.exit_code = 137;
+            status_.termination_reason = "Error";
+            status_.exit_message = "did not stop within the grace period";
+            status_.ready = false;
+            return true;
         }
-
-        if (worker_thread_->is_joinable() && still_running) {
-#if d_m3HasGasMetering
-            uint64_t trap_t = osal::System::get_uptime_ms();
-            // Continuously enforce gas exhaustion until worker thread traps or timeout.
-            // A guest parked in a blocking host call (channel recv, sleep) only
-            // sees the trap when it returns, so allow the full grace period.
-            const uint32_t trap_window_ms = grace_period_ms > 250 ? grace_period_ms : 250;
-            while (worker_thread_->is_joinable() && (osal::System::get_uptime_ms() - trap_t < trap_window_ms)) {
-                if (m3_runtime_) {
-                    __atomic_store_n(&(reinterpret_cast<IM3Runtime>(m3_runtime_)->gasRemaining), -1, __ATOMIC_SEQ_CST);
-                }
-                {
-                    osal::LockGuard guard(mutex_);
-                    if (status_.phase != ContainerPhase::Running) {
-                        break;
-                    }
-                }
-                osal::Thread::sleep_ms(2);
-            }
-#endif
-            {
-                osal::LockGuard guard(mutex_);
-                still_running = (status_.phase == ContainerPhase::Running);
-            }
-
-            // Phase 3: the guest is still inside a host call (or runs
-            // unmetered). Report the container stopped; the thread keeps its
-            // stack and the module until it returns and traps (lingering()).
-            if (worker_thread_->is_joinable() && still_running && !worker_done_.load()) {
-                std::printf("[RUNTIME] %s: guest did not stop within %u ms; its memory is released when the host call it is in returns\n",
-                            config_.pod_id.c_str(), static_cast<unsigned>(grace_period_ms));
-                PodLogStore::runtime().append(config_.pod_id, "[kube32] container did not stop within the grace period (Error, exit code 137)");
-                stop_gave_up_.store(true);
-                osal::LockGuard guard(mutex_);
-                status_.phase = ContainerPhase::Failed;
-                status_.exit_code = 137;
-                status_.termination_reason = "Error";
-                status_.exit_message = "did not stop within the grace period";
-                status_.ready = false;
-                return true;
-            }
-        }
-
-        // Clean completion or gas trap caught: synchronously join worker thread to prevent UAF
-        if (worker_thread_ && worker_thread_->is_joinable()) {
-            worker_thread_->join();
-            worker_thread_.reset();   // waits for the kernel to retire a static task
-            worker_stack_bytes_.store(0);
-            if (pod_stack_) { kube32_pool_stack_free(pod_stack_); pod_stack_ = nullptr; }
-            std::printf("[RUNTIME] %s: stopped (%s)\n", config_.pod_id.c_str(), status_.termination_reason.c_str());
-            PodLogStore::runtime().append(config_.pod_id, "[kube32] container stopped (" +
-                                                              (status_.termination_reason.empty() ? std::string("stop requested by kubelet") : status_.termination_reason) + ")");
-        }
+        join_worker();
+        std::printf("[RUNTIME] %s: stopped (%s)\n", config_.pod_id.c_str(), status_.termination_reason.c_str());
+        PodLogStore::runtime().append(config_.pod_id, "[kube32] container stopped (" +
+                                     (status_.termination_reason.empty() ? std::string("stop requested by kubelet") : status_.termination_reason) + ")");
     }
 
     osal::LockGuard guard(mutex_);
-    if (status_.phase == ContainerPhase::Running) {
+    if (status_.phase == ContainerPhase::Running || status_.phase == ContainerPhase::Paused) {
         status_.phase = ContainerPhase::Terminated;
         status_.ready = false;
     }

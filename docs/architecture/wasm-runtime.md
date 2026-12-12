@@ -80,7 +80,7 @@ Boards without PSRAM keep one `k32_tick` thread and one `k32_events` thread on c
 
 ## Execution budget
 
-Every call into a pod (`k32_init`, `k32_alloc`, `k32_handle`, `k32_tick`, `k32_event`) starts with a fresh wasm3 gas budget, default 4,000,000,000 units. The pod annotation `kube32.io/execution-budget` sets the unit count, or `"off"` or `"0"` to disable metering. Unmetered pods run 25 to 60 percent faster, but their calls cannot be interrupted mid-call. Stopping a pod interrupts metered guest loops and wakes blocking host calls (`esp32_delay_ms`, `kube32_channel_recv`, `k32_tone`, `k32_http_call`).
+Every call into a pod (`k32_init`, `k32_alloc`, `k32_handle`, `k32_tick`, `k32_event`) starts with a fresh wasm3 gas budget, default 4,000,000,000 units. The pod annotation `kube32.io/execution-budget` sets the unit count, or `"off"` or `"0"` to disable metering. The kubelet can stop a Pod with either setting. The interpreter checks for cancellation at function entry, on each loop iteration and before native calls. A blocked driver that cannot return early keeps its module and stack until the call returns. The kubelet can continue reconciling other Pods in the meantime.
 
 ## Floating point
 

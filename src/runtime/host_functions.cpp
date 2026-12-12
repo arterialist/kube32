@@ -319,7 +319,7 @@ static const void* raw_esp32_rmt_send(IM3Runtime runtime, IM3ImportContext _ctx,
         ret = hal::HAL_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;   // being stopped: end here, no new frame
+    if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;   // being stopped: end here, no new frame
     ret = hal::rmt_send(pod_id, static_cast<const uint8_t*>(_mem) + data_offset, count);
     return m3Err_none;
 }
@@ -383,7 +383,7 @@ static const void* raw_esp32_delay_ms(IM3Runtime runtime, IM3ImportContext _ctx,
     (void)_mem;
     uint32_t ms = static_cast<uint32_t>(_sp[0]);
     while (ms > 0) {
-        if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+        if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
         uint32_t slice = ms < kWaitSliceMs ? ms : kWaitSliceMs;
         osal::Thread::sleep_ms(slice);
         ms -= slice;
@@ -462,7 +462,7 @@ static const void* raw_kube32_channel_recv(IM3Runtime runtime, IM3ImportContext 
     int32_t recvd = ipc::ChannelManager::instance().recv(pod_id, handle, buf, max_len, timeout_ms < kWaitSliceMs ? timeout_ms : kWaitSliceMs);
     uint32_t waited = kWaitSliceMs;
     while (recvd == ipc::IPC_ERR_TIMEDOUT && waited < timeout_ms) {
-        if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+        if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
         uint32_t slice = (timeout_ms - waited) < kWaitSliceMs ? (timeout_ms - waited) : kWaitSliceMs;
         recvd = ipc::ChannelManager::instance().recv(pod_id, handle, buf, max_len, slice);
         waited += slice;
@@ -568,7 +568,7 @@ static const void* raw_k32_interact_ir_send_nec(IM3Runtime runtime, IM3ImportCon
         ret = hal::HAL_ERR_INVAL;
         return m3Err_none;
     }
-    if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
     ret = hal::MosaicoModules::instance().interact_ir_send_nec(static_cast<uint8_t>(addr), static_cast<uint8_t>(cmd));
     return m3Err_none;
 }
@@ -618,7 +618,7 @@ static const void* raw_k32_camera_capture_jpeg(IM3Runtime runtime, IM3ImportCont
         ret = hal::HAL_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
 
     std::vector<uint8_t> jpeg;
     const uint8_t q = quality == 0 ? 75 : (quality > 95 ? 95 : static_cast<uint8_t>(quality));
@@ -672,7 +672,7 @@ static const void* raw_k32_camera_capture_tensor(IM3Runtime runtime, IM3ImportCo
         ret = hal::HAL_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
 
     int8_t* dst = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(_mem) + out_offset);
     ret = hal::MosaicoModules::instance().camera_capture_tensor(dst, out_w, out_h, flags);
@@ -692,7 +692,7 @@ static const void* raw_k32_camera_preview(IM3Runtime runtime, IM3ImportContext _
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
-    if (runtime_stop_requested(runtime)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(runtime)) return m3Err_trapInterrupted;
     hal::Board* board = hal::board_for("esp-mosaico");
     if (!board) {
         ret = hal::HAL_ERR_NODEV;

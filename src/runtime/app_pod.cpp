@@ -539,7 +539,7 @@ static const void* raw_http_call(IM3Runtime rt, IM3ImportContext ictx, uint64_t*
     uint32_t copied = static_cast<uint32_t>(sink.copied());
     std::memcpy(static_cast<uint8_t*>(mem) + a[10], &copied, 4);
     ret = rc;
-    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;   // being stopped: end the guest here
+    if (runtime_stop_requested(rt)) return m3Err_trapInterrupted;   // being stopped: end the guest here
     return m3Err_none;
 }
 
@@ -682,7 +682,7 @@ static const void* raw_tone(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, 
     uint32_t freq = static_cast<uint32_t>(sp[1]);
     uint32_t ms = static_cast<uint32_t>(sp[2]);
     uint32_t vol = static_cast<uint32_t>(sp[3]);
-    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;   // being stopped: end here, no new sound
+    if (runtime_stop_requested(rt)) return m3Err_trapInterrupted;   // being stopped: end here, no new sound
     if (ms > 2000) ms = 2000;
     if (vol > 100) vol = 100;
     *reinterpret_cast<int32_t*>(sp) = s_hooks.tone ? s_hooks.tone(freq, ms, vol) : hal::HAL_ERR_NODEV;
@@ -702,7 +702,7 @@ static const void* raw_audio_play(IM3Runtime rt, IM3ImportContext ictx, uint64_t
         *reinterpret_cast<int32_t*>(sp) = K32_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;   // being stopped: end here, no new sound
+    if (runtime_stop_requested(rt)) return m3Err_trapInterrupted;   // being stopped: end here, no new sound
     *reinterpret_cast<int32_t*>(sp) = s_hooks.audio_play
         ? s_hooks.audio_play(reinterpret_cast<const int16_t*>(static_cast<uint8_t*>(mem) + off), count, rate, vol)
         : hal::HAL_ERR_NODEV;
@@ -792,7 +792,7 @@ static const void* raw_qr_scan(IM3Runtime rt, IM3ImportContext ictx, uint64_t* s
         ret = K32_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(rt)) return m3Err_trapInterrupted;
     ret = s_hooks.qr_scan
         ? s_hooks.qr_scan(static_cast<char*>(mem) + off, cap, timeout_ms)
         : hal::HAL_ERR_NODEV;
@@ -823,7 +823,7 @@ static const void* raw_mic_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t* 
         *reinterpret_cast<int32_t*>(sp) = K32_ERR_FAULT;
         return m3Err_none;
     }
-    if (runtime_stop_requested(rt)) return m3Err_trapOutOfGas;
+    if (runtime_stop_requested(rt)) return m3Err_trapInterrupted;
     *reinterpret_cast<int32_t*>(sp) = s_hooks.mic_read
         ? s_hooks.mic_read(reinterpret_cast<int16_t*>(static_cast<uint8_t*>(mem) + off), max, timeout)
         : hal::HAL_ERR_NODEV;
