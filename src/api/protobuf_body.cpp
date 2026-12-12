@@ -426,6 +426,11 @@ constexpr Field service_spec[] = {
 constexpr Field quota_spec[] = {
     {1, "hard", F::Quantities}, {2, "scopes", F::Strings}, {3, "scopeSelector", F::Message, presence_only}, {}
 };
+constexpr Field limit_item[] = {
+    {1, "type", F::Text}, {2, "max", F::Quantities}, {3, "min", F::Quantities},
+    {4, "default", F::Quantities}, {5, "defaultRequest", F::Quantities}, {6, "maxLimitRequestRatio", F::Quantities}, {}
+};
+constexpr Field limit_range_spec[] = {{1, "limits", F::Repeated, limit_item}, {}};
 constexpr Field namespace_spec[] = {{1, "finalizers", F::Strings}, {}};
 
 const Field* spec_fields(std::string_view version, std::string_view kind) {
@@ -437,6 +442,7 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "batch/v1" && kind == "CronJob") return cronjob_spec;
     if (version == "v1" && kind == "Service") return service_spec;
     if (version == "v1" && kind == "ResourceQuota") return quota_spec;
+    if (version == "v1" && kind == "LimitRange") return limit_range_spec;
     if (version == "v1" && kind == "Namespace") return namespace_spec;
     if (version == "policy/v1" && kind == "PodDisruptionBudget") return budget_spec;
     return nullptr;

@@ -11,6 +11,7 @@
 #include "controller/local_volume.hpp"
 #include "controller/namespace_controller.hpp"
 #include "controller/resource_quota.hpp"
+#include "controller/limit_range.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
@@ -606,6 +607,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::QuotasCollection;
         return match;
     }
+    if (path == "/api/v1/limitranges") {
+        match.category = RouteCategory::LimitRangesCollection;
+        return match;
+    }
     if (path == "/api/v1/persistentvolumeclaims") {
         match.category = RouteCategory::ClaimsCollection;
         return match;
@@ -759,6 +764,13 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             } else if (rest.rfind("events/", 0) == 0) {
                 match.category = RouteCategory::EventItem;
                 match.resource_name = rest.substr(7);
+                return match;
+            } else if (rest == "limitranges") {
+                match.category = RouteCategory::LimitRangesCollection;
+                return match;
+            } else if (rest.rfind("limitranges/", 0) == 0) {
+                match.category = RouteCategory::LimitRangeItem;
+                match.resource_name = rest.substr(sizeof("limitranges/") - 1);
                 return match;
             } else if (rest == "resourcequotas") {
                 match.category = RouteCategory::QuotasCollection;
@@ -1454,6 +1466,8 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::QuotasCollection:
         case RouteCategory::QuotaItem:
         case RouteCategory::QuotaStatus:
+        case RouteCategory::LimitRangesCollection:
+        case RouteCategory::LimitRangeItem:
         case RouteCategory::LeasesNsCollection:
         case RouteCategory::LeaseItem:
         case RouteCategory::ConfigMapsCollection:
@@ -1673,6 +1687,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         R"({"name":"resourcequotas","singularName":"resourcequota","namespaced":true,"kind":"ResourceQuota",)"
                         R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["quota"]},)"
                         R"({"name":"resourcequotas/status","singularName":"","namespaced":true,"kind":"ResourceQuota","verbs":["get"]},)"
+                        R"({"name":"limitranges","singularName":"limitrange","namespaced":true,"kind":"LimitRange",)"
+                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["limits"]},)"
                         "{\"name\":\"persistentvolumeclaims\",\"singularName\":\"persistentvolumeclaim\",\"namespaced\":true,"
                         "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"pvc\"]},"
                         "{\"name\":\"persistentvolumeclaims/status\",\"singularName\":\"\",\"namespaced\":true,"
@@ -2281,15 +2297,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             // DefaultTolerationSeconds admission: 300 s on a not-ready or
             // unreachable node unless the pod sets its own toleration
             models::add_default_tolerations(*doc.get_mut("spec"));
-            // Pod Overhead admission: the runtime's memory beyond the containers'
-            runtime::set_pod_overhead(doc);
-
-            std::string pod_json = doc.to_string();
-
+            std::string pod_json;
             uint64_t version = 0;
             const bool schedule = explicit_node.empty() || explicit_node == "<none>";
-            auto ps = scheduler_ && !dry_run() ? scheduler_->create_pod(key, pod_json, &version, schedule)
-                                               : store_.put_extended(key, pod_json, false, true, 0, &version);
+            auto ps = controller::create_admitted_pod(store_, dry_run() ? nullptr : scheduler_, key, doc,
+                                                      &pod_json, &version, schedule);
             if (!ps.ok()) return store_failure(ps, "pods", pod_name);
 
             HttpResponse resp;
@@ -2807,6 +2819,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"ConfigMap", "v1", "ConfigMapList", "configmaps", "/registry/configmaps/", true}; return true;
         case RouteCategory::QuotasCollection: case RouteCategory::QuotaItem: case RouteCategory::QuotaStatus:
             out = {"ResourceQuota", "v1", "ResourceQuotaList", "resourcequotas", controller::kQuotaRoot, true}; return true;
+        case RouteCategory::LimitRangesCollection: case RouteCategory::LimitRangeItem:
+            out = {"LimitRange", "v1", "LimitRangeList", "limitranges", controller::kLimitRangeRoot, true}; return true;
         case RouteCategory::ClaimsCollection: case RouteCategory::ClaimItem: case RouteCategory::ClaimStatus:
             out = {"PersistentVolumeClaim", "v1", "PersistentVolumeClaimList", "persistentvolumeclaims", models::kClaimPrefix, true}; return true;
         case RouteCategory::SecretsCollection: case RouteCategory::SecretItem:
@@ -2842,6 +2856,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"api/v1", "", "v1", "Service", "services", true},
         {"api/v1", "", "v1", "ConfigMap", "configmaps", true},
         {"api/v1", "", "v1", "ResourceQuota", "resourcequotas", true},
+        {"api/v1", "", "v1", "LimitRange", "limitranges", true},
         {"api/v1", "", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", true},
         {"api/v1", "", "v1", "Secret", "secrets", true},
         {"api/v1", "", "v1", "Event", "events", true},
@@ -3239,6 +3254,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::ConfigMapItem ||
                           match.category == RouteCategory::QuotaItem ||
                           match.category == RouteCategory::QuotaStatus ||
+                          match.category == RouteCategory::LimitRangeItem ||
                           match.category == RouteCategory::ClaimItem ||
                           match.category == RouteCategory::ClaimStatus ||
                           match.category == RouteCategory::SecretItem ||
@@ -3319,6 +3335,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             stamp_new_object(doc, ns, info);
             if (match.category == RouteCategory::QuotasCollection) {
                 auto status = controller::prepare_quota(store_, doc, true);
+                if (!status.ok()) return store_failure(status, plural, name);
+            }
+            if (match.category == RouteCategory::LimitRangesCollection) {
+                auto status = controller::prepare_limit_range(doc);
                 if (!status.ok()) return store_failure(status, plural, name);
             }
             if (match.category == RouteCategory::LeasesNsCollection) fill_renew_time(doc);
@@ -3439,6 +3459,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         if (match.category == RouteCategory::QuotaItem) {
             auto status = controller::prepare_quota(store_, target, false);
+            if (!status.ok()) return store_failure(status, plural, name);
+        }
+        if (match.category == RouteCategory::LimitRangeItem) {
+            auto status = controller::prepare_limit_range(target);
             if (!status.ok()) return store_failure(status, plural, name);
         }
         if (match.category == RouteCategory::ServiceItem) default_service(target);

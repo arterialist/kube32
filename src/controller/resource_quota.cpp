@@ -34,14 +34,7 @@ bool bytes(Metric metric) {
 }
 
 std::string amount(uint64_t value, Metric metric) {
-    if (!value || !bytes(metric)) return std::to_string(value);
-    constexpr const char* suffix[] = {"", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"};
-    unsigned unit = 0;
-    while (unit < 6 && value % 1024 == 0) {
-        value /= 1024;
-        ++unit;
-    }
-    return std::to_string(value) + suffix[unit];
+    return bytes(metric) ? models::byte_quantity(value) : std::to_string(value);
 }
 
 JsonValue text(const std::string& s) {

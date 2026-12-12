@@ -37,6 +37,7 @@ constexpr Table kGeneric[] = {
     {"Event", {"LAST SEEN", "TYPE", "REASON", "OBJECT", {"SUBOBJECT", true}, {"SOURCE", true}, "MESSAGE", {"FIRST SEEN", true}, {"COUNT", true}, {"NAME", true}}},
     {"Namespace", {"NAME", "STATUS", "AGE"}},
     {"ResourceQuota", {"NAME", "REQUEST", "LIMIT", "AGE"}},
+    {"LimitRange", {"NAME", "CREATED AT"}},
     {"Service", {"NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE", {"SELECTOR", true}}},
     {"ConfigMap", {"NAME", "DATA", "AGE"}},
     {"Secret", {"NAME", "TYPE", "DATA", "AGE"}},
@@ -453,6 +454,8 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         } else if (kind == "Namespace") {
             const models::JsonValue* st = doc.get("status");
             cells = {name, st ? st->get_string("phase", "") : "", age};
+        } else if (kind == "LimitRange") {
+            cells = {name, meta ? meta->get_string("creationTimestamp") : ""};
         } else if (kind == "ResourceQuota") {
             const auto* status = doc.get("status");
             const auto* hard = status ? status->get("hard") : nullptr;

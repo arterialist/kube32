@@ -601,3 +601,62 @@ func TestResourceQuotaOverProtobuf(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLimitRangeOverProtobuf(t *testing.T) {
+	c := typedClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const ns = "wire-limits"
+	if _, err := c.CoreV1().Namespaces().Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
+	mem := func(value string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceMemory: resource.MustParse(value)}
+	}
+	limits := c.CoreV1().LimitRanges(ns)
+	want := &v1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: "tiny"}, Spec: v1.LimitRangeSpec{Limits: []v1.LimitRangeItem{
+		{Type: v1.LimitTypeContainer, Min: mem("8Ki"), Max: mem("64Ki"), Default: mem("48Ki"),
+			DefaultRequest: mem("32Ki"), MaxLimitRequestRatio: mem("1.5")},
+		{Type: v1.LimitTypePod, Max: mem("80Ki")},
+		{Type: v1.LimitTypePersistentVolumeClaim, Max: v1.ResourceList{v1.ResourceStorage: resource.MustParse("64Ki")}},
+	}}}
+	got, err := limits.Create(ctx, want, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(want.Spec, got.Spec) {
+		t.Fatalf("limit policy changed on the wire: %s", diff.Diff(want.Spec, got.Spec))
+	}
+	pods := c.CoreV1().Pods(ns)
+	request := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sensor"}, Spec: v1.PodSpec{
+		Containers:   []v1.Container{{Name: "probe", Image: "wasm://embedded/echo:v1"}},
+		NodeSelector: map[string]string{"kubernetes.io/hostname": "offline"},
+	}}
+	preview, err := pods.Create(ctx, request, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := preview.Spec.Containers[0].Resources
+	if !equality.Semantic.DeepEqual(r.Requests, mem("32Ki")) || !equality.Semantic.DeepEqual(r.Limits, mem("48Ki")) {
+		t.Fatalf("incorrect Pod defaults: %#v", r)
+	}
+	if _, err := pods.Get(ctx, request.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("dry-run must not create a Pod: %v", err)
+	}
+	request.Spec.Containers[0].Resources.Requests = mem("32767")
+	if _, err := pods.Create(ctx, request, metav1.CreateOptions{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden above maxLimitRequestRatio: %v", err)
+	}
+	got.Spec.Limits[0].MaxLimitRequestRatio = mem("2")
+	updated, err := limits.Update(ctx, got, metav1.UpdateOptions{})
+	if err != nil || updated.ResourceVersion == got.ResourceVersion {
+		t.Fatalf("failed to increase allowed ratio: %v", err)
+	}
+	if _, err := limits.Update(ctx, got, metav1.UpdateOptions{}); !apierrors.IsConflict(err) {
+		t.Fatalf("stale policy update: %v", err)
+	}
+	if _, err := pods.Create(ctx, request, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -172,6 +172,7 @@ else()
         src/controller/workload_controller.cpp
         src/controller/namespace_controller.cpp
         src/controller/resource_quota.cpp
+        src/controller/limit_range.cpp
         src/controller/job_controller.cpp
         src/controller/cronjob_controller.cpp
         src/controller/local_volume.cpp
@@ -437,6 +438,10 @@ else()
     add_executable(test_resource_quota tests/test_resource_quota.cpp)
     target_link_libraries(test_resource_quota PRIVATE kube32_core)
     add_test(NAME test_resource_quota COMMAND test_resource_quota)
+
+    add_executable(test_limit_range tests/test_limit_range.cpp)
+    target_link_libraries(test_limit_range PRIVATE kube32_core)
+    add_test(NAME test_limit_range COMMAND test_limit_range)
 
     add_executable(test_cronjob tests/test_cronjob.cpp)
     target_link_libraries(test_cronjob PRIVATE kube32_core)

@@ -451,6 +451,36 @@ class MultiBoard(Simulator):
         self.assertIn("exceeded quota: samples", lab("create", "configmap", "b", success=False))
         self.kubectl("create", "configmap", "b")
 
+    def test_limit_range(self):
+        self.kubectl("create", "namespace", "lab")
+
+        def lab(*args, **kwargs):
+            return self.kubectl("-n", "lab", *args, **kwargs)
+
+        lab("apply", "-f", os.path.join(REPO, "examples", "board-limits.yaml"))
+        lab("apply", "-f", os.path.join(REPO, "examples", "board-quota.yaml"))
+        self.assertIn("board-limits", lab("get", "limits"))
+        self.assertIn("PersistentVolumeClaim", lab("describe", "limits/board-limits"))
+        # kubectl run validates image names before it contacts the API.
+        image = "--image=embedded/echo:v1"
+        preview = json.loads(lab("run", "preview", image, "--dry-run=server", "-o", "json"))
+        expected = {"requests": {"memory": "32Ki"}, "limits": {"memory": "64Ki"}}
+        self.assertEqual(preview["spec"]["containers"][0]["resources"], expected)
+        self.assertEqual(json.loads(lab("get", "pods", "-o", "json"))["items"], [])
+        lab("create", "deployment", "sampling", image, "--replicas=2")
+        lab("rollout", "status", "deployment/sampling", "--timeout=25s")
+        running = json.loads(lab("get", "pods", "-o", "json"))["items"]
+        self.assertEqual(len(running), 2)
+        for pod in running:
+            self.assertEqual(pod["spec"]["containers"][0]["resources"], expected)
+        lab("wait", "--for=jsonpath={.status.used.pods}=2", "quota/board-budget", "--timeout=20s")
+        self.assertIn("LimitRange board-limits", lab("create", "-f", "-", success=False, body={
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "large"},
+            "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "65Ki"}}}}))
+        lab("delete", "limits/board-limits")
+        self.assertIn("must specify", lab("run", "missing", image, "--dry-run=server", success=False))
+        self.assertEqual(len(json.loads(lab("get", "pods", "-o", "json"))["items"]), 2)
+
     def test_namespace_deletion(self):
         self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
         lab = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))

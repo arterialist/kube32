@@ -13,6 +13,9 @@ struct Quantity {
 };
 
 Quantity quantity(const JsonValue* value);
+// Scale before rounding so a ratio such as 1.5 or 1500m stays exact.
+Quantity milli_quantity(const JsonValue* value);
+std::string byte_quantity(uint64_t bytes);
 
 struct ContainerMemory {
     uint64_t request{0};

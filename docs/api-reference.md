@@ -46,6 +46,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE` (`PUT` accepts chunked or `Content-Length` bodies up to 8 MiB on boards, 64 MiB on the simulator). `.../proxy/blobs[/<name>]` lists, reads, uploads (`PUT` requires `Content-Length` or `?size=<bytes>`), and deletes blobs ([Blobs](storage.md#blobs)). `.../proxy/modules`, `.../proxy/camera/snapshot[?quality=10..95]`, and `.../proxy/camera/preview` serve ESP-Mosaico module status and Camera frames on boards. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
 | core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete, update `finalize` | [Namespace lifecycle](#namespace-lifecycle) and the `kubernetes.io/metadata.name` label |
 | core `v1` | ResourceQuota | `quota` | get, list, watch, create, update, patch, delete, read `status` | [Namespace budgets](#resource-quotas) for active Pods, memory, peripherals, storage and object counts |
+| core `v1` | LimitRange | `limits` | get, list, watch, create, update, patch, delete | [Defaults and bounds](#limit-ranges) for containers, Pods and volume claims |
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Resolves Ready backends for Ingress, `k32_http_call` and Service links |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
@@ -117,9 +118,40 @@ kubectl delete namespace sampling
 | `configmaps`, `secrets`, `services`, `resourcequotas` | Stored objects of each kind |
 | `count/<resource>` or `count/<resource>.<group>` | Stored namespaced records, including completed Pods. Examples include `count/pods`, `count/deployments.apps`, `count/jobs.batch` and `count/devices.kube32.io`. |
 
-With a memory quota, every new container must declare the corresponding request or limit. A memory limit alone satisfies a request quota. Lowering a budget leaves existing Pods running. Updates that reduce consumption can proceed immediately. The [scheduler](architecture/scheduler.md) still checks hardware availability on individual boards.
+With a memory quota, every new container needs the corresponding request or limit. A [LimitRange](#limit-ranges) can supply missing values. A memory limit alone satisfies a request quota. Lowering a budget leaves existing Pods running. Updates that reduce consumption can proceed immediately. The [scheduler](architecture/scheduler.md) still checks hardware availability on individual boards.
 
 The control board measures current objects under the registry write lock, including after a restart. `status.used` refreshes asynchronously and can lag briefly. The controller recalculates it from the registry. Scopes, scope selectors, CPU quotas and unknown resource keys return `422 Invalid`. Anyone who can edit a quota can change its limits.
+
+## Limit ranges
+
+Use a [LimitRange](https://kubernetes.io/docs/concepts/policy/limit-range/) to give each container a memory budget before the scheduler picks a board. The [board example](https://github.com/arterialist/kube32/blob/main/examples/board-limits.yaml) supplies a 32 KiB request and a 64 KiB limit. It also caps each Pod at 128 KiB of declared memory and 64 KiB of PSRAM, and each volume claim at 64 KiB.
+
+```sh
+kubectl create namespace lab
+kubectl -n lab apply -f examples/board-limits.yaml
+kubectl -n lab apply -f examples/board-quota.yaml
+kubectl -n lab describe limits/board-limits
+kubectl -n lab run preview --image=embedded/echo:v1 --dry-run=server -o yaml
+kubectl -n lab create deployment sampling --image=embedded/echo:v1 --replicas=2
+kubectl -n lab rollout status deployment/sampling
+kubectl -n lab get pods -o custom-columns='NAME:.metadata.name,REQUEST:.spec.containers[0].resources.requests.memory,LIMIT:.spec.containers[0].resources.limits.memory'
+kubectl -n lab describe quota board-budget
+kubectl delete namespace lab
+```
+
+`kubectl run` validates the image name locally. Use `embedded/echo:v1` on the command line. It selects the same built-in module as `wasm://embedded/echo:v1` in a manifest.
+
+| `spec.limits[].type` | Resources | Rules |
+| --- | --- | --- |
+| `Container` | `memory`, `esp32.io/psram` | `min`, `max`, `default`, `defaultRequest`, `maxLimitRequestRatio` |
+| `Pod` | `memory`, `esp32.io/psram` | `min`, `max`, `maxLimitRequestRatio` on container totals before Wasm overhead |
+| `PersistentVolumeClaim` | `storage` | `min` and `max` on the requested size |
+
+Each type can appear once per policy. A container's explicit memory limit supplies a missing request first. For omitted values the policy uses `max` as the default limit and that limit as the default request. A minimum alone supplies the default request. PSRAM requests and limits must agree. A container default for PSRAM reserves it for every container that omits it. Use a Pod maximum to cap optional PSRAM without reserving it.
+
+Ratios require positive requests and limits. A ratio of `1.5` or `1500m` permits a 48 KiB limit on a 32 KiB request. Ratios accept up to three decimal places. Invalid policies and unsupported resources return `422 Invalid`. A Pod or claim outside an allowed range returns `403 Forbidden`. All matching ranges apply, so keep defaults for a resource in one policy.
+
+The control board applies defaults to new Pods, including controller-created Pods. It leaves workload templates and existing Pods unchanged. Editing a Pod's resources checks the current bounds. Quota accounting includes the Wasm overhead computed after defaulting. Server-side dry runs show the resulting Pod without reserving capacity.
 
 ## Pod status
 
@@ -282,7 +314,7 @@ With selectors, a matching object appears as `ADDED` when it enters the set, `MO
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `LimitRange`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
 
 Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 

@@ -9,6 +9,7 @@
 namespace kube32::controller {
 
 inline constexpr char kQuotaRoot[] = "/registry/resourcequotas/";
+inline constexpr char kLimitRangeRoot[] = "/registry/limitranges/";
 
 // The same set of registry prefixes drives namespace discovery at boot,
 // write admission, object count quotas and ordered cleanup. A name matches
@@ -37,6 +38,7 @@ inline constexpr NamespacedResource kNamespacedResources[] = {
     {"/registry/leases/", "leases.coordination.k8s.io", SweepStage::Remaining},
     {"/registry/events/", "events", SweepStage::Remaining},
     {kQuotaRoot, "resourcequotas", SweepStage::Remaining},
+    {kLimitRangeRoot, "limitranges", SweepStage::Remaining},
 };
 
 struct NamespacedKey {

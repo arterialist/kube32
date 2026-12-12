@@ -130,7 +130,7 @@ private:
     bool in_use(const DeviceView& d, const PodView* pod, bool subscribed, uint64_t now, uint64_t& last);
     std::string place(const models::DeviceSpec& spec, const std::string& current, const std::vector<NodeView>& nodes) const;
     // The driver pod for `d` on `node`; `out_hash` is what it was made from
-    std::string pod_json(const DeviceView& d, const NodeView* node, std::string& out_hash) const;
+    models::JsonValue driver_pod(const DeviceView& d, const NodeView* node, std::string& out_hash, bool create) const;
     void ensure_service(const DeviceView& d, std::string& message);
     void delete_pod(const std::string& key, const std::string& json);
     bool update_pod_labels(const std::string& key, const models::JsonValue& labels);

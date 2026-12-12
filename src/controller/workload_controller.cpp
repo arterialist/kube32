@@ -11,7 +11,7 @@
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
-#include "runtime/wasm_runtime.hpp"
+#include "controller/limit_range.hpp"
 #include "osal/system.hpp"
 
 #include <algorithm>
@@ -271,14 +271,12 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     if (owner_kind == "DaemonSet") models::add_daemon_pod_tolerations(pspec);
     models::add_default_tolerations(pspec);
     pod.set("spec", std::move(pspec));
-    runtime::set_pod_overhead(pod);   // as the API server's admission does for a created pod
     models::JsonValue st = jobj();
     st.set("phase", jstr("Pending"));
     pod.set("status", std::move(st));
 
-    std::string pod_json = pod.to_string();
     const std::string key = "/registry/pods/" + ns + "/" + pod_name;
-    auto created = scheduler_ ? scheduler_->create_pod(key, pod_json) : store_.put(key, pod_json, false);
+    auto created = create_admitted_pod(store_, scheduler_, key, pod);
     if (!created.ok()) {
         record(owner_kind, owner_api, owner_name, ns, owner_uid, "FailedCreate", "Could not create pod: " + created.message, true);
         trigger_.wake_at(osal::System::get_uptime_ms() + 5000);

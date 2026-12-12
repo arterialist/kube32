@@ -1,6 +1,7 @@
 #include "controller/namespace_controller.hpp"
 
 #include "controller/resource_quota.hpp"
+#include "controller/limit_range.hpp"
 #include "models/job.hpp"
 #include "models/label_selector.hpp"
 #include "osal/thread.hpp"
@@ -139,6 +140,8 @@ Status admit_namespaced_write(Store& store, const std::string& key, const std::s
         auto result = check_namespace(store, scope.ns);
         if (!result.ok()) return result;
     }
+    auto limits = check_limit_ranges(store, scope, key, json, exists);
+    if (!limits.ok()) return limits;
     return check_quota(store, scope, key, json, exists);
 }
 

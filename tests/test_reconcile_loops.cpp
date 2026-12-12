@@ -105,6 +105,7 @@ public:
     storage::Status recover() override { return real_.recover(); }
     storage::Status get_extended(const std::string& k, std::string& o, uint64_t* v) override { return real_.get_extended(k, o, v); }
     storage::Status put_extended(const std::string& k, const std::string& j, bool ow, bool p, uint64_t e, uint64_t* v) override {
+        if (refuse_pods && k.rfind("/registry/pods/", 0) == 0) return storage::Status::StorageFull();
         if (e && before_cas) before_cas();
         return real_.put_extended(k, j, ow, p, e, v);
     }

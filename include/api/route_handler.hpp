@@ -76,6 +76,8 @@ enum class RouteCategory {
     QuotasCollection,
     QuotaItem,
     QuotaStatus,
+    LimitRangesCollection,
+    LimitRangeItem,
     ClaimsCollection,
     ClaimItem,
     ClaimStatus,

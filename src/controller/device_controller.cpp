@@ -1,7 +1,7 @@
 #include "controller/device_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
-#include "runtime/wasm_runtime.hpp"
+#include "controller/limit_range.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
@@ -584,11 +584,10 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     }
 
     std::string hash;
-    const std::string desired = pod_json(d, node, hash);
+    auto desired = driver_pod(d, node, hash, !pod);
     if (!pod) {
-        std::string bound = desired;
         const std::string key = kPodPrefix + d.ns + "/" + pod_name;
-        auto result = scheduler_ ? scheduler_->create_pod(key, bound) : store_.put(key, bound, false);
+        auto result = create_admitted_pod(store_, scheduler_, key, desired);
         if (result.ok()) {
             event(d, "SuccessfulCreate", "Created driver pod: " + pod_name, false);
             if (on_demand) event(d, "Activated", has_subscriber ? "a pod subscribes to device." + d.name : "the Device is in use", false);
@@ -647,7 +646,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     finish("Pending", pod->message.empty() ? message : pod->message);
 }
 
-std::string DeviceController::pod_json(const DeviceView& d, const NodeView* node, std::string& out_hash) const {
+models::JsonValue DeviceController::driver_pod(const DeviceView& d, const NodeView* node, std::string& out_hash, bool create) const {
     const models::DeviceDriver& drv = *d.spec.driver;
     models::JsonValue env = jarr();
     auto add_env = [&](const std::string& name, const std::string& value) {
@@ -728,6 +727,7 @@ std::string DeviceController::pod_json(const DeviceView& d, const NodeView* node
     set_str(ann, "kube32.io/tick-interval", std::to_string(d.spec.interval_ms) + "ms");
     if (d.spec.has_i2c) set_str(ann, models::kAnnotationI2cDevice, models::i2c_device_annotation(d.spec.i2c));
     out_hash = fnv_hex(spec.to_string() + ann.to_string());
+    if (!create) return {};
     set_str(ann, kSpecAnnotation, out_hash);
 
     models::JsonValue labels = d.labels;
@@ -748,11 +748,10 @@ std::string DeviceController::pod_json(const DeviceView& d, const NodeView* node
     set_str(pod, "kind", "Pod");
     set_val(pod, "metadata", std::move(meta));
     set_val(pod, "spec", std::move(spec));
-    runtime::set_pod_overhead(pod);   // Pod Overhead admission, as for a created pod
     models::JsonValue st = jobj();
     set_str(st, "phase", "Pending");
     set_val(pod, "status", std::move(st));
-    return pod.to_string();
+    return pod;
 }
 
 void DeviceController::ensure_service(const DeviceView& d, std::string& message) {

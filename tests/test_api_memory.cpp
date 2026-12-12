@@ -1066,6 +1066,10 @@ static void quota_memory() {
                               R"("spec":{"hard":{"pods":"80","requests.memory":"1Mi","requests.esp32.io/gpio":"80"}}})";
     assert(store->put(key, quota, false).ok());
     assert(controller::reconcile_quotas(*store));
+    const auto range = R"({"metadata":{"name":"board","namespace":"default"},"spec":{"limits":[)"
+                       R"({"type":"Container","min":{"memory":"8Ki"},"max":{"memory":"64Ki"}},)"
+                       R"({"type":"Pod","max":{"memory":"128Ki"}}]}})";
+    assert(store->put("/registry/limitranges/default/board", range, false).ok());
     const auto mark = board::mark();
     const auto start = std::chrono::steady_clock::now();
     const auto denied = insert(64);
@@ -1073,7 +1077,7 @@ static void quota_memory() {
     assert(denied.code == storage::StatusCode::Forbidden && denied.message.find("requests.memory") != std::string::npos);
     assert(controller::reconcile_quotas(*store));
     const auto usage = board::since(mark);
-    std::printf("ResourceQuota (64 Pods): %zu bytes peak, %zu largest, %lld us/admission\n",
+    std::printf("LimitRange + ResourceQuota (64 Pods): %zu bytes peak, %zu largest, %lld us/admission\n",
                 usage.peak_total, usage.largest, static_cast<long long>(elapsed.count()));
     assert(usage.peak_total <= 24 * 1024 && usage.largest <= 4096);
 }

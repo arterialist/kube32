@@ -20,6 +20,7 @@ BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
 CLAIMS = "/api/v1/namespaces/default/persistentvolumeclaims"
 QUOTAS = "/api/v1/namespaces/default/resourcequotas"
+LIMITS = "/api/v1/namespaces/default/limitranges"
 JOBS = "/apis/batch/v1/namespaces/default/jobs"
 CRONJOBS = "/apis/batch/v1/namespaces/default/cronjobs"
 DAEMONSETS = "/apis/apps/v1/namespaces/default/daemonsets"
@@ -368,6 +369,12 @@ def exercise(board, initial, upgrade):
     failed_probe(board)
     temperature_daemonset(board, node["name"])
     boots = record_boot(board, node["name"])
+    board.request(LIMITS, "POST", {
+        "metadata": {"name": "runtime"}, "spec": {"limits": [
+            {"type": "Container", "default": {"memory": "64Ki"}, "defaultRequest": {"memory": "32Ki"}},
+            {"type": "PersistentVolumeClaim", "max": {"storage": "64Ki"}},
+        ]},
+    }, expected=201)
     quota = board.request(QUOTAS, "POST", {
         "kind": "ResourceQuota", "apiVersion": "v1", "metadata": {"name": "board"},
         "spec": {"hard": {"pods": "2", "requests.memory": "512Ki", "requests.storage": "64Ki"}},
@@ -377,14 +384,23 @@ def exercise(board, initial, upgrade):
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
                                  "startupProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 1},
                                  "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080},
-                                                    "periodSeconds": 1, "successThreshold": 2},
-                                 "resources": {"requests": {"memory": "32Ki"}}}]},
+                                                    "periodSeconds": 1, "successThreshold": 2}}]},
     }, expected=201)
 
     def check_pod():
         current = board.wait("the original Wasm Pod", PODS + "/echo", ready)
         if current["metadata"]["uid"] != pod["metadata"]["uid"] or current["spec"]["nodeName"] != node["name"]:
             raise RuntimeError("The S3 lost the Pod or its binding")
+        resources = current["spec"]["containers"][0]["resources"]
+        if resources["requests"]["memory"] != "32Ki" or resources["limits"]["memory"] != "64Ki":
+            raise RuntimeError(f"The S3 lost the default memory request or limit: {resources}")
+        oversized = board.request(PODS, "POST", {
+            "metadata": {"name": "above-default"},
+            "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                     "resources": {"requests": {"memory": "65537"}}}]},
+        }, expected=403)
+        if "LimitRange" not in oversized.get("message", ""):
+            raise RuntimeError(f"The default limit did not survive reboot: {oversized}")
         budget = board.wait("live quota usage", QUOTAS + "/board", lambda q: q["status"]["used"]["pods"] == "1")
         if (budget["metadata"]["uid"] != quota["metadata"]["uid"] or
                 budget["status"]["used"]["requests.storage"] != "64Ki"):

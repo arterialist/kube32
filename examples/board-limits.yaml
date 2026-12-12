@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: board-limits
+spec:
+  limits:
+    - type: Container
+      min:
+        memory: 16Ki
+      max:
+        memory: 96Ki
+      default:
+        memory: 64Ki
+      defaultRequest:
+        memory: 32Ki
+      maxLimitRequestRatio:
+        memory: "2"
+    - type: Pod
+      max:
+        memory: 128Ki
+        esp32.io/psram: 64Ki
+    - type: PersistentVolumeClaim
+      min:
+        storage: 1Ki
+      max:
+        storage: 64Ki

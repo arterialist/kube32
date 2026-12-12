@@ -16,6 +16,8 @@ The workload loop also advances [Namespace deletion](../api-reference.md#namespa
 
 ## Scheduler
 
+The API server and the Deployment, Job, DaemonSet and Device controllers share one Pod creation path. It applies [LimitRange defaults](../api-reference.md#limit-ranges), computes Wasm memory overhead, and then calls the scheduler. Before a write becomes visible, the registry checks the current resource bounds and [namespace budgets](../api-reference.md#resource-quotas) under its write lock.
+
 The scheduler binds pods created without `spec.nodeName` during the create request. It holds the same lock across selection and insertion for API requests, Deployments, Jobs, DaemonSets and Devices. Each decision sees the reservations made by earlier creates. A successful insert publishes the corresponding scheduling event. A board with an active [firmware update](../firmware-updates.md#availability-during-maintenance) is excluded until it confirms the image or reports failure. A Pod submitted with `nodeName` set bypasses selection and capacity checks. Use a node selector to keep those checks.
 
 The scheduling loop handles unbound pods and pods whose node was deleted. It skips completed and terminating pods and checks the resource version before acting on a queued pod.

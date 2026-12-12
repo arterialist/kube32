@@ -84,14 +84,23 @@ def check_quota(control, recovered=False):
         return {"kind": "Pod", "apiVersion": "v1", "metadata": {"name": name}, "spec": {
             "nodeSelector": {"kubernetes.io/hostname": "disconnected"},
             "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
-                            "resources": {"limits": {resource: "1", "memory": "16Ki"}}}]}}
+                            "resources": {"limits": {resource: "1"}}}]}}
 
     if not recovered:
         request(NAMESPACES, "POST", {"metadata": {"name": "sampling"}})
+        request(path + "/limitranges", "POST", {"metadata": {"name": "tiny"}, "spec": {
+            "limits": [{"type": "Container", "max": {"memory": "32Ki"}, "defaultRequest": {"memory": "16Ki"}}]}})
         request(quotas, "POST", {"metadata": {"name": "board"}, "spec": {
             "hard": {gpio: "1", "requests.memory": "256Ki", "pods": "2"}}})
         request(pods, "POST", sample("first", "esp32.io/gpio-5"), expected=201)
-    request(pods + "/first")
+    resources = request(pods + "/first")["spec"]["containers"][0]["resources"]
+    if resources["requests"]["memory"] != "16Ki" or resources["limits"]["memory"] != "32Ki":
+        raise RuntimeError(f"Missing memory defaults on the S3: {resources}")
+    large = sample("large", "esp.io/gpio")
+    large["spec"]["containers"][0]["resources"]["limits"]["memory"] = "33Ki"
+    rejected = request(pods, "POST", large, expected=403)
+    if "LimitRange tiny" not in rejected.get("message", ""):
+        raise RuntimeError(f"Missing memory limit on the S3: {rejected}")
     blocked = request(pods, "POST", sample("next", "esp.io/gpio"), expected=403)
     if blocked.get("reason") != "Forbidden" or gpio not in blocked.get("message", ""):
         raise RuntimeError(f"Unexpected quota response: {blocked}")
@@ -101,7 +110,7 @@ def check_quota(control, recovered=False):
         request(pods, "POST", sample("next", "esp.io/gpio"), expected=201)
         request(path, "DELETE", expected=202)
         wait_for("the S3 to release the sampling quota", lambda: not request(quotas)["items"], control)
-        print("S3 enforced the same GPIO quota across power loss and released it on Pod deletion", flush=True)
+        print("S3 recovered memory defaults, enforced the GPIO quota and released it on Pod deletion", flush=True)
 
 
 def begin_namespace_cleanup():

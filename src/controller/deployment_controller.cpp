@@ -2,7 +2,7 @@
 #include "models/kube_models.hpp"
 #include "models/deployment.hpp"
 #include "models/tolerations.hpp"
-#include "runtime/wasm_runtime.hpp"
+#include "controller/limit_range.hpp"
 #include "osal/system.hpp"
 
 #include <algorithm>
@@ -150,14 +150,12 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     if (tspec && tspec->is_object()) pspec = *tspec; else pspec.type = models::JsonType::Object;
     models::add_default_tolerations(pspec);   // as the API server's admission does for a created pod
     pod.set("spec", std::move(pspec));
-    runtime::set_pod_overhead(pod);
     models::JsonValue st;
     st.type = models::JsonType::Object;
     st.set("phase", jstr("Pending"));
     pod.set("status", std::move(st));
-    std::string pod_json = pod.to_string();
     const std::string key = "/registry/pods/" + ns + "/" + pod_name;
-    return scheduler_ ? scheduler_->create_pod(key, pod_json) : store_.put(key, pod_json, false);
+    return create_admitted_pod(store_, scheduler_, key, pod);
 }
 
 storage::Status DeploymentController::delete_pod(const PodView& pod, bool& terminating) {

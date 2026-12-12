@@ -12,7 +12,7 @@ bool digit(char c) { return c >= '0' && c <= '9'; }
 // Move the decimal point for SI units and exponents. For binary suffixes
 // multiply the decimal digits directly. No floating point, exceptions or
 // heap allocation, even for very long inputs or quantities below one byte.
-Quantity read_text(std::string_view s) {
+Quantity read_text(std::string_view s, int decimal_places = 0) {
     if (!s.empty() && s.front() == '+') s.remove_prefix(1);
     size_t integer = 0;
     while (integer < s.size() && digit(s[integer])) ++integer;
@@ -22,7 +22,7 @@ Quantity read_text(std::string_view s) {
     const size_t digits = end - dot;
     if (!digits) return {};
     const auto suffix = s.substr(end);
-    int64_t point = static_cast<int64_t>(integer);
+    int64_t point = static_cast<int64_t>(integer) + decimal_places;
     uint64_t scale = 1;
     if (suffix.size() == 2 && suffix[1] == 'i') {
         const auto unit = std::string_view("KMGTPE").find(suffix[0]);
@@ -94,6 +94,24 @@ Quantity quantity(const JsonValue* value) {
     const double n = std::ceil(value->num_val);
     if (n >= static_cast<double>(UINT64_MAX)) return {UINT64_MAX, true};
     return {static_cast<uint64_t>(n), true, n != value->num_val};
+}
+
+Quantity milli_quantity(const JsonValue* value) {
+    if (!value) return {};
+    if (value->is_string()) return read_text(value->str_val, 3);
+    if (value->is_number() && std::isfinite(value->num_val)) return read_text(value->to_string(), 3);
+    return {};
+}
+
+std::string byte_quantity(uint64_t bytes) {
+    if (!bytes) return "0";
+    constexpr const char* suffix[] = {"", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"};
+    unsigned unit = 0;
+    while (unit < 6 && bytes % 1024 == 0) {
+        bytes /= 1024;
+        ++unit;
+    }
+    return std::to_string(bytes) + suffix[unit];
 }
 
 ContainerMemory container_memory(const JsonValue& container, std::string* error) {
