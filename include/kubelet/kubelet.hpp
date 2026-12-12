@@ -296,7 +296,7 @@ private:
     ConditionClock firmware_clock_;
     // The Node object is written here, allocated at start while the heap is
     // whole: re-registering must work when the heap is fragmented
-    static constexpr size_t kRegistrationBufBytes = 2048;
+    static constexpr size_t kRegistrationBufBytes = NodeStatusReporter::kRegistrationBufBytes;
     std::unique_ptr<char[]> registration_buf_;
     std::atomic<uint64_t> last_sync_ok_ms_{0};     // end of the last pod sync pass that listed pods
     // config_.api_server_host and api_server_port change in set_api_server

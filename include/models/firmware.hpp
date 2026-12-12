@@ -15,6 +15,8 @@ constexpr const char* kAnnotationFirmwareTarget = "kube32.io/firmware";
 constexpr const char* kAnnotationFirmwareVersion = "kube32.io/firmware-version";
 constexpr const char* kAnnotationFirmwareSha256 = "kube32.io/firmware-sha256";
 constexpr const char* kAnnotationFirmwareSlot = "kube32.io/firmware-slot";
+constexpr const char* kAnnotationFirmwareSlotBytes = "kube32.io/firmware-slot-bytes";
+constexpr const char* kAnnotationFirmwareChip = "kube32.io/firmware-chip";
 constexpr const char* kAnnotationFirmwareState = "kube32.io/firmware-state";
 constexpr const char* kAnnotationFirmwareFailed = "kube32.io/firmware-failed";
 

@@ -40,6 +40,7 @@ struct FirmwareRolloutConfig {
     // Time a node has to switch to the image confirmed, when the rollout
     // does not set spec.nodeTimeoutSeconds
     uint32_t node_timeout_ms{900000};
+    std::string chip;    // ESP-IDF validates the staged image for the control plane's chip
 };
 
 class FirmwareRolloutController {
@@ -58,6 +59,8 @@ private:
         std::string target;     // kube32.io/firmware
         std::string running;    // kube32.io/firmware-sha256
         std::string version;    // kube32.io/firmware-version
+        std::string chip;
+        int64_t slot_bytes{-1}; // absent on older firmware
         std::string state;      // kube32.io/firmware-state
         std::string failed;     // kube32.io/firmware-failed
         std::string condition;  // message of the FirmwareUpdate condition
@@ -71,7 +74,7 @@ private:
         std::string message;
     };
 
-    std::vector<NodeView> load_nodes();
+    bool load_nodes(std::vector<NodeView>& nodes);
     // Sets (or with an empty `sha256` removes) kube32.io/firmware on a node
     bool set_node_target(const std::string& node, const std::string& sha256);
     // Writes the rollout's status when it changed; false when the rollout is gone

@@ -10,8 +10,7 @@
 
 #if defined(KUBE32_TARGET_ESP32)
 #include "api/version_info.hpp"
-#include "esp_ota_ops.h"
-#include "esp_partition.h"
+#include "hal/esp_app_partition.hpp"
 #include "esp_image_format.h"
 #include "esp_system.h"
 #include "nvs.h"
@@ -82,7 +81,7 @@ public:
     EspFirmwareSlots() {
         node_storage_call([&] {
             running_ = esp_ota_get_running_partition();
-            passive_ = esp_ota_get_next_update_partition(nullptr);
+            passive_ = passive_app_partition(running_);
             esp_ota_img_states_t state;
             pending_ = running_ && esp_ota_get_state_partition(running_, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
         });

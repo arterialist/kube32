@@ -14,8 +14,7 @@
 #include <unistd.h>
 
 #if defined(KUBE32_TARGET_ESP32)
-#include "esp_ota_ops.h"
-#include "esp_partition.h"
+#include "hal/esp_app_partition.hpp"
 #else
 #include <sys/mman.h>
 #endif
@@ -206,7 +205,7 @@ std::unique_ptr<BlobRegion> create_board_blob_region(bool& is_app_slot) {
     is_app_slot = false;
     const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "blobs");
     if (!part) {
-        part = esp_ota_get_next_update_partition(nullptr);
+        part = hal::passive_app_partition(esp_ota_get_running_partition());
         is_app_slot = part != nullptr;
     }
     if (!part || part->encrypted || part->size % kBlobPage || part->size < kBlobDataStart + kBlobPage) return nullptr;

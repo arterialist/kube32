@@ -88,6 +88,10 @@ struct NodeTelemetry {
 
 class NodeStatusReporter {
 public:
+    // Includes the worker's firmware capabilities and condition timestamps.
+    static constexpr size_t kRegistrationBufBytes = 2368;
+    static constexpr size_t kHeartbeatBufBytes = 1536;
+
     explicit NodeStatusReporter(const std::string& node_name, const std::string& node_ip, bool control_plane = false);
     ~NodeStatusReporter() = default;
 

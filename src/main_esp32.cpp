@@ -2464,9 +2464,11 @@ void cluster_task(void* pv) {
         workloads->start();
 
         // FirmwareRollouts: driven from the housekeeping loop below
+        kube32::controller::FirmwareRolloutConfig fw_cfg;
+        fw_cfg.chip = CONFIG_IDF_TARGET;
         firmware_rollouts = std::make_unique<kube32::controller::FirmwareRolloutController>(*store, [] {
             return s_firmware_api ? s_firmware_api->staged() : kube32::api::StagedFirmware{};
-        });
+        }, fw_cfg);
         // Devices: driver pods, their Services, Devices from discovery
         kube32::controller::DeviceControllerConfig dev_cfg;
         dev_cfg.reconcile_interval_ms = 2000;

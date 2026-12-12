@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(KUBE32_TARGET_ESP32)
+#include "sdkconfig.h"
+#endif
 
 namespace kube32::kubelet {
 
@@ -87,6 +90,10 @@ std::map<std::string, std::string> FirmwareAgent::annotations() const {
     a[models::kAnnotationFirmwareVersion] = running_.version;
     a[models::kAnnotationFirmwareSha256] = running_.sha256;
     a[models::kAnnotationFirmwareSlot] = running_.slot;
+    a[models::kAnnotationFirmwareSlotBytes] = std::to_string(slots_.slot_size());
+#if defined(KUBE32_TARGET_ESP32)
+    a[models::kAnnotationFirmwareChip] = CONFIG_IDF_TARGET;
+#endif
     a[models::kAnnotationFirmwareState] = running_.pending_verify ? "Verifying" : "Confirmed";
     if (!failed_.empty()) a[models::kAnnotationFirmwareFailed] = failed_;
     return a;
@@ -123,7 +130,9 @@ void FirmwareAgent::patch_annotations() {
     // earlier boot left on the Node is replaced
     const std::map<std::string, std::string> a = annotations();
     std::string patch = "{\"metadata\":{\"annotations\":{";
-    for (const auto& kv : a) patch += "\"" + kv.first + "\":\"" + escape(kv.second) + "\",";
+    for (const auto& kv : a) {
+        if (kv.first != models::kAnnotationFirmwareFailed) patch += "\"" + kv.first + "\":\"" + escape(kv.second) + "\",";
+    }
     patch += std::string("\"") + models::kAnnotationFirmwareFailed + "\":" + (failed_.empty() ? "null" : "\"" + failed_ + "\"") + "}}}";
     if (api_.patch_node_status(config_.node_name, patch)) annotations_dirty_ = false;
 }
@@ -255,6 +264,10 @@ void FirmwareAgent::start_update(const std::string& target, uint64_t now) {
     size_ = static_cast<size_t>(st->get_int("size", 0));
     version_ = st->get_string("version", "");
     const std::string label = version_.empty() ? "image " + short_sha(target) : version_ + " (" + short_sha(target) + ")";
+    if (slots_.slot_size() == 0) {
+        fail(target, "the partition table has no second app slot", "FirmwareUpdateFailed");
+        return;
+    }
     if (size_ == 0 || size_ > slots_.slot_size()) {
         fail(target, "its size (" + std::to_string(size_) + " bytes) does not fit the " + std::to_string(slots_.slot_size()) + "-byte slot",
              "FirmwareUpdateFailed");

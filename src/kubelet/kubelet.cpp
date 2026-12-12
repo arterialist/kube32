@@ -191,7 +191,11 @@ bool Kubelet::start() {
     t_cfg.stack_in_psram = config_.task_stack_in_psram;
 
     worker_thread_ = std::make_unique<osal::Thread>();
-    if (!worker_thread_->start(task_entry, this, t_cfg)) return false;
+    if (!worker_thread_->start(task_entry, this, t_cfg)) {
+        worker_thread_.reset();
+        running_.store(false);
+        return false;
+    }
 
     // Lease renewal must keep flowing while the worker thread compiles and
     // initialises Wasm modules (seconds on a 240 MHz core).
@@ -202,7 +206,11 @@ bool Kubelet::start() {
     h_cfg.core_affinity = config_.core_affinity;
     h_cfg.stack_in_psram = config_.task_stack_in_psram;
     heartbeat_thread_ = std::make_unique<osal::Thread>();
-    heartbeat_thread_->start(heartbeat_entry, this, h_cfg);
+    if (!heartbeat_thread_->start(heartbeat_entry, this, h_cfg)) {
+        heartbeat_thread_.reset();
+        stop();
+        return false;
+    }
     return true;
 }
 
@@ -261,6 +269,9 @@ void Kubelet::run_loop() {
 
                 if (sync_due_.exchange(false) || now - last_sync_ms_ >= config_.sync_frequency_ms) {
                     step = "pod sync";
+                    // The worker owns the address also used to build pod
+                    // environments. The heartbeat thread never writes it.
+                    refresh_node_ip();
                     sync_assigned_pods();
                 }
 
@@ -337,14 +348,16 @@ void Kubelet::reconcile_node_registration() {
             if (!api_client_->patch_node_status(config_.node_name, reg_json)) status_reporter_->set_node_resources(~0u);
             drop_stale_node_labels();
         }
+        // Send the initial heartbeat before handing its state to the
+        // heartbeat thread. Only that thread renews leases after this.
+        heartbeat_failures_ = 0;
+        report_heartbeat();
         registered_.store(true);
         // The firmware annotations again: a Node that outlived this kubelet
         // may carry ones this boot no longer has
         if (firmware_) firmware_->mark_annotations_dirty();
         annotations_sent_ = false;
         patch_node_annotations();
-        report_heartbeat();
-        last_heartbeat_ms_ = osal::System::get_uptime_ms();
     }
 }
 
@@ -497,7 +510,6 @@ void Kubelet::refresh_node_ip() {
 }
 
 void Kubelet::report_heartbeat() {
-    refresh_node_ip();
     uint64_t now_ms = osal::System::get_uptime_ms();
     // renewTime carries the real wall clock, or nothing while it is unset
     // The lease outlives three missed heartbeats: the control plane marks the
@@ -516,11 +528,12 @@ void Kubelet::report_heartbeat() {
     // with an unusual set of resources, or one whose resources changed) is
     // built on the heap instead. A node with every device grant, PSRAM and
     // the FirmwareUpdate condition, all with their times, needs about 1.2 KB.
-    char patch_buf[1536];
+    char patch_buf[NodeStatusReporter::kHeartbeatBufBytes];
     mem::FixedText patch(patch_buf);
     const bool patched = status_reporter_->write_heartbeat_patch_json(patch, t, memory_pressure)
         ? api_client_->patch_node_status(config_.node_name, patch.view())
         : api_client_->patch_node_status(config_.node_name, status_reporter_->build_heartbeat_patch_json(t, memory_pressure));
+    bool register_again = false;
     if (!patched) {
         // Two rejected heartbeats in a row: the control plane restarted or
         // lost this node (a control plane without storage keeps its state in
@@ -530,7 +543,7 @@ void Kubelet::report_heartbeat() {
         heartbeat_failures_++;
         if (heartbeat_failures_ >= 2) {
             std::cout << "[KUBELET] heartbeat rejected, re-registering node " << config_.node_name << std::endl;
-            registered_.store(false);
+            register_again = true;
             heartbeat_failures_ = 0;
         }
     } else {
@@ -540,6 +553,7 @@ void Kubelet::report_heartbeat() {
     }
     if (firmware_) firmware_->on_heartbeat(patched, t.ready, now_ms);
     last_heartbeat_ms_ = now_ms;
+    if (register_again) registered_.store(false);
 }
 
 // A change is noted on the uptime clock, so its time is known in wall-clock

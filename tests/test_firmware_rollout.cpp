@@ -357,7 +357,7 @@ static void create_rollout(const std::string& sha) {
 
 // The Node object and the heartbeat of a board without PSRAM, with every
 // firmware annotation and the longest condition message, still fit the
-// kubelet's fixed buffers (2048 bytes for the Node, 1536 for a heartbeat)
+// kubelet's fixed buffers, including times when the wall clock is set.
 static void test_node_documents_fit() {
     kubelet::NodeStatusReporter r("esp32-a1b2c3", "192.168.4.2", false);
     r.set_labels({{"kube32.io/board", "cardputer"}, {"i2c.kube32.io/0x76", "bus-0"}, {"i2c.kube32.io/0x28", "bus-0"}});
@@ -366,6 +366,7 @@ static void test_node_documents_fit() {
     const std::string sha(64, 'a');
     r.set_annotations({{models::kAnnotationFirmwareVersion, "v0.12.3-120-g1a2b3c4-dirty"}, {models::kAnnotationFirmwareSha256, sha},
                        {models::kAnnotationFirmwareSlot, "ota_1"}, {models::kAnnotationFirmwareState, "Verifying"},
+                       {models::kAnnotationFirmwareSlotBytes, "3407872"}, {models::kAnnotationFirmwareChip, "esp32s31"},
                        {models::kAnnotationFirmwareFailed, sha}});
     kubelet::NodeTelemetry t = r.collect_telemetry();
     t.firmware_reported = true;
@@ -373,7 +374,8 @@ static void test_node_documents_fit() {
     std::strcpy(t.firmware_reason, "Downloading");
     std::memset(t.firmware_message, 'x', sizeof(t.firmware_message) - 1);
     t.firmware_message[sizeof(t.firmware_message) - 1] = 0;
-    char reg[2048], hb[1536];
+    t.heartbeat_unix_ms = t.ready_transition_unix_ms = t.memory_pressure_transition_unix_ms = t.firmware_transition_unix_ms = 1793620800000;
+    char reg[kubelet::NodeStatusReporter::kRegistrationBufBytes], hb[kubelet::NodeStatusReporter::kHeartbeatBufBytes];
     mem::FixedText reg_text(reg), hb_text(hb);
     const bool reg_fits = r.write_registration_json(reg_text, t);
     const bool hb_fits = r.write_heartbeat_patch_json(hb_text, t, false);
@@ -401,7 +403,43 @@ static void test_target_without_rollout() {
     std::cout << "[PASS] a target without a rollout goes" << std::endl;
 }
 
+static void test_fleet_preflight() {
+    api::StagedFirmware staged;
+    staged.phase = "Staged";
+    staged.sha256 = std::string(64, 'a');
+    staged.size = 3000000;
+    controller::FirmwareRolloutConfig cfg;
+    cfg.chip = "esp32s3";
+    auto check = [&](const std::string& size, const std::string& chip, const std::string& problem) {
+        auto store = storage::create_radix_store(storage::StoreOptions{"/tmp", false});
+        // w1 runs old firmware. A later incompatible node must block w1 too.
+        assert(store->put("/registry/nodes/w1", R"({"metadata":{"name":"w1"}})", false).ok());
+        assert(store->put("/registry/nodes/w2", R"({"metadata":{"name":"w2","annotations":{"kube32.io/firmware-slot-bytes":")" +
+                          size + R"(","kube32.io/firmware-chip":")" + chip + R"("}}})", false).ok());
+        assert(store->put("/registry/firmwarerollouts/firmware",
+                          R"({"metadata":{"name":"firmware","uid":"r1"},"spec":{"sha256":")" + staged.sha256 + R"("}})", false).ok());
+        controller::FirmwareRolloutController c(*store, [&] { return staged; }, cfg);
+        c.reconcile(1000);
+        if (problem.empty()) {
+            assert(rollout_status(*store, "phase") == "Progressing");
+            assert(annotation(*store, "w1", models::kAnnotationFirmwareTarget) == staged.sha256);
+        } else {
+            assert(rollout_status(*store, "phase") == "Failed");
+            assert(rollout_status(*store, "node") == "w2");
+            assert(rollout_status(*store, "message").find(problem) != std::string::npos);
+            assert(annotation(*store, "w1", models::kAnnotationFirmwareTarget).empty());
+        }
+        assert(annotation(*store, "w2", models::kAnnotationFirmwareTarget).empty());
+    };
+    check("0", "esp32c3", "no second app slot");
+    check("2999999", "esp32s3", "exceeds");
+    check("5000000", "esp32s31", "cannot run on esp32s31");
+    check("3000000", "esp32s3", "");
+    std::cout << "[PASS] firmware preflight before any node is targeted" << std::endl;
+}
+
 int main() {
+    test_fleet_preflight();
     test_target_without_rollout();
     test_node_documents_fit();
     const std::vector<uint8_t> v1 = make_image("v1", 96 * 1024, 1);

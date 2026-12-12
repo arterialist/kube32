@@ -30,16 +30,14 @@ FirmwareRolloutController::FirmwareRolloutController(storage::Store& store, std:
                                                      FirmwareRolloutConfig config)
     : store_(store), staged_(std::move(staged)), config_(config), events_(store, 64) {}
 
-std::vector<FirmwareRolloutController::NodeView> FirmwareRolloutController::load_nodes() {
-    std::vector<std::string> jsons;
-    store_.list(kNodePrefix, jsons);
-    std::vector<NodeView> nodes;
-    for (const auto& json : jsons) {
+bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes) {
+    bool complete = true;
+    auto read = store_.visit(kNodePrefix, [&](const std::string&, const std::string& json) {
         models::JsonValue doc;
         std::string err;
-        if (!models::parse_json(json, doc, err) || !doc.is_object()) continue;
+        if (!models::parse_json(json, doc, err) || !doc.is_object()) return complete = false;
         const models::JsonValue* meta = doc.get("metadata");
-        if (!meta) continue;
+        if (!meta) return complete = false;
         NodeView n;
         n.name = meta->get_string("name", "");
         n.uid = meta->get_string("uid", "");
@@ -48,6 +46,15 @@ std::vector<FirmwareRolloutController::NodeView> FirmwareRolloutController::load
             n.target = lower(a->get_string(models::kAnnotationFirmwareTarget, ""));
             n.running = a->get_string(models::kAnnotationFirmwareSha256, "");
             n.version = a->get_string(models::kAnnotationFirmwareVersion, "");
+            n.chip = a->get_string(models::kAnnotationFirmwareChip, "");
+            if (const auto* v = a->get(models::kAnnotationFirmwareSlotBytes)) {
+                n.slot_bytes = 0;
+                for (char c : v->str_val) {
+                    if (c < '0' || c > '9') { n.slot_bytes = 0; break; }
+                    n.slot_bytes = n.slot_bytes * 10 + c - '0';
+                    if (n.slot_bytes > UINT32_MAX) { n.slot_bytes = 0; break; }
+                }
+            }
             n.state = a->get_string(models::kAnnotationFirmwareState, "");
             n.failed = a->get_string(models::kAnnotationFirmwareFailed, "");
         }
@@ -58,18 +65,16 @@ std::vector<FirmwareRolloutController::NodeView> FirmwareRolloutController::load
                 if (c.get_string("type", "") == models::kConditionFirmwareUpdate) n.condition = c.get_string("message", "");
             }
         }
-        if (!n.name.empty()) nodes.push_back(std::move(n));
-    }
-    // Workers first, then the control plane; by name within each
-    std::sort(nodes.begin(), nodes.end(), [](const NodeView& a, const NodeView& b) { return a.name < b.name; });
-    std::vector<NodeView> ordered;
-    ordered.reserve(nodes.size());
-    for (int control_plane = 0; control_plane < 2; ++control_plane) {
-        for (auto& n : nodes) {
-            if (n.control_plane == (control_plane == 1)) ordered.push_back(std::move(n));
-        }
-    }
-    return ordered;
+        if (n.name.empty()) return complete = false;
+        nodes.push_back(std::move(n));
+        return true;
+    });
+    if (!read.ok() || !complete) return false;
+    std::sort(nodes.begin(), nodes.end(), [](const NodeView& a, const NodeView& b) {
+        if (a.control_plane != b.control_plane) return !a.control_plane;
+        return a.name < b.name;
+    });
+    return true;
 }
 
 bool FirmwareRolloutController::set_node_target(const std::string& node, const std::string& sha256) {
@@ -148,12 +153,14 @@ void FirmwareRolloutController::rollout_event(const std::string& name, const std
 void FirmwareRolloutController::reconcile(uint64_t now) {
     if (now == 0) now = osal::System::get_uptime_ms();
     std::vector<std::string> jsons, keys;
-    store_.list_extended(kRolloutPrefix, jsons, &keys);
+    if (!store_.list_extended(kRolloutPrefix, jsons, &keys).ok()) return;
+    std::vector<NodeView> nodes;
 
     if (jsons.empty()) {
         // No rollout: a node that has not switched to a target stops waiting
         // for it, whether the rollout was deleted in this boot or before
-        for (const auto& n : load_nodes()) {
+        if (!load_nodes(nodes)) return;
+        for (const auto& n : nodes) {
             if (!n.target.empty() && n.running != n.target) set_node_target(n.name, std::string());
         }
         target_.clear();
@@ -197,7 +204,7 @@ void FirmwareRolloutController::reconcile(uint64_t now) {
         return;
     }
 
-    std::vector<NodeView> nodes = load_nodes();
+    if (!load_nodes(nodes) || nodes.empty()) return;
     if (uid != uid_) {
         // A new rollout: nodes still pointed at another image by an earlier
         // one are released
@@ -221,6 +228,25 @@ void FirmwareRolloutController::reconcile(uint64_t now) {
         if (n.running == sha && n.state == "Confirmed") {
             st.updated++;
             if (st.version.empty()) st.version = n.version;
+        }
+    }
+
+    // Check every reported slot before targeting even the first worker.
+    // Older nodes have no capacity annotation and still check on download.
+    if (staged.phase == "Staged" && staged.sha256 == sha) {
+        for (const auto& n : nodes) {
+            if (n.running == sha) continue;
+            std::string why;
+            if (n.slot_bytes == 0) why = "no second app slot for firmware updates";
+            else if (n.slot_bytes > 0 && staged.size > static_cast<uint64_t>(n.slot_bytes))
+                why = "image of " + std::to_string(staged.size) + " bytes exceeds the " + std::to_string(n.slot_bytes) + "-byte app slot";
+            else if (!config_.chip.empty() && !n.chip.empty() && n.chip != config_.chip)
+                why = "image for " + config_.chip + " cannot run on " + n.chip;
+            if (!why.empty()) {
+                st.node = n.name;
+                fail("node " + n.name + ": " + why);
+                return;
+            }
         }
     }
 

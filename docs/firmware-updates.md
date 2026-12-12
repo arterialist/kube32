@@ -7,6 +7,12 @@ kube32 firmware push .pio/build/esp32s3/firmware.bin
 kube32 firmware rollout
 ```
 
+## Fleet compatibility
+
+One rollout carries one image for the whole cluster. Before assigning it to the first worker, the controller checks the reported update capacity of every node that needs the image. On an ESP32 control plane the controller also compares the ESP-IDF chip targets. The rollout fails with the incompatible node in `status.node` and an explanation in `status.message`.
+
+An older kubelet can lack these annotations. Its local checks still apply when it receives the image. Confirm board profiles and partition layouts before updating. The 4 MB ESP32-C3 layout has just one app slot. Update it over USB. The app slot is also unavailable for blob storage.
+
 ## Partition layout
 
 | Name | Type | Subtype | Offset | Size | Use |
@@ -101,6 +107,8 @@ On the serial console, `K32_CMD:FIRMWARE` returns `K32_FIRMWARE version=... sha2
 | `kube32.io/firmware-version` | kubelet | Version of the running image |
 | `kube32.io/firmware-sha256` | kubelet | SHA-256 of the running image file |
 | `kube32.io/firmware-slot` | kubelet | `ota_0` or `ota_1` |
+| `kube32.io/firmware-slot-bytes` | kubelet | Available update slot size in bytes, or `0` for a single-slot layout |
+| `kube32.io/firmware-chip` | ESP32 kubelet | ESP-IDF target such as `esp32s3` |
 | `kube32.io/firmware-state` | kubelet | `Confirmed`, or `Verifying` before the image confirms itself |
 | `kube32.io/firmware-failed` | kubelet | SHA-256 of the last image that failed on the node |
 
