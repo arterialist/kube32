@@ -23,6 +23,7 @@
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/workload_controller.hpp"
+#include "controller/namespace_controller.hpp"
 #include "controller/firmware_rollout_controller.hpp"
 #include "controller/device_controller.hpp"
 #include "controller/checkpoint_controller.hpp"
@@ -2415,6 +2416,8 @@ void cluster_task(void* pv) {
         // From here on (the journal's objects are an earlier boot's): what
         // is created before the clock is set gets its time once it is
         if (kube32::osal::System::get_unix_time_ms() == 0) backfill = std::make_unique<kube32::api::TimestampBackfill>(*store);
+        if (auto result = kube32::controller::initialize_namespaces(*store); !result.ok())
+            ESP_LOGE(TAG, "Namespace initialization failed: %s", result.message.c_str());
         // A pod bound to another node, or one it is to stop: tell that
         // node's kubelet over the channel fabric, so it lists its pods now
         // and not at its next poll (two seconds on a board). At most every

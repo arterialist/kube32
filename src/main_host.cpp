@@ -17,6 +17,7 @@
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/workload_controller.hpp"
+#include "controller/namespace_controller.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "api/http_server.hpp"
 #include "runtime/wasm_runtime.hpp"
@@ -1171,6 +1172,10 @@ int main(int argc, char* argv[]) {
         std::cout << "[STORE] journal " << kube32::hal::node_storage_path("store/journal.img") << ": " << keys.size()
                   << " object(s) recovered" << (rs.ok() ? "" : " (" + rs.message + ")") << std::endl;
     }
+
+    // Fence recovered terminating Namespaces before controllers create Pods.
+    if (auto result = kube32::controller::initialize_namespaces(*store); !result.ok())
+        std::cerr << "[NAMESPACE] initialization failed: " << result.message << std::endl;
 
     // Start Node Lifecycle Controller
     kube32::controller::NodeLifecycleConfig nl_cfg;

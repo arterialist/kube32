@@ -170,6 +170,7 @@ else()
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
         src/controller/workload_controller.cpp
+        src/controller/namespace_controller.cpp
         src/controller/job_controller.cpp
         src/controller/cronjob_controller.cpp
         src/controller/local_volume.cpp
@@ -427,6 +428,10 @@ else()
     add_executable(test_job tests/test_job.cpp)
     target_link_libraries(test_job PRIVATE kube32_core)
     add_test(NAME test_job COMMAND test_job)
+
+    add_executable(test_namespace tests/test_namespace.cpp)
+    target_link_libraries(test_namespace PRIVATE kube32_core)
+    add_test(NAME test_namespace COMMAND test_namespace)
 
     add_executable(test_cronjob tests/test_cronjob.cpp)
     target_link_libraries(test_cronjob PRIVATE kube32_core)

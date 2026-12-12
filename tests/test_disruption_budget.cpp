@@ -171,6 +171,7 @@ void health_and_disruption() {
         c.replica(phase, false, "", false, phase);
         assert(c.evict(phase, true).status_code == 201);
     }
+    assert(c.call(HttpMethod::Post, "/api/v1/namespaces", R"({"metadata":{"name":"other"}})").status_code == 201);
     assert(c.add(R"("selector":{},"minAvailable":1)", "overlap", "/apis/policy/v1/namespaces/other/poddisruptionbudgets").status_code == 201);
     assert(c.evict("two").status_code == 429);
     assert(c.add(R"("selector":{"matchExpressions":[{"key":"app","operator":"In","values":["serve"]}]},"minAvailable":0)", "more").status_code == 201);

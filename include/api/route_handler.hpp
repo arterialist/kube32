@@ -68,6 +68,7 @@ enum class RouteCategory {
     DiscoveryApisMetricsGroup,
     DiscoveryApisMetricsV1beta1,
     NamespaceItem,
+    NamespaceFinalize,
     EventsCollection,        // core/v1 or events.k8s.io/v1 (see RouteMatch::api_group)
     EventItem,
     ConfigMapsCollection,
@@ -195,7 +196,8 @@ private:
     // ?dryRun=All its writes are validated and dropped (see route_handler.cpp).
     std::unique_ptr<storage::Store> dry_run_view_;
     storage::Store& store_;
-    uint32_t log_watch_{0};
+    uint32_t pod_watch_{0};
+    uint32_t namespace_watch_{0};
     scheduler::Scheduler* scheduler_{nullptr};
     std::string bearer_token_;
     WatchHub* watch_hub_{nullptr};
@@ -209,7 +211,6 @@ private:
     bool strict_fields_ok(RouteCategory category, std::string_view api_group, const std::string& body, std::string& out_unknown) const;
     HttpResponse dispatch(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock);
     HttpResponse handle_endpoints(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
-    void seed_namespaces();
     // Shared helpers
     // Apply field and label selectors in place, copy only matching
     // objects into `jsons`, then select the requested page.
@@ -222,7 +223,7 @@ private:
     HttpResponse handle_pod_log(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
     HttpResponse handle_pod_eviction(const HttpRequest& req, const RouteMatch& match);
     HttpResponse handle_device_activate(const HttpRequest& req, const RouteMatch& match);
-    HttpResponse delete_pod(const std::string& ns, const std::string& name, const std::string& key, std::string existing_json,
+    HttpResponse delete_pod(const std::string& name, const std::string& key, std::string existing_json,
                             uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions);
     HttpResponse handle_metrics(const HttpRequest& req, const RouteMatch& match);
     HttpResponse handle_image(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
@@ -232,7 +233,6 @@ private:
     HttpResponse handle_nodes(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_pods(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_deployments(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
-    HttpResponse handle_leases(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
 };
 
 } // namespace kube32::api

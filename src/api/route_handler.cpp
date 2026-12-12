@@ -9,6 +9,7 @@
 #include "api/version_info.hpp"
 #include "controller/disruption_budget.hpp"
 #include "controller/local_volume.hpp"
+#include "controller/namespace_controller.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
@@ -71,6 +72,27 @@ bool valid_resource_segment(std::string_view name, size_t limit = 253) {
     return true;
 }
 
+// An omitted field is defaulted from the URL. Reject a conflicting value
+// before applying defaults so no object can escape its registry prefix.
+bool matches_path(const models::JsonValue& meta, const std::string& name, const std::string& ns) {
+    const auto* n = meta.get("name");
+    const auto* space = meta.get("namespace");
+    return (!n || (n->is_string() && n->str_val == name)) &&
+           (!space || (space->is_string() && (space->str_val.empty() || space->str_val == ns)));
+}
+
+void restore_identity(const models::JsonValue& old, models::JsonValue& meta, const std::string& name, const std::string& ns) {
+    meta.set("name", jstr(name));
+    if (ns.empty()) meta.remove("namespace");
+    else meta.set("namespace", jstr(ns));
+    const auto* stored = old.get("metadata");
+    for (const char* field : {"uid", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
+        const auto* value = stored ? stored->get(field) : nullptr;
+        if (value) meta.set(field, *value);
+        else meta.remove(field);
+    }
+}
+
 // The same fields can occur on the object or in DeleteOptions.preconditions.
 bool identity_matches(const models::JsonValue* conditions, const std::string& uid, uint64_t version) {
     if (!conditions || conditions->is_null()) return true;
@@ -91,6 +113,10 @@ bool matches_node(const HttpRequest& req, const models::JsonValue& pod) {
 // A store write that did not happen, as kube-apiserver reports it: a full
 // object store is a 500 with the reason, a lost race on create a 409.
 HttpResponse store_failure(const storage::Status& s, const std::string& plural, const std::string& name) {
+    if (s.code == storage::StatusCode::NotFound)
+        return RouteHandler::make_status(404, "NotFound", s.message, name, plural);
+    if (s.code == storage::StatusCode::Forbidden)
+        return RouteHandler::make_status(403, "Forbidden", s.message, name, plural);
     if (s.code == storage::StatusCode::AlreadyExists) {
         return RouteHandler::make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
     }
@@ -220,6 +246,7 @@ public:
         }
         return true;
     }
+    bool first_attempt() const { return !attempt_; }
     bool retry(const storage::Status& s) {
         if (!turn_.retry(s, attempt_)) return false;
         ++attempt_;
@@ -246,6 +273,20 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
         if (!write.read(store, key, plural, name, doc, failure)) return failure;
         if (!identity_matches(opts.get("preconditions"), write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), plural, name);
+        if (plural == "namespaces") {
+            if (controller::protected_namespace(name))
+                return RouteHandler::make_status(403, "Forbidden", "cannot delete system namespace " + name, name, plural);
+            if (!controller::terminating_namespace(doc) || !doc.get("metadata")->get("deletionGracePeriodSeconds")) {
+                controller::mark_namespace_deleting(doc);
+                auto ps = store.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
+                if (write.retry(ps)) continue;
+                if (!ps.ok()) return store_failure(ps, plural, name);
+            }
+            HttpResponse resp;
+            resp.status_code = 202;
+            resp.body = storage::inject_resource_version(doc.to_string(), write.version);
+            return resp;
+        }
         if (plural == "persistentvolumeclaims" && controller::claim_in_use(store, doc)) {
             // A pending deletion closes the claim to new consumers. The
             // scheduler completes it after the last active Pod goes away.
@@ -293,6 +334,7 @@ bool carries_pod_template(RouteCategory c) {
 const char* status_reason(int code) {
     switch (code) {
         case 400: return "BadRequest";
+        case 403: return "Forbidden";
         case 404: return "NotFound";
         case 413: return "RequestEntityTooLarge";
         case 422: return "Invalid";
@@ -310,6 +352,7 @@ HttpResponse patch_failure(int status, const std::string& message) { return Rout
 class DryRunView : public storage::Store {
 public:
     explicit DryRunView(storage::Store& real) : real_(real) {}
+    void set_create_check(CreateCheck check) override { real_.set_create_check(check); }
     storage::Status get(const std::string& key, std::string& out) override { return real_.get(key, out); }
     storage::Status put(const std::string& key, const std::string& json, bool overwrite) override {
         if (dry_run()) return check_put(key, overwrite, 0, nullptr);
@@ -365,6 +408,10 @@ private:
         bool exists = real_.get_extended(key, existing, &version).ok();
         if (expected && (!exists || version != expected)) return storage::Status::VersionConflict();
         if (exists && !overwrite) return storage::Status::AlreadyExists();
+        if (!exists) {
+            auto admission = controller::admit_namespaced_create(real_, key);
+            if (!admission.ok()) return admission;
+        }
         if (out_version) *out_version = real_.current_version() + 1;
         return storage::Status::Ok();
     }
@@ -426,28 +473,43 @@ std::string list_order_key(const std::string& json) {
 RouteHandler::RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler)
     : dry_run_view_(std::make_unique<DryRunView>(store)), store_(*dry_run_view_), scheduler_(scheduler),
       events_(*dry_run_view_, 64), metrics_(30000), images_(std::make_unique<InlineImages>(store)) {
-    seed_namespaces();
+    if (auto result = controller::initialize_namespaces(store); !result.ok())
+        printf("[NAMESPACE] initialization failed: %s\n", result.message.c_str());
     // Objects stored with their module inline give it to the image store
     images_->migrate();
     // Controller garbage collection, evictions and direct deletes all go
     // through the store. Keep the RAM tail for followers already draining.
-    log_watch_ = store_.watch("/registry/pods/", [](const storage::WatchEvent& ev) {
+    pod_watch_ = store_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
         if (ev.type != storage::WatchEventType::Deleted) return;
         try {
+            const auto id = ev.key.substr(sizeof("/registry/pods/") - 1);
+            const auto sep = id.find('/');
+            if (sep != std::string::npos) metrics_.forget_pod(id.substr(0, sep), id.substr(sep + 1));
             auto& logs = runtime::PodLogStore::apiserver();
             if (!logs.persistence_enabled()) return;
             models::JsonValue doc;
             std::string err;
             if (models::parse_json(ev.json, doc, err) && doc.get("metadata"))
-                logs.remove_persisted(ev.key.substr(sizeof("/registry/pods/") - 1), doc.get("metadata")->get_string("uid"));
+                logs.remove_persisted(id, doc.get("metadata")->get_string("uid"));
         } catch (const std::bad_alloc&) {
             // The delete already committed. UID checks still isolate the files.
+        }
+    });
+    // A sweep removes templates and Pods directly through the store. Run
+    // once at namespace completion, outside the registry write lock.
+    namespace_watch_ = store_.watch(controller::kNamespaceRoot, [this](const storage::WatchEvent& ev) {
+        if (ev.type != storage::WatchEventType::Deleted) return;
+        try {
+            images_->collect_garbage();
+        } catch (const std::bad_alloc&) {
+            // The next collection or boot can finish reclaiming images.
         }
     });
 }
 
 RouteHandler::~RouteHandler() {
-    store_.unwatch(log_watch_);
+    store_.unwatch(namespace_watch_);
+    store_.unwatch(pod_watch_);
 }
 
 RouteMatch RouteHandler::match_route(std::string_view path) {
@@ -678,7 +740,12 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             match.namespace_name = sub.substr(0, slash1);
             std::string_view rest = sub.substr(slash1 + 1);
 
-            if (rest == "pods") {
+            if (rest == "finalize") {
+                match.category = RouteCategory::NamespaceFinalize;
+                match.resource_name = match.namespace_name;
+                match.namespace_name = {};
+                return match;
+            } else if (rest == "pods") {
                 match.category = RouteCategory::PodsNsCollection;
                 return match;
             } else if (rest == "events") {
@@ -1234,6 +1301,18 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     // (api/inline_images.hpp). A body the HTTP server read has been through
     // the filter already: it carries references only.
     const bool writes = req.method == HttpMethod::Post || req.method == HttpMethod::Put || req.method == HttpMethod::Patch;
+    if (writes && !match.namespace_name.empty() && !models::valid_namespace_name(match.namespace_name))
+        return make_status(422, "Invalid", "Invalid namespace name");
+    // Check API creates before admitting inline modules. The store repeats
+    // this under its write lock, including for controller-created children.
+    if (req.method == HttpMethod::Post && !match.namespace_name.empty() && match.resource_name.empty()) {
+        ResourceInfo info;
+        if (resource_info(match.category, info) && info.namespaced) {
+            const auto name = std::string(match.namespace_name);
+            const auto admission = controller::admit_namespaced_create(store_, models::str_cat({info.root, name, "/"}));
+            if (!admission.ok()) return store_failure(admission, "namespaces", name);
+        }
+    }
     if (writes && carries_pod_template(match.category) &&
         (InlineImages::mentions_image(effective->body) || InlineImages::carries_module(effective->body))) {
         std::string admitted, why;
@@ -1295,7 +1374,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
     }
 
     // ?watch=true on any collection becomes a long-lived stream owned by the hub
-    if (req.method == HttpMethod::Get && (query_flag(req.query_string, "watch"))) {
+    if (req.method == HttpMethod::Get && match.category != RouteCategory::NamespaceFinalize && query_flag(req.query_string, "watch")) {
         ResourceInfo info;
         if (resource_info(match.category, info)) {
             return handle_watch(req, match, client_sock);
@@ -1357,6 +1436,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
 
         case RouteCategory::NamespacesCollection:
         case RouteCategory::NamespaceItem:
+        case RouteCategory::NamespaceFinalize:
+        case RouteCategory::LeasesNsCollection:
+        case RouteCategory::LeaseItem:
         case RouteCategory::ConfigMapsCollection:
         case RouteCategory::ConfigMapItem:
         case RouteCategory::SecretsCollection:
@@ -1456,10 +1538,6 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DeploymentStatus:
         case RouteCategory::DeploymentScale:
             return handle_deployments(req, match, arena, client_sock);
-
-        case RouteCategory::LeasesNsCollection:
-        case RouteCategory::LeaseItem:
-            return handle_leases(req, match, arena, client_sock);
 
         case RouteCategory::EndpointsCollection:
         case RouteCategory::EndpointsItem:
@@ -1568,7 +1646,9 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "{\"name\":\"pods/eviction\",\"singularName\":\"pod\",\"namespaced\":true,\"group\":\"policy\",\"version\":\"v1\","
                         "\"kind\":\"Eviction\",\"verbs\":[\"create\"]},"
                         "{\"name\":\"namespaces\",\"singularName\":\"namespace\",\"namespaced\":false,\"kind\":\"Namespace\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"delete\"],\"shortNames\":[\"ns\"]},"
+                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ns\"]},"
+                        "{\"name\":\"namespaces/finalize\",\"singularName\":\"\",\"namespaced\":false,\"kind\":\"Namespace\","
+                        "\"verbs\":[\"update\"]},"
                         "{\"name\":\"events\",\"singularName\":\"event\",\"namespaced\":true,\"kind\":\"Event\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"patch\",\"update\",\"delete\"],\"shortNames\":[\"ev\"]},"
                         "{\"name\":\"configmaps\",\"singularName\":\"configmap\",\"namespaced\":true,\"kind\":\"ConfigMap\","
@@ -2352,7 +2432,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds"));
             }
         }
-        return delete_pod(ns, name, key, std::move(existing_json), existing_version, grace, opts.get("preconditions"));
+        return delete_pod(name, key, std::move(existing_json), existing_version, grace, opts.get("preconditions"));
     }
 
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -2361,7 +2441,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 // Graceful deletion, as kube-apiserver does it: a pod bound to a node gets
 // metadata.deletionTimestamp and the kubelet finalizes it once the container
 // has stopped (grace period 0 or an unbound pod: removed now)
-HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& name, const std::string& key, std::string existing_json,
+HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string& key, std::string existing_json,
                                       uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions) {
     const std::string now = models::now_rfc3339();
     WriteTurn turn;
@@ -2420,7 +2500,6 @@ HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& 
         resp.body = storage::inject_resource_version(updated, dry_run() ? existing_version : written);
         return resp;
     }
-    if (!dry_run()) metrics_.forget_pod(ns, name);
     return make_status(200, "Success", "pods \"" + name + "\" deleted");
 }
 
@@ -2677,140 +2756,6 @@ static void fill_renew_time(models::JsonValue& lease) {
     if (!now.empty()) spec->set("renewTime", jstr(now));
 }
 
-HttpResponse RouteHandler::handle_leases(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
-    (void)arena;
-    const bool cluster_wide = match.namespace_name.empty() && match.category == RouteCategory::LeasesNsCollection;
-    std::string ns = match.namespace_name.empty() ? "kube-node-lease" : std::string(match.namespace_name);
-    std::string name(match.resource_name);
-
-    if (match.category == RouteCategory::LeasesNsCollection) {
-        if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
-            std::vector<std::string> lease_jsons;
-            std::string prefix = cluster_wide ? std::string("/registry/leases/") : "/registry/leases/" + ns + "/";
-            HttpResponse sel_err;
-            ListMetadata rv;
-            if (!select_list(req, prefix, lease_jsons, rv, sel_err)) return sel_err;
-
-            ResourceInfo linfo;
-            resource_info(RouteCategory::LeasesNsCollection, linfo);
-            return list_response(req, linfo, lease_jsons, rv, client_sock);
-        } else if (req.method == HttpMethod::Post) {
-            if (req.body.empty()) {
-                return make_status(400, "BadRequest", "Empty body");
-            }
-            models::JsonValue doc;
-            std::string err;
-            if (!models::parse_json(req.body, doc, err) || !doc.is_object()) {
-                return make_status(400, "BadRequest", "Failed to parse JSON: " + err);
-            }
-            const models::JsonValue* meta = doc.get("metadata");
-            std::string lease_name = meta ? meta->get_string("name", "") : "";
-            if (lease_name.empty()) {
-                return make_status(400, "BadRequest", "metadata.name is required");
-            }
-
-            std::string key = "/registry/leases/" + ns + "/" + lease_name;
-            ResourceInfo linfo;
-            resource_info(RouteCategory::LeasesNsCollection, linfo);
-            stamp_new_object(doc, ns, linfo);
-            fill_renew_time(doc);
-            std::string lease_json = doc.to_string();
-            store_.put(key, lease_json, true);
-
-
-            HttpResponse resp;
-            resp.status_code = 201;
-            resp.content_type = "application/json";
-            resp.body = lease_json;
-            return resp;
-        } else {
-            return make_status(405, "MethodNotAllowed", "Method not allowed on leases collection");
-        }
-    } else if (match.category == RouteCategory::LeaseItem) {
-        std::string key = "/registry/leases/" + ns + "/" + name;
-
-        if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
-            std::string lease_json;
-            storage::Status s = store_.get(key, lease_json);
-            if (!s.ok()) {
-                return make_status(404, "NotFound", "leases.coordination.k8s.io \"" + name + "\" not found", name, "leases");
-            }
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            resp.body = (req.method == HttpMethod::Head) ? "" : lease_json;
-            return resp;
-        } else if (req.method == HttpMethod::Put) {
-            if (req.body.empty()) {
-                return make_status(400, "BadRequest", "Empty body");
-            }
-            // Kubelets upsert their lease: the first write creates it (uid,
-            // creationTimestamp), later renewals keep that identity.
-            models::JsonValue doc;
-            std::string err;
-            if (!models::parse_json(req.body, doc, err) || !doc.is_object()) {
-                return make_status(400, "BadRequest", "Failed to parse JSON: " + err);
-            }
-            std::string existing_json;
-            ResourceInfo linfo;
-            resource_info(RouteCategory::LeasesNsCollection, linfo);
-            if (store_.get(key, existing_json).ok()) {
-                models::JsonValue old_doc;
-                if (models::parse_json(existing_json, old_doc, err) && old_doc.is_object()) {
-                    const models::JsonValue* om = old_doc.get("metadata");
-                    models::JsonValue* nm = doc.get_mut("metadata");
-                    if (om && nm && nm->is_object()) {
-                        if (nm->get_string("uid", "").empty()) nm->set("uid", jstr(om->get_string("uid", "")));
-                        if (nm->get_string("creationTimestamp", "").empty() && !om->get_string("creationTimestamp", "").empty())
-                            nm->set("creationTimestamp", jstr(om->get_string("creationTimestamp", "")));
-                    }
-                }
-            }
-            stamp_new_object(doc, ns, linfo);
-            fill_renew_time(doc);
-            std::string lease_json = doc.to_string();
-            store_.put(key, lease_json, true);
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            resp.body = lease_json;
-            return resp;
-        } else if (req.method == HttpMethod::Patch) {
-            if (req.body.empty()) {
-                return make_status(400, "BadRequest", "Empty body");
-            }
-            std::string existing_json;
-            if (!store_.get(key, existing_json).ok()) {
-                return make_status(404, "NotFound", "leases.coordination.k8s.io \"" + name + "\" not found", name, "leases");
-            }
-            models::JsonValue orig_doc, patch_doc;
-            std::string err;
-            if (!models::parse_json(req.body, patch_doc, err) || !(patch_doc.is_object() || models::is_json_patch(req.content_type))) {
-                return make_status(400, "BadRequest", "Failed to parse JSON: " + err);
-            }
-            if (!models::parse_json(existing_json, orig_doc, err) || !orig_doc.is_object()) {
-                return make_status(500, "InternalError", "Failed to parse existing resource");
-            }
-            if (int code = models::apply_patch(orig_doc, patch_doc, req.content_type, &err)) return patch_failure(code, err);
-            fill_renew_time(orig_doc);
-            std::string final_json = orig_doc.to_string();
-            store_.put(key, final_json, true);
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            resp.body = final_json;
-            return resp;
-        } else if (req.method == HttpMethod::Delete) {
-            store_.remove(key);
-            return make_status(200, "Success", "leases.coordination.k8s.io \"" + name + "\" deleted", name, "leases");
-        } else {
-            return make_status(405, "MethodNotAllowed", "Method not allowed on lease item");
-        }
-    }
-
-    return make_status(404, "NotFound", "Not found");
-}
-
 // =============================================================================
 // Shared resource plumbing: descriptions, lists, selectors, stamping
 // =============================================================================
@@ -2824,8 +2769,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
         case RouteCategory::DeploymentsNsCollection: case RouteCategory::DeploymentItem:
         case RouteCategory::DeploymentStatus: case RouteCategory::DeploymentScale:
             out = {"Deployment", "apps/v1", "DeploymentList", "deployments", "/registry/deployments/", true}; return true;
-        case RouteCategory::NamespacesCollection: case RouteCategory::NamespaceItem:
-            out = {"Namespace", "v1", "NamespaceList", "namespaces", "/registry/namespaces/", false}; return true;
+        case RouteCategory::NamespacesCollection: case RouteCategory::NamespaceItem: case RouteCategory::NamespaceFinalize:
+            out = {"Namespace", "v1", "NamespaceList", "namespaces", controller::kNamespaceRoot, false}; return true;
         case RouteCategory::LeasesNsCollection: case RouteCategory::LeaseItem:
             out = {"Lease", "coordination.k8s.io/v1", "LeaseList", "leases", "/registry/leases/", true}; return true;
         case RouteCategory::ServicesNsCollection: case RouteCategory::ServiceItem:
@@ -2964,38 +2909,6 @@ bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api
         }
     }
     return true;
-}
-
-void RouteHandler::seed_namespaces() {
-    static const char* kNames[] = {"default", "kube-system", "kube-public", "kube-node-lease", "kube32-cluster"};
-    ResourceInfo info;
-    resource_info(RouteCategory::NamespacesCollection, info);
-    for (const char* name : kNames) {
-        std::string key = std::string(info.root) + name;
-        std::string existing;
-        if (store_.get(key, existing).ok()) continue;
-        models::JsonValue doc;
-        doc.type = models::JsonType::Object;
-        doc.set("kind", jstr("Namespace"));
-        doc.set("apiVersion", jstr("v1"));
-        models::JsonValue meta;
-        meta.type = models::JsonType::Object;
-        meta.set("name", jstr(name));
-        doc.set("metadata", std::move(meta));
-        stamp_new_object(doc, "", info);
-        models::JsonValue spec;
-        spec.type = models::JsonType::Object;
-        models::JsonValue fin;
-        fin.type = models::JsonType::Array;
-        fin.arr_val.push_back(jstr("kubernetes"));
-        spec.set("finalizers", std::move(fin));
-        doc.set("spec", std::move(spec));
-        models::JsonValue st;
-        st.type = models::JsonType::Object;
-        st.set("phase", jstr("Active"));
-        doc.set("status", std::move(st));
-        store_.put(key, doc.to_string(), false);
-    }
 }
 
 namespace {
@@ -3292,7 +3205,12 @@ static void default_service(models::JsonValue& svc) {
 }
 
 HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMatch& match, const ResourceInfo& info, osal::Socket* client_sock) {
+    const bool finalize = match.category == RouteCategory::NamespaceFinalize;
+    if (finalize && req.method != HttpMethod::Put)
+        return make_status(405, "MethodNotAllowed", "Use PUT to release Namespace finalizers");
     const bool is_item = (match.category == RouteCategory::NamespaceItem ||
+                          finalize ||
+                          match.category == RouteCategory::LeaseItem ||
                           match.category == RouteCategory::ConfigMapItem ||
                           match.category == RouteCategory::ClaimItem ||
                           match.category == RouteCategory::ClaimStatus ||
@@ -3342,12 +3260,13 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
             if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
                 return make_status(422, "Invalid", "Invalid Namespace name");
-            if (match.category == RouteCategory::ClaimsCollection || match.category == RouteCategory::PodDisruptionBudgetsCollection ||
+            if (!valid_resource_segment(name) || !matches_path(*meta, name, ns))
+                return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
+            if (match.category == RouteCategory::NamespacesCollection || match.category == RouteCategory::ClaimsCollection ||
+                match.category == RouteCategory::PodDisruptionBudgetsCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
                 match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::CronJobsNsCollection ||
                 match.category == RouteCategory::DaemonSetsNsCollection) {
-                if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
-                    return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
                 if (match.category == RouteCategory::FirmwareRolloutsCollection) {
                     if (auto why = models::validate_firmware_rollout(doc); !why.empty()) return make_status(422, "Invalid", why);
                     std::string active;
@@ -3358,20 +3277,21 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                     models::DisruptionBudget budget;
                     if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
                 }
-                doc.set("kind", jstr(info.kind));
-                doc.set("apiVersion", jstr(info.api_version));
                 doc.remove("status");
-                auto* m = doc.get_mut("metadata");
-                for (const char* field : {"uid", "generation", "resourceVersion", "creationTimestamp", "deletionTimestamp"}) m->remove(field);
             }
+            doc.set("kind", jstr(info.kind));
+            doc.set("apiVersion", jstr(info.api_version));
+            auto* m = doc.get_mut("metadata");
+            for (const char* field : {"uid", "generation", "resourceVersion", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"})
+                m->remove(field);
             std::string key = prefix + name;
             std::string existing;
             if (store_.get(key, existing).ok()) {
                 return make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
             }
             stamp_new_object(doc, ns, info);
+            if (match.category == RouteCategory::LeasesNsCollection) fill_renew_time(doc);
             if (match.category == RouteCategory::ClaimsCollection) {
-                doc.get_mut("metadata")->remove("deletionGracePeriodSeconds");
                 if (auto why = models::admit_claim(doc); !why.empty()) return make_status(422, "Invalid", why);
             }
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
@@ -3405,15 +3325,14 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 }
                 net::default_network_policy(doc);
             }
-            if (match.category == RouteCategory::NamespacesCollection && !doc.get("status")) {
-                models::JsonValue st;
-                st.type = models::JsonType::Object;
-                st.set("phase", jstr("Active"));
-                doc.set("status", std::move(st));
+            if (match.category == RouteCategory::NamespacesCollection) {
+                if (auto why = controller::prepare_namespace(doc); !why.empty())
+                    return make_status(422, "Invalid", why, name, plural);
             }
             std::string json = doc.to_string();
             uint64_t written = 0;
-            storage::Status ps = store_.put_extended(key, json, false, true, 0, &written);
+            const bool persist = match.category != RouteCategory::LeasesNsCollection;
+            storage::Status ps = store_.put_extended(key, json, false, persist, 0, &written);
             if (!ps.ok()) return store_failure(ps, plural, name);
             HttpResponse resp;
             resp.status_code = 201;
@@ -3425,6 +3344,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
     }
 
     std::string name(match.resource_name);
+    if (!valid_resource_segment(name) || (info.namespaced && ns.empty()))
+        return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
     std::string key = prefix + name;
     if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
         std::string existing;
@@ -3460,7 +3381,12 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         models::JsonValue old_doc, target;
         HttpResponse failure;
-        if (!write.read(store_, key, plural, name, old_doc, failure)) return failure;
+        const bool lease = match.category == RouteCategory::LeaseItem;
+        const bool exists = write.read(store_, key, plural, name, old_doc, failure);
+        // A kubelet renews its Lease with PUT, including its first write
+        // after boot. Never turn an update of an observed Lease into a create.
+        if (!exists && !(lease && req.method == HttpMethod::Put && failure.status_code == 404 && write.first_attempt()))
+            return failure;
         if (req.method == HttpMethod::Patch) {
             target = old_doc;
             if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
@@ -3472,10 +3398,13 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         auto* meta = target.get_mut("metadata");
         if (!meta || !identity_matches(meta, write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), plural, name);
-        if (match.category == RouteCategory::NamespaceItem) {
-            if (meta->get_string("name", name) != name) return make_status(422, "Invalid", "Namespace name is immutable");
-            meta->set("name", jstr(name));
+        if (!matches_path(*meta, name, ns))
+            return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
+        restore_identity(old_doc, *meta, name, ns);
+        if (match.category == RouteCategory::NamespaceItem || finalize) {
             stamp_namespace_name(*meta, name);
+            if (auto why = controller::update_namespace(old_doc, target, finalize); !why.empty())
+                return make_status(422, "Invalid", why, name, plural);
         }
         if (match.category == RouteCategory::ServiceItem) default_service(target);
         // The status subresource writes status alone, the object everything
@@ -3502,21 +3431,12 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             match.category == RouteCategory::FirmwareRolloutItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem ||
             match.category == RouteCategory::CronJobItem) {
-            const auto* old_meta = old_doc.get("metadata");
-            if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
-                return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
             if (match.category == RouteCategory::FirmwareRolloutItem) {
                 if (auto why = models::validate_firmware_rollout(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
             } else if (match.category == RouteCategory::PodDisruptionBudgetItem) {
                 models::DisruptionBudget budget;
                 if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
             }
-            for (const char* field : {"name", "namespace", "uid", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
-                if (const auto* value = old_meta->get(field)) meta->set(field, *value);
-                else meta->remove(field);
-            }
-            target.set("kind", jstr(info.kind));
-            target.set("apiVersion", jstr(info.api_version));
             if (const auto* st = old_doc.get("status")) target.set("status", *st);
             else target.remove("status");
         }
@@ -3528,9 +3448,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (auto why = workload_error(target, info.kind, &old_doc); !why.empty())
                 return make_status(422, "Invalid", why);
         }
+        target.set("kind", jstr(info.kind));
+        target.set("apiVersion", jstr(info.api_version));
+        if (lease) {
+            if (!exists) stamp_new_object(target, ns, info);
+            fill_renew_time(target);
+        }
         std::string updated = target.to_string();
         uint64_t written = 0;
-        auto ps = store_.put_extended(key, updated, true, true, write.version, &written);
+        auto ps = store_.put_extended(key, updated, exists, !lease, write.version, &written);
         if (write.retry(ps)) continue;
         if (!ps.ok()) return store_failure(ps, plural, name);
         HttpResponse resp;
@@ -3615,8 +3541,12 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
                 }
                 core = events_v1_to_core(in);
             }
-            std::string stored, err;
-            if (!events_.admit(core, stored, err)) return make_status(400, "BadRequest", "Event is invalid: " + err);
+            if (ns.empty()) return make_status(405, "MethodNotAllowed", "An Event requires a namespace");
+            std::string stored;
+            auto result = events_.admit_in_namespace(ns, core, stored);
+            if (result.code == storage::StatusCode::InvalidArgument)
+                return make_status(400, "BadRequest", "Event is invalid: " + result.message);
+            if (!result.ok()) return store_failure(result, "events", ns);
             HttpResponse resp;
             resp.status_code = 201;
             resp.content_type = "application/json";
@@ -3626,50 +3556,66 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on collection endpoint " + req.path);
     }
 
-    std::string name(match.resource_name);
-    std::string key = prefix + name;
-    std::string existing;
-    bool exists = store_.get(key, existing).ok();
-    if (!exists) return make_status(404, "NotFound", "events \"" + name + "\" not found", name, "events");
+    const std::string name(match.resource_name);
+    if (ns.empty() || !valid_resource_segment(name))
+        return make_status(422, "Invalid", "Invalid Event name or namespace");
+    const std::string key = prefix + name;
+    if (req.method == HttpMethod::Delete) return delete_object(store_, req, key, "events", name);
     if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
+        std::string existing;
+        auto lookup = store_.get(key, existing);
+        if (!lookup.ok()) return store_failure(lookup, "events", name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
         resp.body = (req.method == HttpMethod::Head) ? "" : (projection ? EventRecorder::to_events_v1(existing) : existing);
         return resp;
     }
-    if (req.method == HttpMethod::Delete) {
-        store_.remove(key);
-        return make_status(200, "Success", "events \"" + name + "\" deleted", name, "events");
-    }
     if (req.method == HttpMethod::Patch || req.method == HttpMethod::Put) {
-        models::JsonValue in, target;
+        models::JsonValue in;
         std::string err;
         const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
-        if (req.body.empty() || !models::parse_json(req.body, in, err) || !(in.is_object() || json_patch)) {
+        if (req.body.empty() || !models::parse_json(req.body, in, err) || !(in.is_object() || json_patch))
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
+        ObjectWrite write;
+        for (;;) {
+            models::JsonValue old, target;
+            HttpResponse failure;
+            if (!write.read(store_, key, "events", name, old, failure)) return failure;
+            // All patch formats operate on the same API version as GET.
+            // Converting a partial patch would default away omitted fields.
+            if (req.method == HttpMethod::Patch) {
+                if (projection) {
+                    if (!models::parse_json(EventRecorder::to_events_v1(old.to_string()), target, err))
+                        return make_status(500, "InternalError", "Cannot project stored Event");
+                } else target = old;
+                if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
+            } else target = in;
+            if (projection && !models::parse_json(events_v1_to_core(target), target, err))
+                return make_status(400, "BadRequest", "Cannot convert Event");
+            carry_server_fields(old, target, false);
+            auto* meta = target.get_mut("metadata");
+            if (!meta || !identity_matches(meta, write.uid, write.version))
+                return store_failure(storage::Status::VersionConflict(), "events", name);
+            const auto* involved = target.get("involvedObject");
+            if (!matches_path(*meta, name, ns) || !involved || involved->get_string("name").empty() ||
+                (!involved->get_string("namespace").empty() && involved->get_string("namespace") != ns))
+                return make_status(422, "Invalid", "Invalid Event name, namespace or involvedObject");
+            restore_identity(old, *meta, name, ns);
+            target.set("kind", jstr("Event"));
+            target.set("apiVersion", jstr("v1"));
+            std::string updated = target.to_string();
+            uint64_t written = 0;
+            auto ps = store_.put_extended(key, updated, true, false, write.version, &written);
+            if (write.retry(ps)) continue;
+            if (!ps.ok()) return store_failure(ps, "events", name);
+            updated = storage::inject_resource_version(updated, dry_run() ? write.version : written);
+            HttpResponse resp;
+            resp.status_code = 200;
+            resp.content_type = "application/json";
+            resp.body = projection ? EventRecorder::to_events_v1(updated) : std::move(updated);
+            return resp;
         }
-        // A JSON patch addresses the form the client reads, so it applies to the projection
-        if (projection && !json_patch) {
-            std::string core = events_v1_to_core(in);
-            models::parse_json(core, in, err);
-        }
-        if (!models::parse_json(projection && json_patch ? EventRecorder::to_events_v1(existing) : existing, target, err)) {
-            return make_status(500, "InternalError", "Failed to parse existing resource");
-        }
-        if (req.method == HttpMethod::Patch) {
-            if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
-            if (projection && json_patch) models::parse_json(events_v1_to_core(target), target, err);
-        } else {
-            target = std::move(in);
-        }
-        std::string updated = target.to_string();
-        store_.put_extended(key, updated, true, false);
-        HttpResponse resp;
-        resp.status_code = 200;
-        resp.content_type = "application/json";
-        resp.body = projection ? EventRecorder::to_events_v1(updated) : updated;
-        return resp;
     }
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
 }
@@ -4097,7 +4043,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     // A status or selector change requires admission to be run again.
     models::JsonValue observed = jobject();
     observed.set("resourceVersion", jstr(std::to_string(version)));
-    HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace, &observed);
+    HttpResponse resp = delete_pod(name, key, std::move(json), version, grace, &observed);
     return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }
 

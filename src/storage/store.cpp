@@ -94,6 +94,7 @@ static uint64_t steady_ms() {
 static thread_local bool in_callback = false;
 
 class RadixStore : public Store {
+    CreateCheck check_create_{nullptr};
     struct Watcher {
         Watcher(uint32_t i, const std::string& p, WatchCallback cb)
             : id(i), prefix(p), callback(std::move(cb)) {}
@@ -297,6 +298,11 @@ public:
         return Status::Ok();
     }
 
+    void set_create_check(CreateCheck check) override {
+        std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+        check_create_ = check;
+    }
+
     Status put_extended(const std::string& key, const std::string& json,
                         bool overwrite, bool persist_to_flash,
                         uint64_t expected_version, uint64_t* out_version) override {
@@ -332,6 +338,10 @@ public:
 
             if (exists && !overwrite) {
                 return Status::AlreadyExists();
+            }
+            if (!exists && check_create_) {
+                auto admission = check_create_(*this, key);
+                if (!admission.ok()) return admission;
             }
 
             const PersistClass pclass = persist_class(key);

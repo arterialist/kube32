@@ -13,8 +13,6 @@
 #include "osal/mutex.hpp"
 #include "models/kube_models.hpp"
 
-#include <deque>
-#include <map>
 #include <string>
 
 namespace kube32::api {
@@ -51,6 +49,8 @@ public:
     // filled in; dedup and the bound apply. False when the object is invalid.
     bool admit(const std::string& event_json, std::string& out_stored, std::string& err);
 
+    storage::Status admit_in_namespace(const std::string& ns, const std::string& event_json, std::string& out_stored);
+
     size_t max_events() const { return max_; }
     size_t count() const;
 
@@ -58,8 +58,9 @@ public:
     static std::string to_events_v1(const std::string& core_json);
 
 private:
+    storage::Status store_event(const std::string& ns, const EventSpec& spec, std::string& stored);
     // Finds an existing event for the same object/reason/message/component.
-    bool find_duplicate(const std::string& ns, const EventSpec& spec, std::string& out_key, std::string& out_json) const;
+    bool find_duplicate(const std::string& ns, const EventSpec& spec, std::string& out_key, std::string& out_json, uint64_t& version) const;
     void enforce_bound();
 
     storage::Store& store_;

@@ -1,5 +1,6 @@
 #include "controller/workload_controller.hpp"
 #include "controller/cronjob_controller.hpp"
+#include "controller/namespace_controller.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
 #include "models/daemonset.hpp"
@@ -78,6 +79,7 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
     trigger_.watch("/registry/daemonsets/");
+    trigger_.watch(kNamespaceRoot);
     trigger_.watch("/registry/jobs/");
     trigger_.watch(models::kCronPrefix);
     trigger_.watch(kBudgetPrefix);
@@ -290,6 +292,7 @@ void WorkloadController::reconcile() {
 
 void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     passes_.fetch_add(1);
+    if (reconcile_namespaces(store_)) trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);
     budgets_.store(reconcile_disruption_budgets(store_));
     CronJobPass cron(store_, events_, trigger_);
     cron.reconcile(now_ms, unix_ms);

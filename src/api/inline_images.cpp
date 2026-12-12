@@ -500,22 +500,29 @@ void InlineImages::remove_image(const Image& img) {
 
 size_t InlineImages::collect_garbage() {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<std::string> images, image_keys;
-    store_.list_extended(kImagePrefix, images, &image_keys);
-    if (image_keys.empty()) return 0;
-
-    // Digests the objects refer to, read in place
-    std::vector<std::string> used;
+    // Keep only candidate digests. On the control board a namespace sweep
+    // cannot afford to copy every Pod or a digest per replica into RAM.
+    std::vector<std::string> unused;
+    const auto read = store_.visit(kImagePrefix, [&](const std::string& key, const std::string&) {
+        unused.push_back(key.substr(std::char_traits<char>::length(kImagePrefix)));
+        return true;
+    });
+    if (!read.ok() || unused.empty()) return 0;
     for (const char* prefix : kTemplateKinds) {
-        std::vector<std::string> objects;
-        store_.list(prefix, objects);
-        for (const std::string& o : objects) {
+        auto result = store_.visit(prefix, [&](const std::string&, const std::string& o) {
             for (size_t at = o.find(kDigestKey); at != std::string::npos; at = o.find(kDigestKey, at + 1)) {
                 size_t p = at + sizeof(kDigestKey) - 1;
                 while (p < o.size() && is_ws(o[p])) ++p;
-                if (p + 66 <= o.size() && o[p] == '"' && o[p + 65] == '"') used.push_back(o.substr(p + 1, 64));
+                if (p + 66 > o.size() || o[p] != '"' || o[p + 65] != '"') continue;
+                const auto digest = std::string_view(o).substr(p + 1, 64);
+                const auto match = std::find(unused.begin(), unused.end(), digest);
+                if (match != unused.end()) unused.erase(match);
+                if (unused.empty()) return false;
             }
-        }
+            return true;
+        });
+        if (!result.ok()) return 0;
+        if (unused.empty()) break;
     }
 
     const uint64_t now = osal::System::get_uptime_ms();
@@ -523,12 +530,13 @@ size_t InlineImages::collect_garbage() {
         it = (now - it->second >= grace_ms_) ? recent_.erase(it) : std::next(it);
     }
     size_t removed = 0;
-    for (size_t i = 0; i < image_keys.size(); ++i) {
-        const std::string digest = image_keys[i].substr(std::char_traits<char>::length(kImagePrefix));
-        if (contains(used, digest) || recent_.count(digest)) continue;
+    for (const auto& digest : unused) {
+        if (recent_.count(digest)) continue;
         Image img;
-        if (lookup(digest, img)) remove_image(img);
-        store_.remove(image_keys[i]);
+        // Drop the manifest first. An interrupted removal can leave only
+        // unreferenced pieces, which migrate() already sweeps at boot.
+        if (!lookup(digest, img) || !store_.remove(image_key(digest)).ok()) continue;
+        remove_image(img);
         ++removed;
         std::printf("[API] removed image sha256:%.12s (%zu bytes): no object refers to it\n", digest.c_str(), img.size);
     }

@@ -157,7 +157,7 @@ func (s *ForwardSyncer) ReconcileUpstreamPod(ctx context.Context, pod *corev1.Po
 		// Forward pod to Kube32
 		log.Printf("[FORWARD-SYNC] Calling CreatePod on Kube32 for %s", key)
 		manifest := s.TranslatePodSpec(pod)
-		created, err := s.k32Client.CreatePod(ctx, pod.Namespace, manifest)
+		created, err := s.k32Client.CreateFederatedPod(ctx, pod.Namespace, manifest)
 		if err != nil {
 			log.Printf("[FORWARD-SYNC] CreatePod on Kube32 failed for %s: %v", key, err)
 			return fmt.Errorf("create downstream pod %s error: %w", key, err)

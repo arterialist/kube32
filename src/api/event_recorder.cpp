@@ -1,5 +1,6 @@
 #include "api/event_recorder.hpp"
 #include "models/kube_models.hpp"
+#include "models/label_selector.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
@@ -19,28 +20,23 @@ size_t EventRecorder::count() const {
     return n;
 }
 
-static uint64_t rv_of(const std::string& json) {
-    size_t p = json.find("\"resourceVersion\":\"");
-    if (p == std::string::npos) return 0;
-    uint64_t v = 0;
-    for (size_t i = p + 19; i < json.size() && json[i] >= '0' && json[i] <= '9'; ++i) v = v * 10 + static_cast<uint64_t>(json[i] - '0');
-    return v;
-}
-
 // The events are read in place: only the one found is copied
-bool EventRecorder::find_duplicate(const std::string& ns, const EventSpec& spec, std::string& out_key, std::string& out_json) const {
+bool EventRecorder::find_duplicate(const std::string& ns, const EventSpec& spec, std::string& out_key, std::string& out_json, uint64_t& version) const {
     const std::string reason_needle = "\"reason\":\"" + spec.reason + "\"";
     const std::string name_needle = "\"name\":\"" + spec.involved.name + "\"";
     bool found = false;
-    store_.visit("/registry/events/" + ns + "/", [&](const std::string& key, const std::string& j) {
+    store_.visit_versioned("/registry/events/" + ns + "/", [&](const std::string& key, const std::string& j, uint64_t rv) {
         if (j.find(reason_needle) == std::string::npos || j.find(name_needle) == std::string::npos) return true;
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(j, doc, err) || !doc.is_object()) return true;
         const models::JsonValue* inv = doc.get("involvedObject");
         if (!inv || inv->get_string("kind", "") != spec.involved.kind || inv->get_string("name", "") != spec.involved.name) return true;
+        // A replacement Pod can keep its name, but has its own events.
+        if (inv->get_string("uid") != spec.involved.uid) return true;
         if (doc.get_string("reason", "") != spec.reason || doc.get_string("message", "") != spec.message) return true;
         if (doc.get_string("reportingComponent", "") != spec.component) return true;
+        version = rv;
         out_key = key;
         out_json = j;
         found = true;
@@ -57,15 +53,14 @@ void EventRecorder::enforce_bound() {
     while (n > max_) {
         uint64_t oldest_rv = ~0ULL;
         oldest.clear();
-        store_.visit("/registry/events/", [&](const std::string& key, const std::string& json) {
-            const uint64_t rv = rv_of(json);
+        store_.visit_versioned("/registry/events/", [&](const std::string& key, const std::string&, uint64_t rv) {
             if (rv < oldest_rv) {
                 oldest_rv = rv;
                 oldest = key;
             }
             return true;
         });
-        if (oldest.empty() || !store_.remove(oldest).ok()) break;
+        if (oldest.empty() || !store_.remove(oldest, oldest_rv).ok()) break;
         --n;
     }
 }
@@ -77,24 +72,37 @@ static std::string event_name_for(const std::string& involved_name) {
     if (stamp == 0) stamp = osal::System::get_uptime_ms();
     char buf[24];
     snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(stamp * 1000ULL + (osal::Thread::get_time_us() % 1000ULL)));
-    return involved_name + "." + buf;
+    return involved_name.substr(0, 253 - sizeof(buf)) + "." + buf;
 }
 
 std::string EventRecorder::record(const EventSpec& spec) {
-    std::string ns = spec.involved.namespace_name.empty() ? "default" : spec.involved.namespace_name;
+    std::string out;
+    store_event(spec.involved.namespace_name.empty() ? "default" : spec.involved.namespace_name, spec, out);
+    return out;
+}
+
+storage::Status EventRecorder::store_event(const std::string& ns, const EventSpec& spec, std::string& stored) {
+    stored.clear();
+    if (!models::valid_namespace_name(ns) || spec.involved.name.empty() ||
+        spec.involved.name.find_first_of("/%?#") != std::string::npos)
+        return storage::Status::InvalidArgument("invalid involvedObject name or namespace");
+    for (const unsigned char c : spec.involved.name)
+        if (c <= 32 || c == 127) return storage::Status::InvalidArgument("invalid involvedObject name");
     std::string now = models::now_rfc3339();
 
     osal::LockGuard guard(mutex_);
     std::string dup_key, existing;
-    if (find_duplicate(ns, spec, dup_key, existing)) {
+    uint64_t written = 0, version = 0;
+    if (find_duplicate(ns, spec, dup_key, existing, version)) {
         models::JsonValue doc;
         std::string err;
         if (models::parse_json(existing, doc, err) && doc.is_object()) {
             doc.set("count", jnum(static_cast<double>(doc.get_int("count", 1) + 1)));
             if (!now.empty()) doc.set("lastTimestamp", jstr(now));
             std::string merged = doc.to_string();
-            store_.put_extended(dup_key, merged, true, false);
-            return merged;
+            auto s = store_.put_extended(dup_key, merged, true, false, version, &written);
+            if (s.ok()) stored = storage::inject_resource_version(merged, written);
+            return s;
         }
     }
 
@@ -140,24 +148,34 @@ std::string EventRecorder::record(const EventSpec& spec) {
     }
 
     std::string json = doc.to_string();
-    store_.put_extended(key, json, true, false);
-    enforce_bound();
-    return json;
+    auto s = store_.put_extended(key, json, false, false, 0, &written);
+    if (s.ok()) {
+        stored = storage::inject_resource_version(json, written);
+        enforce_bound();
+    }
+    return s;
 }
 
 bool EventRecorder::admit(const std::string& event_json, std::string& out_stored, std::string& err) {
+    auto s = admit_in_namespace("", event_json, out_stored);
+    err = std::move(s.message);
+    return s.ok();
+}
+
+storage::Status EventRecorder::admit_in_namespace(const std::string& ns, const std::string& event_json, std::string& out_stored) {
     models::JsonValue doc;
-    if (!models::parse_json(event_json, doc, err) || !doc.is_object()) return false;
+    std::string err;
+    if (!models::parse_json(event_json, doc, err) || !doc.is_object()) return storage::Status::InvalidArgument("expected an Event object");
     const models::JsonValue* inv = doc.get("involvedObject");
     const models::JsonValue* meta = doc.get("metadata");
-    if (!inv || !inv->is_object()) { err = "involvedObject is required"; return false; }
+    if (!inv || !inv->is_object()) return storage::Status::InvalidArgument("involvedObject is required");
     EventSpec spec;
     spec.involved.kind = inv->get_string("kind", "");
     spec.involved.name = inv->get_string("name", "");
     spec.involved.namespace_name = inv->get_string("namespace", "");
     spec.involved.uid = inv->get_string("uid", "");
     spec.involved.api_version = inv->get_string("apiVersion", "v1");
-    if (spec.involved.name.empty()) { err = "involvedObject.name is required"; return false; }
+    if (spec.involved.name.empty()) return storage::Status::InvalidArgument("involvedObject.name is required");
     spec.reason = doc.get_string("reason", "");
     spec.message = doc.get_string("message", "");
     spec.warning = doc.get_string("type", "Normal") == "Warning";
@@ -168,11 +186,13 @@ bool EventRecorder::admit(const std::string& event_json, std::string& out_stored
     for (const char* field : {"action", "related", "eventTime", "series"}) {
         if (const models::JsonValue* v = doc.get(field)) spec.passthrough.set(field, *v);
     }
-    std::string ns = meta ? meta->get_string("namespace", "") : "";
-    if (ns.empty()) ns = spec.involved.namespace_name;
-    if (!ns.empty()) spec.involved.namespace_name = ns;
-    out_stored = record(spec);
-    return true;
+    const auto declared = meta ? meta->get_string("namespace") : "";
+    auto space = ns.empty() ? declared : ns;
+    if (space.empty()) space = spec.involved.namespace_name.empty() ? "default" : spec.involved.namespace_name;
+    if ((!declared.empty() && space != declared) ||
+        (!spec.involved.namespace_name.empty() && space != spec.involved.namespace_name))
+        return storage::Status::InvalidArgument("Event and involvedObject must match the requested namespace");
+    return store_event(space, spec, out_stored);
 }
 
 std::string EventRecorder::to_events_v1(const std::string& core_json) {

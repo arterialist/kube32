@@ -8,6 +8,7 @@
 #include "api/http_server.hpp"
 #include "api/inline_images.hpp"
 #include "api/route_handler.hpp"
+#include "controller/namespace_controller.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "mem/monotonic_arena.hpp"
 #include "models/kube_models.hpp"
@@ -218,6 +219,37 @@ static void test_filter_refuses_what_is_not_a_module() {
     }
     assert(count(*store, "/blobs/") == 0 && count(*store, "/images/") == 0);
     std::cout << "[PASS] test_filter_refuses_what_is_not_a_module" << std::endl;
+}
+
+static void test_namespace_image_cleanup() {
+    storage::RamFlashRegion flash(128 * 4096);
+    auto store = journal_store(flash);
+    api::RouteHandler h(*store);
+    h.inline_images().set_grace_ms(0);
+    const auto shared = module_bytes(9000, 4), private_image = module_bytes(11000, 3);
+    const std::string scopes = "/api/v1/namespaces";
+    assert(call(h, api::HttpMethod::Post, scopes, R"({"metadata":{"name":"lab"}})").status_code == 201);
+    auto add = [&](const std::string& ns, const std::string& name, const std::vector<uint8_t>& image) {
+        auto body = pod(name, inline_annotation(image));
+        body.replace(body.find("default"), 7, ns);
+        assert(call(h, api::HttpMethod::Post, scopes + "/" + ns + "/pods", body).status_code == 201);
+    };
+    add("default", "shared", shared);
+    add("lab", "shared", shared);
+    add("lab", "private", private_image);
+    assert(count(*store, "/images/") == 2);
+    std::string err;
+    assert(h.metrics().ingest(R"({"node":"board","pods":[{"namespace":"lab","name":"shared"},{"name":"shared"}]})", err));
+    assert(h.metrics().pods("").size() == 2);
+    assert(call(h, api::HttpMethod::Delete, scopes + "/lab").status_code == 202);
+    for (unsigned i = 0; i < 8 && controller::reconcile_namespaces(*store); ++i) {}
+    assert(call(h, api::HttpMethod::Get, scopes + "/lab").status_code == 404);
+    assert(h.metrics().pods("lab").empty() && h.metrics().pods("default").size() == 1);
+    const std::string images = "/apis/kube32.io/v1/images/";
+    assert(call(h, api::HttpMethod::Get, images + sha256(private_image)).status_code == 404);
+    assert(call(h, api::HttpMethod::Get, images + sha256(shared)).body == std::string(shared.begin(), shared.end()));
+    assert(call(h, api::HttpMethod::Delete, scopes + "/default/pods/shared").status_code == 200);
+    assert(count(*store, "/images/") == 0 && count(*store, "/blobs/") == 0);
 }
 
 static void test_kubectl_create_apply_replace_delete() {
@@ -455,6 +487,7 @@ int main() {
     std::cout << "=== inline images ===" << std::endl;
     test_filter_takes_values_out_as_they_stream();
     test_filter_refuses_what_is_not_a_module();
+    test_namespace_image_cleanup();
     test_kubectl_create_apply_replace_delete();
     test_objects_stored_before_give_up_their_images();
     test_server_filters_bodies_and_kubelets_read_modules();

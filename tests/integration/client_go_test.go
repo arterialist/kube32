@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	federation "github.com/arterialist/kube32/federation/pkg/client"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
@@ -395,5 +396,111 @@ func TestPodStatusAndDeleteOptionsOverProtobuf(t *testing.T) {
 	}
 	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("Pod survived deletion", err)
+	}
+}
+
+func TestNamespaceLifecycleOverProtobuf(t *testing.T) {
+	client := typedClient(t).CoreV1()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	ns := client.Namespaces()
+	const name = "go-namespace"
+	maps := client.ConfigMaps(name)
+	create := func() (*v1.ConfigMap, error) {
+		return maps.Create(ctx, &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}}, metav1.CreateOptions{})
+	}
+	if _, err := create(); !apierrors.IsNotFound(err) {
+		t.Fatalf("missing namespace should return NotFound: %v", err)
+	}
+	hold := v1.FinalizerName("testing.kube32.io/archive")
+	lab, err := ns.Create(ctx, &v1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       v1.NamespaceSpec{Finalizers: []v1.FinalizerName{hold}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lab.UID == "" || lab.Status.Phase != v1.NamespaceActive || len(lab.Spec.Finalizers) != 2 {
+		t.Fatalf("missing namespace identity or finalizers: %+v", lab)
+	}
+	if _, err := create(); err != nil {
+		t.Fatal(err)
+	}
+	del := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &lab.UID}, DryRun: []string{metav1.DryRunAll}}
+	if err := ns.Delete(ctx, name, del); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ns.Get(ctx, name, metav1.GetOptions{}); err != nil || got.DeletionTimestamp != nil {
+		t.Fatalf("preview changed the namespace: %+v %v", got, err)
+	}
+	del.DryRun = nil
+	if err := ns.Delete(ctx, name, del); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := create(); !apierrors.IsForbidden(err) {
+		t.Fatalf("create inside terminating namespace: %v", err)
+	}
+	for {
+		got, err := ns.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1.NamespaceTerminating || got.DeletionTimestamp == nil || got.UID != lab.UID {
+			t.Fatalf("expected the original terminating namespace: %+v", got)
+		}
+		if len(got.Spec.Finalizers) == 1 && got.Spec.Finalizers[0] == hold {
+			if _, err := maps.Get(ctx, "fixture", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("released namespace with live content: %v", err)
+			}
+			got.Spec.Finalizers = []v1.FinalizerName{}
+			if _, err := ns.Finalize(ctx, got, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	for {
+		_, err := ns.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+// The bridge must provision non-default namespaces on a fresh control board.
+// Ordinary CreatePod still reports NotFound to its caller.
+func TestFederatedNamespaceProvisioning(t *testing.T) {
+	c := typedClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	bridge := federation.NewKube32Client(os.Getenv("KUBE32_TEST_API"))
+	ns := "wire-federated"
+	manifest := map[string]any{
+		"kind": "Pod", "apiVersion": "v1",
+		"metadata": map[string]any{"namespace": ns, "name": "receiver"},
+		"spec": map[string]any{
+			"nodeSelector": map[string]string{"kubernetes.io/hostname": "absent-board"},
+			"containers":   []map[string]string{{"name": "echo", "image": "wasm://embedded/echo:v1"}},
+		},
+	}
+	if _, err := bridge.CreatePod(ctx, ns, manifest); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NotFound for missing namespace, got %v", err)
+	}
+	if _, err := bridge.CreateFederatedPod(ctx, ns, manifest); err != nil {
+		t.Fatal(err)
+	}
+	defer c.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
+	got, err := c.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil || got.Labels["app.kubernetes.io/managed-by"] != "kube32-federation" {
+		t.Fatalf("namespace %v, error %v", got, err)
+	}
+	pod, err := c.CoreV1().Pods(ns).Get(ctx, "receiver", metav1.GetOptions{})
+	if err != nil || pod.Namespace != ns || pod.UID == "" {
+		t.Fatalf("forwarded pod %v, error %v", pod, err)
 	}
 }

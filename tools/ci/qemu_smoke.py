@@ -22,6 +22,7 @@ INGRESS_PORT = 28080
 DEPLOYMENTS = "/apis/apps/v1/namespaces/default/deployments"
 PODS = "/api/v1/namespaces/default/pods"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
+NAMESPACES = "/api/v1/namespaces"
 
 
 def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None):
@@ -71,6 +72,40 @@ def check_list_watch(maps):
     for name in ("probe-a", "probe-b"):
         request(maps + "/" + name, "DELETE")
     print("S3 list snapshot and watch replay across a selector change passed", flush=True)
+
+
+def begin_namespace_cleanup():
+    path = NAMESPACES + "/retired"
+    item = {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"name": "offsets"}}
+    request(path + "/configmaps", "POST", item, expected=404)
+    ns = request(NAMESPACES, "POST", {
+        "kind": "Namespace", "apiVersion": "v1", "metadata": {"name": "retired"},
+        "spec": {"finalizers": ["test.kube32.io/archive"]},
+    })
+    request(path + "/configmaps", "POST", item)
+    request(path, "DELETE", expected=202)
+    return ns["metadata"]["uid"]
+
+
+def finish_namespace_cleanup(control, uid):
+    path = NAMESPACES + "/retired"
+    request(path + "/configmaps", "POST", {"metadata": {"name": "new"}}, expected=403)
+
+    def archive_ready():
+        ns = request(path)
+        if ns["metadata"]["uid"] != uid or ns["status"]["phase"] != "Terminating":
+            raise RuntimeError("Namespace deletion intent was lost after a restart")
+        return ns if ns["spec"]["finalizers"] == ["test.kube32.io/archive"] else None
+
+    ns = wait_for("the S3 to remove a terminating namespace's content", archive_ready, control)
+    request(path + "/configmaps/offsets", expected=404)
+    ns["spec"]["finalizers"] = []
+    request(path + "/finalize", "PUT", ns)
+    wait_for("Namespace finalization", lambda: not request(NAMESPACES + "?fieldSelector=metadata.name%3Dretired")["items"], control)
+    new = request(NAMESPACES, "POST", {"metadata": {"name": "retired"}})
+    if new["metadata"]["uid"] == uid or request(path + "/configmaps")["items"]:
+        raise RuntimeError("Recreated Namespace retained an old identity or content")
+    print("S3 recovered Namespace deletion, held the finalizer and reused the name cleanly", flush=True)
 
 
 @contextlib.contextmanager
@@ -575,6 +610,7 @@ def main():
                 "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "local"},
                 "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "echo"}}},
             })
+            namespace_uid = begin_namespace_cleanup()
             # Stop the VM immediately after the acknowledgement. No graceful
             # shutdown or final flush. Keep the same emulated flash and eFuses.
             saved = request(maps, "POST", {"kind": "ConfigMap", "apiVersion": "v1",
@@ -592,6 +628,7 @@ def main():
             if request(BUDGETS + "/local")["metadata"]["uid"] != budget["metadata"]["uid"]:
                 raise RuntimeError("The recovered disruption budget identity changed")
             request(PODS + "/local/eviction", "POST", {"kind": "Eviction", "apiVersion": "policy/v1"}, expected=429)
+            finish_namespace_cleanup(control, namespace_uid)
     print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 

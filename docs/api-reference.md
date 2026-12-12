@@ -44,7 +44,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | --- | --- | --- | --- | --- |
 | core `v1` | Pod | `po` | get, list, watch, create, update, patch, delete; `status`, `log`, `eviction` | A running Pod bound to a node gets a grace period of 30 s by default. A finished Job Pod can wait for result accounting even with zero grace. See [Pod health checks](architecture/wasm-runtime.md#pod-health-checks). Create, update and non-status patch add 300 s `NoExecute` tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` unless already tolerated. See [Pod placement](architecture/scheduler.md#place-pods-together-or-apart) and [Eviction](#eviction) |
 | core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE` (`PUT` accepts chunked or `Content-Length` bodies up to 8 MiB on boards, 64 MiB on the simulator). `.../proxy/blobs[/<name>]` lists, reads, uploads (`PUT` requires `Content-Length` or `?size=<bytes>`), and deletes blobs ([Blobs](storage.md#blobs)). `.../proxy/modules`, `.../proxy/camera/snapshot[?quality=10..95]`, and `.../proxy/camera/preview` serve ESP-Mosaico module status and Camera frames on boards. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
-| core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete | Seeds `default`, `kube-system`, `kube-public`, `kube-node-lease`, and `kube32-cluster` at boot. The API sets `kubernetes.io/metadata.name` to the Namespace name on writes. |
+| core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete, update `finalize` | [Namespace lifecycle](#namespace-lifecycle) and the `kubernetes.io/metadata.name` label |
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Resolves Ready backends for Ingress, `k32_http_call` and Service links |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
@@ -65,6 +65,26 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `kube32.io/v1` | FirmwareRollout | `fwr` | get, list, watch, create, update, patch, delete | Cluster-scoped. `spec.sha256` names the staged firmware image. Select boards with `spec.nodeSelector` and hold assignments with `spec.paused`. The controller records Node UIDs in `status.targets` and checks disruption budgets before each update. The API server serves staged firmware at `GET`/`DELETE /apis/kube32.io/v1/firmware` and `GET`/`PUT /apis/kube32.io/v1/firmware/image`. See [Firmware updates](firmware-updates.md#api). |
 | `kube32.io/v1` | Device | `dev` | get, list, watch, create, update, patch, delete; `status`; `activate` (create) | A part wired to a node. `spec.driver` must be a driver of the catalog. The API server checks I2C addresses, multiplexer channels, pins, `activation` and `idleSeconds`, and stores addresses as `"0x77"`. A write to the object keeps `status`. A write to `status` changes nothing else. The Device controller runs the driver pod and Service and writes `status`. `POST .../devices/<name>/activate` reports a use of an `OnDemand` Device and stores nothing. See [Devices](devices.md). |
 | `kube32.io/v1` | Checkpoint | `ckpt` | get, list, watch, create, update, patch, delete; `status`, `data` | A pod's snapshot. `spec.podName` is required and `spec.action` is `Save`, `Move` or `Copy`; a `Copy` names the pod it restores into in `spec.target.podName`. A write to the object keeps `status`. `GET` and `PUT` of `checkpoints/<name>/data` read and store the snapshot (`application/octet-stream`), kept in memory outside the object store. See [Pod migration](migration.md#checkpoint-objects-and-data). |
+
+## Namespace lifecycle
+
+Create a [Namespace](https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/) before submitting workloads to it. The API returns `404 NotFound` for a create in a missing namespace and `403 Forbidden` once cleanup begins. The same check covers dry runs, the first Lease renewal and Pods created by controllers. A body that names another namespace is rejected.
+
+```sh
+kubectl create namespace workshop
+kubectl -n workshop create configmap settings --from-literal=period=30
+kubectl delete namespace workshop --dry-run=server
+kubectl delete namespace workshop --wait=false
+kubectl wait --for=delete namespace/workshop --timeout=90s
+```
+
+The board protects `default`, `kube-system`, `kube-public`, `kube-node-lease` and `kube32-cluster` from deletion. On upgrade it creates missing Namespace records for valid namespace names found in the recovered registry, keeping the stored workloads. The federation bridge provisions a missing downstream namespace when forwarding the first upstream Pod and leaves shared namespaces in place after Pod deletion.
+
+Deleting a Namespace returns `202` and sets `status.phase` to `Terminating`. The control board journals that decision before deleting content. It removes workload owners, stops their Pods and then releases dependent objects such as network policies, Secrets and volume claims. Each pass changes at most eight children per namespace. A board restart resumes cleanup. Recreating the name after deletion gives it a new UID.
+
+If deletion takes longer than expected, run `kubectl get namespace workshop -o yaml` and inspect `status.conditions`. A condition identifies a remaining object, a pending [finalizer](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/) or a failed cleanup step. Let the controller that owns each finalizer finish its work. It can remove its entry from a child's `metadata.finalizers` or update a Namespace's `spec.finalizers` with `PUT /api/v1/namespaces/workshop/finalize` using the current `resourceVersion`. The API keeps the built-in `kubernetes` finalizer until the content sweep completes.
+
+**Retained storage.** Deleting a Namespace removes its claim records. [Files on local flash and microSD](storage.md) remain on the board. Check those directories before reusing a namespace and claim name for a different workload.
 
 ## Pod status
 
@@ -244,4 +264,3 @@ The decoder covers the fields kube32 uses. In Pods and workload templates it pre
 - `fieldValidation=Strict` checks top-level and `metadata` fields only, so unknown fields nested inside `spec` are accepted.
 - Endpoints and EndpointSlices are computed from live backends. A continuation that requires rebuilding an older view returns `410 Expired`.
 - Request bodies are capped at 2 MiB on regular routes (which decode chunked transfer encoding; streaming storage and firmware uploads accept chunked bodies as well, while `PUT .../checkpoints/<name>/data` and `PUT .../proxy/blobs/<name>` without `?size=<bytes>` return `411`), and headers larger than the 4 KiB board receive buffer return `431`.
-- Creating an object in a non-existent namespace succeeds, and deleting a namespace does not delete the objects in it.

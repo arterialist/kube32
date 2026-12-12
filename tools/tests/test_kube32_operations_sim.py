@@ -414,6 +414,46 @@ class MultiBoard(Simulator):
         self.assertNotEqual(where["primary"], where["standby"])
         self.kubectl("delete", "-f", sample)
 
+    def test_namespace_deletion(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
+        lab = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))
+        self.kubectl("create", "configmap", "archive", "--from-literal=keep=yes")
+        self.kubectl("create", "-n", "lab", "-f", "-", body={
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "archive", "finalizers": ["lab.example.com/archive"]}})
+        labels = {"app": "sample"}
+        self.kubectl("create", "-n", "lab", "-f", "-", body={
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "sample"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": labels},
+                     "template": {"metadata": {"labels": labels}, "spec": {
+                         "nodeSelector": {"kubernetes.io/hostname": "board-b"},
+                         "terminationGracePeriodSeconds": 2,
+                         "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                         "resources": {"limits": {"memory": "16Ki"}}}]}}}})
+        self.kubectl("rollout", "status", "-n", "lab", "deployment/sample", "--timeout=20s")
+        pods = json.loads(self.kubectl("get", "pods", "-n", "lab", "-o", "json"))["items"]
+        self.assertEqual([p["spec"]["nodeName"] for p in pods], ["board-b"])
+        self.kubectl("delete", "namespace/lab", "--wait=false")
+        blocked = self.kubectl("create", "configmap", "late", "-n", "lab", success=False)
+        self.assertIn("unable to create new content in namespace lab", blocked)
+        self.kubectl("wait", "--for=delete", "pod/" + pods[0]["metadata"]["name"], "-n", "lab", "--timeout=25s")
+        self.kubectl("wait", "--for=jsonpath={.metadata.deletionGracePeriodSeconds}=0",
+                     "configmap/archive", "-n", "lab", "--timeout=20s")
+        self.sim.kill()
+        self.sim.wait(timeout=5)
+        self.start()
+        pending = json.loads(self.kubectl("get", "namespace/lab", "-o", "json"))
+        self.assertEqual(pending["status"]["phase"], "Terminating")
+        self.assertEqual(lab["metadata"]["uid"], pending["metadata"]["uid"])
+        self.kubectl("patch", "configmap/archive", "-n", "lab", "--type=merge", "-p",
+                     json.dumps({"metadata": {"finalizers": []}}))
+        self.kubectl("wait", "--for=delete", "namespace/lab", "--timeout=25s")
+        replacement = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))
+        self.assertNotEqual(lab["metadata"]["uid"], replacement["metadata"]["uid"])
+        for kind in ("pods", "deployments", "configmaps"):
+            self.assertEqual(json.loads(self.kubectl("get", kind, "-n", "lab", "-o", "json"))["items"], [])
+        self.assertEqual(self.kubectl("get", "configmap/archive", "-o", "jsonpath={.data.keep}"), "yes")
+
     def test_namespace_affinity(self):
         self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
         label = "kubernetes.io/metadata.name"

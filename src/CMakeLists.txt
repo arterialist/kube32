@@ -56,6 +56,7 @@ set(KUBE32_APP_SRCS
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
     controller/workload_controller.cpp
+    controller/namespace_controller.cpp
     controller/job_controller.cpp
     controller/cronjob_controller.cpp
     controller/local_volume.cpp

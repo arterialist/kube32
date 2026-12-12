@@ -158,8 +158,8 @@ jobs:
         with:
           go-version-file: federation/go.mod
           cache-dependency-path: federation/go.sum
-      - name: Build the Virtual Kubelet
-        run: make -C federation build
+      - name: Build and test the Virtual Kubelet
+        run: make -C federation build test
       - name: Suites against one running simulator (api, validation, resources, workloads)
         run: |
           rm -rf "$RUNNER_TEMP/sim"

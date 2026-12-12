@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
+
+	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type NodeCapacity struct {
@@ -203,36 +209,74 @@ func (c *Kube32Client) GetPod(ctx context.Context, namespace, name string) (*Kub
 	return &pod, nil
 }
 
-func (c *Kube32Client) CreatePod(ctx context.Context, namespace string, podManifest map[string]interface{}) (*Kube32Pod, error) {
-	url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", c.baseURL, namespace)
-	data, err := json.Marshal(podManifest)
+func (c *Kube32Client) create(ctx context.Context, path string, body any, result any) error {
+	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("create pod failed: code %d, body: %s", resp.StatusCode, string(body))
+		var status metav1.Status
+		if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&status) == nil &&
+			status.Kind == "Status" && status.Code == int32(resp.StatusCode) && status.Status == metav1.StatusFailure {
+			return &apierrors.StatusError{ErrStatus: status}
+		}
+		return fmt.Errorf("create %s failed: HTTP %d", path, resp.StatusCode)
 	}
+	return json.NewDecoder(resp.Body).Decode(result)
+}
 
-	var createdPod Kube32Pod
-	if err := json.NewDecoder(resp.Body).Decode(&createdPod); err != nil {
-		return nil, fmt.Errorf("decode created pod failed: %w", err)
+func (c *Kube32Client) CreatePod(ctx context.Context, namespace string, manifest map[string]interface{}) (*Kube32Pod, error) {
+	if len(validation.IsDNS1123Label(namespace)) != 0 {
+		return nil, fmt.Errorf("invalid namespace %q", namespace)
 	}
-	return &createdPod, nil
+	var pod Kube32Pod
+	if err := c.create(ctx, "/api/v1/namespaces/"+namespace+"/pods", manifest, &pod); err != nil {
+		return nil, err
+	}
+	return &pod, nil
+}
+
+// CreateFederatedPod only provisions the upstream namespace when kube32
+// explicitly reports it missing. A terminating namespace, a missing endpoint,
+// or a rejected Pod must never trigger creation. Shared namespaces outlive Pods.
+func (c *Kube32Client) CreateFederatedPod(ctx context.Context, namespace string, manifest map[string]interface{}) (*Kube32Pod, error) {
+	pod, err := c.CreatePod(ctx, namespace, manifest)
+	if !namespaceStatus(err, namespace, http.StatusNotFound, metav1.StatusReasonNotFound) {
+		return pod, err
+	}
+	ns := v1.Namespace{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: namespace, Labels: map[string]string{"app.kubernetes.io/managed-by": "kube32-federation"},
+		},
+	}
+	// A second syncer could have created it since the first Pod request.
+	err = c.create(ctx, "/api/v1/namespaces", &ns, &v1.Namespace{})
+	if err != nil && !namespaceStatus(err, namespace, http.StatusConflict, metav1.StatusReasonAlreadyExists) {
+		return nil, fmt.Errorf("provision namespace %s: %w", namespace, err)
+	}
+	return c.CreatePod(ctx, namespace, manifest)
+}
+
+func namespaceStatus(err error, namespace string, code int32, reason metav1.StatusReason) bool {
+	var status *apierrors.StatusError
+	if !errors.As(err, &status) {
+		return false
+	}
+	s := status.ErrStatus
+	return s.Code == code && s.Reason == reason && s.Details != nil &&
+		s.Details.Group == "" && s.Details.Kind == "namespaces" && s.Details.Name == namespace
 }
 
 func (c *Kube32Client) DeletePod(ctx context.Context, namespace, name string) error {

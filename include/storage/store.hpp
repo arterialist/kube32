@@ -19,7 +19,8 @@ enum class StatusCode {
     StorageFull = 4,
     VersionConflict = 5,
     InternalError = 6,
-    OutOfMemory = 7     // the write did not happen for lack of memory; it may succeed later
+    OutOfMemory = 7,    // the write did not happen for lack of memory; it may succeed later
+    Forbidden = 8
 };
 
 struct Status {
@@ -50,6 +51,7 @@ struct Status {
     static Status OutOfMemory(std::string msg = "out of memory") {
         return {StatusCode::OutOfMemory, std::move(msg)};
     }
+    static Status Forbidden(std::string msg) { return {StatusCode::Forbidden, std::move(msg)}; }
 };
 
 enum class WatchEventType {
@@ -127,6 +129,12 @@ using VersionedVisitor = mem::FunctionRef<bool(const std::string& key, const std
 class Store {
 public:
     virtual ~Store() = default;
+
+    // Installed during bootstrap. Run under the write lock when a put
+    // introduces a new key, before any journal or in-memory change. A
+    // check may look up another key in this store but must never write.
+    using CreateCheck = Status (*)(Store&, const std::string& key);
+    virtual void set_create_check(CreateCheck check) = 0;
 
     // Base contract (matches PROJECT.md Section 4.1)
     virtual Status get(const std::string& key, std::string& out_json) = 0;

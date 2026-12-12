@@ -74,6 +74,7 @@ bool eventually(const std::function<bool()>& cond, uint32_t ms = 2000) {
 class MutedStore : public storage::Store {
 public:
     explicit MutedStore(storage::Store& real) : real_(real) {}
+    void set_create_check(CreateCheck check) override { real_.set_create_check(check); }
     std::atomic<bool> muted{false};
     bool refuse_pods{false};
     std::function<void()> after_pods;
@@ -116,6 +117,9 @@ public:
         });
     }
     void unwatch(uint32_t id) override { real_.unwatch(id); }
+    storage::Status visit_versioned(const std::string& prefix, storage::VersionedVisitor fn) override {
+        return real_.visit_versioned(prefix, fn);
+    }
     storage::Status visit_snapshot(const std::string& prefix, storage::Visitor fn, uint64_t& version) override {
         auto status = real_.visit_snapshot(prefix, fn, version);
         if (auto hook = std::exchange(after_snapshot, {})) hook();

@@ -164,7 +164,7 @@ public:
     bool claim(const std::string& digest, Image& out);
     // The module piece by piece; false when it is gone or a piece cannot be read
     bool read(const std::string& digest, mem::FunctionRef<bool(const char*, size_t)> sink, std::string& why);
-    // Removes images no Pod, Deployment, DaemonSet or Job refers to. Images
+    // Removes images no Pod, Deployment, DaemonSet, Job or CronJob uses. Images
     // stored in the last kGraceMs stay.
     size_t collect_garbage();
     // Takes the inline images out of the objects stored, and drops pieces no

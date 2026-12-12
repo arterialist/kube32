@@ -376,6 +376,7 @@ void test_api_resource() {
     assert(request(h, api::HttpMethod::Post, base, policy("web-egress", "{}")).status_code == 409);
     r = request(h, api::HttpMethod::Post, base, policy("deny-all", R"({"podSelector":{},"policyTypes":["Egress"]})"));
     assert(r.status_code == 201);
+    assert(request(h, api::HttpMethod::Post, "/api/v1/namespaces", R"({"metadata":{"name":"team"}})").status_code == 201);
     assert(request(h, api::HttpMethod::Post, "/apis/networking.k8s.io/v1/namespaces/team/networkpolicies",
                    policy("sets", R"({"podSelector":{"matchExpressions":[{"key":"tier","operator":"In","values":["fe","be"]},
                        {"key":"legacy","operator":"DoesNotExist"}]},"policyTypes":["Egress"]})", "team")).status_code == 201);
@@ -586,7 +587,8 @@ void test_worker_view() {
     assert(call(client, "default/client-0", out) == K32_ERR_CONNREFUSED);
 
     // A namespace new to the node is loaded in the same sync
-    store->put("/registry/pods/team/t-0", pod("team", "t-0", "node-a", "{}", "Succeeded"), true);
+    assert(request(h, api::HttpMethod::Post, "/api/v1/namespaces", R"({"metadata":{"name":"team"}})").status_code == 201);
+    assert(store->put("/registry/pods/team/t-0", pod("team", "t-0", "node-a", "{}", "Succeeded"), true).ok());
     assert(request(h, api::HttpMethod::Post, "/apis/networking.k8s.io/v1/namespaces/team/networkpolicies",
                    policy("closed", R"({"podSelector":{},"policyTypes":["Egress"]})", "team")).status_code == 201);
     k.sync_assigned_pods();
@@ -603,7 +605,8 @@ void test_worker_view() {
 
     // An API server without NetworkPolicy has none to enforce
     api_client->policies_missing = true;
-    store->put("/registry/pods/old/o-0", pod("old", "o-0", "node-a", "{}", "Succeeded"), true);
+    assert(request(h, api::HttpMethod::Post, "/api/v1/namespaces", R"({"metadata":{"name":"old"}})").status_code == 201);
+    assert(store->put("/registry/pods/old/o-0", pod("old", "o-0", "node-a", "{}", "Succeeded"), true).ok());
     k.sync_assigned_pods();
     assert(policies->lookup("old/o-0", labels, ns_policies) && ns_policies->empty());
     assert(call(client, "old/o-0", out) == K32_ERR_CONNREFUSED);
