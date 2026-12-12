@@ -11,6 +11,7 @@
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
+#include "models/daemonset.hpp"
 #include "models/job.hpp"
 #include "models/probe.hpp"
 #include "models/kube_lease.hpp"
@@ -1049,7 +1050,7 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     }
 
     // Typed clients send ConfigMaps, Secrets, Namespaces, Services,
-    // Deployments and Jobs as protobuf (kubectl create ...) and do not retry
+    // Deployments, DaemonSets and Jobs as protobuf (kubectl create ...) and do not retry
     // as JSON
     HttpRequest converted;
     const HttpRequest* effective = &req;
@@ -3103,12 +3104,8 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
 static std::string workload_error(models::JsonValue& doc, bool job, const models::JsonValue* old = nullptr) {
     if (auto why = pod_spec_error(doc, true); !why.empty()) return why;
     if (job) return models::prepare_job(doc, old);
-    const auto* spec = doc.get("spec");
-    const auto* tmpl = spec ? spec->get("template") : nullptr;
-    const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
-    const auto policy = pod ? pod->get_string("restartPolicy") : "";
-    if (!policy.empty() && policy != "Always") return "DaemonSet spec.template.spec.restartPolicy must be Always";
-    return {};
+    models::DaemonSetPolicy policy;
+    return models::daemonset_policy(doc, policy, old);
 }
 
 // A Device's spec checked against the driver catalog (models/device.hpp),
@@ -3196,7 +3193,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
                 return make_status(422, "Invalid", "Invalid Namespace name");
             if (match.category == RouteCategory::PodDisruptionBudgetsCollection || match.category == RouteCategory::FirmwareRolloutsCollection ||
-                match.category == RouteCategory::JobsNsCollection) {
+                match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::DaemonSetsNsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
                     return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
                 if (match.category == RouteCategory::FirmwareRolloutsCollection) {
@@ -3360,7 +3357,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             net::default_network_policy(target);
         }
         if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem ||
-            match.category == RouteCategory::JobItem) {
+            match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem) {
             const auto* old_meta = old_doc.get("metadata");
             auto* meta = target.get_mut("metadata");
             if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))

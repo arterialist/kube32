@@ -128,6 +128,20 @@ func TestPlacementOverProtobuf(t *testing.T) {
 	}
 	check("Deployment", deployment.Spec.Template)
 
+	zero, surge := intstr.FromInt32(0), intstr.FromString("20%")
+	ds := appsv1.DaemonSetSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: tmpl.Labels}, Template: tmpl, MinReadySeconds: 7,
+		UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.RollingUpdateDaemonSetStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDaemonSet{MaxUnavailable: &zero, MaxSurge: &surge}},
+	}
+	daemon, err := client.AppsV1().DaemonSets("default").Create(ctx, &appsv1.DaemonSet{ObjectMeta: meta, Spec: ds}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(ds, daemon.Spec) {
+		t.Errorf("DaemonSet spec changed on the wire (-want +got)\n%s", diff.Diff(ds, daemon.Spec))
+	}
+
 	tmpl.Spec.RestartPolicy = v1.RestartPolicyNever
 	job, err := client.BatchV1().Jobs("default").Create(ctx, &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Template: tmpl}}, opts)
 	if err != nil {

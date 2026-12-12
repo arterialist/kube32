@@ -340,6 +340,10 @@ constexpr Field deployment_spec[] = {
     {4, "strategy", F::Message, strategy}, {5, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int},
     {7, "paused", F::TrueOnly}, {9, "progressDeadlineSeconds", F::Int}, {}
 };
+constexpr Field daemonset_spec[] = {
+    {1, "selector", F::Message, selector}, {2, "template", F::Message, pod_template},
+    {3, "updateStrategy", F::Message, strategy}, {4, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int}, {}
+};
 // Preserve the presence of policies the controller cannot honor. Job
 // admission rejects them just as it does on the JSON path.
 constexpr Field job_spec[] = {
@@ -366,6 +370,7 @@ constexpr Field namespace_spec[] = {{1, "finalizers", F::Strings}, {}};
 
 const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
+    if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
     if (version == "batch/v1" && kind == "Job") return job_spec;
     if (version == "v1" && kind == "Service") return service_spec;
     if (version == "v1" && kind == "Namespace") return namespace_spec;

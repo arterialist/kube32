@@ -1,6 +1,7 @@
 #include "controller/workload_controller.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
+#include "models/daemonset.hpp"
 #include "models/job.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
@@ -319,7 +320,10 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         if (v.target_node.empty()) v.target_node = v.node;
         const models::JsonValue* st = p.get("status");
         v.phase = st ? st->get_string("phase", "") : "";
-        v.ready = models::pod_ready_condition(p) != nullptr;
+        if (const auto* ready = models::pod_ready_condition(p)) {
+            v.ready = true;
+            if (v.owner_kind == "DaemonSet") v.ready_id = PodAvailability::identity(key, *meta, *ready, v.version);
+        }
         if (v.owner_kind == "Job") {
             if ((v.phase == "Succeeded" || v.phase == "Failed") && models::job_tracking(*meta)) {
                 v.tracked_uid = meta->get_string("uid");
@@ -360,11 +364,19 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
             if (!store_.get_extended(key, json, &version).ok() || !version ||
                 !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
             live.insert(obj.get("metadata")->get_string("uid"));
-            if (daemon) reconcile_daemonset(key, obj, version, pods);
+            if (daemon) reconcile_daemonset(key, obj, version, pods, now_ms);
             else reconcile_job(key, obj, version, pods, now_ms, unix_ms);
         }
     }
 
+    availability_.finish_pass();
+    for (auto it = daemon_retries_.begin(); it != daemon_retries_.end();) {
+        if (!it->second.seen) it = daemon_retries_.erase(it);
+        else {
+            it->second.seen = false;
+            ++it;
+        }
+    }
     for (auto it = job_clocks_.begin(); it != job_clocks_.end();) {
         if (live.count(it->first)) ++it;
         else it = job_clocks_.erase(it);
@@ -380,7 +392,9 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
 }
 
 void WorkloadController::reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
-                                             const std::vector<PodView>& pods) {
+                                             std::vector<PodView>& pods, uint64_t now_ms) {
+    models::DaemonSetPolicy policy;
+    if (!models::daemonset_policy(ds, policy).empty()) return;
     std::string err;
     const models::JsonValue* meta = ds.get("metadata");
     const models::JsonValue* spec = ds.get("spec");
@@ -396,96 +410,155 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
     if (const auto* t = tspec->get("tolerations")) effective.set("tolerations", *t);
     models::add_daemon_pod_tolerations(effective);
 
-    std::set<std::string> eligible, keep_existing;
+    struct Board {
+        const PodView* current{nullptr};
+        const PodView* previous{nullptr};
+        bool draining{false};
+        bool retrying{false};
+    };
+    std::map<std::string, Board> boards;
+    std::set<std::string> keep_existing;
+    const auto pinned = tspec->get_string("nodeName");
     bool complete = true;
     const auto read = store_.visit("/registry/nodes/", [&](const std::string&, const std::string& json) {
         models::JsonValue n;
         if (!models::parse_json(json, n, err) || !n.is_object()) { complete = false; return false; }
         const auto* nmeta = n.get("metadata");
         const auto nname = nmeta ? nmeta->get_string("name") : "";
-        if (nname.empty() || !models::matches_node_selector(*tspec, n)) return true;
+        if (nname.empty() || (!pinned.empty() && pinned != nname) || !models::matches_node_selector(*tspec, n)) return true;
         const auto* taint = models::match_taints(effective, n).blocking;
-        if (!taint) eligible.insert(nname);
+        if (!taint) boards.try_emplace(nname);
         else if (taint->get_string("effect") == "NoSchedule") keep_existing.insert(nname);
         return true;
     });
     if (!read.ok() || !complete) return;
 
     const std::string revision = template_revision(tmpl->to_string());
-    std::map<std::string, std::vector<const PodView*>> by_node;
-    std::set<std::string> draining;   // nodes where a pod of this DaemonSet is still terminating
-    for (const auto& p : pods) {
+    const int64_t desired = static_cast<int64_t>(boards.size());
+    const auto max_surge = policy.surge.count(desired, true);
+    const auto max_unavailable = policy.unavailable.count(desired, true);
+    const auto retire = [&](const PodView& pod) {
+        if (!delete_pod(pod)) return false;
+        record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete",
+               "Deleted pod: " + pod.key.substr(pod.key.rfind('/') + 1), false);
+        return true;
+    };
+    const auto launch = [&](const std::string& node) {
+        return !create_pod("DaemonSet", "apps/v1", name, uid, ns, *tmpl, node, revision).empty();
+    };
+    const auto rank = [](const PodView& p) {
+        return p.available ? 3 : p.ready ? 2 : !p.node.empty() && p.node != "<none>" ? 1 : 0;
+    };
+    std::set<std::string> misplaced;
+    for (auto& p : pods) {
         if (p.owner_kind != "DaemonSet" || p.owner_uid != uid) continue;
-        if (p.terminating) { draining.insert(p.target_node); continue; }
-        by_node[p.target_node].push_back(&p);
-    }
-
-    int64_t scheduled = 0, ready = 0, misscheduled = 0, updated = 0, unavailable = 0;
-    std::vector<const PodView*> stale;
-    for (const auto& node : eligible) {
-        auto it = by_node.find(node);
-        if (it == by_node.end() || it->second.empty()) {
-            // The replacement waits until the old pod has left the node
-            if (!draining.count(node)) create_pod("DaemonSet", "apps/v1", name, uid, ns, *tmpl, node, revision);
-            ++unavailable;
+        auto it = boards.find(p.target_node);
+        if (it == boards.end()) {
+            if (p.terminating) continue;
+            if (!p.node.empty() && p.node != "<none>") misplaced.insert(p.node);
+            if (!keep_existing.count(p.target_node)) retire(p);
             continue;
         }
-        // One pod per node: keep the first, remove duplicates
-        for (size_t k = 1; k < it->second.size(); ++k) {
-            if (!delete_pod(*it->second[k])) continue;
-            record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete", "Deleted pod: " + it->second[k]->key.substr(it->second[k]->key.rfind('/') + 1), false);
+        Board& board = it->second;
+        if (p.terminating) {
+            board.draining = true;
+            continue;
         }
-        const PodView* p = it->second.front();
-        if (p->node == node) ++scheduled;
-        if (p->ready) ++ready; else ++unavailable;
-        if (p->revision == revision) ++updated; else stale.push_back(p);
-    }
-    for (const auto& entry : by_node) {
-        if (eligible.count(entry.first)) continue;
-        for (const PodView* p : entry.second) {
-            if (!p->node.empty()) ++misscheduled;
-            if (keep_existing.count(entry.first) || !delete_pod(*p)) continue;
-            record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete", "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1), false);
+        const bool current = p.revision == revision;
+        if (p.phase == "Failed" || p.phase == "Succeeded") {
+            // A terminal Pod cannot recover in place. Keep the failure and
+            // its logs visible through backoff instead of churning flash.
+            if (current && p.phase == "Failed") {
+                auto& retry = daemon_retries_[ReconcileTrigger::hash({uid, p.target_node, revision})];
+                const auto token = ReconcileTrigger::hash({p.key});
+                if (retry.failed_pod != token) {
+                    retry.failed_pod = token;
+                    retry.due_ms = now_ms + retry.delay_ms;
+                    retry.delay_ms = std::min<uint32_t>(retry.delay_ms * 2, 300000);
+                }
+                if (now_ms < retry.due_ms) {
+                    board.retrying = true;
+                    trigger_.wake_at(retry.due_ms);
+                    continue;
+                }
+            }
+            retire(p);
+            board.draining = true;
+            continue;
         }
-    }
-
-    // Rolling update: replace pods of an older template while at most
-    // maxUnavailable (default 1) nodes are without a ready pod; OnDelete
-    // leaves them to the user
-    const models::JsonValue* strategy = spec->get("updateStrategy");
-    const std::string stype = strategy ? strategy->get_string("type", "RollingUpdate") : "RollingUpdate";
-    if (stype != "OnDelete" && !stale.empty()) {
-        int64_t max_unavailable = 1;
-        const models::JsonValue* ru = strategy ? strategy->get("rollingUpdate") : nullptr;
-        const models::JsonValue* mu = ru ? ru->get("maxUnavailable") : nullptr;
-        if (mu && mu->is_string() && !mu->str_val.empty() && mu->str_val.back() == '%') {
-            const int64_t pct = std::atoi(mu->str_val.c_str());
-            max_unavailable = (static_cast<int64_t>(eligible.size()) * pct + 99) / 100;
-        } else if (mu && !mu->is_string()) {
-            max_unavailable = ru->get_int("maxUnavailable", 1);
-        }
-        if (max_unavailable < 1) max_unavailable = 1;
-        // Pods that are not ready go first: replacing them costs no availability
-        std::stable_sort(stale.begin(), stale.end(), [](const PodView* a, const PodView* b) { return !a->ready && b->ready; });
-        for (const PodView* p : stale) {
-            if (p->ready && unavailable >= max_unavailable) break;
-            if (!delete_pod(*p)) break;
-            record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete",
-                   "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1) + " (template updated)", false);
-            if (p->ready) ++unavailable;
+        if (p.ready && p.node == p.target_node)
+            p.available = availability_.available(p.ready_id, now_ms, policy.min_ready_ms, trigger_);
+        // A new template can arrive during a surge. Keep the best serving
+        // copy of the previous revision, independent of Pod name order.
+        const PodView*& slot = current ? board.current : board.previous;
+        const PodView* candidate = &p;
+        if (!slot) slot = candidate;
+        else {
+            if (rank(*candidate) > rank(*slot)) std::swap(slot, candidate);
+            retire(*candidate);
+            board.draining = true;
         }
     }
 
-    const int64_t desired = static_cast<int64_t>(eligible.size());
+    int64_t scheduled = 0, ready = 0, updated = 0, available = 0, surging = 0;
+    for (const auto& [node, board] : boards) {
+        const auto* fresh = board.current;
+        const auto* old = board.previous;
+        // Status counts boards, including during overlap. An in-flight
+        // handoff cannot satisfy kubectl rollout status on the last board.
+        if ((fresh && fresh->node == node) || (old && old->node == node)) ++scheduled;
+        if ((fresh && fresh->ready && fresh->node == node) || (old && old->ready && old->node == node)) ++ready;
+        if ((fresh && fresh->available) || (old && old->available)) ++available;
+        if (fresh && fresh->node == node && !old && !board.draining) ++updated;
+        if (!daemon_retries_.empty() && !(fresh && fresh->available)) {
+            auto retry = daemon_retries_.find(ReconcileTrigger::hash({uid, node, revision}));
+            if (retry != daemon_retries_.end()) retry->second.seen = true;
+        }
+        if (!fresh && !old) {
+            if (!board.draining && !board.retrying) launch(node);
+            continue;
+        }
+        if (board.draining || board.retrying) {
+            // A terminating copy still consumes RAM and peripheral claims.
+            ++surging;
+            continue;
+        }
+        if (!fresh || !old) continue;
+        ++surging;
+        if (!max_surge || policy.on_delete) {
+            // Policy changed mid-handoff. Keep the healthy Pod.
+            retire(rank(*old) > rank(*fresh) ? *fresh : *old);
+        } else if (fresh->available || !old->ready) {
+            retire(*old);
+        }
+    }
+
+    // Reserve capacity for all existing pairs before starting another.
+    // A board that has already lost readiness costs no availability.
+    int64_t unavailable = desired - available;
+    if (!policy.on_delete) {
+        for (const auto& [node, board] : boards) {
+            const auto* old = board.previous;
+            if (!old || board.current || board.draining || board.retrying) continue;
+            if (max_surge) {
+                if ((!old->ready || surging < max_surge) && launch(node)) ++surging;
+            } else if (!old->ready) {
+                retire(*old);
+            } else if (old->available && unavailable < max_unavailable && retire(*old)) {
+                ++unavailable;
+            }
+        }
+    }
+
     models::JsonValue status = jobj();
     status.set("observedGeneration", jnum(static_cast<double>(meta->get_int("generation", 1))));
     status.set("desiredNumberScheduled", jnum(static_cast<double>(desired)));
     status.set("currentNumberScheduled", jnum(static_cast<double>(scheduled)));
     status.set("updatedNumberScheduled", jnum(static_cast<double>(updated)));
-    status.set("numberMisscheduled", jnum(static_cast<double>(misscheduled)));
+    status.set("numberMisscheduled", jnum(static_cast<double>(misplaced.size())));
     status.set("numberReady", jnum(static_cast<double>(ready)));
-    status.set("numberAvailable", jnum(static_cast<double>(ready)));
-    if (desired > ready) status.set("numberUnavailable", jnum(static_cast<double>(desired - ready)));
+    status.set("numberAvailable", jnum(static_cast<double>(available)));
+    if (desired > available) status.set("numberUnavailable", jnum(static_cast<double>(desired - available)));
     const models::JsonValue* prev = ds.get("status");
     if (!prev || prev->to_string() != status.to_string()) {
         ds.set("status", std::move(status));

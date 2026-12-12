@@ -7,10 +7,9 @@
 // binds it to its node and checks that the node has room. Pods on nodes that
 // left (or stopped matching) are deleted. Pods carry the template's revision
 // (label controller-revision-hash); after a template change they are
-// replaced node by node, at most spec.updateStrategy.rollingUpdate.
-// maxUnavailable (default 1) nodes at a time without a ready pod, and a node
-// gets its new pod once the old one has terminated. updateStrategy OnDelete
-// leaves the replacement to the user.
+// replaced within maxUnavailable (default 1) or maxSurge. A surge keeps
+// the old Pod until its replacement has served minReadySeconds. OnDelete
+// leaves replacement to the user.
 //
 // Jobs run fixed completions, an indexed set, or a work queue. The same
 // loop handles suspension, delayed retries, deadlines and TTL cleanup.
@@ -24,6 +23,7 @@
 #include "scheduler/scheduler.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
+#include "controller/pod_availability.hpp"
 #include "osal/thread.hpp"
 
 #include <atomic>
@@ -71,8 +71,16 @@ private:
         int32_t index{-1};      // Job completion index
         int32_t index_failures{0};
         int64_t restarts{0};
+        uint64_t ready_id{0};
         bool terminating{false};
         bool ready{false};
+        bool available{false};
+    };
+    struct DaemonRetry {
+        uint64_t failed_pod{0};
+        uint64_t due_ms{0};
+        uint32_t delay_ms{5000};
+        bool seen{false};
     };
     struct JobClock {
         // Anchor at first observation, carrying any time elapsed before
@@ -91,7 +99,7 @@ private:
     static void task_entry(void* arg);
     void run_loop();
     void reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
-                             const std::vector<PodView>& pods);
+                             std::vector<PodView>& pods, uint64_t now_ms);
     void reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version, const std::vector<PodView>& pods,
                        uint64_t now_ms, uint64_t unix_ms);
     bool release_job_result(const PodView& pod);
@@ -108,6 +116,8 @@ private:
     WorkloadControllerConfig cfg_;
     api::EventRecorder events_;
     std::map<std::string, JobClock> job_clocks_;
+    PodAvailability availability_;
+    std::map<uint64_t, DaemonRetry> daemon_retries_;
     std::atomic<bool> budgets_{false};
     ReconcileTrigger trigger_;
     std::unique_ptr<osal::Thread> thread_;

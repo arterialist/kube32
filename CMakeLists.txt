@@ -148,6 +148,7 @@ else()
         src/models/availability.cpp
         src/models/service.cpp
         src/models/deployment.cpp
+        src/models/daemonset.cpp
         src/models/job.cpp
         src/models/probe.cpp
         src/models/json_patch.cpp
@@ -422,6 +423,10 @@ else()
     add_executable(test_job tests/test_job.cpp)
     target_link_libraries(test_job PRIVATE kube32_core)
     add_test(NAME test_job COMMAND test_job)
+
+    add_executable(test_daemonset tests/test_daemonset.cpp)
+    target_link_libraries(test_daemonset PRIVATE kube32_core)
+    add_test(NAME test_daemonset COMMAND test_daemonset)
 
     add_executable(test_probes tests/test_probes.cpp)
     target_link_libraries(test_probes PRIVATE kube32_core)

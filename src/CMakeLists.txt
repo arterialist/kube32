@@ -95,6 +95,7 @@ set(KUBE32_APP_SRCS
     models/availability.cpp
     models/service.cpp
     models/deployment.cpp
+    models/daemonset.cpp
     models/job.cpp
     models/probe.cpp
     models/json_patch.cpp

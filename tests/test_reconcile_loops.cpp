@@ -704,7 +704,7 @@ void test_daemonset_loop() {
         }
     }
     assert(wc.passes() > quiet);
-    // The new Pod triggers a pass which updates the DaemonSet's status.
+    // The binding triggers a pass which updates the DaemonSet's status.
     // The status write itself queues one more pass. Observe that pass
     // before attributing any further wakeup to a heartbeat.
     std::atomic<uint64_t> status_pass{0};
@@ -715,6 +715,11 @@ void test_daemonset_loop() {
     });
     store->put("/registry/nodes/node-b", node_json("node-b", R"(,"board":"cardputer")", "up"), true);
     assert(eventually([&] { return pods(*store).size() == 1; }));
+    // No scheduler runs in this fixture. A pending Pod does not count as
+    // updated until the scheduler has placed it on the requested board.
+    auto bound = pods(*store).at(0);
+    bound.get_mut("spec")->set("nodeName", parse("\"node-b\""));
+    assert(store->put("/registry/pods/default/" + bound.get("metadata")->get_string("name"), bound.to_string(), true).ok());
     assert(eventually([&] {
         const auto written = status_pass.load();
         return written && wc.passes() > written;
