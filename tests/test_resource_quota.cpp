@@ -41,7 +41,8 @@ uint64_t used(Cluster& c, const std::string& resource, const std::string& name =
 void api_and_counts() {
     Cluster c;
     for (const char* bad : {R"("pods":"-1")", R"("pods":"0.5")", R"("requests.esp32.io/uart":"500m")",
-                            R"("limits.esp32.io/gpio":"2")", R"("count/unknown":"1")", R"("cpu":"1")",
+                            R"("limits.esp32.io/gpio":"2")", R"("count/unknown":"1")", R"("cpu":"0.0001")",
+                            R"("limits.cpu":"0.1m")", R"("requests.cpu":-1)", R"("ephemeral-storage":"1")",
                             R"("memory":"1e99")", R"("services":null)", R"("services":true)", ""})
         assert(c.call(HttpMethod::Post, quotas, quota(bad)).status_code == 422);
     assert(c.call(HttpMethod::Post, quotas, R"({"metadata":{"name":"q"},"spec":{"hard":{"pods":1},"scopes":["BestEffort"]}})").status_code == 422);
@@ -72,6 +73,44 @@ void api_and_counts() {
     c.ok(HttpMethod::Delete, path);
     assert(!controller::reconcile_quotas(*c.store));
     c.ok(HttpMethod::Post, ns + "secrets", one);
+}
+
+void cpu_capacity() {
+    Cluster c;
+    for (const char* invalid : {R"("cpu":"0.1m")", R"("cpu":"0")", R"("cpu":"invalid")"})
+        assert(c.call(HttpMethod::Post, pods, pod("invalid", invalid)).status_code == 422);
+    const auto q = c.ok(HttpMethod::Post, quotas,
+        quota(R"("cpu":0.6,"requests.cpu":"600m","limits.cpu":"1")"));
+    assert(q.get("spec")->get("hard")->get_string("cpu") == "600m");
+    auto missing = c.call(HttpMethod::Post, pods, pod("missing", ""));
+    assert(missing.status_code == 403 && missing.body.find("must specify") != std::string::npos);
+    auto bound = pod("one", R"("cpu":"250m")");
+    bound.insert(bound.find("\"containers\""), R"("nodeName":"board",)");
+    c.ok(HttpMethod::Post, pods, bound);
+    auto resize = [](const char* cpu) {
+        return std::string(R"({"spec":{"containers":[{"name":"sample","image":"wasm://embedded/echo:v1",)") +
+            R"("resources":{"limits":{"cpu":")" + cpu + R"("}}}]}})";
+    };
+    c.ok(HttpMethod::Patch, pods + "/one", resize("0.25"));
+    assert(c.call(HttpMethod::Patch, pods + "/one", resize("240m")).status_code == 422);
+    const std::string next = R"({"metadata":{"name":"two"},"spec":{"containers":[{"name":"second",)"
+        R"("image":"wasm://embedded/echo:v1","resources":{"requests":{"cpu":"350m"},"limits":{"cpu":"750m"}}}]}})";
+    c.ok(HttpMethod::Post, pods + "?dryRun=All", next);
+    auto read = [&] {
+        assert(controller::reconcile_quotas(*c.store));
+        auto doc = c.ok(HttpMethod::Get, quotas + "/capacity");
+        return *doc.get("status")->get("used");
+    };
+    assert(read().get_string("cpu") == "250m");
+    c.ok(HttpMethod::Post, pods, next);
+    const auto full = read();
+    assert(full.get_string("cpu") == "600m" && full.get_string("requests.cpu") == "600m");
+    assert(full.get_string("limits.cpu") == "1");
+    auto too_much = c.call(HttpMethod::Post, pods, pod("three", R"("cpu":"1m")"));
+    assert(too_much.status_code == 403 && too_much.body.find("cpu=1m") != std::string::npos);
+    c.ok(HttpMethod::Patch, pods + "/two/status", R"({"status":{"phase":"Failed"}})");
+    c.ok(HttpMethod::Post, pods, pod("three", R"("cpu":"350m")"));
+    assert(read().get_string("limits.cpu") == "600m");
 }
 
 void workload_capacity() {
@@ -195,6 +234,7 @@ int main() {
     const auto* images = embedded::images(count);
     runtime::ImageRegistry::instance().add_all(images, count);
     api_and_counts();
+    cpu_capacity();
     workload_capacity();
     board_resources();
     volume_capacity();

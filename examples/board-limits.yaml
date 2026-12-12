@@ -6,17 +6,23 @@ spec:
   limits:
     - type: Container
       min:
+        cpu: 50m
         memory: 16Ki
       max:
+        cpu: "1"
         memory: 96Ki
       default:
+        cpu: 500m
         memory: 64Ki
       defaultRequest:
+        cpu: 125m
         memory: 32Ki
       maxLimitRequestRatio:
+        cpu: "4"
         memory: "2"
     - type: Pod
       max:
+        cpu: "1"
         memory: 128Ki
         esp32.io/psram: 64Ki
     - type: PersistentVolumeClaim

@@ -41,10 +41,15 @@ Candidate nodes must pass each filter in order:
 4. The Node matches `nodeSelector` and required node affinity. The Pod tolerates any `NoSchedule` and `NoExecute` taints. Its [embedded image](#place-pods-by-embedded-image) and [local volume](../storage.md) must be available on that board.
 5. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
 6. The sum of memory requests and the Pod's `spec.overhead.memory` fits in the remaining allocatable `memory`. A Pod without a positive memory request or limit counts as 64 KiB, the one page of linear memory the kubelet gives it.
-7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
-8. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
-9. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
-10. Required Pod affinity, anti-affinity and topology spread constraints all hold.
+7. The sum of the containers' `requests.cpu` fits in the board's remaining CPU capacity. One core is `1000m`. Placement uses reservations even when the Pods are idle.
+8. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
+9. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
+10. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
+11. Required Pod affinity, anti-affinity and topology spread constraints all hold.
+
+On a single-core C3, a Pod requesting `750m` leaves `250m`. A Pod requesting `251m` waits with `Insufficient cpu`, even if the first Pod has yet to start. An explicit `spec.nodeName` bypasses placement, so the kubelet checks its own capacity and rejects an oversubscribed binding with `OutOfcpu`. A board that omits CPU capacity can only take Pods with zero CPU request.
+
+Specify CPU in whole millicores. `0.25` and `250m` reserve the same share. A missing request defaults to the [CPU limit](wasm-runtime.md#cpu-limits), or zero if both are absent. A negative request, a zero limit, a request larger than the limit or a fraction below one millicore returns `422 Invalid`. To change CPU on a bound Pod, update the controller template or replace the Pod.
 
 Memory and PSRAM accept byte counts as numbers or [Kubernetes quantities](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/). `Ki`, `Mi` and `Gi` are binary, `k`, `M` and `G` decimal, and `m` is milli. A fraction of a byte rounds up. Each missing request defaults to its corresponding limit, even if another resource has a request. For example, a Pod with `requests.esp32.io/gpio: 1` and `limits.memory: 96Ki` reserves 96 KiB plus overhead.
 
@@ -161,7 +166,7 @@ For custom `NoExecute` taints, a finite `tolerationSeconds` starts when the cont
 
 ### Scoring
 
-The default `LeastAllocated` score averages the percentages of free memory and GPIO after placement. Each matching node affinity `preferredDuringSchedulingIgnoredDuringExecution` term adds its weight (1–100). Each unmatched `PreferNoSchedule` taint subtracts 100 points. An explicit `kube32.io/prefer-nodes` ranking takes precedence over the resulting score among eligible boards. An alphabetical comparison of node names breaks ties.
+The default `LeastAllocated` score averages the percentages of free memory and GPIO after placement. A Pod with a positive CPU request also includes the percentage of CPU left. `BestFit` favors fuller boards by memory and, when requested, CPU. Each matching node affinity `preferredDuringSchedulingIgnoredDuringExecution` term adds its weight (1–100). Each unmatched `PreferNoSchedule` taint subtracts 100 points. An explicit `kube32.io/prefer-nodes` ranking takes precedence over the resulting score among eligible boards. An alphabetical comparison of node names breaks ties.
 
 ### Unschedulable pods
 

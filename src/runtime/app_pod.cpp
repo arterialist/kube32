@@ -1054,6 +1054,7 @@ void AppPodHost::deliver_topic(std::string_view topic, std::shared_ptr<const voi
                 if (t == topic) {
                     if (owner) ready.emplace_back(kv.first, topic, owner, body, pod->second.worker);
                     else ready.emplace_back(kv.first, topic, body, pod->second.worker);
+                    ready.back().target = pod->second.target;
                     break;
                 }
             }
@@ -1105,25 +1106,41 @@ void AppPodHost::start_event_thread() {
     }
 }
 
+// Read the per-registration clock without taking the Pod table lock under
+// the queue lock. Skip waiting Pods, preserving FIFO order for each Pod.
+uint32_t AppPodHost::event_delay_locked(size_t worker) const {
+    uint32_t delay = 1000;
+    for (const auto& ev : event_queue_) {
+        if (worker != SIZE_MAX && ev.worker != worker) continue;
+        delay = std::min(delay, ev.target->delay_ms());
+        if (!delay) break;
+    }
+    return delay;
+}
+
 void AppPodHost::event_thread_main() {
     for (;;) {
         PendingEvent ev;
         {
             osal::UniqueLock<osal::Mutex> lock(event_mutex_);
-            event_cv_.wait_for(lock, 1000, [this]() {
-                return workers_stop_ || !event_queue_.empty() || !event_thread_wanted_ || worker_n_.load();
-            });
             if (workers_stop_ || worker_n_.load() || (event_queue_.empty() && !event_thread_wanted_)) {
                 event_thread_running_ = false;
                 event_cv_.notify_all();
                 return;
             }
-            if (event_queue_.empty()) continue;
-            ev = std::move(event_queue_.front());
-            event_queue_.pop_front();
+            const auto wait = event_delay_locked(SIZE_MAX);
+            if (wait) {
+                event_cv_.wait_for(lock, std::max<uint32_t>(10, wait));
+                continue;
+            }
+            auto ready = std::find_if(event_queue_.begin(), event_queue_.end(),
+                                      [](const PendingEvent& e) { return !e.target->delay_ms(); });
+            if (ready == event_queue_.end()) continue;
+            ev = std::move(*ready);
+            event_queue_.erase(ready);
         }
         try {
-            event(std::string(ev.pod_id()), ev.topic(), reinterpret_cast<const uint8_t*>(ev.data().data()), ev.data().size());
+            deliver_event(ev.target, std::string(ev.pod_id()), ev.topic(), reinterpret_cast<const uint8_t*>(ev.data().data()), ev.data().size());
         } catch (const std::exception& e) {
             // out of memory: this event is dropped, the next one is delivered
             printf("[POD] event delivery skipped: %s\n", e.what());
@@ -1156,6 +1173,7 @@ bool AppPodHost::register_pod(const std::string& pod_id, ContainerLifecycleContr
     e.ticking = !e.has_init;
     e.target = std::make_shared<CallTarget>();
     e.target->ctrl = ctrl;
+    e.target->budget = ctrl->cpu_budget();
     e.target->has_alloc = ctrl->has_export(K32_EXPORT_ALLOC);
     osal::LockGuard guard(mutex_);
     auto interval = tick_intervals_.find(pod_id);
@@ -1193,6 +1211,9 @@ void AppPodHost::unregister_pod(const std::string& pod_id) {
             for (auto& probe : it->second.probes) if (probe) probe->finish(ProbeRequest::kCancelled);
             hold = std::move(it->second.target);
             pods_.erase(it);
+            osal::LockGuard events(event_mutex_);
+            event_queue_.erase(std::remove_if(event_queue_.begin(), event_queue_.end(),
+                [&](const PendingEvent& ev) { return ev.target == hold; }), event_queue_.end());
         }
         env_.erase(pod_id);
         assets_.erase(pod_id);
@@ -1311,9 +1332,10 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
     struct Charge {
         AppPodHost* host;
         const std::string& id;
+        ContainerLifecycleController* ctrl;
         PodCpuRegion cpu;
-        ~Charge() { host->add_cpu(id, cpu.finish()); }
-    } charge{this, pod_id, {}};
+        ~Charge() { host->add_cpu(id, ctrl, cpu.finish()); }
+    } charge{this, pod_id, ctrl, {}};
     uint32_t total = static_cast<uint32_t>(len + topic.size());
     set_busy(pod_id, fn);
     struct Idle { AppPodHost* h; const std::string& id; ~Idle() { h->set_busy(id, nullptr); } } idle{this, pod_id};
@@ -1498,7 +1520,16 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
             if (!e) return nested ? K32_ERR_NOENT : -2;
             if (e->frozen) return send_frozen(sink);
         }
-        status = call_with_block(*target, pod_id, K32_EXPORT_HANDLE, std::string_view(), reinterpret_cast<const uint8_t*>(block.data()), block.size(), &sink, &req);
+        if (const auto wait = target->delay_ms()) {
+            static const char body[] = "{\"error\":\"cpu_throttled\"}";
+            sink.begin(429, "application/json");
+            sink.header("Retry-After", std::to_string(1 + (wait - 1) / 1000));
+            sink.write(reinterpret_cast<const uint8_t*>(body), sizeof(body) - 1);
+            sink.end();
+            status = 429;
+        } else {
+            status = call_with_block(*target, pod_id, K32_EXPORT_HANDLE, std::string_view(), reinterpret_cast<const uint8_t*>(block.data()), block.size(), &sink, &req);
+        }
     }
     if (nested && status < 0) status = 500;   // the callee trapped or gave no response
     uint32_t us = static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
@@ -1528,14 +1559,13 @@ int32_t AppPodHost::tick(const std::string& pod_id, uint32_t uptime_ms) {
         target = e->target;
     }
     int32_t rc;
-    uint64_t cpu_us = 0;
     {
         osal::LockGuard call_guard(target->mutex);
         int64_t offset = 0;
         {
             osal::LockGuard guard(mutex_);
             Entry* e = find_locked(pod_id, target);
-            if (!e || e->frozen) return 0;
+            if (!e || e->frozen || target->delay_ms()) return 0;
             offset = e->clock_offset_ms;
             e->busy_fn = K32_EXPORT_TICK;
             e->busy_since_ms = osal::System::get_uptime_ms();
@@ -1545,10 +1575,9 @@ int32_t AppPodHost::tick(const std::string& pod_id, uint32_t uptime_ms) {
         arm_call_budget(ctrl);
         rc = ctrl->call_function(K32_EXPORT_TICK, {static_cast<int32_t>(static_cast<int64_t>(uptime_ms) + offset)});
         note_call_cost(ctrl, K32_EXPORT_TICK);
-        cpu_us = cpu.finish();
+        add_cpu(pod_id, ctrl, cpu.finish());
         set_busy(pod_id, nullptr);
     }
-    add_cpu(pod_id, cpu_us);
     return rc;
 }
 
@@ -1581,7 +1610,7 @@ void AppPodHost::run_probe(const std::string& id, const std::shared_ptr<CallTarg
     {
         osal::LockGuard guard(mutex_);
         auto* e = find_locked(id, target);
-        if (!e || !e->probe_due() || e->frozen) return;
+        if (!e || !e->probe_due() || e->frozen || target->delay_ms()) return;
         auto& priority = e->probes[0];
         auto& ready = e->probes[1];
         request = std::move(!priority || (ready && ready->deadline_ms < priority->deadline_ms) ? ready : priority);
@@ -1607,6 +1636,11 @@ uint32_t AppPodHost::tick_due(uint64_t now_ms, uint32_t max_wait_ms) {
 }
 
 int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, const uint8_t* data, size_t len) {
+    return deliver_event(nullptr, pod_id, topic, data, len);
+}
+
+int32_t AppPodHost::deliver_event(const std::shared_ptr<CallTarget>& expected, const std::string& pod_id,
+                                 std::string_view topic, const uint8_t* data, size_t len) {
     std::shared_ptr<CallTarget> target;
     if (topic.empty() || len > K32_MAX_MESSAGE_BYTES) return K32_ERR_INVAL;
     // A frozen pod holds the event; it is delivered after a thaw or a restore
@@ -1621,7 +1655,7 @@ int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, con
     {
         osal::LockGuard guard(mutex_);
         auto* e = find_locked(pod_id);
-        if (!e || !e->has_event) return -2;
+        if (!e || !e->has_event || (expected && expected != e->target)) return -2;
         if (e->frozen) return hold(*e);
         target = e->target;
     }
@@ -1634,6 +1668,9 @@ int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, con
             if (!e) return -2;
             if (e->frozen) return hold(*e);
         }
+        // Queued events were admitted when dequeued. A direct event has
+        // no queue of its own and can ask the caller to retry.
+        if (!expected && target->delay_ms()) return K32_ERR_BUSY;
         rc = call_with_block(*target, pod_id, K32_EXPORT_EVENT, topic, data, len, nullptr);
     }
     return rc;
@@ -1648,15 +1685,16 @@ int32_t AppPodHost::call_export(const std::string& pod_id, ContainerLifecycleCon
     arm_call_budget(ctrl);
     const int32_t rc = ctrl->call_function(fn);
     note_call_cost(ctrl, fn);
-    add_cpu(pod_id, cpu.finish());
+    add_cpu(pod_id, ctrl, cpu.finish());
     set_busy(pod_id, nullptr);
     return rc;
 }
 
-void AppPodHost::add_cpu(const std::string& pod_id, uint64_t us) {
+void AppPodHost::add_cpu(const std::string& pod_id, ContainerLifecycleController* ctrl, uint64_t us) {
     if (us == 0) return;
+    if (ctrl->cpu_budget()) ctrl->cpu_budget()->charge(us, osal::Thread::get_time_us());
     osal::LockGuard guard(mutex_);
-    if (Entry* e = find_locked(pod_id)) {
+    if (Entry* e = find_locked(pod_id); e && e->target->ctrl == ctrl) {
         e->stats.cpu_us += us;
         if (t_worker >= 0) e->worker_cpu_us += us;   // what the balance weighs
     }
@@ -1750,12 +1788,6 @@ int AppPodHost::pod_core(const std::string& pod_id) const {
     auto it = pods_.find(pod_id);
     if (it == pods_.end() || it->second.worker >= worker_n_.load()) return -1;
     return workers_[it->second.worker]->opts.core;
-}
-
-size_t AppPodHost::worker_hint(const std::string& pod_id) const {
-    osal::LockGuard guard(mutex_);
-    auto it = pods_.find(pod_id);
-    return it == pods_.end() ? 0 : it->second.worker;
 }
 
 void AppPodHost::wake_workers() {
@@ -1889,6 +1921,7 @@ uint32_t AppPodHost::tick_worker(size_t index, std::vector<std::string>& due, ui
             const Entry& e = kv.second;
             if (e.worker != index || e.frozen || e.in_worker) continue;
             if (!e.probe_due() && !(e.has_tick && e.ticking && e.next_tick_ms <= now_ms)) continue;
+            if (e.target->delay_ms()) continue;
             if (n < due.size()) due[n].assign(kv.first);
             else due.push_back(kv.first);
             ++n;
@@ -1928,9 +1961,10 @@ uint32_t AppPodHost::tick_worker(size_t index, std::vector<std::string>& due, ui
     for (const auto& kv : pods_) {
         const Entry& e = kv.second;
         if (e.worker != index || e.frozen) continue;
-        if (e.probe_due()) wait = std::min<uint64_t>(wait, 25);
+        const auto delay = e.target->delay_ms();
+        if (e.probe_due()) wait = std::min<uint64_t>(wait, std::max<uint32_t>(25, delay));
         if (e.has_tick && e.ticking)
-            wait = std::min<uint64_t>(wait, e.next_tick_ms > done_ms ? e.next_tick_ms - done_ms : 0);
+            wait = std::min(wait, std::max<uint64_t>(delay, e.next_tick_ms > done_ms ? e.next_tick_ms - done_ms : 0));
     }
     return static_cast<uint32_t>(wait);
 }
@@ -1943,7 +1977,7 @@ bool AppPodHost::deliver_worker_event(Worker& w) {
         osal::LockGuard guard(event_mutex_);
         auto it = event_queue_.begin();
         for (; it != event_queue_.end(); ++it) {
-            if (it->worker != w.index) continue;
+            if (it->worker != w.index || it->target->delay_ms()) continue;
             bool elsewhere = false;
             for (size_t i = 0; i < worker_n_.load() && !elsewhere; ++i) {
                 elsewhere = i != w.index && workers_[i]->event_pod == it->pod_id();
@@ -1956,7 +1990,7 @@ bool AppPodHost::deliver_worker_event(Worker& w) {
         w.event_pod.assign(ev.pod_id());
     }
     try {
-        event(std::string(ev.pod_id()), ev.topic(), reinterpret_cast<const uint8_t*>(ev.data().data()), ev.data().size());
+        deliver_event(ev.target, std::string(ev.pod_id()), ev.topic(), reinterpret_cast<const uint8_t*>(ev.data().data()), ev.data().size());
     } catch (const std::exception& e) {
         printf("[POD] event delivery skipped: %s\n", e.what());   // out of memory: the next one is delivered
     }
@@ -1995,15 +2029,9 @@ void AppPodHost::worker_main(Worker& w) {
         const uint64_t loop_ms = osal::System::get_uptime_ms();
         const bool need_breath = (loop_ms - last_sleep_ms) >= 1000;
         osal::UniqueLock<osal::Mutex> lock(event_mutex_);
-        auto ready = [&] {
-            if (workers_stop_ || w.kick) return true;
-            for (const auto& ev : event_queue_) {
-                if (ev.worker == w.index) return true;
-            }
-            return false;
-        };
-        if (wait > 0 || need_breath) {
-            event_cv_.wait_for(lock, std::max<uint32_t>(wait, 10), ready);
+        wait = std::min(wait, event_delay_locked(w.index));
+        if (!workers_stop_ && !w.kick && (wait > 0 || need_breath)) {
+            event_cv_.wait_for(lock, std::max<uint32_t>(wait, 10));
             last_sleep_ms = osal::System::get_uptime_ms();
         }
         w.kick = false;

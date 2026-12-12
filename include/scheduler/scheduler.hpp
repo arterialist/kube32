@@ -21,7 +21,7 @@ struct ResourceSpec {
     uint32_t adc_channels{0};
     uint32_t rmt_tx_channels{0};
     uint32_t rmt_rx_channels{0};
-    uint32_t cpu_cores{1};
+    uint64_t cpu_milli{0};
     // A node's allocatable pods (0: it reports none, no limit), or the pods
     // bound to it that have not finished
     uint32_t pods{0};
@@ -87,6 +87,14 @@ public:
                   const ResourceSpec& pod_req,
                   const ResourceSpec& node_allocatable,
                   const ResourceSpec& node_allocated,
+                  std::string& failure_reason) override;
+};
+
+class NodeCpuPredicate : public Predicate {
+public:
+    const char* name() const override { return "NodeCPU"; }
+    bool evaluate(const std::string&, const std::string&, const ResourceSpec& request,
+                  const ResourceSpec& allocatable, const ResourceSpec& allocated,
                   std::string& failure_reason) override;
 };
 

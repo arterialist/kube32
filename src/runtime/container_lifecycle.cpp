@@ -45,6 +45,86 @@
 
 namespace kube32::runtime {
 
+void PodCpuBudget::charge(uint64_t cpu_us, uint64_t now_us) {
+    if (!cpu_us || !milli_ || milli_ >= 1000) return;
+    const auto cost = cpu_us > (UINT64_MAX - 999) / 1000 ? UINT64_MAX :
+        (cpu_us * 1000 + milli_ - 1) / milli_;
+    auto end = finish_us_.load(std::memory_order_relaxed);
+    for (;;) {
+        // Only accumulate credit for the next burst. A long idle period
+        // cannot buy minutes of uninterrupted execution.
+        const auto start = std::max(end, now_us - std::min(now_us, cpu_us));
+        const auto next = start + std::min(cost, UINT64_MAX - start);
+        if (finish_us_.compare_exchange_weak(end, next, std::memory_order_relaxed)) return;
+    }
+}
+
+uint64_t PodCpuBudget::delay_us(uint64_t now_us) const {
+    constexpr uint64_t burst = 100000;
+    const auto end = finish_us_.load(std::memory_order_relaxed);
+    return end > now_us && end - now_us > burst ? end - now_us - burst : 0;
+}
+
+uint32_t PodCpuBudget::delay_ms() const {
+    const uint64_t wait = delay_us(osal::Thread::get_time_us());
+    return wait ? static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, 1 + (wait - 1) / 1000)) : 0;
+}
+
+namespace {
+// Only the entry point has a private thread on which it can wait inside
+// wasm3. Read that thread's CPU clock, excluding nested service calls and
+// wall time spent in blocking imports. Cancellation stays live while idle.
+struct EntryCpuPoll : M3CpuPoll {
+    static constexpr uint32_t interval = 512;
+    IM3Runtime runtime;
+    PodCpuBudget* budget;
+    const std::atomic<uint64_t>& nested;
+    uint64_t mark{0};
+
+    EntryCpuPoll(IM3Runtime rt, PodCpuBudget* b, const std::atomic<uint64_t>& sink)
+        : M3CpuPoll{interval, poll}, runtime(rt), budget(b), nested(sink) {
+        if (budget) {
+            mark = measured();
+            runtime->cpuPoll = this;
+        }
+    }
+
+    ~EntryCpuPoll() {
+        if (budget) {
+            runtime->cpuPoll = nullptr;
+            account();
+        }
+    }
+
+    uint64_t measured() const {
+        uint64_t cpu = 0;
+        if (!osal::Thread::current_cpu_time_us(cpu)) return mark;
+        return cpu - std::min(cpu, nested.load(std::memory_order_relaxed));
+    }
+
+    void account() {
+        const auto now = measured();
+        if (now > mark) budget->charge(now - mark, osal::Thread::get_time_us());
+        mark = now;
+    }
+
+    static void poll(M3CpuPoll* p) {
+        auto& self = *static_cast<EntryCpuPoll*>(p);
+        self.remaining = interval;
+        self.account();
+        while (!runtime_stop_requested(self.runtime)) {
+            const auto wait = self.budget->delay_ms();
+            if (!wait) break;
+#if defined(ESP_PLATFORM)
+            vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(std::min<uint32_t>(10, wait))));
+#else
+            osal::Thread::sleep_ms(std::min<uint32_t>(10, wait));
+#endif
+        }
+    }
+};
+} // namespace
+
 // Per thread: the innermost PodCpuRegion and the pod thread's sink. A table
 // rather than thread-local storage: nested regions run on the shared
 // interpreter stack, where ESP-IDF rules thread-local storage out
@@ -384,7 +464,10 @@ TrapReport describe_trap(const char* trap, const TrapContext& ctx) {
 }
 
 ContainerLifecycleController::ContainerLifecycleController(const ContainerConfig& config)
-    : config_(config), memory_account_(kube32_pod_account_open()) {
+    : config_(config),
+      cpu_budget_(config.cpu_limit_milli && config.cpu_limit_milli < 1000 ?
+                  std::make_shared<PodCpuBudget>(config.cpu_limit_milli) : nullptr),
+      memory_account_(kube32_pod_account_open()) {
     status_.phase = ContainerPhase::Pending;
     status_.restart_count = 0;
     status_.memory_used_bytes = 0;
@@ -472,6 +555,12 @@ bool ContainerLifecycleController::deploy(const uint8_t* wasm_bytes, size_t len)
     if (!wasm_bytes || len == 0) {
         status_.phase = ContainerPhase::Failed;
         status_.exit_message = "Empty Wasm payload";
+        return false;
+    }
+    uint64_t cpu_clock;
+    if (cpu_budget_ && !osal::Thread::current_cpu_time_us(cpu_clock)) {
+        status_.phase = ContainerPhase::Failed;
+        status_.exit_message = "CPU limits require a task CPU clock";
         return false;
     }
 
@@ -671,6 +760,7 @@ void ContainerLifecycleController::run_entry_point() {
     if (entry_fn) {
         runtime->lastMemoryGrowError = m3Err_none;
         begin_wasm_call(config_.pod_id);
+        EntryCpuPoll meter(runtime, cpu_budget_.get(), worker_nested_cpu_us_);
         M3Result r = m3_CallV(entry_fn);
 
         if (r == m3Err_none) {

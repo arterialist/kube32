@@ -1235,6 +1235,15 @@ d_m3Op(ReturnCallIndirect)
 }
 
 
+// Kube32: a limited entry point periodically yields its own task. Shared
+// workers use call boundaries instead, and never sleep inside wasm3.
+static inline bool m3_Interrupted(IM3Runtime runtime)
+{
+    M3CpuPoll* poll = runtime->cpuPoll;
+    if (M3_UNLIKELY(poll && !--poll->remaining)) poll->check(poll);
+    return __atomic_load_n(&runtime->stopRequested, __ATOMIC_RELAXED) != 0;
+}
+
 d_m3Op(CallRawFunction)
 {
     d_m3TracePrepare
@@ -1248,7 +1257,7 @@ d_m3Op(CallRawFunction)
     IM3Memory  memory = m3MemInfo(_mem);
 
     IM3Runtime runtime = m3MemRuntime(_mem);
-    if (M3_UNLIKELY(__atomic_load_n(&runtime->stopRequested, __ATOMIC_RELAXED))) newTrap(m3Err_trapInterrupted);
+    if (M3_UNLIKELY(m3_Interrupted(runtime))) newTrap(m3Err_trapInterrupted);
 
 #if d_m3EnableStrace
     IM3FuncType ftype = ctx.function->funcType;
@@ -1931,7 +1940,7 @@ d_m3Op(Entry)
 {
     // Kube32: a recursive call or loop must always be stoppable, even
     // for a guest built without per-segment gas charges.
-    if (M3_UNLIKELY(__atomic_load_n(&m3MemRuntime(_mem)->stopRequested, __ATOMIC_RELAXED))) newTrap(m3Err_trapInterrupted);
+    if (M3_UNLIKELY(m3_Interrupted(m3MemRuntime(_mem)))) newTrap(m3Err_trapInterrupted);
     d_m3ClearRegisters
 
     d_m3TracePrepare
@@ -2001,7 +2010,7 @@ d_m3Op(Loop)
     IM3Memory memory = m3MemInfo(_mem);
 
     do {
-        if (M3_UNLIKELY(__atomic_load_n(&m3MemRuntime(_mem)->stopRequested, __ATOMIC_RELAXED))) newTrap(m3Err_trapInterrupted);
+        if (M3_UNLIKELY(m3_Interrupted(m3MemRuntime(_mem)))) newTrap(m3Err_trapInterrupted);
 #if d_m3EnableStrace >= 3
         d_m3TracePrint("iter {");
         trace_rt->callDepth++;

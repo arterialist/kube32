@@ -134,6 +134,7 @@ struct KubePod {
     bool deletion_requested{false};
     bool deleting() const { return deletion_requested || !deletion_timestamp.empty(); }
     uint64_t psram_request_bytes{0};
+    uint32_t cpu_request_milli{0};
     uint32_t gpio_request{0};
     uint32_t i2c_request{0};
     uint32_t adc_request{0};
@@ -145,6 +146,7 @@ struct KubePod {
     bool invalid_probes{false};              // an older API stored an unsupported check
     std::string image;                       // e.g. "wasm://embedded/my-app:v1"
     uint64_t memory_limit_bytes{0};          // resources.limits.memory, 0 when absent
+    uint32_t cpu_limit_milli{0};             // resources.limits.cpu of the running container
     std::vector<std::pair<std::string, std::string>> env; // container env name/value pairs
     std::map<std::string, std::string> labels;
     std::map<std::string, std::string> annotations;

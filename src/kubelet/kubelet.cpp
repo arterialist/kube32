@@ -888,8 +888,7 @@ void Kubelet::sync_assigned_pods() {
         auto it = active_pods_.find(key);
         if (it == active_pods_.end()) {
             LocalPodRecord history;
-            if (admitted_pods() >= config_.max_pods) reject_out_of_pods(st.pod);
-            else start_pod_guarded(st.pod, st.manifest, history_from_status(st.pod, history) ? &history : nullptr);
+            start_pod_guarded(st.pod, st.manifest, history_from_status(st.pod, history) ? &history : nullptr);
         } else {
             // Tried again once due: a crashed container after its back-off, a
             // container whose ConfigMap or Secret may exist by now, a pod the
@@ -911,16 +910,19 @@ void Kubelet::sync_assigned_pods() {
     if (last_sync_ok_ms_.exchange(done > 0 ? done : 1) == 0) heartbeat_due_.store(true);
 }
 
-uint32_t Kubelet::admitted_pods() const {
+bool Kubelet::admit_pod(const models::KubePod& pod) {
     uint32_t n = 0;
+    uint64_t used = 0;
     for (const auto& kv : active_pods_) {
         const PodExecutionPhase phase = kv.second.execution_phase;
-        if (phase != PodExecutionPhase::Completed && phase != PodExecutionPhase::Failed) ++n;
+        if (phase == PodExecutionPhase::Completed || phase == PodExecutionPhase::Failed) continue;
+        ++n;
+        used += kv.second.cpu_request_milli;
     }
-    return n;
-}
-
-void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
+    const bool full = n >= config_.max_pods;
+    const auto cores = pod.cpu_request_milli ? osal::System::get_cpu_cores() : 0;
+    if (!full && (!pod.cpu_request_milli || used + pod.cpu_request_milli <= uint64_t(cores) * 1000)) return true;
+    const std::string reason = full ? "OutOfpods" : "OutOfcpu";
     LocalPodRecord rec;
     rec.name = pod.name;
     rec.namespace_name = pod.namespace_name;
@@ -928,13 +930,17 @@ void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
     rec.image = pod.image;
     rec.container_name = pod.container_name.empty() ? pod.name : pod.container_name;
     rec.execution_phase = PodExecutionPhase::Failed;
-    rec.last_error_message = "Pod was rejected: Node didn't have enough resource: pods, requested: 1, used: " +
-                             std::to_string(admitted_pods()) + ", capacity: " + std::to_string(config_.max_pods);
+    rec.last_error_message = "Pod was rejected: Node didn't have enough resource: ";
+    rec.last_error_message += full ?
+        "pods, requested: 1, used: " + std::to_string(n) + ", capacity: " + std::to_string(config_.max_pods) :
+        "cpu, requested: " + models::milli_text(pod.cpu_request_milli) + ", used: " + models::milli_text(used) +
+            ", capacity: " + std::to_string(cores);
     auto& stored = (active_pods_[pod.namespace_name + "/" + pod.name] = rec);
     std::printf("[KUBELET] %s/%s: %s\n", rec.namespace_name.c_str(), rec.name.c_str(), rec.last_error_message.c_str());
-    publish_exit(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
+    publish_exit(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(rec.last_error_message) +
                              "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
-    record_pod_event(rec, "OutOfpods", rec.last_error_message, true);
+    record_pod_event(rec, reason.c_str(), rec.last_error_message, true);
+    return false;
 }
 
 void Kubelet::start_pod_guarded(const models::KubePod& pod, const std::string& manifest_json, const LocalPodRecord* previous) {
@@ -949,6 +955,7 @@ void Kubelet::start_pod_guarded(const models::KubePod& pod, const std::string& m
         // What the pod's last container left (restart count, last state) stays
         LocalPodRecord rec = previous ? *previous : LocalPodRecord{};
         rec.restart_due = previous && (previous->restart_due || previous->execution_phase == PodExecutionPhase::CrashLoopBackOff);
+        rec.cpu_request_milli = pod.cpu_request_milli;
         rec.name = pod.name;
         rec.namespace_name = pod.namespace_name;
         rec.uid = pod.uid;
@@ -1063,12 +1070,15 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         if (pod.uid.empty()) pod.uid = parsed.uid;
         if (pod.container_name.empty()) pod.container_name = parsed.container_name;
         if (pod.memory_limit_bytes == 0) pod.memory_limit_bytes = parsed.memory_limit_bytes;
+        pod.cpu_request_milli = parsed.cpu_request_milli;
+        pod.cpu_limit_milli = parsed.cpu_limit_milli;
         if (parsed.memory_request_set) {
             pod.memory_request_bytes = parsed.memory_request_bytes;
             pod.memory_request_set = true;
         }
         if (pod.psram_request_bytes == 0) pod.psram_request_bytes = parsed.psram_request_bytes;
     }
+    if (!admit_pod(pod)) return false;
     std::string pod_key = pod.namespace_name + "/" + pod.name;
 
     LocalPodRecord rec;
@@ -1108,6 +1118,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     const auto mem = models::linear_memory_budget({pod.memory_request_set ? pod.memory_request_bytes : 0,
                                                     pod.memory_limit_bytes, pod.psram_request_bytes});
     rec.memory_limit_bytes = mem;
+    rec.cpu_request_milli = pod.cpu_request_milli;
     // kube32.io/wasm-stack: the module's operand stack (default 4 KiB for
     // pods of at most one page, 16 KiB above), 512 bytes to 64 KiB
     uint32_t wasm_stack = mem <= 64 * 1024 ? 4 * 1024 : 16 * 1024;
@@ -1467,6 +1478,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     std::string deploy_err;
     runtime::DeploySpec spec;
     spec.memory_limit_bytes = rec.memory_limit_bytes;
+    spec.cpu_limit_milli = pod.cpu_limit_milli;
     spec.stack_size_bytes = wasm_stack_set ? wasm_stack : 16 * 1024;
     spec.stack_size_set = wasm_stack_set;
     spec.env = std::move(container_env);

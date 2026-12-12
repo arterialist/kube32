@@ -445,6 +445,40 @@ void test_kubelet_max_pods() {
     std::cout << "[PASS] test_kubelet_max_pods" << std::endl;
 }
 
+void test_kubelet_cpu_admission() {
+    KubeletConfig cfg;
+    cfg.node_name = "test-node-01";
+    auto rt = kube32::runtime::create_wasm_runtime();
+    auto client = std::make_unique<MockKubeClient>();
+    auto* c = client.get();
+    const auto cores = std::thread::hardware_concurrency();
+    auto add = [&](const std::string& name, const std::string& cpu) {
+        const auto manifest = R"({"metadata":{"name":")" + name +
+            R"(","namespace":"default"},"spec":{"nodeName":"test-node-01","containers":[{"name":"c",)"
+            R"("image":"wasm://sensor","resources":{"limits":{"cpu":")" + cpu + R"("}}}]}})";
+        c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+    };
+    Kubelet k(cfg, *rt, std::move(client));
+    LocalPodRecord rec;
+    if (cores) {
+        add("full", std::to_string(cores));
+        k.sync_assigned_pods();
+        assert(k.get_pod_record("default/full", rec) && rec.execution_phase == PodExecutionPhase::Running);
+        assert(rec.cpu_request_milli == cores * 1000);
+    }
+    add("extra", "1m");
+    k.sync_assigned_pods();
+    assert(k.get_pod_record("default/extra", rec) && rec.execution_phase == PodExecutionPhase::Failed);
+    assert(c->last_pod_status_patch.find("OutOfcpu") != std::string::npos);
+    c->mock_pods.clear();
+    if (cores) {
+        add("replacement", "500m");
+        k.sync_assigned_pods();
+        assert(k.get_pod_record("default/replacement", rec) && rec.execution_phase == PodExecutionPhase::Running);
+        assert(rec.cpu_request_milli == 500);
+    }
+}
+
 void test_kubelet_releases_stale_before_admission() {
     KubeletConfig cfg;
     cfg.node_name = "test-node-01";
@@ -990,6 +1024,7 @@ int main() {
     test_kubelet_recreated_pod_replaces_old();
     test_kubelet_restart_history_after_node_restart();
     test_kubelet_max_pods();
+    test_kubelet_cpu_admission();
     test_kubelet_releases_stale_before_admission();
     test_kubelet_starts_per_sync();
     test_kubelet_thread_lifecycle();

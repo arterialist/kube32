@@ -616,13 +616,18 @@ class MultiBoard(Simulator):
 
         lab("apply", "-f", os.path.join(REPO, "examples", "board-limits.yaml"))
         lab("apply", "-f", os.path.join(REPO, "examples", "board-quota.yaml"))
+        lab("create", "quota", "compute", "--hard=requests.cpu=250m,limits.cpu=1")
         self.assertIn("board-limits", lab("get", "limits"))
         self.assertIn("PersistentVolumeClaim", lab("describe", "limits/board-limits"))
         # kubectl run validates image names before it contacts the API.
         image = "--image=embedded/echo:v1"
         preview = json.loads(lab("run", "preview", image, "--dry-run=server", "-o", "json"))
-        expected = {"requests": {"memory": "32Ki"}, "limits": {"memory": "64Ki"}}
+        expected = {"requests": {"memory": "32Ki", "cpu": "125m"}, "limits": {"memory": "64Ki", "cpu": "500m"}}
         self.assertEqual(preview["spec"]["containers"][0]["resources"], expected)
+        over = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "over"},
+                "spec": {"containers": [{"name": "echo", "image": "embedded/echo:v1",
+                                         "resources": {"requests": {"cpu": "251m"}}}]}}
+        self.assertIn("requests.cpu=251m", lab("create", "-f", "-", body=over, success=False))
         self.assertEqual(json.loads(lab("get", "pods", "-o", "json"))["items"], [])
         lab("create", "deployment", "sampling", image, "--replicas=2")
         lab("rollout", "status", "deployment/sampling", "--timeout=25s")
@@ -631,6 +636,9 @@ class MultiBoard(Simulator):
         for pod in running:
             self.assertEqual(pod["spec"]["containers"][0]["resources"], expected)
         lab("wait", "--for=jsonpath={.status.used.pods}=2", "quota/board-budget", "--timeout=20s")
+        lab("wait", r"--for=jsonpath={.status.used.requests\.cpu}=250m", "quota/compute", "--timeout=20s")
+        compute = json.loads(lab("get", "quota/compute", "-o", "json"))
+        self.assertEqual(compute["status"]["used"], {"requests.cpu": "250m", "limits.cpu": "1"})
         self.assertIn("LimitRange board-limits", lab("create", "-f", "-", success=False, body={
             "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "large"},
             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "65Ki"}}}}))

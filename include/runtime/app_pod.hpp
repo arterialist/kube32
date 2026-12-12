@@ -376,6 +376,8 @@ private:
     struct CallTarget {
         osal::Mutex mutex;
         ContainerLifecycleController* ctrl{nullptr};
+        std::shared_ptr<PodCpuBudget> budget;
+        uint32_t delay_ms() const { return budget ? budget->delay_ms() : 0; }
         bool has_alloc{false};
     };
     struct Entry {
@@ -416,7 +418,7 @@ private:
     std::map<std::string, MigrationInfo> migration_;
     void set_busy(const std::string& pod_id, const char* fn);
     // Charges a call's CPU time to the pod (AppPodStats::cpu_us)
-    void add_cpu(const std::string& pod_id, uint64_t us);
+    void add_cpu(const std::string& pod_id, ContainerLifecycleController* ctrl, uint64_t us);
     // Puts events back at the front of the event queue, in order
     void requeue_events(const std::string& pod_id, std::vector<HeldEvent>&& events);
     // An export called with a fresh budget, named while it runs (freeze timeouts)
@@ -441,6 +443,7 @@ private:
     // (kept current by moves)
     struct PendingEvent {
         std::string buf;
+        std::shared_ptr<CallTarget> target; // a replacement cannot inherit queued messages
         std::shared_ptr<const void> msg;
         std::string_view msg_data;
         uint16_t id_len{0}, topic_len{0};
@@ -502,7 +505,9 @@ private:
     void move_group_locked(uint32_t group, size_t to, uint64_t now_ms, const char* why);
     // An in-process call from `caller` to `callee`: their groups join
     void link_locked(const std::string& caller, const std::string& callee, uint64_t now_ms);
-    size_t worker_hint(const std::string& pod_id) const;
+    uint32_t event_delay_locked(size_t worker) const;
+    int32_t deliver_event(const std::shared_ptr<CallTarget>& expected, const std::string& pod_id,
+                          std::string_view topic, const uint8_t* data, size_t len);
     void wake_workers();
 
     Entry* find_locked(const std::string& pod_id);

@@ -56,6 +56,7 @@ struct DeploySpec {
     bool stack_size_set{false};                     // stack_size_bytes given by the pod (kube32.io/wasm-stack): used as is
     std::vector<std::pair<std::string, std::string>> env;
     uint64_t gas_budget_per_call{4000000000ULL};   // 0: no metering (see ContainerConfig)
+    uint32_t cpu_limit_milli{0};
     std::vector<std::string> event_topics;          // channel topics delivered to k32_event
     std::vector<std::string> blobs;                 // blobs k32_blob_open may open (kube32.io/blobs)
     // The module's bytes are read in place from a mapped source (a flash

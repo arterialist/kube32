@@ -356,6 +356,27 @@ def check_image_placement(control, worker, cp, node):
     print("S3 selected a worker-only module by digest and refused a mismatched build", flush=True)
 
 
+def check_cpu_capacity(control, worker, node):
+    if request("/api/v1/nodes/" + node)["status"]["allocatable"]["cpu"] != "1":
+        raise RuntimeError("Expected a single-core C3")
+    containers = [{"name": "echo", "image": "embedded/echo",
+                   "resources": {"requests": {"cpu": "1001m"}, "limits": {"memory": "16Ki"}}}]
+    blocked = request(PODS, "POST", {"metadata": {"name": "over"},
+                                    "spec": {"nodeSelector": {"kubernetes.io/hostname": node},
+                                             "containers": containers}}, expected=201)
+    if blocked["spec"].get("nodeName") or not any("Insufficient cpu" in c.get("message", "")
+                                                  for c in blocked["status"]["conditions"]):
+        raise RuntimeError(f"The S3 should refuse a 1001m request on one core: {blocked}")
+    request(PODS + "/over", "DELETE")
+    request(PODS, "POST", {"metadata": {"name": "pinned"},
+                           "spec": {"nodeName": node, "containers": containers}}, expected=201)
+    wait_for("C3 admission to reject the pre-bound 1001m Pod",
+             lambda: request(PODS + "/pinned").get("status", {}).get("reason") == "OutOfcpu", control, worker)
+    request(PODS + "/pinned", "DELETE")
+    wait_for("the rejected Pod to retire", lambda: not request(PODS)["items"], control, worker)
+    print("S3 placement and C3 admission enforced single-core CPU capacity", flush=True)
+
+
 def check_driver_history(control, worker, node):
     sets = "/apis/apps/v1/namespaces/default/daemonsets"
     records = "/apis/apps/v1/namespaces/default/controllerrevisions"
@@ -487,6 +508,7 @@ def exercise(control, worker, cp, monitor, partitions):
         raise RuntimeError("The C3 exposed its running partition as blob storage")
     worker_path = "/api/v1/nodes/" + node
     check_image_placement(control, worker, cp, node)
+    check_cpu_capacity(control, worker, node)
     # Select the S3's current firmware. The single-slot C3 must stay
     # outside the rollout, even when both chips are Ready together.
     rollouts = "/apis/kube32.io/v1/firmwarerollouts"
@@ -1067,7 +1089,8 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
         name = "tls-echo"
         call(PODS, admin, 201, "POST", {
             "metadata": {"name": name}, "spec": {"nodeName": node, "terminationGracePeriodSeconds": 1,
-                "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "32Ki"}}}]}})
+                "containers": [{"name": "echo", "image": "embedded/echo",
+                                "resources": {"limits": {"memory": "32Ki", "cpu": "250m"}}}]}})
         wait_for("the authenticated worker to run an echo Pod",
                  lambda: ready(call(PODS + "/" + name, admin)), control, worker, timeout=120)
         wait_for("the authenticated worker to renew its Lease",

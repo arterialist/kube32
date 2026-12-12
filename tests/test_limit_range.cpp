@@ -47,7 +47,9 @@ const JsonValue& resources(const JsonValue& doc) {
 void invalid() {
     Cluster c;
     for (auto bad : {"", "null", "{}", R"({"type":"Node","min":{"memory":1}})",
-         R"({"type":"Container"})", R"({"type":"Container","max":{"cpu":"1"}})",
+         R"({"type":"Container"})", R"({"type":"Container","max":{"ephemeral-storage":"1"}})",
+         R"({"type":"Container","min":{"cpu":"100u"}})", R"({"type":"Container","default":{"cpu":0}})",
+         R"({"type":"Container","defaultRequest":{"cpu":"51m"},"max":{"cpu":"50m"}})",
          R"({"type":"Pod","default":{"memory":"32Ki"}})",
          R"({"type":"PersistentVolumeClaim","default":{"storage":"4Ki"}})",
          R"({"type":"Container","min":{"memory":"8Ki"},"max":{"memory":"1Ki"}})",
@@ -118,6 +120,30 @@ void defaults_and_bounds() {
     assert(c.call(HttpMethod::Post, pods, pod("missing")).status_code == 403);
 }
 
+void cpu_defaults() {
+    Cluster c;
+    const auto policy = range(R"({"type":"Container","min":{"cpu":"10m"},"max":{"cpu":"500m"},)"
+        R"("defaultRequest":{"cpu":0.1},"default":{"cpu":"200m","memory":"32Ki"},"maxLimitRequestRatio":{"cpu":2}},)"
+        R"({"type":"Pod","max":{"cpu":"350m"}})");
+    c.ok(HttpMethod::Post, limits, policy);
+    c.ok(HttpMethod::Post, quotas, R"({"metadata":{"name":"cpu"},"spec":{"hard":{"requests.cpu":"150m","limits.cpu":"250m"}}})");
+    auto created = c.ok(HttpMethod::Post, pods, pod("defaulted"));
+    assert(resources(created).get("requests")->get_string("cpu") == "100m");
+    assert(resources(created).get("limits")->get_string("cpu") == "200m");
+    assert(resources(created).get("requests")->get_string("memory") == "32Ki");
+    auto check = [&](const std::string& containers, const std::string& reason) {
+        auto r = c.call(HttpMethod::Post, pods + "?dryRun=All", pod("check", containers));
+        assert(r.status_code == 403 && r.body.find(reason) != std::string::npos);
+    };
+    check(container("a", R"("limits":{"cpu":"9m"})"), "10m");
+    check(container("a", R"("limits":{"cpu":"501m"})"), "500m");
+    check(container("a", R"("requests":{"cpu":"99m"})"), "maxLimitRequestRatio");
+    check(container("a") + "," + container("b"), "Pod cpu");
+    check(container("a", R"("limits":{"cpu":"51m"})"), "quota");
+    auto custom = c.ok(HttpMethod::Post, pods, pod("fits", container("a", R"("limits":{"cpu":"50m"})")));
+    assert(resources(custom).get("requests")->get_string("cpu") == "50m");
+}
+
 void external_and_storage() {
     Cluster c;
     c.ok(HttpMethod::Post, limits, range(
@@ -170,6 +196,7 @@ int main() {
     runtime::ImageRegistry::instance().add_all(images, count);
     invalid();
     defaults_and_bounds();
+    cpu_defaults();
     external_and_storage();
     controller_children();
     std::cout << "LimitRange defaults, memory ratios, PSRAM, storage, quotas and child Pods passed\n";

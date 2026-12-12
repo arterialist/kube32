@@ -64,6 +64,7 @@ struct LocalPodRecord {
     std::string last_error_message;
     std::string pod_ip;
     uint32_t memory_limit_bytes{64 * 1024};
+    uint32_t cpu_request_milli{0};
     // What admission estimated the container needs, when it waits for memory:
     // a retry is only attempted once that much room exists
     uint32_t memory_need_bytes{0};
@@ -265,11 +266,8 @@ private:
     // Patches node_annotation_source's annotations onto the Node when they
     // changed or were not sent since the node registered
     void patch_node_annotations();
-    // Pods admitted and not finished (state_mutex_ held)
-    uint32_t admitted_pods() const;
-    // The node runs max_pods already: the pod fails with OutOfpods, as on
-    // Kubernetes (state_mutex_ held)
-    void reject_out_of_pods(const models::KubePod& pod);
+    // Check the board's own capacity even for pre-bound Pods (state_mutex_ held).
+    bool admit_pod(const models::KubePod& pod);
     void repack_pool(uint64_t now_ms);
     void ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& rec);
     // Lists the NetworkPolicies of the namespaces new to config_.network_policies,

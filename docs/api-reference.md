@@ -45,7 +45,7 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 | core `v1` | Pod | `po` | get, list, watch, create, update, patch, delete; `status`, `log`, `eviction` | A running Pod bound to a node gets a grace period of 30 s by default. A finished Job Pod can wait for result accounting even with zero grace. See [Pod health checks](architecture/wasm-runtime.md#pod-health-checks). Create, update and non-status patch add 300 s `NoExecute` tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` unless already tolerated. See [Pod placement](architecture/scheduler.md#place-pods-together-or-apart) and [Eviction](#eviction) |
 | core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE` (`PUT` accepts chunked or `Content-Length` bodies up to 8 MiB on boards, 64 MiB on the simulator). `.../proxy/blobs[/<name>]` lists, reads, uploads (`PUT` requires `Content-Length` or `?size=<bytes>`), and deletes blobs ([Blobs](storage.md#blobs)). `.../proxy/modules`, `.../proxy/camera/snapshot[?quality=10..95]`, and `.../proxy/camera/preview` serve ESP-Mosaico module status and Camera frames on boards. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
 | core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete, update `finalize` | [Namespace lifecycle](#namespace-lifecycle) and the `kubernetes.io/metadata.name` label |
-| core `v1` | ResourceQuota | `quota` | get, list, watch, create, update, patch, delete, read `status` | [Namespace budgets](#resource-quotas) for active Pods, memory, peripherals, storage and object counts |
+| core `v1` | ResourceQuota | `quota` | get, list, watch, create, update, patch, delete, read `status` | [Namespace budgets](#resource-quotas) for active Pods, CPU, memory, peripherals, storage and object counts |
 | core `v1` | LimitRange | `limits` | get, list, watch, create, update, patch, delete | [Defaults and bounds](#limit-ranges) for containers, Pods and volume claims |
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Resolves Ready backends for Ingress, `k32_http_call` and Service links |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
@@ -116,6 +116,8 @@ kubectl delete namespace sampling
 | Key in `spec.hard` | What counts |
 | --- | --- |
 | `pods` | All Pods except those in `Succeeded` or `Failed`, including Pending Pods awaiting hardware |
+| `requests.cpu` or `cpu` | CPU requests of active Pods. A missing request defaults to the corresponding limit. |
+| `limits.cpu` | CPU limits of active Pods. `1000m` is one core. |
 | `requests.memory` or `memory` | Container memory requests plus Wasm runtime overhead. An omitted request defaults from the limit. |
 | `limits.memory` | Container limits plus runtime overhead |
 | `requests.esp32.io/psram` | Requested PSRAM bytes |
@@ -124,24 +126,26 @@ kubectl delete namespace sampling
 | `configmaps`, `secrets`, `services`, `resourcequotas` | Stored objects of each kind |
 | `count/<resource>` or `count/<resource>.<group>` | Stored namespaced records, including completed Pods. Examples include `count/pods`, `count/deployments.apps`, `count/jobs.batch` and `count/devices.kube32.io`. |
 
-With a memory quota, every new container needs the corresponding request or limit. A [LimitRange](#limit-ranges) can supply missing values. A memory limit alone satisfies a request quota. Lowering a budget leaves existing Pods running. Updates that reduce consumption can proceed immediately. The [scheduler](architecture/scheduler.md) still checks hardware availability on individual boards.
+With a CPU or memory quota, every new container needs the corresponding request or limit. A [LimitRange](#limit-ranges) can supply missing values. A limit alone satisfies a request quota. Lowering a budget leaves existing Pods running. Updates that reduce consumption can proceed immediately. The [scheduler](architecture/scheduler.md) still checks hardware availability on individual boards.
 
-The control board measures current objects under the registry write lock, including after a restart. `status.used` refreshes asynchronously and can lag briefly. The controller recalculates it from the registry. Scopes, scope selectors, CPU quotas and unknown resource keys return `422 Invalid`. Anyone who can edit a quota can change its limits.
+The control board measures current objects under the registry write lock, including after a restart. `status.used` refreshes asynchronously and can lag briefly. The controller recalculates it from the registry. Scopes, scope selectors and unknown resource keys return `422 Invalid`. Anyone who can edit a quota can change its limits.
 
 ## Limit ranges
 
-Use a [LimitRange](https://kubernetes.io/docs/concepts/policy/limit-range/) to give each container a memory budget before the scheduler picks a board. The [board example](https://github.com/arterialist/kube32/blob/main/examples/board-limits.yaml) supplies a 32 KiB request and a 64 KiB limit. It also caps each Pod at 128 KiB of declared memory and 64 KiB of PSRAM, and each volume claim at 64 KiB.
+Use a [LimitRange](https://kubernetes.io/docs/concepts/policy/limit-range/) to give each container CPU and memory budgets before the scheduler picks a board. The [board example](https://github.com/arterialist/kube32/blob/main/examples/board-limits.yaml) requests `125m` of CPU and 32 KiB of memory, with limits of `500m` and 64 KiB. It caps each Pod at one core, 128 KiB of declared memory and 64 KiB of PSRAM, and each volume claim at 64 KiB.
 
 ```sh
 kubectl create namespace lab
 kubectl -n lab apply -f examples/board-limits.yaml
 kubectl -n lab apply -f examples/board-quota.yaml
+kubectl -n lab create quota compute --hard=requests.cpu=250m,limits.cpu=1
 kubectl -n lab describe limits/board-limits
 kubectl -n lab run preview --image=embedded/echo:v1 --dry-run=server -o yaml
 kubectl -n lab create deployment sampling --image=embedded/echo:v1 --replicas=2
 kubectl -n lab rollout status deployment/sampling
 kubectl -n lab get pods -o custom-columns='NAME:.metadata.name,REQUEST:.spec.containers[0].resources.requests.memory,LIMIT:.spec.containers[0].resources.limits.memory'
 kubectl -n lab describe quota board-budget
+kubectl -n lab describe quota compute
 kubectl delete namespace lab
 ```
 
@@ -149,11 +153,11 @@ kubectl delete namespace lab
 
 | `spec.limits[].type` | Resources | Rules |
 | --- | --- | --- |
-| `Container` | `memory`, `esp32.io/psram` | `min`, `max`, `default`, `defaultRequest`, `maxLimitRequestRatio` |
-| `Pod` | `memory`, `esp32.io/psram` | `min`, `max`, `maxLimitRequestRatio` on container totals before Wasm overhead |
+| `Container` | `cpu`, `memory`, `esp32.io/psram` | `min`, `max`, `default`, `defaultRequest`, `maxLimitRequestRatio` |
+| `Pod` | `cpu`, `memory`, `esp32.io/psram` | `min`, `max`, `maxLimitRequestRatio` on container totals before Wasm overhead |
 | `PersistentVolumeClaim` | `storage` | `min` and `max` on the requested size |
 
-Each type can appear once per policy. A container's explicit memory limit supplies a missing request first. For omitted values the policy uses `max` as the default limit and that limit as the default request. A minimum alone supplies the default request. PSRAM requests and limits must agree. A container default for PSRAM reserves it for every container that omits it. Use a Pod maximum to cap optional PSRAM without reserving it.
+Each type can appear once per policy. A container's explicit CPU or memory limit supplies a missing request first. For omitted values the policy uses `max` as the default limit and that limit as the default request. A minimum alone supplies the default request. PSRAM requests and limits must agree. A container default for PSRAM reserves it for every container that omits it. Use a Pod maximum to cap optional PSRAM without reserving it.
 
 Ratios require positive requests and limits. A ratio of `1.5` or `1500m` permits a 48 KiB limit on a 32 KiB request. Ratios accept up to three decimal places. Invalid policies and unsupported resources return `422 Invalid`. A Pod or claim outside an allowed range returns `403 Forbidden`. All matching ranges apply, so keep defaults for a resource in one policy.
 

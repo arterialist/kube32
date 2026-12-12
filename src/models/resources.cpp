@@ -99,8 +99,36 @@ Quantity quantity(const JsonValue* value) {
 Quantity milli_quantity(const JsonValue* value) {
     if (!value) return {};
     if (value->is_string()) return read_text(value->str_val, 3);
-    if (value->is_number() && std::isfinite(value->num_val)) return read_text(value->to_string(), 3);
-    return {};
+    if (!value->is_number() || !std::isfinite(value->num_val) || value->num_val < 0) return {};
+    // JSON numbers arrive as doubles. Test the nearest millivalue by
+    // round trip so e.g. 0.1 doesn't become 0.10000000000000001.
+    const auto n = value->num_val * 1000;
+    if (n >= static_cast<double>(UINT64_MAX)) return {UINT64_MAX, true};
+    const auto m = std::round(n);
+    if (m / 1000 == value->num_val) return {static_cast<uint64_t>(m), true};
+    return {static_cast<uint64_t>(std::ceil(n)), true, true};
+}
+
+std::string milli_text(uint64_t value) {
+    return value % 1000 ? std::to_string(value) + "m" : std::to_string(value / 1000);
+}
+
+ContainerCpu container_cpu(const JsonValue& container, std::string* error) {
+    const auto* resources = container.get("resources");
+    if (!resources) return {};
+    const auto* req = resources->get("requests");
+    const auto* lim = resources->get("limits");
+    const auto* request = req ? req->get("cpu") : nullptr;
+    const auto* limit = lim ? lim->get("cpu") : nullptr;
+    const auto r = milli_quantity(request), l = milli_quantity(limit);
+    if (error) {
+        if (request && (!r.valid || r.fractional || r.value > UINT32_MAX))
+            *error = ".requests.cpu must be a non-negative quantity in whole millicores";
+        else if (limit && (!l.valid || l.fractional || !l.value || l.value > UINT32_MAX))
+            *error = ".limits.cpu must be a positive quantity in whole millicores";
+        else if (limit && r.value > l.value) *error = ".requests.cpu exceeds limits.cpu";
+    }
+    return {request ? r.value : l.value, l.value};
 }
 
 std::string byte_quantity(uint64_t bytes) {
@@ -156,6 +184,7 @@ std::string validate_pod_resources(const JsonValue& spec) {
         std::string error;
         const auto& c = containers->arr_val[i];
         const auto mem = container_memory(c, &error);
+        if (error.empty()) container_cpu(c, &error);
         if (const auto* res = c.get("resources"); res && error.empty()) error = validate_peripherals(*res);
         if (!error.empty()) return "containers[" + std::to_string(i) + "].resources" + error;
         const auto bytes = std::max(mem.limit ? mem.limit : mem.request, mem.psram);

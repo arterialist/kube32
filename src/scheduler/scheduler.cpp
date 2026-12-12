@@ -29,7 +29,7 @@ uint64_t parse_quantity(const std::string& val) {
     return models::parse_quantity(val);
 }
 
-static void add_bytes(uint64_t& total, uint64_t amount) {
+static void add_resource(uint64_t& total, uint64_t amount) {
     total += std::min(amount, UINT64_MAX - total);
 }
 
@@ -65,15 +65,17 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc, Peripher
     uint64_t total_psram = 0;
     for (const auto& c : containers->arr_val) {
         const auto memory = models::container_memory(c);
-        add_bytes(total_mem, memory.request);
-        add_bytes(total_psram, memory.psram);
+        add_resource(total_mem, memory.request);
+        add_resource(total_psram, memory.psram);
+        add_resource(spec.cpu_milli, models::container_cpu(c).request);
     }
     io.read(doc, spec);
     spec.memory_bytes = (total_mem > 0) ? total_mem : models::kDefaultLinearMemory;
     // Pod Overhead: what the runtime takes beyond the containers' requests
     // (set at admission), counted as Kubernetes' scheduler counts it
     if (const models::JsonValue* overhead = spec_val->get("overhead"); overhead && overhead->is_object()) {
-        add_bytes(spec.memory_bytes, models::quantity(overhead->get("memory")).value);
+        add_resource(spec.memory_bytes, models::quantity(overhead->get("memory")).value);
+        add_resource(spec.cpu_milli, models::milli_quantity(overhead->get("cpu")).value);
     }
     spec.psram_bytes = total_psram;
     return spec;
@@ -100,6 +102,8 @@ static ResourceSpec node_allocatable(const models::JsonValue& doc) {
 
     // A resource the node does not list is a resource it does not have.
     spec.memory_bytes = models::quantity(alloc->get("memory")).value;
+    const auto cpu = models::milli_quantity(alloc->get("cpu"));
+    if (cpu.valid && !cpu.fractional && cpu.value <= UINT32_MAX) spec.cpu_milli = cpu.value;
     auto value = [&](const char* key, const char* alias = nullptr) {
         const auto* v = alloc->get(key);
         return models::quantity(!v && alias ? alloc->get(alias) : v).value;
@@ -198,8 +202,9 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
         PeripheralRequest io;
         ResourceSpec req = pod_resource_requests(doc, io);
         ResourceSpec& used = node->second.allocated;
-        add_bytes(used.memory_bytes, req.memory_bytes);
-        add_bytes(used.psram_bytes, req.psram_bytes);
+        add_resource(used.memory_bytes, req.memory_bytes);
+        add_resource(used.psram_bytes, req.psram_bytes);
+        add_resource(used.cpu_milli, req.cpu_milli);
 
         const bool reflected = phase == "Running" && container_running(status) && node_rv > 0 &&
                                (version ? version : resource_version_of(doc)) < node_rv;
@@ -301,6 +306,15 @@ bool NodeMemoryPredicate::evaluate(const std::string&,
         return false;
     }
     return true;
+}
+
+bool NodeCpuPredicate::evaluate(const std::string&, const std::string&, const ResourceSpec& request,
+                                const ResourceSpec& allocatable, const ResourceSpec& allocated,
+                                std::string& failure_reason) {
+    if (request.cpu_milli <= allocatable.cpu_milli - std::min(allocatable.cpu_milli, allocated.cpu_milli))
+        return true;
+    failure_reason = "Insufficient cpu";
+    return false;
 }
 
 bool NodePSRAMPredicate::evaluate(const std::string&,
@@ -446,26 +460,23 @@ bool NodeNamePredicate::evaluate(const std::string& pod_json,
 // Standard Scorers Implementations
 // =============================================================================
 
+static int64_t remaining_percent(uint64_t capacity, uint64_t used, uint64_t requested) {
+    if (used >= capacity || requested >= capacity - used) return 0;
+    const auto left = capacity - used - requested;
+    if (left <= UINT64_MAX / 100) return static_cast<int64_t>(left * 100 / capacity);
+    return static_cast<int64_t>(100.0 * left / capacity);
+}
+
 int64_t LeastAllocatedScorer::score(const std::string&,
                                    const std::string&,
                                    const ResourceSpec& pod_req,
                                    const ResourceSpec& node_allocatable,
                                    const ResourceSpec& node_allocated) {
-    int64_t mem_score = 0;
-    if (node_allocatable.memory_bytes > 0) {
-        uint64_t remaining = (node_allocatable.memory_bytes >= node_allocated.memory_bytes + pod_req.memory_bytes)
-            ? (node_allocatable.memory_bytes - (node_allocated.memory_bytes + pod_req.memory_bytes)) : 0;
-        mem_score = static_cast<int64_t>((remaining * 100) / node_allocatable.memory_bytes);
-    }
-
-    int64_t gpio_score = 100;
-    if (node_allocatable.gpio_pins > 0) {
-        uint32_t remaining = (node_allocatable.gpio_pins >= node_allocated.gpio_pins + pod_req.gpio_pins)
-            ? (node_allocatable.gpio_pins - (node_allocated.gpio_pins + pod_req.gpio_pins)) : 0;
-        gpio_score = static_cast<int64_t>((remaining * 100) / node_allocatable.gpio_pins);
-    }
-
-    return (mem_score + gpio_score) / 2;
+    const auto mem = remaining_percent(node_allocatable.memory_bytes, node_allocated.memory_bytes, pod_req.memory_bytes);
+    const auto gpio = node_allocatable.gpio_pins ?
+        remaining_percent(node_allocatable.gpio_pins, node_allocated.gpio_pins, pod_req.gpio_pins) : 100;
+    if (!pod_req.cpu_milli) return (mem + gpio) / 2;
+    return (mem + gpio + remaining_percent(node_allocatable.cpu_milli, node_allocated.cpu_milli, pod_req.cpu_milli)) / 3;
 }
 
 int64_t BestFitScorer::score(const std::string&,
@@ -474,10 +485,9 @@ int64_t BestFitScorer::score(const std::string&,
                              const ResourceSpec& node_allocatable,
                              const ResourceSpec& node_allocated) {
     if (node_allocatable.memory_bytes == 0) return 0;
-    uint64_t remaining = (node_allocatable.memory_bytes >= node_allocated.memory_bytes + pod_req.memory_bytes)
-        ? (node_allocatable.memory_bytes - (node_allocated.memory_bytes + pod_req.memory_bytes)) : 0;
-    int64_t mem_score = static_cast<int64_t>((remaining * 100) / node_allocatable.memory_bytes);
-    return 100 - mem_score;
+    const auto mem = remaining_percent(node_allocatable.memory_bytes, node_allocated.memory_bytes, pod_req.memory_bytes);
+    if (!pod_req.cpu_milli) return 100 - mem;
+    return 100 - (mem + remaining_percent(node_allocatable.cpu_milli, node_allocated.cpu_milli, pod_req.cpu_milli)) / 2;
 }
 
 // =============================================================================
@@ -493,6 +503,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
     const models::JsonValue* spec = node.get("spec");
     const models::JsonValue* status = node.get("status");
     const models::JsonValue* allocatable = status ? status->get("allocatable") : nullptr;
+    if (status && (!allocatable || !allocatable->is_object())) allocatable = status->get("capacity");
     std::string ready;
     const models::JsonValue* conds = status ? status->get("conditions") : nullptr;
     if (conds && conds->is_array()) {
@@ -523,6 +534,7 @@ public:
         // Resource predicates follow the parsed node and placement checks.
         add_predicate(std::make_shared<NodePodCountPredicate>());
         add_predicate(std::make_shared<NodeMemoryPredicate>());
+        add_predicate(std::make_shared<NodeCpuPredicate>());
         add_predicate(std::make_shared<NodePSRAMPredicate>());
         add_predicate(std::make_shared<NodePeripheralPredicate>());
 

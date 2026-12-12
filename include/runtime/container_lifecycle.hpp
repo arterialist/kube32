@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/wasm_runtime.hpp"
+#include "runtime/pod_cpu.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "osal/thread.hpp"
 #include "osal/mutex.hpp"
@@ -55,6 +56,7 @@ struct ContainerConfig {
     // k32_tick, k32_event, k32_alloc). 0 turns off gas accounting.
     // Guest loops and calls still observe kubelet cancellation.
     uint64_t gas_budget_per_call{kDefaultGasBudgetPerCall};
+    uint32_t cpu_limit_milli{0};
     static constexpr uint64_t kDefaultGasBudgetPerCall = 4000000000ULL;
 };
 
@@ -184,6 +186,7 @@ public:
     void* m3_runtime_handle() const { return m3_runtime_; }
     void* m3_module_handle() const { return m3_module_; }
     const ContainerConfig& config() const { return config_; }
+    const std::shared_ptr<PodCpuBudget>& cpu_budget() const { return cpu_budget_; }
     // SHA-256 of the module's bytes, computed on first use
     void image_sha256(uint8_t out[32]);
 
@@ -203,6 +206,7 @@ public:
 
 private:
     ContainerConfig config_;
+    std::shared_ptr<PodCpuBudget> cpu_budget_;
     mutable osal::Mutex mutex_;          // status and runtime pointers
     osal::Mutex call_mutex_;             // one call into the module at a time (call_function, deploy)
     ContainerStatus status_;

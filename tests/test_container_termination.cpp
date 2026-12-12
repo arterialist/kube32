@@ -75,6 +75,41 @@ void test_entry_point_thread_cpu_time() {
     std::cout << "[PASS] test_entry_point_thread_cpu_time" << std::endl;
 }
 
+void test_cpu_budget() {
+    PodCpuBudget cpu(100);
+    cpu.charge(10000, 10000);
+    assert(!cpu.delay_us(10000));
+    cpu.charge(2000, 12000);
+    assert(cpu.delay_us(12000) == 8000);
+    assert(cpu.delay_us(20000) == 0);
+    cpu.charge(12000, 1000000000); // idle credit stays bounded
+    assert(cpu.delay_us(1000000000) == 8000);
+    PodCpuBudget whole(1000);
+    whole.charge(500000, 500000);
+    assert(whole.delay_us(500000) == 0);
+
+    auto rt = create_wasm_runtime();
+    DeploySpec spec;
+    for (auto rate : {100u, 1u}) {
+        spec.cpu_limit_milli = rate;
+        spec.gas_budget_per_call = rate == 1 ? 0 : 4000000000ULL;
+        std::string error;
+        assert(rt->deploy_workload_ex("limited", wasm_infinite_loop, sizeof(wasm_infinite_loop), spec, error));
+        const auto start = osal::Thread::get_time_us();
+        assert(rt->start("limited"));
+        osal::Thread::sleep_ms(600);
+        const auto spin = rt->get_status("limited");
+        const auto wall = osal::Thread::get_time_us() - start;
+        std::cout << "[cpu] " << rate << "m loop used " << spin.thread_cpu_us << " us in " << wall << " us\n";
+        assert(spin.phase == ContainerPhase::Running && spin.has_thread_cpu);
+        assert(spin.thread_cpu_us > (rate == 1 ? 100 : 5000));
+        assert(spin.thread_cpu_us <= (wall + 100000) * rate / 1000 + 5000);
+        const auto stopped = osal::Thread::get_time_us();
+        assert(rt->terminate("limited"));
+        assert(osal::Thread::get_time_us() - stopped < 250000);
+    }
+}
+
 // A guest sleeping in esp32_delay_ms leaves the call when the container is
 // stopped, so the stop completes and frees its thread at once.
 void test_stop_interrupts_blocking_host_call() {
@@ -545,6 +580,7 @@ int main() {
     test_concurrent_uncooperative_loops();
     test_stop_interrupts_blocking_host_call();
     test_entry_point_thread_cpu_time();
+    test_cpu_budget();
     test_lingering_container_is_reaped();
     test_runtime_shutdown_in_host_call();
 

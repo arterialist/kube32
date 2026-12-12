@@ -19,7 +19,13 @@ using storage::Store;
 
 enum Target { Container, Pod, Claim };
 constexpr const char* targets[] = {"Container", "Pod", "PersistentVolumeClaim"};
-constexpr const char* resources[] = {"memory", "esp32.io/psram", "storage"};
+enum Resource { Memory, Psram, Cpu, Storage };
+constexpr const char* resources[] = {"memory", "esp32.io/psram", "cpu", "storage"};
+constexpr Resource pod_resources[] = {Memory, Psram, Cpu};
+
+std::string amount(uint64_t n, Resource key) {
+    return key == Cpu ? models::milli_text(n) : byte_quantity(n);
+}
 constexpr const char* fields[] = {"min", "max", "default", "defaultRequest", "maxLimitRequestRatio"};
 enum Field { Min, Max, Default, Request, Ratio, Fields };
 constexpr uint64_t absent = UINT64_MAX;
@@ -41,7 +47,7 @@ JsonValue& object(JsonValue& parent, const char* name) {
 
 // Compare in thousandths without truncating the observed ratio or
 // multiplying a potentially very large allowed ratio by the request.
-// The operands are 32-bit byte counts, including for the whole Pod.
+// The operands are 32-bit byte or millicore counts, including for the whole Pod.
 bool exceeds_ratio(uint64_t request, uint64_t limit, uint64_t ratio) {
     return !request || !limit || (limit * 1000 + request - 1) / request > ratio;
 }
@@ -49,7 +55,8 @@ bool exceeds_ratio(uint64_t request, uint64_t limit, uint64_t ratio) {
 struct Bounds {
     uint64_t values[Fields]{absent, absent, absent, absent, absent};
 
-    std::string validate(Target type, bool psram) {
+    std::string validate(Target type, Resource key) {
+        const bool psram = key == Psram;
         auto& low = values[Min];
         auto& high = values[Max];
         auto& limit = values[Default];
@@ -60,7 +67,7 @@ struct Bounds {
         if (limit == absent) limit = high;
         if (request == absent) request = limit == absent ? low : limit;
         if (psram && limit == absent) limit = request;
-        if (limit != absent && !limit && !psram) return "memory limit must be positive";
+        if (limit != absent && !limit && !psram) return std::string(resources[key]) + " limit must be positive";
         if (request == absent) return {};
         if (low != absent && request < low) return "defaultRequest is below min";
         if (request > limit) return "defaultRequest exceeds default";
@@ -71,20 +78,18 @@ struct Bounds {
         return {};
     }
 
-    void emit(JsonValue& item, const char* resource) const {
+    void emit(JsonValue& item, Resource key) const {
         for (int i = 0; i < Fields; ++i) {
             const auto v = values[i];
             if (v == absent) continue;
-            const auto amount = i != Ratio ? byte_quantity(v) :
-                v % 1000 ? std::to_string(v) + "m" : std::to_string(v / 1000);
-            object(item, fields[i]).set(resource, text(amount));
+            object(item, fields[i]).set(resources[key], text(i == Ratio ? models::milli_text(v) : amount(v, key)));
         }
     }
 };
 
 struct Item {
     Target type{Container};
-    Bounds memory, psram; // Claims use the first slot for storage.
+    Bounds bounds[3]; // Claims use the first slot for storage.
 
     std::string read(const JsonValue& item) {
         const auto target = item.get_string("type");
@@ -101,32 +106,37 @@ struct Item {
             if ((type != Container && (i == Default || i == Request)) || (type == Claim && i == Ratio))
                 return key + " is not supported for " + target;
             for (const auto& [resource, value] : map.obj_val) {
-                const bool external = resource == resources[1] || resource == "esp.io/psram";
-                if (type == Claim ? resource != resources[2] : resource != resources[0] && !external)
+                Resource kind = Memory;
+                if (type != Claim && (resource == resources[Psram] || resource == "esp.io/psram")) kind = Psram;
+                else if (type != Claim && resource == resources[Cpu]) kind = Cpu;
+                else if (resource != resources[type == Claim ? Storage : Memory])
                     return "unsupported " + target + " resource " + resource;
-                auto& dest = (external ? psram : memory).values[i];
+                auto& dest = bounds[kind].values[i];
                 if (dest != absent) return "duplicate " + key + " resource " + resource;
-                const auto q = i == Ratio ? models::milli_quantity(&value) : models::quantity(&value);
+                const auto q = i == Ratio || kind == Cpu ? models::milli_quantity(&value) : models::quantity(&value);
                 if (i == Ratio) {
                     if (!q.valid || q.value < 1000 || q.value > UINT64_C(1000) * UINT32_MAX || q.fractional)
                         return "maxLimitRequestRatio must be at least 1 with at most three decimal places";
-                } else if (!q.valid || q.value > (type == Claim ? uint64_t(INT64_MAX) : uint64_t(UINT32_MAX)))
+                } else if (kind == Cpu && (!q.valid || q.value > UINT32_MAX || q.fractional))
+                    return key + ".cpu must be a non-negative quantity in whole millicores";
+                else if (!q.valid || q.value > (type == Claim ? uint64_t(INT64_MAX) : uint64_t(UINT32_MAX)))
                     return key + "." + resource + " must be a non-negative byte quantity in range";
                 dest = q.value;
                 any = true;
             }
         }
         if (!any) return "at least one resource constraint is required";
-        if (auto error = memory.validate(type, false); !error.empty()) return error;
-        return psram.validate(type, true);
+        for (auto key : pod_resources)
+            if (auto error = bounds[key].validate(type, key); !error.empty()) return error;
+        return {};
     }
 
     JsonValue normalized() const {
         JsonValue item;
         item.type = JsonType::Object;
         item.set("type", text(targets[type]));
-        memory.emit(item, resources[type == Claim ? 2 : 0]);
-        psram.emit(item, resources[1]);
+        if (type == Claim) bounds[0].emit(item, Storage);
+        else for (auto key : pod_resources) bounds[key].emit(item, key);
         return item;
     }
 };
@@ -164,29 +174,29 @@ Status visit_items(Store& store, std::string_view ns, bool claims, Fn fn) {
     return scan.ok() ? status : scan;
 }
 
-const JsonValue* resource_value(const JsonValue* res, const char* field, bool external) {
+const JsonValue* resource_value(const JsonValue* res, const char* field, Resource key) {
     const auto* list = res ? res->get(field) : nullptr;
     if (!list) return nullptr;
-    if (!external) return list->get("memory");
+    if (key != Psram) return list->get(resources[key]);
     if (const auto* p = list->get("esp32.io/psram")) return p;
     return list->get("esp.io/psram");
 }
 
-// An explicit memory limit implies a matching request before LimitRange
+// An explicit memory or CPU limit implies a matching request before LimitRange
 // applies. Either spelling of an existing PSRAM reservation takes priority
 // over the default for this non-overcommittable resource.
-void apply_defaults(JsonValue& container, const Bounds& bounds, bool external) {
+void apply_defaults(JsonValue& container, const Bounds& bounds, Resource key) {
     const auto limit = bounds.values[Default];
     const auto request = bounds.values[Request];
     if (limit == absent && request == absent) return;
     auto& res = object(container, "resources");
-    const auto* old_limit = resource_value(&res, "limits", external);
-    const auto* old_request = resource_value(&res, "requests", external);
+    const auto* old_limit = resource_value(&res, "limits", key);
+    const auto* old_request = resource_value(&res, "requests", key);
     const bool add_limit = !old_limit && limit != absent;
-    const char* name = resources[external ? 1 : 0];
-    if (external && (old_request || old_limit)) return;
+    const char* name = resources[key];
+    if (key == Psram && (old_request || old_limit)) return;
     if (!old_request && request != absent) {
-        auto value = old_limit ? *old_limit : text(byte_quantity(request));
+        auto value = old_limit ? *old_limit : text(amount(request, key));
         // The hardware grant list falls back to limits only when there is
         // no requests map. Carry those existing grants across when creating
         // the map. An explicit map, even an empty one, stays authoritative.
@@ -195,33 +205,34 @@ void apply_defaults(JsonValue& container, const Bounds& bounds, bool external) {
         if ((!req || req->is_null()) && lim && lim->is_object()) res.set("requests", *lim);
         object(res, "requests").set(name, std::move(value));
     }
-    if (add_limit) object(res, "limits").set(name, text(byte_quantity(limit)));
+    if (add_limit) object(res, "limits").set(name, text(amount(limit, key)));
 }
 
 struct Consumption {
     uint64_t request{0}, limit{0};
     bool has_request{false}, has_limit{false};
 
-    void read(const JsonValue& container, bool external) {
+    void read(const JsonValue& container, Resource key) {
         const auto* res = container.get("resources");
-        const auto* req = resource_value(res, "requests", external);
-        const auto* lim = resource_value(res, "limits", external);
+        const auto* req = resource_value(res, "requests", key);
+        const auto* lim = resource_value(res, "limits", key);
         if (!req) req = lim;
-        if (external && !lim) lim = req;
+        if (key == Psram && !lim) lim = req;
         has_request = req != nullptr;
         has_limit = lim != nullptr;
-        request = models::quantity(req).value;
-        limit = models::quantity(lim).value;
+        const auto parse = key == Cpu ? models::milli_quantity : models::quantity;
+        request = parse(req).value;
+        limit = parse(lim).value;
     }
 
-    std::string check(const Bounds& b, bool creating, bool external) const {
+    std::string check(const Bounds& b, bool creating, Resource key) const {
         const auto* v = b.values;
         if (creating && ((!has_limit && v[Default] != absent) || (!has_request && v[Request] != absent)))
             return "missing default resources";
-        if (v[Min] != absent && ((!has_request && !external) || request < v[Min]))
-            return "minimum request is " + byte_quantity(v[Min]);
-        if (v[Max] != absent && ((!has_limit && !external) || limit > v[Max] || request > v[Max]))
-            return "maximum limit is " + byte_quantity(v[Max]);
+        if (v[Min] != absent && ((!has_request && key != Psram) || request < v[Min]))
+            return "minimum request is " + amount(v[Min], key);
+        if (v[Max] != absent && ((!has_limit && key != Psram) || limit > v[Max] || request > v[Max]))
+            return "maximum limit is " + amount(v[Max], key);
         if (v[Ratio] != absent && exceeds_ratio(request, limit, v[Ratio]))
             return "request and limit must be positive and satisfy maxLimitRequestRatio";
         return {};
@@ -233,19 +244,19 @@ Status check_pod(const JsonValue& pod, const Item& item, bool creating) {
     const auto* containers = spec ? spec->get("containers") : nullptr;
     if (!containers || !containers->is_array() || containers->arr_val.empty())
         return Status::InvalidArgument("cannot account for Pod containers");
-    for (int i = 0; i < 2; ++i) {
-        const auto& b = i ? item.psram : item.memory;
+    for (auto i : pod_resources) {
+        const auto& b = item.bounds[i];
         if (b.values[Min] == absent && b.values[Max] == absent && b.values[Ratio] == absent &&
             (!creating || (b.values[Default] == absent && b.values[Request] == absent))) continue;
         Consumption total;
         total.has_limit = true;
         for (const auto& c : containers->arr_val) {
             Consumption one;
-            one.read(c, i != 0);
+            one.read(c, i);
             if (one.request > UINT32_MAX - total.request || one.limit > UINT32_MAX - total.limit)
-                return Status::InvalidArgument("Pod exceeds 32-bit memory capacity");
+                return Status::InvalidArgument("Pod exceeds 32-bit resource capacity");
             if (item.type == Container) {
-                auto reason = one.check(b, creating, i != 0);
+                auto reason = one.check(b, creating, i);
                 if (!reason.empty())
                     return Status::Forbidden(str_cat({"container ", c.get_string("name"), " ", resources[i], ": ", reason}));
             } else {
@@ -256,7 +267,7 @@ Status check_pod(const JsonValue& pod, const Item& item, bool creating) {
             }
         }
         if (item.type == Pod) {
-            auto reason = total.check(b, false, i != 0);
+            auto reason = total.check(b, false, i);
             if (!reason.empty()) return Status::Forbidden(str_cat({"Pod ", resources[i], ": ", reason}));
         }
     }
@@ -337,10 +348,8 @@ Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const 
     bool changed = false;
     auto applied = visit_items(store, namespaced_key(key).ns, false, [&](const Item& item) {
         if (item.type == Container && containers) {
-            for (auto& c : containers->arr_val) {
-                apply_defaults(c, item.memory, false);
-                apply_defaults(c, item.psram, true);
-            }
+            for (auto& c : containers->arr_val)
+                for (auto key : pod_resources) apply_defaults(c, item.bounds[key], key);
             changed = true;
         }
         return Status::Ok();
@@ -386,7 +395,7 @@ Status check_limit_ranges(Store& store, const NamespacedKey& scope,
         models::ClaimSpec pvc;
         if (auto error = pvc.parse(next); !error.empty()) return Status::InvalidArgument(error);
         Consumption storage{pvc.bytes, pvc.bytes, true, true};
-        auto reason = storage.check(item.memory, false, false);
+        auto reason = storage.check(item.bounds[0], false, Storage);
         return reason.empty() ? Status::Ok() : Status::Forbidden("PersistentVolumeClaim storage: " + reason);
     });
 }

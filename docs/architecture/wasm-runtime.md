@@ -78,6 +78,25 @@ Boards without PSRAM keep one `k32_tick` thread and one `k32_events` thread on c
 
 `kubectl top pod` reports each container's CPU time over the kubelet's 5 s sample window. The runtime counts the thread CPU time of every call into the pod (`k32_init`, `k32_alloc`, `k32_handle`, `k32_tick`, `k32_event`) from the moment the call holds the pod's call lock, plus the CPU time of the pod's own thread when it has an entry point. On the boards the figure is the FreeRTOS run-time counter of the task (esp_timer microseconds). In the simulator it is the thread's CPU clock. Time a call spends blocked does not count: waiting for the pod's call lock or the shared interpreter stack, socket I/O in `k32_http_call`, `esp32_delay_ms`, and waits in channel receives. A pod that calls another pod of the same node in-process (`k32_http_call` to a Service) is charged for its own work only, and the callee for its work. `kubectl top node` reports the time both cores spend outside their idle tasks.
 
+## CPU limits
+
+Use `requests.cpu` for [placement](scheduler.md) and `limits.cpu` to pace a busy Wasm guest. This example reserves one eighth of a core and lets the Pod use up to half a core on average.
+
+```yaml
+resources:
+  requests:
+    cpu: 125m
+  limits:
+    cpu: 500m
+```
+
+A limit below one core uses measured task CPU time with 100 ms of burst credit. A Pod with a `500m` limit can spend 50 ms of accumulated CPU credit. Sleeping, network waits and CPU used by a nested call to another Pod do not count against that credit. Each guest executes on one thread at a time. A limit of one core or more needs no pacing.
+
+- A dedicated entry point checks its budget periodically at Wasm loop iterations, function entries and calls to native code. It sleeps in short intervals while over budget and remains interruptible.
+- On a shared worker, a call can finish before the runtime charges its CPU time. Further ticks, health checks and queued events wait for credit. Other Pods can run in the meantime. The normal bounded event queue still applies. An HTTP request arriving while the Pod is throttled gets `429` and `Retry-After`.
+
+This is cooperative rate limiting. A single long call can exceed the short-term budget. Keep callbacks short and retain a finite execution budget for busy handlers. CPU requests reserve scheduler capacity without assigning a FreeRTOS priority or guaranteeing a deadline. Use `kubectl top pods` to check measured usage.
+
 ## Execution budget
 
 Every call into a pod (`k32_init`, `k32_alloc`, `k32_handle`, `k32_tick`, `k32_event`) starts with a fresh wasm3 gas budget, default 4,000,000,000 units. The pod annotation `kube32.io/execution-budget` sets the unit count, or `"off"` or `"0"` to disable metering. The kubelet can stop a Pod with either setting. The interpreter checks for cancellation at function entry, on each loop iteration and before native calls. A blocked driver that cannot return early keeps its module and stack until the call returns. The kubelet can continue reconciling other Pods in the meantime.

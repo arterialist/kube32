@@ -585,6 +585,12 @@ M3Result ParseValueType (IM3Module i_module, m3type_t* o_type, bytes_t* io_bytes
 //---------------------------------------------------------------------------------------------------------------------------------
 
 
+// Optional, owned by the embedder for the duration of a dedicated call.
+typedef struct M3CpuPoll {
+    u32 remaining;
+    void (*check)(struct M3CpuPoll*);
+} M3CpuPoll;
+
 typedef struct M3Runtime {
     // Kube32: the compiler's scratch state (M3Compilation, tens of KB at the
     // default function stack height) is allocated while a function compiles
@@ -621,7 +627,7 @@ typedef struct M3Runtime {
     M3Result       lastMemoryGrowError;
     // Kube32: use the alignment gap before the 64-bit limits on 32-bit
     // boards. Only the interpreter writes gasRemaining.
-    u32            stopRequested;
+    M3CpuPoll*     cpuPoll;
     u64            tableElementsLimit;
     u64            tableElementsUsed;
 
@@ -666,6 +672,7 @@ typedef struct M3Runtime {
     // whether or not the interpreter was built able to act on them. Only the
     // suspendable operations read suspendRequested, and those exist only with
     // stack switching, so without it m3_RequestSuspend is simply never answered.
+    u8            stopRequested;
     bool          isSuspendable;
     volatile bool suspendRequested;
 

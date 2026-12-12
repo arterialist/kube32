@@ -18,7 +18,7 @@ using storage::Store;
 
 enum Metric : uint8_t {
     Objects, ActivePods, RequestMemory, LimitMemory, PSRAM, GPIO, ADC, I2C, UART, RmtTx, RmtRx,
-    Storage, LocalStorage, CardStorage, LocalClaims, CardClaims, Metrics
+    RequestCpu, LimitCpu, Storage, LocalStorage, CardStorage, LocalClaims, CardClaims, Metrics
 };
 
 struct Rule {
@@ -33,7 +33,10 @@ bool bytes(Metric metric) {
            metric == Storage || metric == LocalStorage || metric == CardStorage;
 }
 
+bool cpu(Metric metric) { return metric == RequestCpu || metric == LimitCpu; }
+
 std::string amount(uint64_t value, Metric metric) {
+    if (cpu(metric)) return models::milli_text(value);
     return bytes(metric) ? models::byte_quantity(value) : std::to_string(value);
 }
 
@@ -60,6 +63,7 @@ bool describe(std::string_view name, Rule& rule) {
     constexpr struct { const char* name; Metric metric; } fields[] = {
         {"pods", ActivePods}, {"memory", RequestMemory}, {"requests.memory", RequestMemory},
         {"limits.memory", LimitMemory}, {"requests.storage", Storage},
+        {"cpu", RequestCpu}, {"requests.cpu", RequestCpu}, {"limits.cpu", LimitCpu},
         {"kube32-local.storageclass.storage.k8s.io/requests.storage", LocalStorage},
         {"kube32-sd.storageclass.storage.k8s.io/requests.storage", CardStorage},
         {"kube32-local.storageclass.storage.k8s.io/persistentvolumeclaims", LocalClaims},
@@ -103,10 +107,11 @@ Status parse_rules(const JsonValue& quota, std::vector<Rule>& rules) {
     for (const auto& [name, value] : hard->obj_val) {
         Rule r;
         if (!describe(name, r)) return Status::InvalidArgument(str_cat({"unsupported quota resource ", name}));
-        auto q = models::quantity(&value);
+        auto q = cpu(r.metric) ? models::milli_quantity(&value) : models::quantity(&value);
         if (!q.valid || q.value > INT64_MAX || (q.fractional && !bytes(r.metric)))
             return Status::InvalidArgument(str_cat({"spec.hard[", name, "] must be a non-negative ",
-                                                     bytes(r.metric) ? "quantity" : "whole number"}));
+                                                     bytes(r.metric) ? "quantity" :
+                                                     cpu(r.metric) ? "quantity in whole millicores" : "whole number"}));
         r.limit = q.value;
         rules.push_back(r);
     }
@@ -122,6 +127,7 @@ void add(uint64_t& total, uint64_t n) {
 struct Charge {
     uint64_t units[Metrics]{};
     bool missing_request{false}, missing_limit{false};
+    bool missing_cpu_request{false}, missing_cpu_limit{false};
 
     bool read(const NamespacedResource& c, const std::string& json, bool need_spec) {
         units[Objects] = 1;
@@ -146,12 +152,19 @@ struct Charge {
         if (!containers || !containers->is_array()) return false;
         for (const auto& ctn : containers->arr_val) {
             const auto mem = models::container_memory(ctn);
+            const auto cores = models::container_cpu(ctn);
             const auto* res = ctn.get("resources");
             const auto* requests = res ? res->get("requests") : nullptr;
             if (!mem.limit) {
                 missing_limit = true;
                 if (!requests || !requests->get("memory")) missing_request = true;
             }
+            if (!cores.limit) {
+                missing_cpu_limit = true;
+                if (!requests || !requests->get("cpu")) missing_cpu_request = true;
+            }
+            add(units[RequestCpu], cores.request);
+            add(units[LimitCpu], cores.limit);
             add(units[RequestMemory], mem.request);
             add(units[LimitMemory], mem.limit);
             add(units[PSRAM], mem.psram);
@@ -162,6 +175,9 @@ struct Charge {
             const auto extra = models::quantity(overhead->get("memory")).value;
             add(units[RequestMemory], extra);
             if (units[LimitMemory]) add(units[LimitMemory], extra);
+            const auto cpu_extra = models::milli_quantity(overhead->get("cpu")).value;
+            add(units[RequestCpu], cpu_extra);
+            if (units[LimitCpu]) add(units[LimitCpu], cpu_extra);
         }
         scheduler::ResourceSpec totals;
         scheduler::PeripheralRequest io;
@@ -176,7 +192,8 @@ struct Charge {
     }
 
     bool missing(Metric metric) const {
-        return (metric == RequestMemory && missing_request) || (metric == LimitMemory && missing_limit);
+        return (metric == RequestMemory && missing_request) || (metric == LimitMemory && missing_limit) ||
+               (metric == RequestCpu && missing_cpu_request) || (metric == LimitCpu && missing_cpu_limit);
     }
 };
 

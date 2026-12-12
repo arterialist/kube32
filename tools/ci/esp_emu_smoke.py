@@ -175,13 +175,27 @@ def interrupt_guest(board):
                                                       "kube32.io/wasm-base64": base64.b64encode(code).decode()}},
         "spec": {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1,
                  "containers": [{"name": "spin", "image": "wasm://inline/spin",
-                                 "resources": {"limits": {"memory": "16Ki"}}}]},
+                                 "resources": {"limits": {"memory": "16Ki", "cpu": "100m"}}}]},
     }, expected=201)
     path = PODS + "/spin"
     board.wait("the unmetered Wasm loop", path, ready)
     worker = next((name for name in board.tasks() if name.startswith(b"pod_default/sp")), None)
     if not worker:
         raise RuntimeError("The loop did not start a Pod task")
+    # Measure the guest's own FreeRTOS task, not the speed at which the
+    # host runs the emulator. The first heartbeat only establishes a baseline.
+    def measured(samples):
+        for obj in samples["items"]:
+            if obj["metadata"]["name"] == "spin" and "cpu" in obj["containers"][0]["usage"]:
+                return True
+        return False
+
+    samples = board.wait("CPU accounting for the 100m loop", "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods",
+                         measured)
+    cpu = next(item["containers"][0]["usage"]["cpu"] for item in samples["items"] if item["metadata"]["name"] == "spin")
+    if not cpu.endswith("n") or not 5_000_000 <= int(cpu[:-1]) <= 175_000_000:
+        raise RuntimeError(f"Unexpected CPU usage for the 100m loop: {cpu}")
+    print(f"FreeRTOS measured {cpu} for a Wasm loop limited to 100m", flush=True)
     board.request(path, "DELETE")
     board.wait("the Pod and its FreeRTOS task to exit", PODS,
                lambda obj: not obj["items"] and worker not in board.tasks())
@@ -376,13 +390,15 @@ def exercise(board, initial, upgrade):
     boots = record_boot(board, node["name"])
     board.request(LIMITS, "POST", {
         "metadata": {"name": "runtime"}, "spec": {"limits": [
-            {"type": "Container", "default": {"memory": "64Ki"}, "defaultRequest": {"memory": "32Ki"}},
+            {"type": "Container", "default": {"memory": "64Ki", "cpu": "500m"},
+             "defaultRequest": {"memory": "32Ki", "cpu": "125m"}},
             {"type": "PersistentVolumeClaim", "max": {"storage": "64Ki"}},
         ]},
     }, expected=201)
     quota = board.request(QUOTAS, "POST", {
         "kind": "ResourceQuota", "apiVersion": "v1", "metadata": {"name": "board"},
-        "spec": {"hard": {"pods": "2", "requests.memory": "512Ki", "requests.storage": "64Ki"}},
+        "spec": {"hard": {"pods": "2", "requests.memory": "512Ki", "requests.storage": "64Ki",
+                          "requests.cpu": "250m", "limits.cpu": "1"}},
     }, expected=201)
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
@@ -404,6 +420,8 @@ def exercise(board, initial, upgrade):
         resources = current["spec"]["containers"][0]["resources"]
         if resources["requests"]["memory"] != "32Ki" or resources["limits"]["memory"] != "64Ki":
             raise RuntimeError(f"The S3 lost the default memory request or limit: {resources}")
+        if resources["requests"]["cpu"] != "125m" or resources["limits"]["cpu"] != "500m":
+            raise RuntimeError(f"The S3 lost the default CPU request or limit: {resources}")
         oversized = board.request(PODS, "POST", {
             "metadata": {"name": "above-default"},
             "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
@@ -413,8 +431,9 @@ def exercise(board, initial, upgrade):
             raise RuntimeError(f"The default limit did not survive reboot: {oversized}")
         budget = board.wait("live quota usage", QUOTAS + "/board", lambda q: q["status"]["used"]["pods"] == "1")
         if (budget["metadata"]["uid"] != quota["metadata"]["uid"] or
+                budget["status"]["used"]["requests.cpu"] != "125m" or budget["status"]["used"]["limits.cpu"] != "500m" or
                 budget["status"]["used"]["requests.storage"] != "64Ki"):
-            raise RuntimeError("The S3 lost its quota or storage accounting")
+            raise RuntimeError("The S3 lost its CPU or storage accounting")
         rejected = board.request(PODS, "POST", {
             "metadata": {"name": "too-large"},
             "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",

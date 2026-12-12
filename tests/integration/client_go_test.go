@@ -878,6 +878,9 @@ func TestLimitRangeOverProtobuf(t *testing.T) {
 		{Type: v1.LimitTypePod, Max: mem("80Ki")},
 		{Type: v1.LimitTypePersistentVolumeClaim, Max: v1.ResourceList{v1.ResourceStorage: resource.MustParse("64Ki")}},
 	}}}
+	want.Spec.Limits[0].Default[v1.ResourceCPU] = resource.MustParse("500m")
+	want.Spec.Limits[0].DefaultRequest[v1.ResourceCPU] = resource.MustParse("125m")
+	want.Spec.Limits[0].MaxLimitRequestRatio[v1.ResourceCPU] = resource.MustParse("4")
 	got, err := limits.Create(ctx, want, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -895,7 +898,8 @@ func TestLimitRangeOverProtobuf(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := preview.Spec.Containers[0].Resources
-	if !equality.Semantic.DeepEqual(r.Requests, mem("32Ki")) || !equality.Semantic.DeepEqual(r.Limits, mem("48Ki")) {
+	if !equality.Semantic.DeepEqual(r.Requests, want.Spec.Limits[0].DefaultRequest) ||
+		!equality.Semantic.DeepEqual(r.Limits, want.Spec.Limits[0].Default) {
 		t.Fatalf("incorrect Pod defaults: %#v", r)
 	}
 	if _, err := pods.Get(ctx, request.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {

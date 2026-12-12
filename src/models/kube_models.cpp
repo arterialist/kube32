@@ -1003,6 +1003,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
             pod.total_containers = static_cast<uint32_t>(containers->arr_val.size());
             uint64_t total_req = 0;
             uint64_t total_lim = 0;
+            uint64_t cpu_request = milli_quantity(spec->get("overhead") ? spec->get("overhead")->get("cpu") : nullptr).value;
             for (size_t ci = 0; ci < containers->arr_val.size(); ++ci) {
                 const JsonValue& c = containers->arr_val[ci];
                 if (!c.is_object()) continue;
@@ -1030,6 +1031,9 @@ KubePod parse_pod_manifest(const std::string& json_str) {
                 if (!res || !res->is_object()) continue;
                 const JsonValue* req = res->get("requests");
                 const auto mem = container_memory(c);
+                const auto cpu = container_cpu(c);
+                cpu_request += std::min(cpu.request, UINT64_MAX - cpu_request);
+                if (ci == 0) pod.cpu_limit_milli = static_cast<uint32_t>(std::min<uint64_t>(cpu.limit, UINT32_MAX));
                 total_req += mem.request;
                 total_lim += mem.limit;
                 pod.psram_request_bytes += mem.psram;
@@ -1043,6 +1047,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
                 pod.memory_request_set = true;
             }
             pod.memory_limit_bytes = total_lim;
+            pod.cpu_request_milli = static_cast<uint32_t>(std::min<uint64_t>(cpu_request, UINT32_MAX));
         }
     }
 

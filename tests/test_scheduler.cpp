@@ -91,6 +91,60 @@ void test_memory_defaults() {
     assert(extract_pod_resource_requests(huge).memory_bytes == UINT64_MAX);
 }
 
+void test_cpu_reservations() {
+    using namespace kube32::models;
+    JsonValue spec;
+    std::string error;
+    const auto mixed = R"({"containers":[
+        {"resources":{"requests":{"cpu":0.1},"limits":{"cpu":1}}},
+        {"resources":{"limits":{"cpu":"0.125"}}},
+        {"resources":{"requests":{"cpu":"75m"}}}],
+        "overhead":{"cpu":"1e-3"}})";
+    assert(parse_json(mixed, spec, error) && validate_pod_resources(spec).empty());
+    assert(extract_pod_resource_requests(std::string(R"({"spec":)") + mixed + "}").cpu_milli == 301);
+    for (const auto* bad : {R"({"requests":{"cpu":"1.2m"}})", R"({"requests":{"cpu":0.0009}})",
+                            R"({"limits":{"cpu":0}})", R"({"limits":{"cpu":"-1"}})",
+                            R"({"requests":{"cpu":"400m"},"limits":{"cpu":"399m"}})",
+                            R"({"requests":{"cpu":"1e20"}})", R"({"requests":{"cpu":"huge"}})"}) {
+        assert(parse_json(std::string(R"({"containers":[{"resources":)") + bad + "}]}", spec, error));
+        assert(validate_pod_resources(spec).find(".cpu") != std::string::npos);
+    }
+    StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = create_radix_store(opts);
+    auto node = [&](const std::string& name, const std::string& cpu) {
+        store->put("/registry/nodes/" + name, R"({"kind":"Node","metadata":{"name":")" + name +
+            R"("},"status":{"conditions":[{"type":"Ready","status":"True"}],"capacity":{"cpu":"8"},)"
+            R"("allocatable":{"memory":"2Mi","cpu":")" + cpu + R"("}}})", true);
+    };
+    auto pod = [](const std::string& cpu) {
+        return R"({"kind":"Pod","metadata":{"name":"test","namespace":"default"},"spec":{"containers":[)"
+            R"({"name":"c","resources":{"limits":{"cpu":")" + cpu + R"("}}}]}})";
+    };
+    auto sched = create_scheduler(*store);
+    node("c3", "1");
+    auto first = pod("750m");
+    assert(sched->create_pod("/registry/pods/default/test", first).ok());
+    node("c3", "1000m");  // a newer Node report cannot release a binding
+    assert(calculate_node_allocated_resources(*store, "c3").cpu_milli == 750);
+    assert(sched->pick_node(pod("250m"), "").target_node == "c3");
+    const auto rejected = sched->pick_node(pod("251m"), "");
+    assert(!rejected.scheduled && rejected.failure_reason.find("Insufficient cpu") != std::string::npos);
+    node("s3", "2");
+    assert(sched->pick_node(pod("250m"), "").target_node == "s3");
+    SchedulerConfig config;
+    config.strategy = ScoringStrategy::BestFit;
+    assert(create_scheduler(*store, config)->pick_node(pod("250m"), "").target_node == "c3");
+    assert(parse_json(first, spec, error));
+    JsonValue status;
+    assert(parse_json(R"({"phase":"Succeeded"})", status, error));
+    spec.set("status", status);
+    store->put("/registry/pods/default/test", spec.to_string(), true);
+    assert(sched->pick_node(pod("1"), "s3").target_node == "c3");
+    node("c3", "1.1m");
+    assert(!sched->pick_node(pod("1m"), "s3").scheduled);
+}
+
 void test_predicates() {
     std::cout << "[RUN] test_predicates" << std::endl;
 
@@ -623,6 +677,7 @@ int main() {
     test_pod_count_limit();
     test_quantity_parser();
     test_memory_defaults();
+    test_cpu_reservations();
     test_predicates();
     test_scheduler_atomic_binding();
     test_deleted_node_reconciliation();

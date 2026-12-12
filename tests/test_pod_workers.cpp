@@ -56,6 +56,39 @@ static runtime::DeploySpec spec(std::vector<std::pair<std::string, std::string>>
     return s;
 }
 
+// On a board with only one interpreter, a throttled Pod must give other
+// Pods a turn. Its queued events stay ordered, including the one that
+// switches the busy loop off. Exercise both kinds of event dispatcher.
+static void test_cpu_sharing(runtime::WasmRuntime& rt, const std::vector<uint8_t>& wasm) {
+    const std::string limited = "default/limited", peer = "default/peer";
+    auto noisy = spec({{"SPIN_MS", "80"}}, 0, {"limited.in"});
+    noisy.cpu_limit_milli = 100;
+    k32test::deploy(rt, peer, wasm, 65536, "", spec({}, 0, {"peer.in"}));
+    k32test::deploy(rt, limited, wasm, 65536, "", noisy);
+    auto& host = AppPodHost::instance();
+    assert(wait_for([&] {
+        if (!host.worker_count()) host.tick(limited, 0);
+        auto res = k32test::call_pod(limited, "/stats");
+        if (res.status != 429) return false;
+        assert(res.ended && res.body.find("cpu_throttled") != std::string::npos);
+        assert(res.headers.find("Retry-After: ") != std::string::npos);
+        return true;
+    }, 3000));
+    auto publish = [](const char* topic, const std::string& text) {
+        ipc::ChannelManager::instance().publish("test/driver", topic,
+            reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    };
+    for (auto value : {"spin 0", "1", "2", "3"}) publish("limited.in", value);
+    publish("peer.in", "1");
+    assert(wait_for([&] { return json_num(stats(peer), "events") == 1; }, 3000));
+    assert(wait_for([&] {
+        const auto data = stats(limited);
+        return json_num(data, "events") == 3 && json_num(data, "disorder") == 0;
+    }, 5000));
+    assert(rt.terminate(limited));
+    assert(rt.terminate(peer));
+}
+
 // Both workers must reach a service call from inside their first tick
 // before either call can finish. A single worker cannot pass this barrier,
 // regardless of how much CPU time the test process gets on the host.
@@ -186,6 +219,7 @@ int main() {
     // finish even while that thread is waiting on a live subscription.
     {
         runtime::WasmRuntime single;
+        test_cpu_sharing(single, wasm);
         const std::string id = "default/single";
         k32test::deploy(single, id, wasm, 65536, "", spec({}, -1, {"single.in"}));
         const uint8_t seq = '1';
@@ -202,6 +236,7 @@ int main() {
     assert(AppPodHost::instance().worker_count() == 2);
 
     runtime::WasmRuntime rt;
+    test_cpu_sharing(rt, wasm);
     test_parallel(rt, wasm);
     test_balance(rt, wasm);
     test_calls(rt, wasm);

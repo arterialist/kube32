@@ -29,6 +29,7 @@
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
+#include "models/resources.hpp"
 #include "models/label_selector.hpp"
 #include "models/service.hpp"
 #include "runtime/wasm_runtime.hpp"
@@ -1684,6 +1685,26 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
     return resp;
 }
 
+// A running Wasm instance retains its admitted budget. Do not let an API
+// edit silently change the reservation while the kubelet runs the old one.
+using CpuResources = std::vector<std::pair<uint64_t, uint64_t>>;
+static CpuResources container_cpus(const models::JsonValue* spec) {
+    CpuResources values;
+    const auto* containers = spec ? spec->get("containers") : nullptr;
+    if (containers) {
+        size_t i = 0;
+        for (const auto& c : containers->arr_val) {
+            const auto cpu = models::container_cpu(c);
+            if (cpu.request || cpu.limit) {
+                values.resize(i + 1);
+                values[i] = {cpu.request, cpu.limit};
+            }
+            ++i;
+        }
+    }
+    return values;
+}
+
 static std::string pod_spec_error(const models::JsonValue& object, bool is_template = false,
                                   const std::shared_ptr<const models::ProbePlan>* previous = nullptr,
                                   const models::PodVolume* old_volume = nullptr, std::string_view claim_template = {}) {
@@ -2238,10 +2259,15 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             const models::FinalizerGuard guard(meta, true);
             std::shared_ptr<const models::ProbePlan> before_probes;
             models::PodVolume before_volume;
+            CpuResources before_cpu;
+            bool bound = false;
             const auto ordinal = status_only ? std::vector<std::string>{} : models::stateful_identity(target);
             models::VolumeBinding binding;
             std::string volume_node;
             if (!status_only && target.get("spec")) {
+                const auto node = target.get("spec")->get_string("nodeName");
+                bound = !node.empty() && node != "<none>";
+                if (bound) before_cpu = container_cpus(target.get("spec"));
                 models::parse_probes(*target.get("spec"), before_probes);
                 models::parse_volume(*target.get("spec"), before_volume);
                 binding = models::volume_binding(target);
@@ -2285,6 +2311,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 else target.remove("status");
                 if (auto why = pod_spec_error(target, false, &before_probes, &before_volume); !why.empty())
                     return make_status(422, "Invalid", why);
+                if (bound && before_cpu != container_cpus(target.get("spec")))
+                    return make_status(422, "Invalid", "Replace the bound Pod to change its CPU request or limit");
                 if (ordinal != models::stateful_identity(target))
                     return make_status(422, "Invalid", "The StatefulSet Pod identity and binding are immutable");
                 if (binding != models::volume_binding(target) ||

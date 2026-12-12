@@ -13,6 +13,21 @@
 
 namespace kube32::runtime {
 
+// One bucket per limited runtime. Convert CPU microseconds to wall time at
+// the configured rate. Up to 100 ms of credit absorbs short bursts. Neither
+// polling a waiting Pod nor spending time asleep consumes credit.
+class PodCpuBudget {
+public:
+    explicit PodCpuBudget(uint32_t milli) : milli_(milli) {}
+    void charge(uint64_t cpu_us, uint64_t now_us);
+    uint64_t delay_us(uint64_t now_us) const;
+    uint32_t delay_ms() const;
+
+private:
+    uint32_t milli_;
+    std::atomic<uint64_t> finish_us_{0};
+};
+
 // The calling thread's CPU time from construction to finish(). Regions nest
 // on one thread (a pod calling a pod of the same node, on the caller's
 // thread): each counts its own time only, the callee's goes to the callee.
