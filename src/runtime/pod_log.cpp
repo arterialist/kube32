@@ -77,7 +77,7 @@ public:
         osal::UniqueLock<osal::Mutex> lock(mutex_);
         stopping_ = true;
         cv_.notify_all();
-        cv_.wait_for(lock, 10000, [this]() { return !running_; });
+        cv_.wait(lock, [this]() { return !running_; });
     }
 
     void append(const std::string& dir, const std::string& file, std::string text) { push(Op{Op::Append, dir, file, std::move(text), nullptr}); }
@@ -360,19 +360,22 @@ PodLogStore& PodLogStore::apiserver() {
 }
 
 void PodLogStore::enable_persistence(std::function<std::string()> root, size_t file_limit_bytes) {
-    std::unique_ptr<PodLogDisk> previous;
+    auto next = std::make_shared<PodLogDisk>(std::move(root), file_limit_bytes, [this]() { collect_pending(10000); });
     {
         osal::LockGuard guard(mutex_);
-        previous = std::move(disk_);
-        disk_ = std::make_unique<PodLogDisk>(std::move(root), file_limit_bytes, [this]() { collect_pending(10000); });
+        for (auto& kv : rings_) hand_to_disk_locked(kv.first, kv.second);
+        disk_.swap(next);
     }
     // Destroyed unlocked: its writer may be collecting lines, which takes mutex_
-    previous.reset();
 }
 
 bool PodLogStore::persistence_enabled() const {
-    osal::LockGuard guard(mutex_);
-    return disk_ != nullptr && disk_->available();
+    std::shared_ptr<PodLogDisk> disk;
+    {
+        osal::LockGuard guard(mutex_);
+        disk = disk_;
+    }
+    return disk && disk->available();
 }
 
 void PodLogStore::hand_to_disk_locked(const std::string& pod_key, Entry& e) {
@@ -390,11 +393,11 @@ void PodLogStore::collect_pending(uint64_t min_age_ms) {
 }
 
 void PodLogStore::flush_persisted() {
-    collect_pending(0);
-    PodLogDisk* disk = nullptr;
+    std::shared_ptr<PodLogDisk> disk;
     {
         osal::LockGuard guard(mutex_);
-        disk = disk_.get();
+        disk = disk_;
+        for (auto& kv : rings_) hand_to_disk_locked(kv.first, kv.second);
     }
     if (disk) disk->sync();
 }
@@ -404,15 +407,15 @@ void PodLogStore::remove_persisted(const std::string& pod_key) {
     if (!disk_) return;
     auto it = rings_.find(pod_key);
     if (it != rings_.end()) it->second.disk_pending.clear();
-    disk_->remove_dir(log_dir_name(pod_key));
+    if (disk_->available()) disk_->remove_dir(log_dir_name(pod_key));
 }
 
 bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& container, bool previous, size_t tail,
                                  std::vector<PodLogRecord>& out) {
-    PodLogDisk* disk = nullptr;
+    std::shared_ptr<PodLogDisk> disk;
     {
         osal::LockGuard guard(mutex_);
-        disk = disk_.get();
+        disk = disk_;
         auto it = rings_.find(pod_key);
         if (disk && it != rings_.end()) hand_to_disk_locked(pod_key, it->second);   // the file is complete when read
     }
@@ -471,6 +474,7 @@ PodLogStore::Entry& PodLogStore::entry_locked(const std::string& pod_key) {
             for (auto e = rings_.begin(); e != rings_.end(); ++e) {
                 if (e->second.last_write_ms < victim->second.last_write_ms) victim = e;
             }
+            hand_to_disk_locked(victim->first, victim->second);
             rings_.erase(victim);
         }
         it = rings_.emplace(pod_key, Entry(ring_capacity_)).first;
@@ -500,7 +504,7 @@ void PodLogStore::set_previous_capacity(size_t bytes) {
 void PodLogStore::start_instance_locked(const std::string& pod_key, Entry& e, uint32_t instance) {
     if (disk_) {
         hand_to_disk_locked(pod_key, e);
-        disk_->rotate(log_dir_name(pod_key), log_file_name(pod_key, e.container));
+        if (disk_->available()) disk_->rotate(log_dir_name(pod_key), log_file_name(pod_key, e.container));
     }
     auto prev = std::make_unique<PodLogRing>(previous_capacity_);
     std::vector<PodLogRecord> recs;
@@ -522,7 +526,7 @@ bool PodLogStore::accept_shipped(const std::string& pod_key, uint64_t epoch, con
         // A new pod object under this name: nothing kept so far is its log
         if (!e.pod_uid.empty()) {
             e.disk_pending.clear();
-            if (disk_) disk_->remove_dir(log_dir_name(pod_key));
+            if (disk_ && disk_->available()) disk_->remove_dir(log_dir_name(pod_key));
             e.ring = PodLogRing(e.ring.capacity(), e.ring.last_seq() + 1);
             e.previous.reset();
             e.container = std::string(container);

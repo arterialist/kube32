@@ -81,8 +81,7 @@ private:
 
 class PodLogDisk;
 
-// The node's storage root for container logs (hal::node_storage_root(): the
-// microSD card, else the internal flash partition). Empty when it has none.
+// ESP32 logs only go to a microSD card. The simulator can use its data dir.
 std::string pod_log_storage_root();
 
 class PodLogStore {
@@ -130,7 +129,7 @@ public:
     // Persists shipped lines under `root()` (evaluated on every write; empty
     // means no storage, nothing is written). Each file is kept under
     // `file_limit_bytes` by dropping its oldest half. Lines are written in
-    // batches (1 KiB or 10 s). All disk I/O runs on one writer thread whose
+    // batches (4 KiB or 10 s). All disk I/O runs on one writer thread whose
     // stack is in internal RAM, as flash access requires on the ESP32-S3.
     void enable_persistence(std::function<std::string()> root, size_t file_limit_bytes = 32 * 1024);
     bool persistence_enabled() const;
@@ -175,7 +174,8 @@ private:
     size_t ring_capacity_{2048};
     size_t previous_capacity_{1024};
     size_t max_pods_{8};
-    std::unique_ptr<PodLogDisk> disk_;
+    // A read or flush can outlive a storage root change.
+    std::shared_ptr<PodLogDisk> disk_;
 };
 
 // Renders a log line the way kubectl expects: optional RFC 3339 prefix.
