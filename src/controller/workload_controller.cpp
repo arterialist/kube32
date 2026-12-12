@@ -1,6 +1,7 @@
 #include "controller/workload_controller.hpp"
 #include "controller/finalization.hpp"
 #include "controller/cronjob_controller.hpp"
+#include "controller/controller_revision.hpp"
 #include "controller/namespace_controller.hpp"
 #include "controller/resource_quota.hpp"
 #include "controller/disruption_budget.hpp"
@@ -29,17 +30,7 @@ static models::JsonValue jbool(bool v) { return models::JsonValue{models::JsonTy
 static models::JsonValue jobj() { models::JsonValue o; o.type = models::JsonType::Object; return o; }
 
 static const char* const kHostnameLabel = "kubernetes.io/hostname";
-static const char* const kRevisionLabel = "controller-revision-hash";
-
-// Revision of a DaemonSet's pod template (FNV-1a, kube's no-vowel alphabet)
-static std::string template_revision(const std::string& template_json) {
-    uint32_t h = 2166136261u;
-    for (unsigned char c : template_json) { h ^= c; h *= 16777619u; }
-    static const char* alphabet = "bcdfghjklmnpqrstvwxz2456789";
-    std::string out;
-    for (int i = 0; i < 10; ++i) { out += alphabet[h % 27]; h /= 27; if (h == 0) h = 2166136261u ^ static_cast<uint32_t>(i); }
-    return out;
-}
+using models::kRevisionLabel;
 
 // Parse an index without a sign, a partial conversion or integer wrap.
 static int32_t index_annotation(const models::JsonValue* annotations, const char* key, int32_t missing) {
@@ -384,6 +375,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         }
     }
 
+    collect_controller_revisions(store_, "DaemonSet", live);
     availability_.finish_pass();
     for (auto it = daemon_retries_.begin(); it != daemon_retries_.end();) {
         if (!it->second.seen) it = daemon_retries_.erase(it);
@@ -408,6 +400,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
 
 void WorkloadController::reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
                                              std::vector<PodView>& pods, uint64_t now_ms) {
+    const bool defaulted = models::default_daemonset(ds);
     models::DaemonSetPolicy policy;
     if (!models::daemonset_policy(ds, policy).empty()) return;
     std::string err;
@@ -448,7 +441,18 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
     });
     if (!read.ok() || !complete) return;
 
-    const std::string revision = template_revision(tmpl->to_string());
+    std::set<std::string> in_use;
+    for (const auto& p : pods) {
+        if (p.owner_kind == "DaemonSet" && p.owner_uid == uid && !p.revision.empty()) in_use.insert(p.revision);
+    }
+    std::string revision;
+    auto saved = record_controller_revision(store_, ds, "DaemonSet", policy.history_limit, in_use, revision);
+    if (!saved.ok()) {
+        record("DaemonSet", "apps/v1", name, ns, uid, "FailedCreate",
+               "Could not record ControllerRevision: " + saved.message, true);
+        trigger_.wake_at(now_ms + 5000);
+        return;
+    }
     const int64_t desired = static_cast<int64_t>(boards.size());
     const auto max_surge = policy.surge.count(desired, true);
     const auto max_unavailable = policy.unavailable.count(desired, true);
@@ -575,7 +579,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
     status.set("numberAvailable", jnum(static_cast<double>(available)));
     if (desired > available) status.set("numberUnavailable", jnum(static_cast<double>(desired - available)));
     const models::JsonValue* prev = ds.get("status");
-    if (!prev || prev->to_string() != status.to_string()) {
+    if (defaulted || !prev || prev->to_string() != status.to_string()) {
         ds.set("status", std::move(status));
         store_.put_extended(key, ds.to_string(), true, true, version);
     }

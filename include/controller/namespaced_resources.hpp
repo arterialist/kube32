@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/cronjob.hpp"
+#include "models/daemonset.hpp"
 #include "models/deployment.hpp"
 #include "models/migration.hpp"
 #include "models/rbac.hpp"
@@ -28,6 +29,7 @@ inline constexpr NamespacedResource kNamespacedResources[] = {
     {"/registry/daemonsets/", "daemonsets.apps", SweepStage::Owners},
     {"/registry/deployments/", "deployments.apps", SweepStage::Owners},
     {models::kReplicaSets, "replicasets.apps", SweepStage::Owners},
+    {models::kControllerRevisions, "controllerrevisions.apps", SweepStage::Owners},
     {models::kRoleBindings, "rolebindings.rbac.authorization.k8s.io", SweepStage::Owners},
     {models::kRoles, "roles.rbac.authorization.k8s.io", SweepStage::Owners},
     {models::kServiceAccounts, "serviceaccounts", SweepStage::Owners},

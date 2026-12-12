@@ -2,6 +2,7 @@
 #include "api/route_handler.hpp"
 #include "controller/workload_controller.hpp"
 #include "mem/monotonic_arena.hpp"
+#include "models/daemonset.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -14,6 +15,7 @@ using models::JsonValue;
 namespace {
 const std::string sets = "/apis/apps/v1/namespaces/default/daemonsets";
 const std::string agent = sets + "/agent";
+const std::string revisions = "/apis/apps/v1/namespaces/default/controllerrevisions";
 const std::string pods = "/registry/pods/default/";
 constexpr auto surge = R"("minReadySeconds":5,"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":0,"maxSurge":"25%"}})";
 constexpr auto v2 = R"({"spec":{"template":{"spec":{"containers":[{"name":"probe","image":"v2"}]}}}})";
@@ -105,6 +107,8 @@ void admission() {
     Cluster c;
     for (const auto* bad : {
             R"("minReadySeconds":-1)", R"("minReadySeconds":0.5)",
+            R"("revisionHistoryLimit":-1)", R"("revisionHistoryLimit":1.5)",
+            R"("revisionHistoryLimit":"1")", R"("revisionHistoryLimit":2147483648)",
             R"("updateStrategy":{"type":"Recreate"})",
             R"("updateStrategy":{"type":"OnDelete","rollingUpdate":{}})",
             R"("updateStrategy":{"rollingUpdate":{"maxSurge":1}})",
@@ -134,6 +138,111 @@ void admission() {
     assert(changed.status_code == 200 && parse(changed.body).get("metadata")->get_int("generation") == 1);
     assert(c.status().get_int("numberReady") == 0);
     assert(c.call(HttpMethod::Put, agent, created.body).status_code == 409);
+}
+
+std::map<int64_t, JsonValue> history(Cluster& c) {
+    auto response = c.call(HttpMethod::Get, revisions + "?labelSelector=app%3Dagent");
+    assert(response.status_code == 200);
+    auto list = parse(response.body);
+    assert(list.get_string("kind") == "ControllerRevisionList");
+    std::map<int64_t, JsonValue> result;
+    for (auto& doc : list.get_mut("items")->arr_val) {
+        auto n = doc.get_int("revision");
+        assert(n > 0 && result.emplace(n, std::move(doc)).second);
+    }
+    return result;
+}
+
+void revision_history() {
+    Cluster c(1);
+    auto created = c.create(R"("updateStrategy":{"type":"OnDelete"},"revisionHistoryLimit":0)");
+    assert(created.status_code == 201);
+    assert(c.call(HttpMethod::Patch, agent,
+                  R"({"metadata":{"annotations":{"kubernetes.io/change-cause":"factory setup"}}})").status_code == 200);
+    c.at(0);
+    const auto original = history(c).at(1);
+    assert(models::has_owner(original, "DaemonSet", parse(created.body).get("metadata")->get_string("uid")));
+    const auto& meta = *original.get("metadata");
+    assert(meta.get("annotations")->get_string("kubernetes.io/change-cause") == "factory setup");
+    const auto path = revisions + "/" + meta.get_string("name");
+    assert(c.call(HttpMethod::Post, revisions, "{}").status_code == 405);
+    for (auto verb : {HttpMethod::Put, HttpMethod::Patch, HttpMethod::Delete})
+        assert(c.call(verb, path, "{}").status_code == 405);
+    assert(c.call(HttpMethod::Get, path).status_code == 200);
+    const auto* tmpl = original.get("data")->get("spec")->get("template");
+    assert(tmpl->get_string("$patch") == "replace");
+    auto first = c.find("a", "v1");
+    assert(!first.empty());
+    const auto hash = meta.get("labels")->get_string(models::kRevisionLabel);
+    assert(!hash.empty() && c.all().at(first).get("metadata")->get("labels")->get_string(models::kRevisionLabel) == hash);
+    c.at(10);
+    assert(history(c).at(1).get("metadata")->get_string("resourceVersion") == meta.get_string("resourceVersion"));
+
+    assert(c.call(HttpMethod::Patch, agent, v2).status_code == 200);
+    c.at(20);
+    assert(history(c).size() == 2 && !c.terminating(first));  // OnDelete keeps the running template
+    // Reordered JSON fields still identify revision 1. Rollback promotes
+    // it to revision 3 without recreating the Pod or leaving a duplicate.
+    assert(c.call(HttpMethod::Patch, agent,
+                  R"({"spec":{"template":{"spec":{"containers":[{"image":"v1","name":"probe"}]}}}})").status_code == 200);
+    c.at(30);
+    const auto items = history(c);
+    assert(items.size() == 1 && items.at(3).get("metadata")->get_string("uid") == meta.get_string("uid"));
+    assert(c.find("a", "v1") == first && !c.terminating(first));
+    assert(c.call(HttpMethod::Patch, agent, v2).status_code == 200);
+    c.at(40);
+    assert(history(c).size() == 2);
+    assert(c.store->remove(first).ok());
+    c.at(50);
+    assert(!c.find("a", "v2").empty() && history(c).size() == 1 && history(c).count(4));
+}
+
+void revision_quota_and_recreation() {
+    Cluster c(1);
+    const std::string quotas = "/api/v1/namespaces/default/resourcequotas";
+    assert(c.call(HttpMethod::Post, quotas,
+                  R"({"metadata":{"name":"history"},"spec":{"hard":{"count/controllerrevisions.apps":"1"}}})").status_code == 201);
+    assert(c.create("").status_code == 201);
+    c.at(0);
+    c.ready_all();
+    const auto first = c.find("a", "v1");
+    const auto old = history(c).at(1);
+    assert(c.call(HttpMethod::Patch, agent, v2).status_code == 200);
+    c.at(10);
+    assert(history(c).size() == 1 && c.all().size() == 1 && !c.terminating(first));
+    assert(c.call(HttpMethod::Delete, quotas + "/history").status_code == 200);
+    c.at(20);
+    assert(history(c).count(2) && c.terminating(first));
+    // Recreate before the next sweep. Neither the old revision nor a
+    // draining Pod may be adopted by a new owner with the same name.
+    assert(c.call(HttpMethod::Delete, agent).status_code == 200);
+    auto fresh = c.create("");
+    assert(fresh.status_code == 201);
+    c.at(30);
+    auto items = history(c);
+    assert(items.size() == 1 && models::has_owner(items.at(1), "DaemonSet", parse(fresh.body).get("metadata")->get_string("uid")));
+    assert(items.at(1).get("metadata")->get_string("name") != old.get("metadata")->get_string("name"));
+    assert(c.call(HttpMethod::Delete, agent).status_code == 200);
+    c.at(40);
+    assert(history(c).empty());
+}
+
+void bounded_history() {
+    Cluster c(0);
+    assert(c.create("").status_code == 201);
+    c.at(0);
+    for (int i = 2; i <= 13; ++i) {
+        auto image = R"({"spec":{"template":{"spec":{"containers":[{"name":"probe","image":"v)" +
+            std::to_string(i) + R"("}]}}}})";
+        assert(c.call(HttpMethod::Patch, agent, image).status_code == 200);
+        c.at(i);
+    }
+    auto items = history(c);
+    assert(items.size() == 11 && items.count(3) && items.count(13));
+    assert(c.call(HttpMethod::Patch, agent, R"({"spec":{"revisionHistoryLimit":1}})").status_code == 200);
+    c.at(20);
+    items = history(c);
+    assert(items.size() == 2 && items.count(12) && items.count(13));
 }
 
 void surge_handoff() {
@@ -287,6 +396,9 @@ void failed_sensor_backoff() {
 
 int main() {
     admission();
+    revision_history();
+    revision_quota_and_recreation();
+    bounded_history();
     surge_handoff();
     replace_after_stop();
     on_delete_and_policy_switch();

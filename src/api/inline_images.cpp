@@ -1,5 +1,6 @@
 #include "api/inline_images.hpp"
 #include "models/deployment.hpp"
+#include "models/daemonset.hpp"
 #include "models/cronjob.hpp"
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
@@ -23,7 +24,8 @@ constexpr char kDigestKey[] = "\"kube32.io/wasm-sha256\":";
 constexpr char kNotBase64[] = "metadata.annotations[kube32.io/wasm-base64]: Invalid value: the module is not base64";
 constexpr const char* kImagePrefix = "/images/";
 constexpr const char* kTemplateKinds[] = {
-    "/registry/pods/", "/registry/deployments/", models::kReplicaSets, "/registry/daemonsets/", "/registry/jobs/", models::kCronPrefix
+    "/registry/pods/", "/registry/deployments/", models::kReplicaSets, "/registry/daemonsets/",
+    models::kControllerRevisions, "/registry/jobs/", models::kCronPrefix
 };
 
 std::string image_key(const std::string& digest) { return kImagePrefix + digest; }
@@ -547,21 +549,27 @@ size_t InlineImages::collect_garbage() {
 size_t InlineImages::migrate() {
     size_t moved = 0;
     for (const char* prefix : kTemplateKinds) {
-        std::vector<std::string> objects, keys;
-        store_.list_extended(prefix, objects, &keys);
-        for (size_t i = 0; i < objects.size(); ++i) {
-            if (!carries_module(objects[i])) continue;
-            std::string out, why;
+        // The board may have a long history of templates. Keep only the
+        // keys of objects still carrying an inline module during boot.
+        std::vector<std::string> keys;
+        auto scan = store_.visit(prefix, [&](const std::string& key, const std::string& raw) {
+            if (carries_module(raw)) keys.push_back(key);
+            return true;
+        });
+        if (!scan.ok()) continue;
+        for (const auto& key : keys) {
+            std::string raw, out, why;
+            uint64_t version = 0;
+            if (!store_.get_extended(key, raw, &version).ok() || !version || !carries_module(raw)) continue;
             int status = 0;
-            const size_t before = objects[i].size();
-            if (admit(objects[i], false, out, status, why) && store_.put(keys[i], out, true).ok()) {
+            const size_t before = raw.size();
+            if (admit(raw, false, out, status, why) && store_.put_extended(key, out, true, true, version).ok()) {
                 ++moved;
-                std::printf("[API] %s: inline image moved to the image store (%zu -> %zu bytes)\n", keys[i].c_str(), before,
+                std::printf("[API] %s: inline image moved to the image store (%zu -> %zu bytes)\n", key.c_str(), before,
                             out.size());
             } else {
-                std::printf("[API] %s: inline image kept in the object: %s\n", keys[i].c_str(), why.c_str());
+                std::printf("[API] %s: inline image kept in the object: %s\n", key.c_str(), why.c_str());
             }
-            std::string().swap(objects[i]);
         }
     }
     if (moved) store_.commit();

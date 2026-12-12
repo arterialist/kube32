@@ -252,6 +252,25 @@ Set the budgets under `spec.updateStrategy.rollingUpdate`. Exactly one must be p
 
 `numberReady` and `numberAvailable` count boards once during overlap. A Pod becomes available after staying Ready for `spec.minReadySeconds`, as measured by the [control plane](../api-reference.md#pod-status). The controller counts the update after the replacement binds and the old copy leaves. A terminal failure keeps its logs for five seconds before replacement. Repeated failures on that board double the delay up to five minutes. Recovery or a new template resets the delay.
 
+#### Inspect and undo a driver update
+
+The control plane saves the Pod template as an `apps/v1` ControllerRevision before it replaces a driver. Use the DaemonSet selector to see its revisions. The example below assumes the namespace still contains `board-temperature` and you have rolled it out at least twice.
+
+```sh
+kubectl get controllerrevisions -l app=board-temperature
+kubectl rollout history daemonset/board-temperature
+kubectl rollout history daemonset/board-temperature --revision=1
+kubectl rollout undo daemonset/board-temperature --to-revision=1 --dry-run=server
+kubectl rollout undo daemonset/board-temperature --to-revision=1
+kubectl rollout status daemonset/board-temperature --timeout=120s
+```
+
+Choose a revision number from the history. Omit `--to-revision` to return to the previous template. The restored template takes the next revision number and keeps its original hash. A rollback restores the image, probes, device requests, environment and other Pod template fields. The update strategy and external ConfigMaps keep their current values. With `OnDelete`, delete each Pod when its board is ready for the restored template.
+
+`spec.revisionHistoryLimit` defaults to 10 older templates. The example keeps two to save flash. A limit of zero retains the current template and any still referenced by live or draining Pods. Archived templates keep their inline Wasm modules available across a control plane reboot. Deleting the DaemonSet releases its history.
+
+If you use `count/controllerrevisions.apps` in a ResourceQuota, leave room for the next revision while the old Pods are running. If the control plane cannot store a revision, it emits a `FailedCreate` event and leaves the existing drivers running. Check `kubectl describe daemonset/board-temperature` for the reason.
+
 ### Job
 
 [Run a batch on boards](https://github.com/arterialist/kube32/blob/main/examples/indexed-job.json) with `batch/v1`. The manifest includes a [Rust program](https://github.com/arterialist/kube32/blob/main/sdk/rust/examples/sensor-batch/src/lib.rs) and four channels of sample readings. Each Pod computes the mean and peak of one channel. The example runs two Pods at a time and asks the scheduler to spread them across hostnames. An entry point needs PSRAM. One board with room for a Pod is enough.

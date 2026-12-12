@@ -31,7 +31,7 @@ BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 NAMESPACES = "/api/v1/namespaces"
 
 
-def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None):
+def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None, strategic=False):
     if pod:
         port = POD_PORT
     headers = {"X-Kube32-Pod": "default/" + pod} if pod else {}
@@ -39,6 +39,8 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
         headers["Content-Type"] = "application/json"
         if method == "PATCH":
             headers["Content-Type"] = "application/json-patch+json" if isinstance(body, list) else "application/merge-patch+json"
+            if strategic:
+                headers["Content-Type"] = "application/strategic-merge-patch+json"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request(method, path, json.dumps(body) if body is not None else None, headers)
@@ -352,6 +354,57 @@ def check_image_placement(control, worker, cp, node):
     request(PODS + "/worker-image", "DELETE")
     wait_for("the C3 to release its module", lambda: not request(PODS)["items"], control, worker)
     print("S3 selected a worker-only module by digest and refused a mismatched build", flush=True)
+
+
+def check_driver_history(control, worker, node):
+    sets = "/apis/apps/v1/namespaces/default/daemonsets"
+    records = "/apis/apps/v1/namespaces/default/controllerrevisions"
+    path = sets + "/driver"
+    labels = {"app": "driver"}
+    image = "embedded/echo:v1"
+    created = request(sets, "POST", {
+        "apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"name": "driver"},
+        "spec": {"revisionHistoryLimit": 1, "selector": {"matchLabels": labels},
+                 "template": {"metadata": {"labels": labels}, "spec": {
+                     "nodeSelector": {"kubernetes.io/arch": "riscv32"}, "terminationGracePeriodSeconds": 1,
+                     "containers": [{"name": "sensor", "image": image, "resources": {"limits": {"memory": "32Ki"}}}]}}},
+    }, expected=201)
+
+    def active(tag):
+        doc = request(path)
+        status = doc.get("status", {})
+        if (status.get("observedGeneration") != doc["metadata"]["generation"] or
+                status.get("numberAvailable") != 1 or status.get("updatedNumberScheduled") != 1):
+            return None
+        group = request(PODS + "?labelSelector=app%3Ddriver")["items"]
+        if len(group) != 1:
+            return None
+        pod = group[0]
+        if ready(pod) and pod["spec"]["nodeName"] == node and pod["spec"]["containers"][0]["image"] == tag:
+            return pod
+
+    def history():
+        return {r["revision"]: r for r in request(records + "?labelSelector=app%3Ddriver")["items"]}
+
+    first = wait_for("one DaemonSet Pod on the C3", lambda: active(image), control, worker)
+    original = history()[1]
+    if original["metadata"]["ownerReferences"][0]["uid"] != created["metadata"]["uid"]:
+        raise RuntimeError("The S3 recorded a revision for the wrong DaemonSet")
+    next_tag = "embedded/echo:v2"
+    request(path, "PATCH", {"spec": {"template": {"metadata": {"labels": {"updated": "yes"}},
+            "spec": {"containers": [{"name": "sensor", "image": next_tag}]}}}}, strategic=True)
+    wait_for("the C3 to serve the second driver", lambda: active(next_tag), control, worker)
+    request(path, "PATCH", original["data"], strategic=True)
+    restored = wait_for("the C3 to serve the restored driver", lambda: active(image), control, worker)
+    records_by_id = history()
+    if (set(records_by_id) != {2, 3} or records_by_id[3]["metadata"]["uid"] != original["metadata"]["uid"] or
+            first["metadata"]["uid"] == restored["metadata"]["uid"] or "updated" in restored["metadata"]["labels"] or
+            request("/driver", pod=restored["metadata"]["name"]).get("requests") != 1):
+        raise RuntimeError("Unexpected DaemonSet revision or Pod state after rollback")
+    request(path, "DELETE")
+    wait_for("the S3 to clean up driver Pods and revisions",
+             lambda: not history() and not request(PODS)["items"], control, worker)
+    print("S3 rolled back a DaemonSet driver and C3 served the restored Pod", flush=True)
 
 
 def exercise(control, worker, cp, monitor, partitions):
@@ -672,6 +725,7 @@ def exercise(control, worker, cp, monitor, partitions):
     print("C3 stopped the old task and reassigned GPIO 0 before external cleanup finished", flush=True)
     request(PODS + "/pin-next", "DELETE")
     wait_for("the C3 to release its pin owner", lambda: not request(PODS)["items"], control, worker)
+    check_driver_history(control, worker, node)
 
 
 def serve_local(control, node):

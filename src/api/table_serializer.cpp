@@ -55,6 +55,7 @@ constexpr Table kGeneric[] = {
     {"PodDisruptionBudget", {"NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"}},
     {"Job", {"NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"ReplicaSet", {"NAME", "DESIRED", "CURRENT", "READY", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
+    {"ControllerRevision", {"NAME", "CONTROLLER", "REVISION", "AGE"}},
     {"DaemonSet", {"NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "NODE SELECTOR", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"PersistentVolumeClaim", {"NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "AGE", {"NODE", true}}},
     {"CronJob", {"NAME", "SCHEDULE", "TIMEZONE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
@@ -585,6 +586,16 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         } else if (kind == "NetworkPolicy") {
             const models::JsonValue* spec = doc.get("spec");
             cells = {name, models::format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
+        } else if (kind == "ControllerRevision") {
+            std::string controller = "<none>";
+            if (const auto* refs = meta ? meta->get("ownerReferences") : nullptr) {
+                for (const auto& ref : refs->arr_val) {
+                    if (!ref.get_bool("controller")) continue;
+                    controller = ref.get_string("kind") + "/" + ref.get_string("name");
+                    break;
+                }
+            }
+            cells = {name, controller, std::to_string(doc.get_int("revision")), age};
         } else if (kind == "Job" || kind == "DaemonSet" || kind == "ReplicaSet" || kind == "CronJob") {
             workload_cells(cells, kind, doc, name, age);
         } else if (kind == "PodDisruptionBudget") {

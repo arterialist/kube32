@@ -899,6 +899,17 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
                 else return match;
                 match.resource_name = item.substr(0, slash);
                 return match;
+            } else if (rest == "controllerrevisions" || rest.rfind("controllerrevisions/", 0) == 0) {
+                if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                if (rest == "controllerrevisions") {
+                    match.category = RouteCategory::ControllerRevisionsNsCollection;
+                } else {
+                    const auto item = rest.substr(sizeof("controllerrevisions/") - 1);
+                    if (!valid_resource_segment(item)) return match;
+                    match.category = RouteCategory::ControllerRevisionItem;
+                    match.resource_name = item;
+                }
+                return match;
             } else if (rest == "daemonsets") {
                 match.category = RouteCategory::DaemonSetsNsCollection;
                 return match;
@@ -996,6 +1007,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     // Root collections across namespaces
     if (path == "/api/v1/services") {
         match.category = RouteCategory::ServicesNsCollection;
+        return match;
+    }
+    if (path == "/apis/apps/v1/controllerrevisions") {
+        match.category = RouteCategory::ControllerRevisionsNsCollection;
         return match;
     }
     if (path == "/apis/apps/v1/replicasets") {
@@ -1559,6 +1574,8 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::ReplicaSetsNsCollection:
         case RouteCategory::ReplicaSetItem:
         case RouteCategory::ReplicaSetStatus:
+        case RouteCategory::ControllerRevisionsNsCollection:
+        case RouteCategory::ControllerRevisionItem:
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
         case RouteCategory::DaemonSetStatus:
@@ -1573,6 +1590,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             if (info.root == std::string_view(models::kReplicaSets) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "ReplicaSets are managed by their Deployment");
+            if (info.root == std::string_view(models::kControllerRevisions) &&
+                req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+                return make_status(405, "MethodNotAllowed", "ControllerRevisions are managed by their controller");
             if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus ||
                  match.category == RouteCategory::CronJobStatus) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
@@ -2685,6 +2705,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"DaemonSet", "apps/v1", "DaemonSetList", "daemonsets", "/registry/daemonsets/", true}; return true;
         case RouteCategory::ReplicaSetsNsCollection: case RouteCategory::ReplicaSetItem: case RouteCategory::ReplicaSetStatus:
             out = {"ReplicaSet", "apps/v1", "ReplicaSetList", "replicasets", models::kReplicaSets, true}; return true;
+        case RouteCategory::ControllerRevisionsNsCollection: case RouteCategory::ControllerRevisionItem:
+            out = {"ControllerRevision", "apps/v1", "ControllerRevisionList", "controllerrevisions", models::kControllerRevisions, true}; return true;
         case RouteCategory::JobsNsCollection: case RouteCategory::JobItem: case RouteCategory::JobStatus:
             out = {"Job", "batch/v1", "JobList", "jobs", "/registry/jobs/", true}; return true;
         case RouteCategory::CronJobsNsCollection: case RouteCategory::CronJobItem: case RouteCategory::CronJobStatus:
@@ -2748,6 +2770,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
         {"apis/apps/v1", "apps", "v1", "ReplicaSet", "replicasets", true},
+        {"apis/apps/v1", "apps", "v1", "ControllerRevision", "controllerrevisions", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
         {"apis/batch/v1", "batch", "v1", "CronJob", "cronjobs", true},
         {"apis/policy/v1", "policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", true},
@@ -3153,6 +3176,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::SecretItem ||
                           match.category == RouteCategory::ReplicaSetItem ||
                           match.category == RouteCategory::ReplicaSetStatus ||
+                          match.category == RouteCategory::ControllerRevisionItem ||
                           match.category == RouteCategory::DaemonSetItem ||
                           match.category == RouteCategory::DaemonSetStatus ||
                           match.category == RouteCategory::JobItem ||
@@ -3249,6 +3273,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 if (auto why = models::admit_claim(doc); !why.empty()) return make_status(422, "Invalid", why);
             }
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
+            if (match.category == RouteCategory::DaemonSetsNsCollection) models::default_daemonset(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection ||
                 match.category == RouteCategory::CronJobsNsCollection) {
                 if (auto why = workload_error(doc, info.kind); !why.empty())
@@ -3344,11 +3369,11 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (req.method == HttpMethod::Patch) {
             target = old_doc;
             if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
-            carry_server_fields(old_doc, target, false);
         } else {
             target = std::move(in);
-            carry_server_fields(old_doc, target, true);
         }
+        if (match.category == RouteCategory::DaemonSetItem) models::default_daemonset(target);
+        carry_server_fields(old_doc, target, req.method != HttpMethod::Patch);
         auto* meta = target.get_mut("metadata");
         if (!meta || !identity_matches(meta, write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), plural, name);

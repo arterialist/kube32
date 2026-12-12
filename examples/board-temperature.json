@@ -4,6 +4,7 @@
   "metadata": {"name": "board-temperature"},
   "spec": {
     "selector": {"matchLabels": {"app": "board-temperature"}},
+    "revisionHistoryLimit": 2,
     "minReadySeconds": 3,
     "updateStrategy": {
       "type": "RollingUpdate",

@@ -174,6 +174,7 @@ else()
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
         src/controller/deployment_history.cpp
+        src/controller/controller_revision.cpp
         src/controller/workload_controller.cpp
         src/controller/namespace_controller.cpp
         src/controller/finalization.cpp

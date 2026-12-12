@@ -86,6 +86,7 @@ constexpr Resource kAppsResources[] = {
     {"deployments", "deployment", "Deployment", kReadWrite, Namespaced | All, "deploy"},
     {"replicasets", "replicaset", "ReplicaSet", kReadOnly, Namespaced | All, "rs"},
     {"replicasets/status", "", "ReplicaSet", kGet},
+    {"controllerrevisions", "controllerrevision", "ControllerRevision", kReadOnly, Namespaced | All},
     {"daemonsets", "daemonset", "DaemonSet", kReadWrite, Namespaced | All, "ds"},
     {"daemonsets/status", "", "DaemonSet", kGet},
     {"deployments/status", "deployment", "Deployment", kStatus},

@@ -3,6 +3,31 @@
 
 namespace kube32::models {
 
+// kubectl rollout status checks the actual type on the wire. A controller
+// default alone leaves a DaemonSet without an explicit strategy unreadable.
+bool default_daemonset(JsonValue& doc) {
+    auto* spec = doc.get_mut("spec");
+    if (!spec || !spec->is_object()) return false;
+    bool changed = false;
+    if (const auto* limit = spec->get("revisionHistoryLimit"); !limit || limit->is_null()) {
+        spec->set("revisionHistoryLimit", JsonValue{JsonType::Number, false, 10, "", {}, {}});
+        changed = true;
+    }
+    auto* strategy = spec->get_mut("updateStrategy");
+    if (!strategy || strategy->is_null()) {
+        JsonValue update;
+        update.type = JsonType::Object;
+        spec->set("updateStrategy", std::move(update));
+        strategy = spec->get_mut("updateStrategy");
+    }
+    const auto* type = strategy->get("type");
+    if (strategy->is_object() && (!type || type->is_null() || (type->is_string() && type->str_val.empty()))) {
+        strategy->set("type", JsonValue{JsonType::String, false, 0, "RollingUpdate", {}, {}});
+        changed = true;
+    }
+    return changed;
+}
+
 std::string daemonset_policy(const JsonValue& doc, DaemonSetPolicy& out, const JsonValue* old) {
     out = DaemonSetPolicy{};
     const auto* spec = doc.get("spec");
@@ -25,7 +50,11 @@ std::string daemonset_policy(const JsonValue& doc, DaemonSetPolicy& out, const J
     if (meta && meta->get("deletionTimestamp") && !meta->get("deletionTimestamp")->is_null())
         return "spec.template.metadata.deletionTimestamp: cannot create a terminating Pod";
 
-    if (auto why = workload_selector(*spec, meta, old, "controller-revision-hash"); !why.empty()) return why;
+    if (auto why = workload_selector(*spec, meta, old, kRevisionLabel); !why.empty()) return why;
+    if (const auto* limit = spec->get("revisionHistoryLimit"); limit && !limit->is_null()) {
+        if (!valid_replica_count(*limit)) return "spec.revisionHistoryLimit: expected a non-negative integer";
+        out.history_limit = static_cast<int64_t>(limit->num_val);
+    }
 
     if (const auto* v = spec->get("minReadySeconds"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.minReadySeconds: expected a non-negative integer";

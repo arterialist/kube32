@@ -57,6 +57,7 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
 | `apps/v1` | ReplicaSet | `rs` | get, list, watch, read `status` | [Deployment rollout history and undo](deployments.md#inspect-and-undo-a-rollout). Managed by the Deployment controller |
 | `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | [One Pod per eligible board](architecture/scheduler.md#daemonset). Supports RollingUpdate with maxUnavailable or maxSurge, minReadySeconds and OnDelete. |
+| `apps/v1` | ControllerRevision | | get, list, watch | [Driver history and undo](architecture/scheduler.md#inspect-and-undo-a-driver-update). The owning controller manages these records. |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
 | `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete, read `status` | [Indexed tasks, work queues, suspension, deadlines, retries and cleanup](architecture/scheduler.md#job) |
 | `batch/v1` | CronJob | `cj` | get, list, watch, create, update, patch, delete, read `status` | [Recurring Jobs, time zones, missed starts, concurrency and history](architecture/scheduler.md#cronjob) |

@@ -53,6 +53,7 @@ set(KUBE32_APP_SRCS
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
     controller/deployment_history.cpp
+    controller/controller_revision.cpp
     controller/workload_controller.cpp
     controller/namespace_controller.cpp
     controller/finalization.cpp

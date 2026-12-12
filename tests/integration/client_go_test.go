@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -82,6 +83,7 @@ func TestAggregatedDiscovery(t *testing.T) {
 		{"v1/pods/eviction", "policy", "v1", "Eviction", true},
 		{"v1/serviceaccounts/token", "authentication.k8s.io", "v1", "TokenRequest", true},
 		{"apps/v1/deployments/scale", "autoscaling", "v1", "Scale", true},
+		{"apps/v1/controllerrevisions", "apps", "v1", "ControllerRevision", true},
 		{"batch/v1/cronjobs", "batch", "v1", "CronJob", true},
 		{"metrics.k8s.io/v1beta1/pods", "metrics.k8s.io", "v1beta1", "PodMetrics", true},
 		{"kube32.io/v1/firmwarerollouts", "kube32.io", "v1", "FirmwareRollout", false},
@@ -200,8 +202,9 @@ func TestPlacementOverProtobuf(t *testing.T) {
 	check("Deployment", deployment.Spec.Template)
 
 	zero, surge := intstr.FromInt32(0), intstr.FromString("20%")
+	history := int32(2)
 	ds := appsv1.DaemonSetSpec{
-		Selector: &metav1.LabelSelector{MatchLabels: tmpl.Labels}, Template: tmpl, MinReadySeconds: 7,
+		Selector: &metav1.LabelSelector{MatchLabels: tmpl.Labels}, Template: tmpl, MinReadySeconds: 7, RevisionHistoryLimit: &history,
 		UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.RollingUpdateDaemonSetStrategyType,
 			RollingUpdate: &appsv1.RollingUpdateDaemonSet{MaxUnavailable: &zero, MaxSurge: &surge}},
 	}
@@ -219,6 +222,59 @@ func TestPlacementOverProtobuf(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("Job", job.Spec.Template)
+}
+
+func TestDaemonSetRevisionWatch(t *testing.T) {
+	apps := typedClient(t).AppsV1()
+	sets, revisions := apps.DaemonSets("default"), apps.ControllerRevisions("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const name = "typed-driver-history"
+	opts := metav1.ListOptions{LabelSelector: "app=" + name}
+	initial, err := revisions.List(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ResourceVersion = initial.ResourceVersion
+	stream, err := revisions.Watch(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	labels := map[string]string{"app": name}
+	driver, err := sets.Create(ctx, &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: v1.PodSpec{
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "unattached-board"},
+				Containers:   []v1.Container{{Name: "probe", Image: "embedded/echo"}},
+			}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sets.Delete(context.Background(), name, metav1.DeleteOptions{})
+	if driver.Spec.RevisionHistoryLimit == nil || *driver.Spec.RevisionHistoryLimit != 10 ||
+		driver.Spec.UpdateStrategy.Type != appsv1.RollingUpdateDaemonSetStrategyType {
+		t.Fatalf("unexpected DaemonSet defaults: %+v", driver.Spec)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case event := <-stream.ResultChan():
+		record, ok := event.Object.(*appsv1.ControllerRevision)
+		if !ok || event.Type != watch.Added || record.Revision != 1 || !metav1.IsControlledBy(record, driver) {
+			t.Fatalf("unexpected revision event: %+v", event)
+		}
+		var patch struct {
+			Spec struct{ Template map[string]any }
+		}
+		if err := json.Unmarshal(record.Data.Raw, &patch); err != nil || patch.Spec.Template["$patch"] != "replace" {
+			t.Fatalf("expected a template replacement patch, got %s", record.Data.Raw)
+		}
+	}
 }
 
 func TestIndexedJobOverProtobuf(t *testing.T) {
