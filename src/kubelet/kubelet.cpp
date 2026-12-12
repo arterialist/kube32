@@ -19,6 +19,7 @@
 #include "app/pod_checkpoint_api.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "models/kube_models.hpp"
+#include "models/json_view.hpp"
 #include "models/kube_lease.hpp"
 #include "models/migration.hpp"
 #include "osal/system.hpp"
@@ -124,6 +125,7 @@ Kubelet::Kubelet(const KubeletConfig& config,
     status_reporter_ = std::make_unique<NodeStatusReporter>(config_.node_name, config_.node_ip, config_.control_plane);
     status_reporter_->set_labels(config_.node_labels);
     status_reporter_->set_kubelet_port(config_.kubelet_port);
+    status_reporter_->set_kubelet_tls(config_.kubelet_tls);
     status_reporter_->set_max_pods(config_.max_pods);
     metrics_ = create_platform_metrics_provider();
     if (config_.firmware_slots) {
@@ -186,7 +188,7 @@ bool Kubelet::start() {
 
     running_.store(true);
     if (!registration_buf_) {
-        registration_bytes_ = NodeStatusReporter::registration_buffer_bytes();
+        registration_bytes_ = NodeStatusReporter::registration_buffer_bytes(config_.kubelet_tls.get());
         registration_buf_.reset(new (std::nothrow) char[registration_bytes_]);
     }
     osal::Thread::Config t_cfg;
@@ -210,6 +212,10 @@ bool Kubelet::start() {
     // A stale idle connection can require a full TLS handshake while
     // the heartbeat's status patch and HTTP buffers are still live.
     h_cfg.stack_size = config_.api_tls ? 14336 : config_.task_stack_in_psram ? 12288 : 8192;
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+    // Reconnecting with a status patch live peaks at 9.1 KiB on RV32.
+    if (config_.api_tls) h_cfg.stack_size = 12288;
+#endif
     h_cfg.priority = config_.task_priority;
     h_cfg.core_affinity = config_.core_affinity;
     h_cfg.stack_in_psram = config_.task_stack_in_psram;
@@ -521,16 +527,18 @@ void Kubelet::refresh_node_labels() {
 
 void Kubelet::drop_stale_node_labels() {
     if (config_.node_label_prefix.empty()) return;
-    std::string body;
-    if (api_client_->get("/api/v1/nodes/" + config_.node_name, body) != 200) return;
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(body, doc, err) || !doc.is_object()) return;
-    const models::JsonValue* meta = doc.get("metadata");
-    const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
-    if (!labels || !labels->is_object()) return;
+    models::JsonValue labels;
+    {
+        // Re-registration on a small worker needs only the labels, not a
+        // second in-memory copy of every image, digest and resource.
+        std::string body, err;
+        if (api_client_->get("/api/v1/nodes/" + config_.node_name, body) != 200) return;
+        const auto meta = models::member_view(body, "metadata");
+        const auto raw = models::member_view(meta, "labels");
+        if (raw.empty() || !models::parse_json(raw, labels, err) || !labels.is_object()) return;
+    }
     std::string patch;
-    for (const auto& kv : labels->obj_val) {
+    for (const auto& kv : labels.obj_val) {
         if (kv.first.rfind(config_.node_label_prefix, 0) != 0 || found_labels_.count(kv.first)) continue;
         patch += patch.empty() ? "{\"metadata\":{\"labels\":{" : ",";
         patch += "\"" + kv.first + "\":null";

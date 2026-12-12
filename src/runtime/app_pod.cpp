@@ -1083,7 +1083,7 @@ void AppPodHost::deliver_topic(std::string_view topic, std::shared_ptr<const voi
 void AppPodHost::start_event_thread() {
     {
         osal::LockGuard guard(event_mutex_);
-        if (event_thread_running_ || !event_thread_wanted_ || worker_n_.load()) return;   // workers deliver events
+        if (workers_stop_ || event_thread_running_ || !event_thread_wanted_ || worker_n_.load()) return;
         event_thread_running_ = true;
     }
     osal::Thread::Config cfg;
@@ -1101,6 +1101,7 @@ void AppPodHost::start_event_thread() {
         printf("[POD] cannot start the event thread (%u byte stack); queued messages wait for the next attempt\n", (unsigned)cfg.stack_size);
         osal::LockGuard guard(event_mutex_);
         event_thread_running_ = false;
+        event_cv_.notify_all();
     }
 }
 
@@ -1109,14 +1110,15 @@ void AppPodHost::event_thread_main() {
         PendingEvent ev;
         {
             osal::UniqueLock<osal::Mutex> lock(event_mutex_);
-            event_cv_.wait_for(lock, 1000, [this]() { return !event_queue_.empty() || !event_thread_wanted_ || worker_n_.load(); });
-            if (event_queue_.empty() || worker_n_.load()) {
-                if (!event_thread_wanted_ || worker_n_.load()) {
-                    event_thread_running_ = false;
-                    return;
-                }
-                continue;
+            event_cv_.wait_for(lock, 1000, [this]() {
+                return workers_stop_ || !event_queue_.empty() || !event_thread_wanted_ || worker_n_.load();
+            });
+            if (workers_stop_ || worker_n_.load() || (event_queue_.empty() && !event_thread_wanted_)) {
+                event_thread_running_ = false;
+                event_cv_.notify_all();
+                return;
             }
+            if (event_queue_.empty()) continue;
             ev = std::move(event_queue_.front());
             event_queue_.pop_front();
         }
@@ -1726,7 +1728,12 @@ void AppPodHost::stop_workers() {
     }
     event_cv_.notify_all();
     for (auto& w : workers_) w->thread.join();
+    {
+        osal::UniqueLock<osal::Mutex> lock(event_mutex_);
+        event_cv_.wait(lock, [this] { return !event_thread_running_; });
+    }
     osal::LockGuard guard(mutex_);
+    osal::LockGuard events(event_mutex_);
     worker_n_.store(0);
     workers_.clear();
     for (auto& kv : pods_) kv.second.worker = 0;

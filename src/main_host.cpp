@@ -46,6 +46,7 @@
 #include "osal/sha256.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "net/api_follow.hpp"
+#include "net/kubelet_endpoint.hpp"
 #include "osal/system.hpp"
 #include "runtime/image_registry.hpp"
 #include "embedded/embedded_blobs.hpp"
@@ -381,7 +382,7 @@ static void print_sim_usage(std::ostream& out) {
            "\n"
            "Traffic:\n"
            "  --ingress-port <port>       Ingress controller port (default off)\n"
-           "  --pod-port <port>           pod HTTP server port (default 7000)\n"
+           "  --pod-port <port>           pod and kubelet port (default 7000, 0 selects a free port)\n"
            "  --node-id <id>              node id for IPC channels (default 0)\n"
            "  --ipc-port <port>           UDP port for IPC channels (default 7400 + node id)\n"
            "  --peer <name:id:port>       static IPC peer, repeatable\n"
@@ -883,6 +884,16 @@ int main(int argc, char* argv[]) {
     // each ticking its pods and delivering their events. One core models a
     // board without PSRAM: the tick loop below and the event thread.
     const int pod_cores = opts.pod_cores > 0 ? opts.pod_cores : (opts.board_without_psram ? 1 : 2);
+    // A failed join or startup can return before either role's shutdown
+    // path. Never let static teardown dismantle a live worker's wait queue.
+    struct PodThreads {
+        bool stopped{false};
+        void stop() {
+            if (!stopped) kube32::runtime::AppPodHost::instance().stop_workers();
+            stopped = true;
+        }
+        ~PodThreads() { stop(); }
+    } pod_threads;
     if (pod_cores > 1) {
         std::vector<kube32::runtime::PodWorkerOptions> workers(2);
         workers[0].core = 1;
@@ -1037,7 +1048,6 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.node_label_prefix = "i2c.kube32.io/";
         kubelet_cfg.node_annotations["kube32.io/interp-mops"] = interp_mops;
         kubelet_cfg.node_annotations["kube32.io/interp-check"] = interp_check;
-        kubelet_cfg.kubelet_port = opts.pod_port;
         // As a board without PSRAM starts its pods: one per sync pass
         if (opts.board_without_psram) kubelet_cfg.max_starts_per_sync = 1;
         auto worker_slots = sim_slots(opts.data_dir + "/firmware", sim_firmware(argv[0]));
@@ -1065,6 +1075,26 @@ int main(int argc, char* argv[]) {
         kube32::app::ServiceClient service_client(kube32::app::make_api_service_resolver(api_get), sc_opts,
                                                   kube32::app::make_node_egress_source(kubelet_cfg.network_policies, api_get));
         kube32::app::install_service_client(&service_client);
+
+        // Bind before registration. The public certificate and actual port
+        // must describe a listening endpoint, including with --pod-port 0.
+        kube32::app::PodServerOptions po;
+        po.port = opts.pod_port;
+        po.workers = 2;
+        po.worker_stack = 262144;
+        po.token = opts.token;
+        if (api_tls) {
+            std::string error;
+            po.kubelet_tls = kube32::osal::TlsServer::create({kube32::net::kKubeletServerName}, {}, {}, {}, error);
+            if (!po.kubelet_tls) {
+                std::cerr << "[FATAL] Cannot configure kubelet TLS: " << error << std::endl;
+                return 1;
+            }
+            kubelet_cfg.kubelet_tls = po.kubelet_tls;
+        }
+        kube32::app::PodServer pod_server(po);
+        if (!pod_server.start()) return 1;
+        kubelet_cfg.kubelet_port = pod_server.server()->local_port();
 
         auto kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
         if (!kubelet->start()) {
@@ -1125,14 +1155,6 @@ int main(int argc, char* argv[]) {
             }
         });
 
-        kube32::app::PodServerOptions po;
-        po.port = opts.pod_port;
-        po.workers = 2;
-        po.worker_stack = 262144;
-        po.token = opts.token;
-        kube32::app::PodServer pod_server(po);
-        pod_server.start();
-
         // As on the boards: a pod is ticked once per kube32.io/tick-interval;
         // one whose k32_tick returns >0 has work left and is ticked again
         // after 10 ms.
@@ -1166,9 +1188,10 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "\n[SHUTDOWN] Stopping Kubelet worker agent..." << std::endl;
-        kube32::app::install_service_client(nullptr);
         pod_server.stop();
         kubelet->stop();
+        pod_threads.stop();
+        kube32::app::install_service_client(nullptr);
         // After the kubelet stops, so no heartbeat registers the Node again
         if (emptied) {
             const int node_st = api_client->request_status("DELETE", "/api/v1/nodes/" + opts.node_name, "",
@@ -1387,6 +1410,7 @@ int main(int argc, char* argv[]) {
     ck_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
     ck_cfg.stack_bytes = 65536;
     ck_cfg.api_port = opts.port;
+    ck_cfg.local_node = local_node;
     ck_cfg.token = opts.token;
     kube32::controller::CheckpointController checkpoints(*store, scheduler.get(), ck_cfg);
     diagnostics.check(ReadyCheck::Checkpoints, checkpoints.start());
@@ -1469,7 +1493,7 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.node_label_prefix = "i2c.kube32.io/";
         kubelet_cfg.node_annotations["kube32.io/interp-mops"] = interp_mops;
         kubelet_cfg.node_annotations["kube32.io/interp-check"] = interp_check;
-        kubelet_cfg.kubelet_port = pod_server ? opts.pod_port : 0;
+        kubelet_cfg.kubelet_port = pod_server ? pod_server->server()->local_port() : 0;
         kubelet_cfg.firmware_slots = cp_slots;
         kubelet_cfg.firmware.local_staging = true;
         local_kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
@@ -1562,11 +1586,12 @@ int main(int argc, char* argv[]) {
 
     diagnostics.check(ReadyCheck::Startup, false);
     std::cout << "\n[SHUTDOWN] Intercepted termination signal. Stopping services..." << std::endl;
-    kube32::app::install_service_client(nullptr);
     if (ingress) ingress->stop();
     if (pod_server) pod_server->stop();
     if (local_kubelet) local_kubelet->stop();
     for (auto& k : worker_kubelets) k->stop();
+    pod_threads.stop();
+    kube32::app::install_service_client(nullptr);
     release_linux_board();
     release_mac_audio();
     mdns->stop_service_announcement();

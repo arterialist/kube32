@@ -52,7 +52,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | `--ir-rx <device>` | none | Linux: the infrared receiver `esp32_rmt_receive` reads, a LIRC device such as `/dev/lirc1`, or the sysfs directory of its kernel device, such as `/sys/devices/platform/ir-receiver@d`. |
 | `--ir-tx <device>` | none | Linux: the infrared transmitter `esp32_rmt_send` drives, a LIRC device such as `/dev/lirc0`, or the sysfs directory of its kernel device. |
 | `--ingress-port <port>` | off (`0`) | Ingress controller HTTP port. |
-| `--pod-port <port>` | `7000` | Pod HTTP server port on every node. |
+| `--pod-port <port>` | `7000` | Pod and kubelet listener. Set `0` to bind a free port and advertise it in `status.daemonEndpoints.kubeletEndpoint.Port`. |
 | `--node-id <id>` | `0` | Node ID for UDP IPC channels. |
 | `--ipc-port <port>` | `7400 + <node-id>` | UDP port for IPC channels. |
 | `--peer <name:id:port>` | none | Static UDP IPC peer (repeatable). |

@@ -142,14 +142,14 @@ jobs:
       # kubectl comes with the runner image
       - name: Install clang and lld (wasm-ld)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
-      - name: Install numpy
-        run: python3 -m pip install numpy==1.26.4
+      - name: Install model and serial console test dependencies
+        run: python3 -m pip install numpy==1.26.4 pyserial==3.5
       - name: Check the tools
         run: |
           clang --version | head -1
           wasm-ld --version
           kubectl version --client
-          python3 -c 'import numpy; print("numpy", numpy.__version__)'
+          python3 -c 'import numpy, serial; print("numpy", numpy.__version__, "pyserial", serial.__version__)'
       - name: Build the simulator
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

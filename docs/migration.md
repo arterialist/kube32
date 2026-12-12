@@ -6,6 +6,8 @@ Nodes of any architecture take part. A pod saved on an ESP32-S3 restores on anot
 
 ## What moves
 
+On an authenticated cluster, [enable worker HTTPS](cluster-access.md#connections-back-to-the-worker) on both boards. The control plane verifies the source worker before requesting a checkpoint or a thaw. The destination retrieves the snapshot over its verified API connection.
+
 A request pod moves: a module that exports `k32_handle`, `k32_tick` or `k32_event` and has no entry point. Kube32 freezes it between two host calls. No Wasm frame is live then, so the pod's state is its linear memory, its mutable globals and its tables. The node it moves to loads the same module and writes that state back.
 
 The state carries:

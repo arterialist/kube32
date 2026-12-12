@@ -12,6 +12,7 @@
 // no pod HTTP server, `local` answers in-process.
 
 #include "api/http_server.hpp"
+#include "net/kubelet_endpoint.hpp"
 #include "storage/store.hpp"
 
 #include <functional>
@@ -37,7 +38,7 @@ public:
     static bool match(std::string_view path, std::string& out_node, std::string& out_rest);
 
 private:
-    bool forward(HttpConnection& conn, const std::string& ip, uint16_t port, const std::string& rest);
+    bool forward(HttpConnection& conn, const net::KubeletEndpoint& target, const std::string& rest);
 
     storage::Store& store_;
     RouteHandler& routes_;

@@ -245,6 +245,8 @@ To see only new lines from the current instance, run `kubectl --context kube32 l
 
 ## Uploading files
 
+With a cluster token, [enable worker HTTPS](cluster-access.md#connections-back-to-the-worker) before using the node proxy for remote storage. An authenticated control plane verifies the worker's serving certificate before forwarding an upload.
+
 You can copy `.wasm` images to a mounted microSD card on your host with `kube32 sd-push <file.wasm> --to /Volumes/<card>` (or over the network with `--node <node>`), or manage files on a running node over the network.
 
 The API server exposes each node's `<root>/kube32/` directory through the node proxy subresource at `/api/v1/nodes/<node>/proxy/storage/<path>`:

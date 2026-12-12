@@ -170,6 +170,7 @@ else()
         src/net/mdns_discovery.cpp
         src/net/network_policy.cpp
         src/net/api_follow.cpp
+        src/net/kubelet_endpoint.cpp
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
         src/controller/deployment_history.cpp

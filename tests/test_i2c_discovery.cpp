@@ -147,12 +147,15 @@ void test_kubelet_patches_labels() {
     auto client = std::make_unique<NodeClient>();
     NodeClient* c = client.get();
     c->conflict = true;   // the Node outlived the kubelet, with a label from the last boot
-    c->existing_node = R"({"metadata":{"name":"node-a","labels":{"i2c.kube32.io/0x28":"bus-0","i2c.kube32.io/0x50":"bus-0","team":"a"}}})";
+    c->existing_node = R"({"status":{"images":[{"names":["embedded/echo"]}],"labels":{"i2c.kube32.io/0x51":"ignored"}},
+        "metadata":{"name":"node-a","annotations":{"labels":"ignore me"},
+        "labels":{"i2c.kube32.io/0x28":"bus-0","i2c.kube32.io/0x50":"bus-0","team":"a"}}})";
     kubelet::Kubelet k(cfg, *rt, std::move(client));
     k.reconcile_node_registration();
     assert(c->registration.find("\"i2c.kube32.io/0x28\":\"bus-0\"") != std::string::npos);
     // After the registration patch the stale label from the last boot goes; others stay
     assert(std::find(c->patches.begin(), c->patches.end(), R"({"metadata":{"labels":{"i2c.kube32.io/0x50":null}}})") != c->patches.end());
+    for (const auto& patch : c->patches) assert(patch.find("i2c.kube32.io/0x51") == std::string::npos);
 
     c->patches.clear();
     k.refresh_node_labels();

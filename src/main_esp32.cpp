@@ -55,6 +55,7 @@
 #include "kubelet/kubelet.hpp"
 #include "ipc/channel.hpp"
 #include "net/api_follow.hpp"
+#include "net/kubelet_endpoint.hpp"
 #include "net/network_manager.hpp"
 #include "app/ingress_controller.hpp"
 #include "app/pod_server.hpp"
@@ -2588,6 +2589,7 @@ void cluster_task(void* pv) {
         // Checkpoints and moves of pods: snapshots go from the kubelets to
         // this node's API server (checkpoint data), freezes wait 10 s at most
         kube32::controller::CheckpointControllerConfig ck_cfg;
+        ck_cfg.stack_bytes = 16384;
         ck_cfg.stack_in_psram = ident.has_psram;
         if (s_api_token_set) ck_cfg.token = api_token;
         ck_cfg.local_node = ident.name;
@@ -2793,6 +2795,23 @@ void cluster_task(void* pv) {
         // Without PSRAM pods are interpreted on the shared interpreter stack;
         // the worker's own stack only serves HTTP and node storage
         po.worker_stack = ident.has_psram ? 24576 : 10240;   // FATFS over SPI for node storage needs about 10 KB
+        if (kubelet_cfg.api_tls) {
+            // The private key only lives for this boot. Re-registration
+            // atomically replaces the certificate the API server trusts.
+            std::string error;
+            try {
+                po.kubelet_tls = kube32::osal::TlsServer::create({kube32::net::kKubeletServerName}, {}, {}, {}, error);
+            } catch (const std::bad_alloc&) {
+                settings_error("kubelet TLS", ESP_ERR_NO_MEM);
+                return;
+            }
+            if (!po.kubelet_tls) {
+                settings_error("kubelet TLS", ESP_ERR_INVALID_STATE);
+                return;
+            }
+            if (!ident.has_psram) po.worker_stack = 12288;
+            kubelet_cfg.kubelet_tls = po.kubelet_tls;
+        }
         po.rx_buffer = ident.has_psram ? 4096 : 2048;
         if (!ident.has_psram) {
             // A request waiting here keeps its bytes in Wi-Fi RX buffers
@@ -2808,7 +2827,11 @@ void cluster_task(void* pv) {
         po.stacks_in_psram = ident.has_psram;
         if (s_api_token_set) po.token = api_token;
         pod_server = std::make_unique<kube32::app::PodServer>(po);
-        if (pod_server->start()) kubelet_cfg.kubelet_port = po.port;
+        if (!pod_server->start()) {
+            ESP_LOGE(TAG, "Cannot start the worker pod server");
+            return;
+        }
+        kubelet_cfg.kubelet_port = po.port;
 
         // k32_http_call: Services and their Endpoints read from the API
         // server; the kubelet keeps the NetworkPolicies of this node's
@@ -2880,7 +2903,7 @@ void cluster_task(void* pv) {
         ro.slots = ident.has_psram ? 10 : 2;
         ro.chunk = ident.has_psram ? 2048 : 768;   // a DATA frame fits the 4096 or 2048-byte TX ring
         ro.api_tls = s_worker_tls;
-        ro.stack_size = s_worker_tls ? 12288 : ident.has_psram ? 6144 : 5120;
+        ro.stack_size = s_worker_tls ? 8192 : ident.has_psram ? 6144 : 5120;
         ro.stack_in_psram = ident.has_psram;
         s_relay = std::make_unique<kube32::app::ConsoleRelay>(ro, [](const char* data, size_t len) {
             return console.write_frame(data, len, 2000);

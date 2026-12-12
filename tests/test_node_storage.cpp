@@ -148,6 +148,44 @@ int main() {
     assert(r.status == 404);
     r = http(ao.port, "GET", "/api/v1/nodes/old/proxy/storage/", api_auth);
     assert(r.status == 503);
+    // With credentials a remote node needs a certificate before even
+    // opening its connection. An absent entry differs from a broken one.
+    net::KubeletEndpoint remote;
+    remote.ip = "192.0.2.1";
+    remote.port = 7000;
+    net::TlsPeer::Ptr peer;
+    assert(!remote.prepare(true, peer));
+    assert(remote.prepare(false, peer) && !peer);
+    remote.certificate = "";
+    assert(!remote.prepare(false, peer));
+    if (osal::tls_available()) {
+        std::string why;
+        po.port = 0;
+        po.kubelet_tls = osal::TlsServer::create({net::kKubeletServerName}, {}, {}, {}, why);
+        assert(po.kubelet_tls);
+        app::PodServer secure(po);
+        assert(secure.start());
+        const auto port = secure.server()->local_port();
+        assert(port > 0);
+        kubelet::NodeStatusReporter reporter("secure", "127.0.0.1", false);
+        reporter.set_kubelet_port(port);
+        reporter.set_kubelet_tls(po.kubelet_tls);
+        auto sample = reporter.collect_telemetry();
+        std::vector<char> buffer(reporter.registration_buffer_bytes(po.kubelet_tls.get()));
+        mem::FixedText reg(buffer.data(), buffer.size());
+        assert(reporter.write_registration_json(reg, sample, true));
+        assert(reg.view().find(net::kKubeletCa) != std::string_view::npos);
+        assert(reporter.build_heartbeat_patch_json(sample, false).find(net::kKubeletCa) == std::string::npos);
+        assert(store->put("/registry/nodes/secure", reporter.build_registration_json(sample), true).ok());
+        assert(http(port, "GET", "/storage/", auth).status == 403);
+        const char* path = "/api/v1/nodes/secure/proxy/storage/capture.bin";
+        assert(http(ao.port, "PUT", path, api_auth, data).status == 201);
+        assert(http(ao.port, "GET", path, api_auth).body == data);
+        assert(http(ao.port, "DELETE", path, api_auth).status == 200);
+        reporter.set_kubelet_tls({});
+        assert(reporter.write_registration_json(reg, sample, true));
+        assert(reg.view().find("\"kube32.io/kubelet-ca\":null") != std::string_view::npos);
+    }
     // A chunked body (kubectl replace --raw sends one), re-chunked to the node
     {
         osal::Socket s;

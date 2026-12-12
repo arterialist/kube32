@@ -311,7 +311,8 @@ public:
     // Starts the workers once; returns how many run (a worker whose thread
     // cannot start is left out).
     size_t start_workers(const std::vector<PodWorkerOptions>& workers);
-    // Stops and joins the workers; pods stay registered (tests)
+    // Stop all background calls, including single-core event delivery,
+    // before releasing interpreter state or the hardware it calls.
     void stop_workers();
     size_t worker_count() const { return worker_n_.load(); }
     // kube32.io/core: the core whose worker runs the pod, -1 for placement

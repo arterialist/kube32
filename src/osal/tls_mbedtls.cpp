@@ -6,6 +6,7 @@
 #if defined(ESP_PLATFORM)
 
 #include "osal/system.hpp"
+#include "osal/thread.hpp"
 
 #include <array>
 #include <atomic>
@@ -289,6 +290,7 @@ std::unique_ptr<TlsServer> TlsServer::create(const std::vector<std::string>& dns
 // Client
 // ---------------------------------------------------------------------------
 struct TlsClient::Impl {
+    std::mutex handshake_mutex;
 #if MBEDTLS_VERSION_MAJOR < 4
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
@@ -451,6 +453,18 @@ TlsSession* tls_handshake(TlsServer& server, int fd) {
 
 TlsSession* tls_connect(TlsClient& client, int fd, const char* host, uint64_t deadline_ms, mem::FunctionRef<bool()> stop,
                         TlsStatus& status, std::string* why) {
+    // On a C3, a simultaneous lease renewal and Pod list after link
+    // recovery can exhaust internal RAM in two key exchanges. Share the
+    // handshake budget per peer, leaving established streams independent.
+    std::unique_lock<std::mutex> handshake(client.impl().handshake_mutex, std::defer_lock);
+    if (!System::get_total_psram_bytes()) {
+        for (;;) {
+            if (stop()) { status = TlsStatus::Cancelled; return nullptr; }
+            if (System::get_uptime_ms() >= deadline_ms) { status = TlsStatus::Timeout; return nullptr; }
+            if (handshake.try_lock()) break;
+            Thread::sleep_ms(10);
+        }
+    }
     auto* s = new (std::nothrow) TlsSession();
     if (!s) {
         status = TlsStatus::Handshake;

@@ -170,20 +170,21 @@ class ClusterHarness:
             "--data-dir", data_dir,
             "--lease-interval", str(lease_interval_ms)
         ]
-        # Workers on one host each need their own pod HTTP server port
-        if pod_port:
-            cmd += ["--pod-port", str(pod_port)]
+        # Bind port zero in the child and use its registered endpoint.
+        # Two workers sharing a host cannot both serve port 7000.
+        cmd += ["--pod-port", str(pod_port)]
         # Options of this worker alone, such as the devices it offers (--sim-devices)
         cmd += extra_args or []
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         node = SimulatedNode("worker", name, node_id, api_port, ipc_port, data_dir)
-        node.pod_port = pod_port or 7000
         node.process = proc
         self.nodes[name] = node
 
         # Wait for worker lease renewal to appear on CP
-        self._wait_for_worker_registered(cp_node.api_url, name, timeout=6.0)
+        node.pod_port = self._wait_for_worker_registered(cp_node.api_url, name, timeout=6.0)
+        if pod_port and node.pod_port != pod_port:
+            raise RuntimeError(f"Worker {name} advertised {node.pod_port}, expected {pod_port}")
         return node
 
     def kill_node(self, name: str):
@@ -239,7 +240,7 @@ class ClusterHarness:
             time.sleep(0.1)
         raise TimeoutError(f"Control plane {api_url} failed to become ready within {timeout}s")
 
-    def _wait_for_worker_registered(self, cp_url: str, worker_name: str, timeout: float = 6.0):
+    def _wait_for_worker_registered(self, cp_url: str, worker_name: str, timeout: float = 6.0) -> int:
         start = time.time()
         while time.time() - start < timeout:
             try:
@@ -247,7 +248,9 @@ class ClusterHarness:
                 lease_req = urllib.request.Request(f"{cp_url}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{worker_name}", method="GET")
                 with urllib.request.urlopen(node_req, timeout=1.0) as n_resp, urllib.request.urlopen(lease_req, timeout=1.0) as l_resp:
                     if n_resp.status == 200 and l_resp.status == 200:
-                        return
+                        port = json.load(n_resp)["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"]
+                        if 0 < port <= 65535:
+                            return port
             except Exception:
                 pass
             time.sleep(0.15)

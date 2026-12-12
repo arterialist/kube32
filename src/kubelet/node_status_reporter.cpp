@@ -1,4 +1,5 @@
 #include "kubelet/node_status_reporter.hpp"
+#include "net/kubelet_endpoint.hpp"
 #include "wasm3.h"
 #include "runtime/pod_memory_pool.h"
 #include "runtime/image_registry.hpp"
@@ -355,6 +356,23 @@ void NodeStatusReporter::append_registration(Out& json, const NodeTelemetry& tel
     json += control_plane_ ? "\"node-role.kubernetes.io/control-plane\":\"\"}" : "\"node-role.kubernetes.io/worker\":\"\"}";
     json += ",\"annotations\":{";
     append_resource_annotations(json, telemetry);
+    // Registration publishes the public certificate and port atomically.
+    // Neither the key nor the certificate goes into periodic heartbeats.
+    if (kubelet_tls_ || as_patch) {
+        json += ",\"";
+        json += net::kKubeletCa;
+        json += "\":";
+        if (!kubelet_tls_) {
+            json += "null";
+        } else {
+            json += '"';
+            for (char c : kubelet_tls_->certificate_pem()) {
+                if (c == '\n') json += "\\n";
+                else if (c != '\r') json += c;
+            }
+            json += '"';
+        }
+    }
     for (const auto& kv : annotations_) {
         json += ",\"";
         json += kv.first;
@@ -425,11 +443,12 @@ void NodeStatusReporter::append_registration(Out& json, const NodeTelemetry& tel
     json += "}}}";
 }
 
-size_t NodeStatusReporter::registration_buffer_bytes() {
+size_t NodeStatusReporter::registration_buffer_bytes(const osal::TlsServer* tls) {
     // A re-registration patch also clears every missing resource in
     // capacity and allocatable. Reserve for both maps before the heap
     // fragments, even on a board with no peripherals.
     size_t bytes = kRegistrationBufBytes;
+    if (tls) bytes += 64 + tls->certificate_pem().size();
     for (const char* resource : kOptionalResources)
         bytes += 2 * (8 + std::strlen(resource)); // ,"name":null
     // Include the delimiters and a ten-digit module length.
@@ -440,7 +459,7 @@ size_t NodeStatusReporter::registration_buffer_bytes() {
 
 std::string NodeStatusReporter::build_registration_json(const NodeTelemetry& telemetry, bool as_patch) const {
     std::string json;
-    json.reserve(registration_buffer_bytes());
+    json.reserve(registration_buffer_bytes(kubelet_tls_.get()));
     append_registration(json, telemetry, as_patch);
     return json;
 }

@@ -827,7 +827,8 @@ def check_credentials(control, serial, admin, worker_cmd=None):
     api = http.client.HTTPSConnection("127.0.0.1", API_PORT, context=context, timeout=25)
 
     def call(path, token, status=200, method="GET", body=None, accept=None):
-        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        content = "application/merge-patch+json" if method == "PATCH" else "application/json"
+        headers = {"Authorization": "Bearer " + token, "Content-Type": content}
         if accept:
             headers["Accept"] = accept + ",application/json"
         api.request(method, path, json.dumps(body) if body is not None else None, headers)
@@ -888,12 +889,24 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
             uart = work / (name + ".uart")
             wait_for("C3 console before configuring " + name,
                      lambda: b"[WORKER] kubelet ->" in uart.read_bytes(), control, worker)
+            status = console_command(worker, uart, "STATUS", "role=worker")
+            identity = re.search(r"K32_STATUS node=(\S+)", status)
+            if not identity:
+                raise RuntimeError("C3 did not report a Node name")
             console_command(worker, uart, command, marker)
             if worker.wait(timeout=20) != 0:
                 raise RuntimeError("C3 failed to reboot after configuring " + name)
+            return identity[1]
 
     configured("trust", f"APICA:{len(pem.encode())}\n{pem}", "K32_OK API trust stored, rebooting")
-    configured("auth", "TOKEN:" + admin, "K32_OK token stored, rebooting")
+    previous = configured("auth", "TOKEN:" + admin, "K32_OK token stored, rebooting")
+    # Exercise the more memory-intensive re-registration path even when
+    # running the TLS checks separately from the flash recovery tests.
+    before = {"i2c.kube32.io/0x50": "bus-0", "test.kube32.io/rack": "west"}
+    if any(n["metadata"]["name"] == previous for n in call("/api/v1/nodes", admin)["items"]):
+        call("/api/v1/nodes/" + previous, admin, 200, "PATCH", {"metadata": {"labels": before}})
+    else:
+        call("/api/v1/nodes", admin, 201, "POST", {"metadata": {"name": previous, "labels": before}})
     with process("secure", worker_cmd, work) as worker:
         uart = work / "secure.uart"
         wait_for("the worker to load API trust from flash",
@@ -911,6 +924,11 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
                     return n["metadata"]["name"]
 
         node = wait_for("the C3 to register over verified HTTPS", online, control, worker, timeout=120)
+        def labels_refreshed():
+            labels = call("/api/v1/nodes/" + node, admin)["metadata"]["labels"]
+            return "i2c.kube32.io/0x50" not in labels and labels.get("test.kube32.io/rack") == "west"
+
+        wait_for("the C3 to retire only the stale peripheral label", labels_refreshed, control, worker)
         leases = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases"
 
         def revision():
@@ -940,20 +958,38 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
                  lambda: online() == node and ready(call(PODS + "/" + name, admin)), control, worker, timeout=125)
         if call(PODS + "/" + name, admin)["metadata"]["uid"] != uid or request("/tls", pod=name).get("requests") != 2:
             raise RuntimeError("Reconnecting over HTTPS lost the C3 Pod or its state")
+        # Each board lives behind its own QEMU NAT. Address the same C3
+        # listener via the S3's gateway and the host's forwarded port.
+        ca = call("/api/v1/nodes/" + node, admin)["metadata"]["annotations"]["kube32.io/kubelet-ca"]
+        request("/blobs", port=POD_PORT, text=True, expected=403)
+        alias = "forwarded-c3"
+        call("/api/v1/nodes", admin, 201, "POST", {
+            "metadata": {"name": alias, "annotations": {"kube32.io/kubelet-ca": ca}},
+            "spec": {"unschedulable": True},
+            "status": {"addresses": [{"type": "InternalIP", "address": "10.0.2.2"}],
+                       "daemonEndpoints": {"kubeletEndpoint": {"Port": POD_PORT}}}})
+        try:
+            if "stores" not in call("/api/v1/nodes/" + alias + "/proxy/blobs", admin):
+                raise RuntimeError("S3 did not read the C3 storage inventory through the TLS kubelet proxy")
+        finally:
+            call("/api/v1/nodes/" + alias, admin, method="DELETE")
+        print("S3 verified the C3 kubelet certificate for the storage proxy", flush=True)
         call(PODS + "/" + name, admin, method="DELETE")
         wait_for("the authenticated worker to release its Pod",
                  lambda: not any(p["metadata"]["name"] == name for p in call(PODS, admin)["items"]), control, worker)
         check_serial_api(worker, uart, admin, node)
         report = console_command(worker, uart, "TASKS", "K32_OK tasks")
-        for task in ("k32_kubelet", "k32_kubelet_hb", "udp_ipc_rx"):
+        for task in ("k32_kubelet", "k32_kubelet_hb", "k32_pod_w0", "udp_ipc_rx", "k32_relay", "k32_cluster"):
             match = re.search(r"K32_TASK " + task + r"\s+.*stack_free=\s*(\d+)", report)
             if not match or int(match[1]) < 1024:
                 raise RuntimeError(f"C3 stack margin below 1 KiB or missing for {task}")
             print(match[0], flush=True)
         status = console_command(worker, uart, "STATUS", "api_tls=on")
         minimum = re.search(r"min_free_heap=(\d+)", status)
-        if not minimum or int(minimum[1]) < 8192:
-            raise RuntimeError("C3 TLS worker has less than 8 KiB of internal heap headroom")
+        if not minimum:
+            raise RuntimeError("C3 did not report its minimum free heap")
+        if int(minimum[1]) < 8192:
+            raise RuntimeError(f"C3 TLS worker has only {minimum[1]} bytes of internal heap headroom")
         print("C3 minimum free heap", minimum[1], flush=True)
         print("C3 joined the S3 over verified TLS, renewed a Lease and ran a Wasm Pod", flush=True)
 

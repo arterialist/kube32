@@ -52,36 +52,34 @@ bool NodeProxyHandler::handle(HttpConnection& conn) {
         if (local_(conn, rest)) return true;
         return send_status(conn, 404, "NotFound", "no such path on node " + node + ": " + rest);
     }
-    models::JsonValue doc;
-    std::string err;
-    std::string ip;
-    int64_t port = 0;
-    if (models::parse_json(node_json, doc, err)) {
-        if (const models::JsonValue* st = doc.get("status")) {
-            if (const models::JsonValue* addrs = st->get("addresses"); addrs && addrs->is_array()) {
-                for (const auto& a : addrs->arr_val) {
-                    if (a.get_string("type", "") == "InternalIP") { ip = a.get_string("address", ""); break; }
-                }
-            }
-            if (const models::JsonValue* de = st->get("daemonEndpoints")) {
-                if (const models::JsonValue* ke = de->get("kubeletEndpoint")) port = ke->get_int("Port", 0);
-            }
-        }
+    net::KubeletEndpoint target;
+    {
+        models::JsonValue doc;
+        std::string err;
+        if (models::parse_json(node_json, doc, err)) target = net::KubeletEndpoint::from_node(doc);
     }
-    if (ip.empty() || port <= 0 || port > 65535) {
+    if (!target.valid()) {
         return send_status(conn, 503, "ServiceUnavailable", "node " + node + " reports no kubelet endpoint");
     }
     if (!req.query_string.empty()) rest += "?" + req.query_string;
-    return forward(conn, ip, static_cast<uint16_t>(port), rest);
+    return forward(conn, target, rest);
 }
 
-bool NodeProxyHandler::forward(HttpConnection& conn, const std::string& ip, uint16_t port, const std::string& rest) {
+bool NodeProxyHandler::forward(HttpConnection& conn, const net::KubeletEndpoint& target, const std::string& rest) {
     const HttpRequest& req = conn.request();
+    net::TlsPeer::Ptr peer;
+    if (!target.prepare(!node_token_.empty(), peer))
+        return send_status(conn, 503, "ServiceUnavailable", "node has no usable kubelet certificate, configure worker HTTPS");
+    const auto& ip = target.ip;
+    const uint16_t port = target.port;
     osal::Socket up;
     if (!up.create(osal::SocketType::Tcp) || !up.connect(ip.c_str(), port, 3000)) {
         return send_status(conn, 502, "ServiceUnavailable", "cannot reach the node's kubelet at " + ip + ":" + std::to_string(port));
     }
     up.set_tcp_nodelay(true);
+    auto never_stop = [] { return false; };
+    if (peer && peer->handshake(up, timeout_ms_, never_stop) != osal::TlsStatus::Ok)
+        return send_status(conn, 502, "ServiceUnavailable", "cannot establish verified TLS with the node's kubelet");
     up.set_timeout(timeout_ms_, timeout_ms_);
     std::string head;
     head.reserve(256 + rest.size());

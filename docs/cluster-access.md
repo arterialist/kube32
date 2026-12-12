@@ -95,7 +95,15 @@ kube32-sim --role worker --node-name lab-worker --node-id 7 \
 
 With an explicit HTTPS URL and no `--api-ca`, the worker validates the original host name or IP against the system trust store. Automatic HTTPS discovery requires `--api-ca`. The Wasm egress CA setting is independent.
 
-### Configuring kubeconfig for TLS and token auth
+### Connections back to the worker
+
+A worker configured for HTTPS generates a separate P-256 serving key at boot. The key stays in RAM. Registration publishes its public PEM certificate in `metadata.annotations["kube32.io/kubelet-ca"]` together with the kubelet address and port. The control plane verifies `kube32-kubelet` against that certificate for storage, blobs, peripheral management and checkpoints. A reboot replaces the certificate, including when the Node name and UID stay the same. Direct plain HTTP requests to these management endpoints receive `403`.
+
+On a cluster with administrator authentication, the control plane refuses to send its token to a remote kubelet without a usable certificate. Local connections to `127.0.0.1` can still use HTTP. Before upgrading an authenticated fleet, install the new worker firmware and its API trust anchor on each worker. Then upgrade the control plane. Older remote workers can still send heartbeats, but a new authenticated control plane cannot proxy files or migrate Pods through them until they publish a certificate.
+
+If the node proxy returns `503` for a missing certificate, check `api_tls=on` and wait for the worker to register. A `502` during the TLS handshake can indicate a stale certificate or an address that now belongs to another board. Verify the worker identity and connectivity before retrying. Never copy the administrator token to a test HTTP endpoint.
+
+## Configuring kubeconfig for TLS and token auth
 
 Configure `kubectl` to verify the certificate and present the bearer token. Including `--tls-server-name=kube32-apiserver` ensures verification succeeds even if the board's IP address changes after the certificate was generated:
 
@@ -184,6 +192,6 @@ Use `KUBECONFIG="$dir/config" k9s --context plant -n plant` for the example acco
 ## Limitations
 
 - Workers without a configured certificate still default to plain HTTP. Enabling TLS on the control board alone leaves these workers unchanged.
-- Worker HTTPS covers connections to the API server. Ingress, Pod traffic, IPC and the control plane's connections to worker storage and checkpoint endpoints need a trusted network.
+- Ingress, application requests to Pods, IPC and discovery still need a trusted network. Authentication protects Node registration. Anyone with administrator access can replace a Node's serving certificate.
 - The board administrator credential is shared across workers. ServiceAccount permissions apply to the Kubernetes API only.
 - The supported subset excludes ClusterRoles, ClusterRoleBindings, user and group subjects, impersonation, automatic token mounts, external JWT validation and token attestations. Policies have no effect when authentication is disabled.

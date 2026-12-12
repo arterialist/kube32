@@ -66,10 +66,15 @@ public:
     bool streams_body(const api::HttpRequest& req) override;
     // Node storage over HTTP: the bearer token callers must present (empty:
     // none) and the largest upload accepted
-    void set_storage(std::string token, size_t max_upload_bytes) { token_ = std::move(token); max_upload_ = max_upload_bytes; }
+    void set_storage(std::string token, size_t max_upload_bytes, bool require_tls = false) {
+        token_ = std::move(token);
+        max_upload_ = max_upload_bytes;
+        require_tls_ = require_tls;
+    }
 private:
     std::string token_;
     size_t max_upload_{0};
+    bool require_tls_{false};
 };
 
 struct PodServerOptions {
@@ -90,11 +95,14 @@ struct PodServerOptions {
     void* stack_buffer{nullptr};             // the (first) worker's stack, owned by the caller (worker_stack bytes)
     std::string token;                       // node storage: bearer token required, empty for none
     size_t max_upload_bytes{8u * 1024 * 1024};
+    std::shared_ptr<osal::TlsServer> kubelet_tls;
 };
 
 class PodServer {
 public:
-    explicit PodServer(PodServerOptions opts) : opts_(std::move(opts)) { handler_.set_storage(opts_.token, opts_.max_upload_bytes); }
+    explicit PodServer(PodServerOptions opts) : opts_(std::move(opts)) {
+        handler_.set_storage(opts_.token, opts_.max_upload_bytes, opts_.kubelet_tls != nullptr);
+    }
     ~PodServer() { stop(); }
     bool start();
     void stop();

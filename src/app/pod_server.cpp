@@ -121,10 +121,20 @@ bool PodServerHandler::handle(api::HttpConnection& conn) {
     if (req.target_pod.empty() && req.path == "/healthz") return conn.send_simple(200, "text/plain", "ok\n");
     // The kubelet endpoint: node storage and pod checkpoints, reached through
     // the API server's node proxy
-    if (req.target_pod.empty() && is_node_storage_path(req.path)) return serve_node_storage(conn, req.path, token_, max_upload_);
-    if (req.target_pod.empty() && is_node_blobs_path(req.path)) return serve_node_blobs(conn, req.path, token_);
-    if (req.target_pod.empty() && is_node_mosaico_path(req.path)) return serve_node_mosaico(conn, req.path, token_);
-    if (req.target_pod.empty() && is_pod_checkpoint_path(req.path)) return serve_pod_checkpoint(conn, req.path, token_);
+    if (req.target_pod.empty()) {
+        const bool storage = is_node_storage_path(req.path);
+        const bool blobs = is_node_blobs_path(req.path);
+        const bool mosaico = is_node_mosaico_path(req.path);
+        const bool snapshot = is_pod_checkpoint_path(req.path);
+        if ((storage || blobs || mosaico || snapshot) && require_tls_ && !req.tls) {
+            conn.set_close();
+            return conn.send_simple(403, "text/plain", "this kubelet requires HTTPS\n");
+        }
+        if (storage) return serve_node_storage(conn, req.path, token_, max_upload_);
+        if (blobs) return serve_node_blobs(conn, req.path, token_);
+        if (mosaico) return serve_node_mosaico(conn, req.path, token_);
+        if (snapshot) return serve_pod_checkpoint(conn, req.path, token_);
+    }
     std::string pod = req.target_pod;
     if (pod.empty()) pod = runtime::AppPodHost::instance().default_request_pod();
     if (pod.empty() || !runtime::AppPodHost::instance().pod_handles_requests(pod)) {
@@ -162,6 +172,8 @@ bool PodServer::start() {
     o.backlog = opts_.backlog;
     o.accept_queue_depth = opts_.accept_queue_depth;
     o.max_idle_connections = opts_.max_idle_connections;
+    o.tls = opts_.kubelet_tls.get();
+    o.max_idle_tls_sessions = 1;
     o.rx_buffer_size = opts_.rx_buffer;
     o.max_body_size = 16 * 1024;
     o.workers = opts_.workers;
@@ -180,7 +192,7 @@ bool PodServer::start() {
         server_.reset();
         return false;
     }
-    std::printf("[POD-HTTP] pod HTTP server on :%u (%u workers)\n", static_cast<unsigned>(opts_.port),
+    std::printf("[POD-HTTP] pod HTTP server on :%u (%u workers)\n", static_cast<unsigned>(server_->local_port()),
                 static_cast<unsigned>(o.workers));
     return true;
 }

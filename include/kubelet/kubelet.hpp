@@ -116,6 +116,7 @@ struct KubeletConfig {
     // Port of this node's kubelet endpoint (the pod HTTP server: node storage
     // through the API server's node proxy), 0 when the node runs none
     uint16_t kubelet_port{0};
+    std::shared_ptr<osal::TlsServer> kubelet_tls;
     std::function<std::string()> node_ip_provider;   // re-read before registering/heartbeating (DHCP may arrive late)
     bool control_plane{false};
     

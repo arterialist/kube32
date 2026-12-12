@@ -3,6 +3,7 @@
 #include "models/kube_models.hpp"
 #include "models/peripherals.hpp"
 #include "mem/fixed_text.hpp"
+#include "osal/tls.hpp"
 #include <atomic>
 #include <map>
 #include <string>
@@ -92,7 +93,7 @@ class NodeStatusReporter {
 public:
     // Includes the worker's peripheral masks, firmware and condition times.
     static constexpr size_t kRegistrationBufBytes = 2496;
-    static size_t registration_buffer_bytes();
+    static size_t registration_buffer_bytes(const osal::TlsServer* tls = nullptr);
     static constexpr size_t kHeartbeatBufBytes = 1664;
 
     explicit NodeStatusReporter(const std::string& node_name, const std::string& node_ip, bool control_plane = false);
@@ -127,6 +128,7 @@ public:
     void set_labels(const std::map<std::string, std::string>& labels) { labels_ = labels; }
     // Port of the node's kubelet endpoint (status.daemonEndpoints), 0 for none
     void set_kubelet_port(uint16_t port) { kubelet_port_ = port; }
+    void set_kubelet_tls(std::shared_ptr<osal::TlsServer> tls) { kubelet_tls_ = std::move(tls); }
     // The firmware version in nodeInfo.osImage (this build's by default)
     void set_firmware_version(const std::string& version) { firmware_version_ = version; }
     // Annotations of the Node object (the running firmware image)
@@ -149,6 +151,7 @@ private:
     std::map<std::string, std::string> annotations_;
     std::string firmware_version_;
     uint16_t kubelet_port_{0};
+    std::shared_ptr<osal::TlsServer> kubelet_tls_;
     uint32_t max_pods_{0};
     std::atomic<uint32_t> node_resources_{0};
 };

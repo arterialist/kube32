@@ -19,12 +19,15 @@ from kube32_under_test import REPO, cli_command, find_sim, free_port
 from test_kube32_cli import firmware_image
 
 
-@unittest.skipUnless(find_sim() and shutil.which("kubectl"), "requires kube32-sim and kubectl")
+@unittest.skipUnless(find_sim(), "requires kube32-sim")
 class Simulator(unittest.TestCase):
     workers = ""
     extra_args = ()
+    requires_kubectl = True
 
     def setUp(self):
+        if self.requires_kubectl and not shutil.which("kubectl"):
+            self.skipTest("requires kubectl")
         tmp = tempfile.TemporaryDirectory(prefix="kube32-operations-")
         self.addCleanup(tmp.cleanup)
         self.env = dict(os.environ, KUBECONFIG=os.path.join(tmp.name, "kubeconfig"), HOME=tmp.name)
@@ -75,6 +78,8 @@ class Simulator(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.sim.kill()
             self.sim.wait()
+            self.fail("simulator did not stop after SIGTERM")
+        self.assertEqual(self.sim.returncode, 0, "simulator crashed during shutdown")
 
     def kubectl(self, *args, body=None, success=True):
         result = subprocess.run(["kubectl", "--server", self.api, *args], env=self.env, text=True,

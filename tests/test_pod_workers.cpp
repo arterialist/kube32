@@ -182,6 +182,19 @@ int main() {
     assert(ch.init(0, 7471));
     assert(ch.start_background(60000, 262144, false));
 
+    // A worker without PSRAM uses a separate event thread. Shutdown must
+    // finish even while that thread is waiting on a live subscription.
+    {
+        runtime::WasmRuntime single;
+        const std::string id = "default/single";
+        k32test::deploy(single, id, wasm, 65536, "", spec({}, -1, {"single.in"}));
+        const uint8_t seq = '1';
+        ch.publish("test/driver", "single.in", &seq, 1);
+        assert(wait_for([&] { return json_num(stats(id), "events") == 1; }, 3000));
+        AppPodHost::instance().stop_workers();
+        assert(single.terminate(id));
+    }
+
     std::vector<runtime::PodWorkerOptions> workers(2);
     workers[0].core = 1;
     workers[1].core = 0;

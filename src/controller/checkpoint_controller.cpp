@@ -4,6 +4,7 @@
 #include "kubelet/kube_api_client.hpp"
 #include "models/kube_models.hpp"
 #include "models/migration.hpp"
+#include "net/kubelet_endpoint.hpp"
 #include "osal/socket.hpp"
 #include "runtime/image_registry.hpp"
 #include "runtime/pod_snapshot.hpp"
@@ -169,8 +170,8 @@ private:
 } // namespace
 
 struct CheckpointController::Node {
-    std::string name, ip;
-    uint16_t port{0};
+    std::string name;
+    net::KubeletEndpoint endpoint;
     bool ready{false}, unschedulable{false}, pressure{false};
     double mops{0};
     uint32_t devices{0};   // the on-board devices it offers (models::node_devices)
@@ -297,24 +298,22 @@ uint64_t CheckpointController::wall_ms() const {
 
 std::vector<CheckpointController::Node> CheckpointController::load_nodes() {
     std::vector<Node> nodes;
-    store_.visit("/registry/nodes/", [&nodes](const std::string&, const std::string& json) {
+    store_.visit("/registry/nodes/", [this, &nodes](const std::string&, const std::string& json) {
         JsonValue doc;
         std::string err;
         if (!models::parse_json(json, doc, err) || !doc.is_object()) return true;
         Node n;
         n.name = field(doc, "metadata", "name");
-        n.port = models::node_pod_port(doc);
+        n.endpoint = net::KubeletEndpoint::from_node(doc);
+        if (n.name == config_.local_node) n.endpoint.ip = "127.0.0.1";
         n.mops = std::strtod(annotation(doc, models::kAnnotationInterpMops).c_str(), nullptr);
         n.devices = models::node_devices(doc);
         if (const JsonValue* spec = doc.get("spec")) n.unschedulable = spec->get_bool("unschedulable", false);
         const JsonValue* st = doc.get("status");
-        for (const char* list : {"addresses", "conditions"}) {
-            const JsonValue* items = st ? st->get(list) : nullptr;
-            for (size_t i = 0; items && items->is_array() && i < items->arr_val.size(); ++i) {
-                const JsonValue& c = items->arr_val[i];
+        if (const auto* conditions = st ? st->get("conditions") : nullptr; conditions && conditions->is_array()) {
+            for (const auto& c : conditions->arr_val) {
                 const std::string type = c.get_string("type", "");
                 const bool on = c.get_string("status", "") == "True";
-                if (type == "InternalIP") n.ip = c.get_string("address", "");
                 if (type == "Ready") n.ready = on;
                 if (type == "MemoryPressure") n.pressure = on;
             }
@@ -510,7 +509,7 @@ void CheckpointController::begin(Ckpt& ck, Pods& pods, const std::vector<Node>& 
     }
     const std::string reason = need_reason(ck.trigger, *pod);
     const Node* src = node(nodes, source);
-    if (!src || !src->port || src->ip.empty()) return give_up(ck, str_cat({"node ", source, " reports no kubelet endpoint"}));
+    if (!src || !src->endpoint.valid()) return give_up(ck, str_cat({"node ", source, " reports no kubelet endpoint"}));
     if (!update_status(ck.key, {{"phase", "Saving"}, {"nodeName", source}, {"targetNode", target}})) return;   // deleted meanwhile
     ck.phase = "Saving";
 
@@ -892,7 +891,12 @@ void CheckpointController::retention(Pods& pods, const std::vector<Ckpt>& cks, u
 
 CheckpointController::Snapshot CheckpointController::take_snapshot(const Node& node, const Ckpt& ck, const std::string& container, bool frozen) {
     Snapshot s;
-    kubelet::HttpKubeClient kubelet(node.name == config_.local_node ? std::string("127.0.0.1") : node.ip, node.port);
+    net::TlsPeer::Ptr peer;
+    if (!node.endpoint.prepare(!config_.token.empty(), peer)) {
+        s.error = "node has no usable kubelet certificate, configure worker HTTPS";
+        return s;
+    }
+    kubelet::HttpKubeClient kubelet(node.endpoint.ip, node.endpoint.port, std::move(peer));
     kubelet.set_bearer_token(config_.token);
     kubelet.set_timeout_ms(config_.freeze_timeout_ms + 20000);
     const std::string path = str_cat({"/checkpoint/", ck.ns, "/", ck.pod, "/", container, "?leave=", frozen ? "frozen" : "running", "&timeoutMs=",
@@ -959,8 +963,9 @@ CheckpointController::Snapshot CheckpointController::take_snapshot(const Node& n
 }
 
 bool CheckpointController::thaw(const Node* node, const std::string& ns, const std::string& pod, const std::string& container) {
-    if (!node || !node->port || node->ip.empty() || container.empty()) return false;
-    kubelet::HttpKubeClient kubelet(node->name == config_.local_node ? std::string("127.0.0.1") : node->ip, node->port);
+    net::TlsPeer::Ptr peer;
+    if (!node || container.empty() || !node->endpoint.prepare(!config_.token.empty(), peer)) return false;
+    kubelet::HttpKubeClient kubelet(node->endpoint.ip, node->endpoint.port, std::move(peer));
     kubelet.set_bearer_token(config_.token);
     auto head = [](int, std::string_view) { return true; };
     auto data = [](const char*, size_t) { return true; };
