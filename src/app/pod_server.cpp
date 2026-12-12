@@ -118,7 +118,7 @@ bool PodServerHandler::streams_body(const api::HttpRequest& req) {
 
 bool PodServerHandler::handle(api::HttpConnection& conn) {
     const api::HttpRequest& req = conn.request();
-    if (req.path == "/healthz") return conn.send_simple(200, "text/plain", "ok\n");
+    if (req.target_pod.empty() && req.path == "/healthz") return conn.send_simple(200, "text/plain", "ok\n");
     // The kubelet endpoint: node storage and pod checkpoints, reached through
     // the API server's node proxy
     if (req.target_pod.empty() && is_node_storage_path(req.path)) return serve_node_storage(conn, req.path, token_, max_upload_);
