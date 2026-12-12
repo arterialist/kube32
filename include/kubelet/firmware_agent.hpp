@@ -110,9 +110,8 @@ private:
     uint64_t last_check_ms_{0};
     uint64_t reboot_at_ms_{0};
     osal::Sha256 sha_;
-    // The image that failed here (note "fail"), and the annotations last sent
+    // The image that failed here (note "fail"), retained until reported.
     std::string failed_;
-    std::map<std::string, std::string> sent_annotations_;
     std::atomic<bool> annotations_dirty_{true};
     std::vector<std::pair<std::string, std::pair<std::string, bool>>> pending_events_;   // reason, message, warning
     std::atomic<bool> heartbeat_wanted_{false};

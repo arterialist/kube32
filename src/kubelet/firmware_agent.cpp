@@ -221,6 +221,10 @@ void FirmwareAgent::tick(uint64_t now, bool registered) {
             break;
     }
 
+    // The rollout may have been deleted while this board was offline.
+    // Do not clear its durable failure note or start the next image until
+    // the API server has acknowledged the failed image's annotation.
+    if (!failed_.empty() && annotations_dirty_.load()) return;
     if (!registered || (last_check_ms_ && now - last_check_ms_ < config_.check_interval_ms)) return;
     last_check_ms_ = now;
     std::string target;

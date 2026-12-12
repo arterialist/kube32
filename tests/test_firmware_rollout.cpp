@@ -175,6 +175,40 @@ static bool has_event(storage::Store& store, const std::string& reason, const st
     return false;
 }
 
+static void test_rollback_report_retry(const std::vector<uint8_t>& v1) {
+    // A rollout can disappear before the worker rejoins. Reading its
+    // cleared target succeeds, but the first status PATCH gets lost.
+    struct Client : kubelet::HttpKubeClient {
+        Client() : HttpKubeClient("127.0.0.1", 1) {}
+        int writes{0};
+        std::string last;
+        bool patch_node_status(const std::string&, std::string_view patch) override {
+            last = patch;
+            return ++writes != 1;
+        }
+        bool create_event(const std::string&, const std::string&) override { return true; }
+        int get_node_annotation(const std::string&, std::string_view, std::string& value) override {
+            value.clear();
+            return 200;
+        }
+    } api;
+    const hal::FirmwareInfo builtin{"v1", sha_of(v1), "", false};
+    hal::FileFirmwareSlots slots(temp_dir("rollback-report"), builtin, kSlot);
+    const std::string tried(64, 'b');
+    slots.set_note("try", tried);
+    kubelet::FirmwareAgentConfig cfg;
+    cfg.check_interval_ms = 1;
+    kubelet::FirmwareAgent agent(slots, api, cfg);
+    agent.tick(100, true);
+    assert(api.writes == 1 && api.last.find(tried) != std::string::npos);
+    assert(slots.note("fail") == tried && agent.state() == kubelet::FirmwareAgent::State::RolledBack);
+    agent.tick(200, true);
+    assert(api.writes == 2 && api.last.find(tried) != std::string::npos);
+    assert(slots.note("fail").empty() && agent.state() == kubelet::FirmwareAgent::State::Idle);
+    agent.tick(300, true);
+    assert(api.writes == 3 && api.last.find(tried) == std::string::npos);
+}
+
 static void test_slots(const std::vector<uint8_t>& v1, const std::vector<uint8_t>& v2) {
     const std::string dir = temp_dir("slots");
     const hal::FirmwareInfo builtin{"v1", sha_of(v1), "", false};
@@ -445,6 +479,7 @@ int main() {
     const std::vector<uint8_t> v1 = make_image("v1", 96 * 1024, 1);
     const std::vector<uint8_t> v2 = make_image("v2", 300 * 1024 + 17, 2);
     const std::vector<uint8_t> v3 = make_image("v3-broken", 200 * 1024, 3);
+    test_rollback_report_retry(v1);
     test_slots(v1, v2);
 
     auto runtime = runtime::create_wasm_runtime();
@@ -637,11 +672,24 @@ int main() {
         power_off(w2);
         w2.api_port = kPort;
         w2.confirm_timeout_ms = 20000;
+        // The rollout was deleted. The first successful target check
+        // clears the failure, so observe the write itself, even if the
+        // kubelet finishes that check before boot() returns to this thread.
+        auto reported = std::make_shared<std::atomic<bool>>(false);
+        const auto watch = cp.store->watch("/registry/nodes/w2", [reported, sha3](const storage::WatchEvent& ev) {
+            const auto doc = json(ev.json);
+            const auto* meta = doc.get("metadata");
+            const auto* ann = meta ? meta->get("annotations") : nullptr;
+            if (ann && ann->get_string(models::kAnnotationFirmwareFailed) == sha3 &&
+                ev.json.find("did not report Ready") != std::string::npos) reported->store(true);
+        });
         boot(w2);
         assert(w2.slots->running().version == "v2" && !w2.slots->running().pending_verify);
-        assert(w2.kubelet->firmware()->state() == kubelet::FirmwareAgent::State::RolledBack);
-        assert(std::string(w2.kubelet->firmware()->condition().message).find("did not report Ready") != std::string::npos);
-        assert(run_until(cp, nodes, reboots, 20000, [&] { return annotation(*cp.store, "w2", models::kAnnotationFirmwareFailed) == sha3; }));
+        assert(run_until(cp, nodes, reboots, 20000, [&] {
+            return reported->load() && has_event(*cp.store, "FirmwareRolledBack", "w2") &&
+                   annotation(*cp.store, "w2", models::kAnnotationFirmwareFailed).empty();
+        }));
+        cp.store->unwatch(watch);
         std::cout << "[timeout] an image without the API server rejected itself" << std::endl;
     }
 

@@ -74,7 +74,7 @@ Each node has 15 minutes to confirm the target image (`kube32 firmware rollout -
 | The image runs but fails to report Ready for 30 s within 5 minutes of boot (for example, it never reaches the API server) | The image marks itself invalid and reboots into the previous slot |
 | The download, SHA-256 check, or image check fails | The node keeps its current slot and reports the failure |
 
-On failure, the node records the failed image hash in `kube32.io/firmware-failed`. It sets its `FirmwareUpdate` condition to `RolledBack` or `UpdateFailed` with a reason, and it emits a Warning Event. The rollout stops in the `Failed` phase and leaves remaining nodes untouched. A node does not retry a failed image while its target annotation still names that image. Deleting the rollout (`kube32 firmware abort`) clears the target from the nodes. Starting another rollout with the same image retries the update.
+On failure, the node records the failed image hash in `kube32.io/firmware-failed`. It sets its `FirmwareUpdate` condition to `RolledBack` or `UpdateFailed` with a reason, and it emits a Warning Event. The rollout stops in the `Failed` phase and leaves remaining nodes untouched. A node keeps the failure in its slot metadata until the API acknowledges the failed image hash and the target no longer requests that image. It retries a lost status write on the next sync. If the target was already cleared when the node rejoined, the annotation can disappear quickly. Look for the Warning Event in that case. Deleting the rollout (`kube32 firmware abort`) clears the target from the nodes. Starting another rollout with the same image retries the update.
 
 ## Status
 
