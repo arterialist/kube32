@@ -120,7 +120,7 @@ static constexpr uint16_t MDNS_SIM_PORT = 5354;
 
 class PosixMdnsDiscovery : public MdnsDiscovery {
 public:
-    PosixMdnsDiscovery() = default;
+    explicit PosixMdnsDiscovery(uint16_t discovery_port) : discovery_port_(discovery_port) {}
     ~PosixMdnsDiscovery() override {
         stop_service_announcement();
     }
@@ -137,8 +137,7 @@ public:
         if (!sock_.create(osal::SocketType::Udp)) {
             return false;
         }
-        sock_.set_reuse_addr(true);
-        if (!sock_.bind("0.0.0.0", MDNS_SIM_PORT)) {
+        if (!sock_.bind("127.0.0.1", discovery_port_)) {
             sock_.close();
             return false;
         }
@@ -148,16 +147,18 @@ public:
         thread_ = std::make_unique<osal::Thread>();
         osal::Thread::Config cfg;
         cfg.name = "mdns_announce";
-        return thread_->start(announcer_worker, this, cfg);
+        if (thread_->start(announcer_worker, this, cfg)) return true;
+        stop_service_announcement();
+        return false;
     }
 
     void stop_service_announcement() override {
         running_.store(false);
+        // recvfrom has a bounded timeout. Let it return before releasing
+        // the descriptor, which another simulator socket could reuse.
+        if (thread_ && thread_->is_joinable()) thread_->join();
+        thread_.reset();
         sock_.close();
-        if (thread_ && thread_->is_joinable()) {
-            thread_->join();
-            thread_.reset();
-        }
     }
 
     bool discover_service(const std::string& service_type,
@@ -167,8 +168,8 @@ public:
         if (!client_sock.create(osal::SocketType::Udp)) {
             return false;
         }
-        client_sock.set_reuse_addr(true);
-        client_sock.bind("0.0.0.0", 0); // Ephemeral
+        const uint16_t port = discovery_port_ ? discovery_port_ : sock_.local_port();
+        if (!port || !client_sock.bind("127.0.0.1", 0)) return false;
         client_sock.set_timeout(200, 200);
 
         std::string query = "K32_MDNS_QUERY:" + service_type;
@@ -181,14 +182,13 @@ public:
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             if (elapsed >= timeout_ms) break;
 
-            // Broadcast query to local fallback port and multicast
-            client_sock.sendto(query.data(), query.size(), "127.0.0.1", MDNS_SIM_PORT);
-            client_sock.sendto(query.data(), query.size(), "224.0.0.251", 5353);
+            // This is the local simulator wire format, not an mDNS packet.
+            client_sock.sendto(query.data(), query.size(), "127.0.0.1", port);
 
             std::string sender_ip;
             uint16_t sender_port = 0;
             ssize_t n = client_sock.recvfrom(rx_buf, sizeof(rx_buf) - 1, &sender_ip, &sender_port);
-            if (n > 0) {
+            if (n > 0 && sender_port == port && sender_ip == "127.0.0.1") {
                 rx_buf[n] = '\0';
                 std::string msg(reinterpret_cast<char*>(rx_buf), n);
                 if (msg.rfind("K32_MDNS_RESP:", 0) == 0) {
@@ -256,10 +256,13 @@ private:
             parts.push_back(part);
         }
         if (parts.size() < 3) return false;
-        if (parts[0] != expected_service) return false;
+        if (parts[0] != expected_service || parts[2] != "127.0.0.1") return false;
+        if (parts[1].empty() || parts[1].size() > 5 || parts[1].find_first_not_of("0123456789") != std::string::npos) return false;
+        const int port = std::stoi(parts[1]);
+        if (port < 1 || port > 65535) return false;
 
         out.service_name = parts[0];
-        out.port = static_cast<uint16_t>(std::stoi(parts[1]));
+        out.port = static_cast<uint16_t>(port);
         out.host_ip = parts[2];
         out.txt_records.clear();
 
@@ -276,6 +279,7 @@ private:
         return true;
     }
 
+    const uint16_t discovery_port_;
     std::string service_type_;
     uint16_t port_{0};
     std::map<std::string, std::string> txt_records_;
@@ -284,13 +288,16 @@ private:
     std::atomic<bool> running_{false};
 };
 
+std::unique_ptr<MdnsDiscovery> create_mdns_discovery(uint16_t discovery_port) {
+    return std::make_unique<PosixMdnsDiscovery>(discovery_port);
+}
 #endif
 
 std::unique_ptr<MdnsDiscovery> create_mdns_discovery() {
 #if defined(KUBE32_TARGET_ESP32)
     return std::make_unique<EspMdnsDiscovery>();
 #else
-    return std::make_unique<PosixMdnsDiscovery>();
+    return create_mdns_discovery(MDNS_SIM_PORT);
 #endif
 }
 

@@ -1,12 +1,11 @@
 #include "net/mdns_discovery.hpp"
-#include "osal/thread.hpp"
 #include <iostream>
 #include <cassert>
 
 using namespace kube32::net;
 
 void test_mdns_announcement_and_discovery() {
-    auto server = create_mdns_discovery();
+    auto server = create_mdns_discovery(0);
     std::map<std::string, std::string> txt = {
         {"cluster", "kube32-mesh"},
         {"role", "control-plane"},
@@ -16,9 +15,8 @@ void test_mdns_announcement_and_discovery() {
     bool ok = server->start_service_announcement("_kube32-api._tcp", 6443, txt);
     assert(ok && "Failed to start mDNS announcement");
 
-    kube32::osal::Thread::sleep_ms(100);
-
-    auto client = create_mdns_discovery();
+    // Query the server's ephemeral discovery port from a separate UDP socket.
+    auto& client = server;
     ServiceEndpoint ep;
     bool discovered = client->discover_service("_kube32-api._tcp", 2000, ep);
     assert(discovered && "Failed to discover announced mDNS service");
@@ -35,7 +33,8 @@ void test_mdns_announcement_and_discovery() {
 }
 
 void test_mdns_discovery_timeout() {
-    auto client = create_mdns_discovery();
+    auto client = create_mdns_discovery(0);
+    assert(client->start_service_announcement("_kube32-api._tcp", 6443, {}));
     ServiceEndpoint ep;
     bool discovered = client->discover_service("_nonexistent._tcp", 300, ep);
     assert(!discovered && "Discovery of nonexistent service should fail/timeout");
@@ -44,7 +43,7 @@ void test_mdns_discovery_timeout() {
 }
 
 void test_mdns_service_filtering() {
-    auto server = create_mdns_discovery();
+    auto server = create_mdns_discovery(0);
     std::map<std::string, std::string> txt = {
         {"channel", "telemetry"}
     };
@@ -52,9 +51,8 @@ void test_mdns_service_filtering() {
     bool ok = server->start_service_announcement("_kube32-api._tcp", 8443, txt);
     assert(ok);
 
-    kube32::osal::Thread::sleep_ms(100);
-
-    auto client = create_mdns_discovery();
+    // Query the server's ephemeral discovery port from a separate UDP socket.
+    auto& client = server;
     ServiceEndpoint ep;
     bool found_wrong = client->discover_service("_kube32-other._tcp", 300, ep);
     assert(!found_wrong && "Should not match wrong service name");

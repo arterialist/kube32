@@ -32,5 +32,10 @@ public:
 };
 
 std::unique_ptr<MdnsDiscovery> create_mdns_discovery();
+#if !defined(KUBE32_TARGET_ESP32)
+// A separate loopback port keeps simulator tests independent. Zero lets
+// the OS assign one when the announcer starts.
+std::unique_ptr<MdnsDiscovery> create_mdns_discovery(uint16_t discovery_port);
+#endif
 
 } // namespace kube32::net

@@ -1351,8 +1351,11 @@ int main(int argc, char* argv[]) {
         {"cluster_id", "kube32-cluster"},
         {"node_name", opts.node_name}
     };
-    mdns->start_service_announcement("_kube32-api._tcp", opts.port, txt_records);
-    std::cout << "[M4-NET] ZeroConf mDNS announcing service _kube32-api._tcp on port " << opts.port << std::endl;
+    if (mdns->start_service_announcement("_kube32-api._tcp", opts.port, txt_records)) {
+        std::cout << "[M4-NET] Local discovery advertising _kube32-api._tcp on port " << opts.port << std::endl;
+    } else {
+        std::cerr << "[M4-NET] Local discovery unavailable. Point workers at --join http://127.0.0.1:" << opts.port << std::endl;
+    }
 
     // --node-ip auto: the local address of the default route, read again
     // while the process runs (the network may change). Its nodes' kubelets
