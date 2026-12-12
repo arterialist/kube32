@@ -14,31 +14,17 @@ without the simulator, kubectl, clang or a wasm linker.
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 import unittest
 import urllib.request
 
-from kube32_under_test import REPO
+from kube32_under_test import find_sim, free_port
 
 from test_kube32_mcp import McpProcess, have_c_toolchain
 
 from kube32.mcp import reference
-
-
-def find_sim():
-    for cand in (os.environ.get("KUBE32_SIM"), os.path.join(REPO, "build", "kube32-sim"), shutil.which("kube32-sim")):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return os.path.abspath(cand)
-    return None
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @unittest.skipUnless(find_sim() and shutil.which("kubectl") and have_c_toolchain(),

@@ -93,14 +93,15 @@ Eviction clears `spec.nodeName`, sets phase to `Pending` with reason `Evicted`, 
 
 ## Deployment controller
 
-The controller reconciles Deployments against the pods that carry their owner reference, after a Deployment or one of those pods changes:
+The controller manages pods directly by owner UID and labels each revision with a `pod-template-hash`. Each pass makes up to eight pod changes per Deployment. A terminating pod occupies its place in the surge budget until its kubelet releases it.
 
-- Creates missing pods from the template with a `pod-template-hash` label.
-- Deletes surplus pods, removing not-ready and stale pods first, and deletes pods whose owner Deployment is deleted.
-- Replaces one stale pod per pass on template changes.
-- Tracks spec changes in `metadata.generation`, updates `status` and `Available` / `Progressing` conditions with `maxUnavailable` defaulting to 25%, and serves the `scale` subresource for `kubectl scale deployment`.
+- `RollingUpdate` defaults to 25% surge rounded up and 25% unavailable rounded down. The controller removes unready old pods first and waits for sufficient available replicas before removing any healthy old pod.
+- `Recreate` waits for the previous generation to terminate before starting a replacement. This allows a new pod to claim a scarce peripheral or the entire node memory pool.
+- `minReadySeconds` counts continuously observed Ready time. After a controller restart the timer starts again. All timers use uptime so they work before the wall clock is set.
+- `progressDeadlineSeconds` defaults to 600. The controller tracks the best updated, ready and available counts of the new revision and how many old pods remain. Repeated failures of the same replica do not reset the deadline. Terminal pods of the current revision remain visible between retries, with delays doubling from 2 to 60 seconds.
+- The `Available`, `Progressing` and `ReplicaFailure` conditions report the outcome. A failed write never counts as a successful change. Pod deletion and Deployment status updates check the resource version used for the decision.
 
-kube32 does not create ReplicaSet objects.
+See [Deployments](../deployments.md) for an example, pausing, and recovery.
 
 ## DaemonSet and Job controller
 

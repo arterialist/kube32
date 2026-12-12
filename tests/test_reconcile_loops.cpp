@@ -72,10 +72,14 @@ class MutedStore : public storage::Store {
 public:
     explicit MutedStore(storage::Store& real) : real_(real) {}
     std::atomic<bool> muted{false};
+    bool refuse_pods{false};
 
     storage::Status get(const std::string& k, std::string& o) override { return real_.get(k, o); }
-    storage::Status put(const std::string& k, const std::string& j, bool ow) override { return real_.put(k, j, ow); }
-    storage::Status remove(const std::string& k) override { return real_.remove(k); }
+    storage::Status put(const std::string& k, const std::string& j, bool ow) override {
+        if (refuse_pods && k.rfind("/registry/pods/", 0) == 0) return storage::Status::StorageFull();
+        return real_.put(k, j, ow);
+    }
+    storage::Status remove(const std::string& k, uint64_t version = 0) override { return real_.remove(k, version); }
     storage::Status list(const std::string& p, std::vector<std::string>& o) override { return real_.list(p, o); }
     storage::Status persist() override { return real_.persist(); }
     storage::Status recover() override { return real_.recover(); }
@@ -213,6 +217,184 @@ void test_trigger() {
     slow.wait(2100, 10000);
     assert(osal::System::get_uptime_ms() - t1 < 1000);
     std::cout << "[PASS] test_trigger" << std::endl;
+}
+
+void test_rollout() {
+    auto store = ram_store();
+    api::RouteHandler h(*store);
+    controller::DeploymentController dc(*store);
+    const std::string path = "/apis/apps/v1/namespaces/default/deployments";
+    const std::string web = path + "/web";
+    auto patch = [&](const std::string& body) {
+        return call(h, api::HttpMethod::Patch, web, body, "application/merge-patch+json");
+    };
+    auto state = [&]() {
+        std::string json;
+        assert(store->get("/registry/deployments/default/web", json).ok());
+        return *parse(json).get("status");
+    };
+    auto count = [&](const char* field) { return state().get_int(field, 0); };
+    auto reason = [&](const std::string& text) { return state().to_string().find(text) != std::string::npos; };
+    auto create = call(h, api::HttpMethod::Post, path, R"({"metadata":{"name":"web"},"spec":{
+        "replicas":3,"minReadySeconds":2,"progressDeadlineSeconds":5,
+        "strategy":{"rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}},
+        "template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"c","image":"wasm://v1"}]}}}})");
+    assert(create.status_code == 201);
+    const std::string old = parse(create.body).get("metadata")->get_string("resourceVersion", "");
+    assert(!old.empty());
+    dc.reconcile_at(100);
+    assert(count("updatedReplicas") == 3 && count("readyReplicas") == 0);
+    run_pods(*store);
+    dc.reconcile_at(200);
+    assert(count("readyReplicas") == 3 && count("availableReplicas") == 0);
+    dc.reconcile_at(2200);
+    assert(count("availableReplicas") == 3 && reason("NewReplicaSetAvailable"));
+
+    // Admission is identical for writes to a Deployment and its scale.
+    const uint64_t before = store->current_version();
+    for (const auto& body : {R"({"spec":{"replicas":-1}})", R"({"spec":{"replicas":2.5}})",
+                             R"({"spec":{"template":null}})", R"({"spec":{"template":{"spec":{"containers":[]}}}})",
+                             R"({"spec":{"template":{"spec":{"containers":[{"name":"empty"}]}}}})",
+                             R"({"spec":{"progressDeadlineSeconds":2}})", R"({"spec":{"paused":"true"}})",
+                             R"({"spec":{"strategy":{"type":"Unknown"}}})",
+                             R"({"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":"110%"}}}})",
+                             R"({"spec":{"strategy":{"rollingUpdate":{"maxSurge":"-1%"}}}})",
+                             R"({"spec":{"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":"0%"}}}})"})
+        assert(patch(body).status_code == 422);
+    assert(call(h, api::HttpMethod::Patch, web + "/scale", R"({"spec":{"replicas":-2}})").status_code == 422);
+    assert(call(h, api::HttpMethod::Put, web, create.body).status_code == 409);
+    assert(store->current_version() == before);
+
+    // Three replicas round to a surge of one and zero unavailable. Even
+    // many passes and a deadline cannot remove a serving old pod.
+    assert(patch(R"({"spec":{"template":{"spec":{"containers":[{"name":"c","image":"wasm://v2"}]}}}})").status_code == 200);
+    dc.reconcile_at(2300);
+    assert(pods(*store).size() == 4 && count("updatedReplicas") == 1);
+    for (uint64_t t = 2400; t <= 7400; t += 100) {
+        dc.reconcile_at(t);
+        assert(count("availableReplicas") == 3 && pods(*store).size() == 4);
+    }
+    assert(reason("ProgressDeadlineExceeded"));
+    run_pods(*store);
+    dc.reconcile_at(7500);
+    assert(!reason("ProgressDeadlineExceeded"));
+    assert(count("readyReplicas") == 4 && count("availableReplicas") == 3);
+    dc.reconcile_at(9499);
+    assert(count("updatedReplicas") == 1);
+    dc.reconcile_at(9500);
+    assert(count("updatedReplicas") == 2 && count("availableReplicas") == 3);
+    assert(patch(R"({"spec":{"paused":true}})").status_code == 200);
+    run_pods(*store);
+    dc.reconcile_at(9600);
+    dc.reconcile_at(20000);
+    assert(reason("DeploymentPaused") && count("updatedReplicas") == 2);
+    assert(patch(R"({"spec":{"paused":false}})").status_code == 200);
+    dc.reconcile_at(21000);
+    assert(count("updatedReplicas") == 3 && count("replicas") == 4);
+    run_pods(*store);
+    dc.reconcile_at(21100);
+    dc.reconcile_at(23100);
+    assert(count("updatedReplicas") == 3 && count("replicas") == 3 && reason("NewReplicaSetAvailable"));
+
+    // Switching to a zero-surge strategy lets a scarce resource change
+    // hands, but a second healthy pod must remain until its peer is ready.
+    assert(patch(R"({"spec":{"minReadySeconds":0,"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":1}},
+                      "template":{"spec":{"containers":[{"name":"c","image":"wasm://v3"}]}}}})").status_code == 200);
+    dc.reconcile_at(23200);
+    dc.reconcile_at(23300);
+    assert(count("updatedReplicas") == 1 && count("availableReplicas") == 2 && count("replicas") == 3);
+
+    // Recreate on a bound node waits for termination before starting v4.
+    for (auto& pod : pods(*store)) {
+        pod.get_mut("spec")->set("nodeName", parse("\"worker\""));
+        assert(store->put("/registry/pods/default/" + pod.get("metadata")->get_string("name", ""), pod.to_string(), true).ok());
+    }
+    assert(patch(R"({"spec":{"strategy":{"type":"Recreate","rollingUpdate":null},
+                      "template":{"spec":{"containers":[{"name":"c","image":"wasm://v4"}]}}}})").status_code == 200);
+    dc.reconcile_at(24000);
+    dc.reconcile_at(24100);
+    assert(count("terminatingReplicas") == 3 && count("replicas") == 0 && count("updatedReplicas") == 0);
+    for (const auto& pod : pods(*store)) {
+        assert(!pod.get("metadata")->get_string("deletionTimestamp", "").empty());
+        assert(store->remove("/registry/pods/default/" + pod.get("metadata")->get_string("name", "")).ok());
+    }
+    dc.reconcile_at(24200);
+    assert(count("updatedReplicas") == 3 && count("terminatingReplicas") == 0);
+    assert(patch(R"({"spec":{"replicas":0}})").status_code == 200);
+    dc.reconcile_at(24300);
+    assert(pods(*store).empty() && count("replicas") == 0);
+    std::cout << "[PASS] availability, admission, deadlines, pause and Recreate" << std::endl;
+}
+
+void test_rollout_backoff() {
+    auto store = ram_store();
+    api::RouteHandler h(*store);
+    controller::DeploymentController dc(*store);
+    const std::string path = "/apis/apps/v1/namespaces/default/deployments";
+    assert(call(h, api::HttpMethod::Post, path, R"({"metadata":{"name":"web"},"spec":{
+        "progressDeadlineSeconds":3,"template":{"spec":{"containers":[{"name":"c","image":"wasm://missing"}]}}}})").status_code == 201);
+    auto only_pod = [&]() {
+        auto list = pods(*store);
+        assert(list.size() == 1);
+        return list.front();
+    };
+    auto fail = [&]() {
+        auto p = only_pod();
+        p.set("status", parse(R"({"phase":"Failed"})"));
+        assert(store->put("/registry/pods/default/" + p.get("metadata")->get_string("name", ""), p.to_string(), true).ok());
+    };
+    auto phase = [&]() { return only_pod().get("status")->get_string("phase", ""); };
+    dc.reconcile_at(1);
+    fail();
+    dc.reconcile_at(100);
+    const auto blocked = store->current_version();
+    dc.reconcile_at(2099);
+    assert(phase() == "Failed" && store->current_version() == blocked);
+    dc.reconcile_at(2100);
+    assert(phase() == "Pending");
+    fail();
+    dc.reconcile_at(2200);
+    dc.reconcile_at(6199);
+    assert(phase() == "Failed");
+    std::string dep;
+    assert(store->get("/registry/deployments/default/web", dep).ok());
+    assert(dep.find("PodBackoff") != std::string::npos && dep.find("ProgressDeadlineExceeded") != std::string::npos);
+    dc.reconcile_at(6200);
+    assert(phase() == "Pending");
+    assert(store->get("/registry/deployments/default/web", dep).ok() && dep.find("ProgressDeadlineExceeded") != std::string::npos);
+    fail();
+    dc.reconcile_at(6300);
+    assert(call(h, api::HttpMethod::Patch, path + "/web",
+                R"({"spec":{"template":{"spec":{"containers":[{"name":"c","image":"wasm://good"}]}}}})",
+                "application/merge-patch+json").status_code == 200);
+    dc.reconcile_at(6400);
+    assert(phase() == "Pending" && only_pod().to_string().find("wasm://good") != std::string::npos);
+    assert(store->get("/registry/deployments/default/web", dep).ok() && dep.find("ProgressDeadlineExceeded") == std::string::npos);
+    std::cout << "[PASS] retry backoff, progress and recovery" << std::endl;
+}
+
+void test_rollout_store_refusal() {
+    auto real = ram_store();
+    MutedStore store(*real);
+    api::RouteHandler h(store);
+    controller::DeploymentControllerConfig cfg;
+    cfg.max_changes_per_deployment = 2;
+    controller::DeploymentController dc(store, nullptr, cfg);
+    assert(call(h, api::HttpMethod::Post, "/apis/apps/v1/namespaces/default/deployments",
+                R"({"metadata":{"name":"web"},"spec":{"replicas":10,"template":{"spec":{"containers":[{"name":"c","image":"wasm://v1"}]}}}})").status_code == 201);
+    store.refuse_pods = true;
+    dc.reconcile_at(100);
+    assert(pods(store).empty());
+    std::string doc;
+    assert(store.get("/registry/deployments/default/web", doc).ok());
+    assert(doc.find("FailedCreate") != std::string::npos && parse(doc).get("status")->get_int("replicas", -1) == 0);
+    for (const auto& event : pods(store, "/registry/events/"))
+        assert(event.get_string("reason", "") != "SuccessfulCreate");
+    store.refuse_pods = false;
+    dc.reconcile_at(1200);
+    assert(pods(store).size() == 2);
+    assert(store.get("/registry/deployments/default/web", doc).ok() && doc.find("FailedCreate") == std::string::npos);
+    std::cout << "[PASS] bounded creates and storage refusal" << std::endl;
 }
 
 void test_deployment_loop() {
@@ -427,6 +609,9 @@ void test_daemonset_loop() {
 
 int main() {
     test_trigger();
+    test_rollout();
+    test_rollout_store_refusal();
+    test_rollout_backoff();
     test_deployment_loop();
     test_device_loop();
     test_device_activation_loop();

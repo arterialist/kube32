@@ -11,64 +11,59 @@
 #include <condition_variable>
 #include <cstdio>
 #include <map>
+#include <string_view>
 
 namespace kube32::storage {
 
-// Writes the store's version into metadata.resourceVersion so every object a
-// client reads carries the version the store assigned (watch bookmarks and
-// resourceVersion-based watches depend on it). Pure string surgery: scans the
-// metadata object at depth 1, replaces an existing resourceVersion value or
-// inserts one. Values without a metadata object are stored verbatim.
-std::string inject_resource_version(const std::string& json, uint64_t version) {
-    size_t meta = json.find("\"metadata\"");
-    if (meta == std::string::npos) return json;
-    size_t p = meta + 10;
-    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) ++p;
-    if (p >= json.size() || json[p] != ':') return json;
-    ++p;
-    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) ++p;
-    if (p >= json.size() || json[p] != '{') return json;
-    const size_t open = p;
-    std::string ver = "\"" + std::to_string(version) + "\"";
-
+// Find a direct member of an object without allocating a DOM. A template
+// can have its own metadata before the Deployment's, and quoted values can
+// contain the field name. Only a key followed by a colon is a match.
+static size_t member_value(const std::string& json, size_t open, std::string_view quoted_key) {
     int depth = 0;
-    bool in_str = false;
-    size_t i = open;
-    for (; i < json.size(); ++i) {
-        char c = json[i];
-        if (in_str) {
-            if (c == '\\') { ++i; continue; }
-            if (c == '"') in_str = false;
-            continue;
-        }
-        if (c == '"') {
-            if (depth == 1 && json.compare(i, 17, "\"resourceVersion\"") == 0) {
-                size_t q = i + 17;
-                while (q < json.size() && (json[q] == ' ' || json[q] == ':')) ++q;
-                size_t vstart = q;
-                size_t vend = q;
-                if (q < json.size() && json[q] == '"') {
-                    vend = q + 1;
-                    while (vend < json.size() && json[vend] != '"') { if (json[vend] == '\\') ++vend; ++vend; }
-                    if (vend < json.size()) ++vend;
-                } else {
-                    while (vend < json.size() && json[vend] != ',' && json[vend] != '}') ++vend;
-                }
-                std::string out;
-                out.reserve(json.size() + 8);
-                out.append(json, 0, vstart);
-                out += ver;
-                out.append(json, vend, std::string::npos);
-                return out;
+    for (size_t i = open; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '{' || c == '[') ++depth;
+        else if (c == '}' || c == ']') {
+            if (--depth == 0) break;
+        } else if (c == '"') {
+            const size_t start = i;
+            while (++i < json.size() && json[i] != '"') {
+                if (json[i] == '\\') ++i;
             }
-            in_str = true;
-            continue;
+            if (depth != 1 || i >= json.size() || i - start + 1 != quoted_key.size() ||
+                json.compare(start, quoted_key.size(), quoted_key) != 0) continue;
+            const size_t colon = json.find_first_not_of(" \t\r\n", i + 1);
+            if (colon != std::string::npos && json[colon] == ':') return json.find_first_not_of(" \t\r\n", colon + 1);
         }
-        if (c == '{' || c == '[') { ++depth; continue; }
-        if (c == '}' || c == ']') {
-            --depth;
-            if (depth == 0) break;
+    }
+    return std::string::npos;
+}
+
+std::string inject_resource_version(const std::string& json, uint64_t version) {
+    if (json.find("\"metadata\"") == std::string::npos) return json;
+    const size_t open = member_value(json, 0, "\"metadata\"");
+    if (open == std::string::npos || json[open] != '{') return json;
+    const std::string ver = "\"" + std::to_string(version) + "\"";
+    const size_t start = member_value(json, open, "\"resourceVersion\"");
+    if (start != std::string::npos) {
+        size_t end = start;
+        if (json[start] == '"') {
+            while (++end < json.size() && json[end] != '"') {
+                if (json[end] == '\\') ++end;
+            }
+            if (end >= json.size()) return json;
+            ++end;
+        } else {
+            if (json[start] == '{' || json[start] == '[') return json;
+            end = json.find_first_of(",}", start);
+            if (end == std::string::npos) return json;
         }
+        std::string out;
+        out.reserve(json.size() + ver.size());
+        out.append(json, 0, start);
+        out += ver;
+        out.append(json, end, std::string::npos);
+        return out;
     }
     // No resourceVersion in metadata: insert right after the opening brace
     size_t after = open + 1;
@@ -112,7 +107,7 @@ public:
         return put_extended(key, json, overwrite, !is_ephemeral, 0, nullptr);
     }
 
-    Status remove(const std::string& key) override {
+    Status remove(const std::string& key, uint64_t expected_version = 0) override {
         if (key.empty()) {
             return Status::InvalidArgument("Storage key cannot be empty");
         }
@@ -125,9 +120,11 @@ public:
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
             size_t bytes = 0;
             bool on_flash = false;
-            if (!tree_.stat(key, &bytes, nullptr, nullptr, &on_flash)) {
+            uint64_t version = 0;
+            if (!tree_.stat(key, &bytes, &version, nullptr, &on_flash)) {
                 return Status::NotFound();
             }
+            if (expected_version && version != expected_version) return Status::VersionConflict();
             const bool persisted = options_.enable_flash_persistence && !is_key_ephemeral(key);
 
             // What can run out of memory comes before the tree changes: the
@@ -708,14 +705,11 @@ private:
     }
 
     static uint64_t extract_resource_version(const std::string& json) {
-        size_t pos = json.find("\"resourceVersion\":");
-        if (pos == std::string::npos) pos = json.find("\"resourceVersion\" :");
+        const size_t meta = member_value(json, 0, "\"metadata\"");
+        const size_t start = meta == std::string::npos ? 0 : meta;
+        size_t pos = member_value(json, start, "\"resourceVersion\"");
         if (pos == std::string::npos) return 1;
-
-        pos += 18;
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\"' || json[pos] == ':')) {
-            ++pos;
-        }
+        if (json[pos] == '"') ++pos;
         uint64_t val = 0;
         while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
             val = val * 10 + (json[pos] - '0');

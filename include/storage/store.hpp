@@ -121,7 +121,9 @@ public:
     // Base contract (matches PROJECT.md Section 4.1)
     virtual Status get(const std::string& key, std::string& out_json) = 0;
     virtual Status put(const std::string& key, const std::string& json, bool overwrite) = 0;
-    virtual Status remove(const std::string& key) = 0;
+    // A nonzero revision guards a controller delete against a concurrent
+    // change, including a replacement that reused the same name.
+    virtual Status remove(const std::string& key, uint64_t expected_version = 0) = 0;
     virtual Status list(const std::string& prefix, std::vector<std::string>& out_jsons) = 0;
     virtual Status persist() = 0; // Atomic LittleFS commit
     virtual Status recover() = 0; // Restore on boot

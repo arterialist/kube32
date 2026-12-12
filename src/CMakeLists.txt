@@ -88,6 +88,7 @@ set(KUBE32_APP_SRCS
     mem/monotonic_arena.cpp
     models/kube_lease.cpp
     models/kube_models.cpp
+    models/deployment.cpp
     models/json_patch.cpp
     models/tolerations.cpp
     models/device.cpp

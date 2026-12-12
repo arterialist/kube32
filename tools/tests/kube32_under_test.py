@@ -6,6 +6,8 @@ Python that runs them (a wheel, as `uv tool install kube32` installs it) and run
 `python -m kube32`, so the same suite checks the built package.
 """
 import os
+import shutil
+import socket
 import sys
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,3 +30,16 @@ def cli_command():
     if INSTALLED:
         return [sys.executable, "-m", "kube32"]
     return [sys.executable, os.path.join(REPO, "tools", "kube32-cli")]
+
+
+def find_sim():
+    for cand in (os.environ.get("KUBE32_SIM"), os.path.join(REPO, "build", "kube32-sim"), shutil.which("kube32-sim")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return os.path.abspath(cand)
+    return None
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]

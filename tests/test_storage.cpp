@@ -127,6 +127,14 @@ void test_store_crud_and_occ() {
     opts.enable_flash_persistence = true;
     auto store = create_radix_store(opts);
 
+    // The outer resource version belongs to the Deployment, even when its
+    // template is the first member or its name happens to be "resourceVersion".
+    const std::string prefix = R"({"spec":{"template":{"metadata":{"name":"child"}}},"metadata":{"name":"resourceVersion",)";
+    assert(inject_resource_version(prefix + "\"resourceVersion\" :\n \"1\"}}", 42) ==
+           prefix + "\"resourceVersion\" :\n \"42\"}}");
+    assert(inject_resource_version(R"({"kind":"metadata","metadata":{}})", 3) ==
+           R"({"kind":"metadata","metadata":{"resourceVersion":"3"}})");
+
     // Put
     Status s1 = store->put("/registry/pods/default/testpod", "{\"metadata\":{\"name\":\"testpod\"}}", false);
     assert(s1.ok());
@@ -156,8 +164,10 @@ void test_store_crud_and_occ() {
                                     true, true, ver1, nullptr);
     assert(s5.code == StatusCode::VersionConflict);
 
-    // Delete
-    Status s6 = store->remove("/registry/pods/default/testpod");
+    // A stale deletion cannot remove a newer revision.
+    assert(store->remove("/registry/pods/default/testpod", ver1).code == StatusCode::VersionConflict);
+    assert(store->current_version() == ver2);
+    Status s6 = store->remove("/registry/pods/default/testpod", ver2);
     assert(s6.ok());
     Status s7 = store->get("/registry/pods/default/testpod", out_json);
     assert(s7.code == StatusCode::NotFound);

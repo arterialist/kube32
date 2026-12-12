@@ -1,5 +1,6 @@
 #include "controller/deployment_controller.hpp"
 #include "models/kube_models.hpp"
+#include "models/deployment.hpp"
 #include "models/tolerations.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "osal/system.hpp"
@@ -23,6 +24,10 @@ struct DeploymentController::PodView {
     std::string hash;          // pod-template-hash label
     bool terminating{false};
     bool ready{false};
+    bool available{false};
+    bool terminal{false};
+    uint64_t version{0};
+    uint64_t ready_id{0};
 };
 
 DeploymentController::DeploymentController(storage::Store& store, scheduler::Scheduler* scheduler, DeploymentControllerConfig cfg)
@@ -101,299 +106,394 @@ static std::string owner_uid_of(const models::JsonValue& pod) {
     return "";
 }
 
-static bool pod_is_ready(const models::JsonValue& pod) {
+static const models::JsonValue* ready_condition(const models::JsonValue& pod) {
     const models::JsonValue* st = pod.get("status");
-    if (!st) return false;
-    if (st->get_string("phase", "") != "Running") return false;
+    if (!st) return nullptr;
+    if (st->get_string("phase", "") != "Running") return nullptr;
     const models::JsonValue* conds = st->get("conditions");
     if (conds && conds->is_array()) {
         for (const auto& c : conds->arr_val) {
-            if (c.get_string("type", "") == "Ready") return c.get_string("status", "") == "True";
+            if (c.get_string("type", "") == "Ready") return c.get_string("status", "") == "True" ? &c : nullptr;
         }
     }
-    return false;
+    return nullptr;
 }
 
-void DeploymentController::delete_pod(const std::string& pod_key) {
-    // Same semantics as the API's DELETE: graceful when a kubelet owns it
-    std::string pod_json;
-    if (!store_.get(pod_key, pod_json).ok()) return;
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(pod_json, doc, err) || !doc.is_object()) { store_.remove(pod_key); return; }
-    const models::JsonValue* spec = doc.get("spec");
-    std::string node = spec ? spec->get_string("nodeName", "") : "";
-    models::JsonValue* meta = doc.get_mut("metadata");
+storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
+                                                  const std::string& uid, const std::string& hash, std::string& pod_name) {
+    models::JsonValue pod;
+    pod.type = models::JsonType::Object;
+    pod.set("kind", jstr("Pod"));
+    pod.set("apiVersion", jstr("v1"));
+    models::JsonValue pmeta;
+    pmeta.type = models::JsonType::Object;
+    const models::JsonValue* tmeta = tmpl.get("metadata");
+    if (tmeta && tmeta->is_object()) pmeta = *tmeta;
+    std::string suffix = models::generate_uid().substr(0, 5);
+    pod_name = name + "-" + hash + "-" + suffix;
+    pmeta.set("name", jstr(pod_name));
+    pmeta.set("namespace", jstr(ns));
+    pmeta.set("generateName", jstr(name + "-" + hash + "-"));
+    pmeta.set("uid", jstr(models::generate_uid()));
     std::string now = models::now_rfc3339();
-    if (!node.empty() && node != "<none>" && meta && meta->get_string("deletionTimestamp", "").empty() && !now.empty()) {
-        meta->set("deletionTimestamp", jstr(now));
-        meta->set("deletionGracePeriodSeconds", jnum(30));
-        store_.put(pod_key, doc.to_string(), true);
-    } else if (meta && !meta->get_string("deletionTimestamp", "").empty()) {
-        // already terminating; the kubelet finalizes it
-    } else {
-        store_.remove(pod_key);
+    if (!now.empty()) pmeta.set("creationTimestamp", jstr(now));
+    models::JsonValue* labels = pmeta.get_mut("labels");
+    if (!labels || !labels->is_object()) {
+        models::JsonValue l;
+        l.type = models::JsonType::Object;
+        pmeta.set("labels", std::move(l));
+        labels = pmeta.get_mut("labels");
     }
+    labels->set("pod-template-hash", jstr(hash));
+    models::JsonValue refs;
+    refs.type = models::JsonType::Array;
+    models::JsonValue ref;
+    ref.type = models::JsonType::Object;
+    ref.set("apiVersion", jstr("apps/v1"));
+    ref.set("kind", jstr("Deployment"));
+    ref.set("name", jstr(name));
+    ref.set("uid", jstr(uid));
+    ref.set("controller", jbool(true));
+    ref.set("blockOwnerDeletion", jbool(true));
+    refs.arr_val.push_back(std::move(ref));
+    pmeta.set("ownerReferences", std::move(refs));
+    pod.set("metadata", std::move(pmeta));
+    const models::JsonValue* tspec = tmpl.get("spec");
+    models::JsonValue pspec;
+    if (tspec && tspec->is_object()) pspec = *tspec; else pspec.type = models::JsonType::Object;
+    models::add_default_tolerations(pspec);   // as the API server's admission does for a created pod
+    pod.set("spec", std::move(pspec));
+    runtime::set_pod_overhead(pod);
+    models::JsonValue st;
+    st.type = models::JsonType::Object;
+    st.set("phase", jstr("Pending"));
+    pod.set("status", std::move(st));
+    std::string pod_json = pod.to_string();
+    if (scheduler_) scheduler_->schedule_pod_manifest(pod_json);
+    return store_.put("/registry/pods/" + ns + "/" + pod_name, pod_json, false);
+}
+
+storage::Status DeploymentController::delete_pod(const PodView& pod, bool& terminating) {
+    // Check the same pod revision on which the rollout decision was based.
+    std::string json, err;
+    uint64_t version = 0;
+    auto read = store_.get_extended(pod.key, json, &version);
+    if (!read.ok()) return read;
+    if (!version || version != pod.version) return storage::Status::VersionConflict();
+    models::JsonValue doc;
+    if (!models::parse_json(json, doc, err)) return storage::Status::InternalError("Cannot read owned pod");
+    const auto* spec = doc.get("spec");
+    const std::string node = spec ? spec->get_string("nodeName", "") : "";
+    auto* meta = doc.get_mut("metadata");
+    const std::string now = models::now_rfc3339();
+    terminating = !pod.terminal && !node.empty() && node != "<none>" && meta && !now.empty();
+    if (!terminating) return store_.remove(pod.key, version);
+    meta->set("deletionTimestamp", jstr(now));
+    meta->set("deletionGracePeriodSeconds", jnum(spec->get_int("terminationGracePeriodSeconds", 30)));
+    return store_.put_extended(pod.key, doc.to_string(), true, true, version);
 }
 
 void DeploymentController::reconcile() {
-    passes_.fetch_add(1);
-    // The Deployments' keys: each one is read and parsed on its own below
-    std::vector<std::string> dep_keys;
-    store_.visit("/registry/deployments/", [&dep_keys](const std::string& key, const std::string&) {
-        dep_keys.push_back(key);
-        return true;
-    });
+    reconcile_at(osal::System::get_uptime_ms());
+}
 
-    // What a pass needs of each pod a Deployment owns, read in place
+void DeploymentController::reconcile_at(uint64_t now_ms) {
+    passes_.fetch_add(1);
     std::vector<PodView> pods;
-    store_.visit("/registry/pods/", [&pods](const std::string& key, const std::string& json) {
+    bool complete = true;
+    auto read = store_.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
         if (json.find("\"Deployment\"") == std::string::npos) return true;
         models::JsonValue p;
         std::string err;
-        if (!models::parse_json(json, p, err) || !p.is_object()) return true;
+        if (!models::parse_json(json, p, err) || !p.is_object()) { complete = false; return false; }
         PodView v;
         v.owner_uid = owner_uid_of(p);
         if (v.owner_uid.empty()) return true;
-        const models::JsonValue* pm = p.get("metadata");
-        const models::JsonValue* labels = pm ? pm->get("labels") : nullptr;
+        const auto* pm = p.get("metadata");
+        const auto* labels = pm->get("labels");
         v.key = key;
-        v.ns = pm ? pm->get_string("namespace", "default") : "default";
-        v.terminating = pm && !pm->get_string("deletionTimestamp", "").empty();
-        v.ready = pod_is_ready(p);
+        v.ns = pm->get_string("namespace", "default");
+        v.version = std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
+        v.terminating = !pm->get_string("deletionTimestamp", "").empty();
+        const auto* st = p.get("status");
+        const std::string phase = st ? st->get_string("phase", "") : "";
+        v.terminal = phase == "Failed" || phase == "Succeeded";
+        if (const auto* cond = ready_condition(p)) {
+            v.ready = true;
+            v.ready_id = ReconcileTrigger::hash({key, pm->get_string("uid", ""), cond->get_string("lastTransitionTime", "")});
+        }
         v.hash = labels ? labels->get_string("pod-template-hash", "") : "";
         pods.push_back(std::move(v));
         return true;
     });
+    if (!read.ok() || !complete) return;
 
+    std::vector<std::string> dep_keys;
+    if (!store_.visit("/registry/deployments/", [&dep_keys](const std::string& key, const std::string&) {
+        dep_keys.push_back(key);
+        return true;
+    }).ok()) return;
     std::set<std::string> live;
     for (const auto& key : dep_keys) {
         osal::Thread::yield();
-        std::string json;
-        if (!store_.get(key, json).ok()) continue;
+        std::string json, err;
+        uint64_t version = 0;
         models::JsonValue d;
-        std::string err;
-        if (!models::parse_json(json, d, err) || !d.is_object()) continue;
+        if (!store_.get_extended(key, json, &version).ok() || !models::parse_json(json, d, err) || !d.is_object()) {
+            complete = false;
+            continue;
+        }
         std::string().swap(json);
-        const models::JsonValue* meta = d.get("metadata");
-        std::string uid = meta ? meta->get_string("uid", "") : "";
-        if (!uid.empty()) live.insert(uid);
-        reconcile_one(key, d, pods);
+        const auto* meta = d.get("metadata");
+        const auto uid = meta ? meta->get_string("uid", "") : "";
+        if (uid.empty()) { complete = false; continue; }
+        live.insert(uid);
+        reconcile_one(key, version, d, pods, now_ms);
     }
-
-    // Pods whose Deployment is gone go with it
+    // Never infer a deleted owner from a partial scan.
+    if (!complete) return;
     for (const auto& p : pods) {
-        if (!p.terminating && !live.count(p.owner_uid)) delete_pod(p.key);
+        if (!p.terminating && !live.count(p.owner_uid)) {
+            bool terminating = false;
+            delete_pod(p, terminating);
+        }
+    }
+    for (auto it = progress_.begin(); it != progress_.end();) {
+        if (!live.count(it->first)) it = progress_.erase(it);
+        else ++it;
+    }
+    for (auto it = ready_since_.begin(); it != ready_since_.end();) {
+        if (std::none_of(pods.begin(), pods.end(), [&](const PodView& p) {
+            return p.ready && !p.terminating && p.ready_id == it->first;
+        })) it = ready_since_.erase(it);
+        else ++it;
     }
 }
 
-void DeploymentController::reconcile_one(const std::string& key, models::JsonValue& dep, const std::vector<PodView>& pods) {
-    const models::JsonValue* meta = dep.get("metadata");
-    const models::JsonValue* spec = dep.get("spec");
-    if (!meta || !spec || !spec->is_object()) return;
-    std::string name = meta->get_string("name", "");
-    std::string ns = meta->get_string("namespace", "default");
-    std::string uid = meta->get_string("uid", "");
+void DeploymentController::reconcile_one(const std::string& key, uint64_t version, models::JsonValue& dep,
+                                          std::vector<PodView>& pods, uint64_t now_ms) {
+    models::DeploymentPolicy policy;
+    if (!models::deployment_policy(dep, policy).empty()) return;
+    const auto* meta = dep.get("metadata");
+    const auto* tmpl = dep.get("spec")->get("template");
+    if (!meta || !tmpl || !tmpl->is_object()) return;
+    const std::string name = meta->get_string("name", "");
+    const std::string ns = meta->get_string("namespace", "default");
+    const std::string uid = meta->get_string("uid", "");
     if (name.empty() || uid.empty()) return;
-    int64_t desired = spec->get_int("replicas", 1);
-    if (desired < 0) desired = 0;
-    const models::JsonValue* tmpl = spec->get("template");
-    if (!tmpl || !tmpl->is_object()) return;
-    std::string hash = template_hash(tmpl->to_string());
-
-    // Owned pods in this namespace
+    const int64_t desired = policy.replicas;
+    const int64_t minimum = desired - policy.unavailable;
+    const std::string hash = template_hash(tmpl->to_string());
+    int64_t active = 0, updated = 0, ready = 0, available = 0, terminating = 0;
+    int64_t finished = 0, updated_ready = 0, updated_available = 0;
     std::vector<const PodView*> owned;
-    for (const auto& p : pods) {
-        if (p.owner_uid == uid && p.ns == ns) owned.push_back(&p);
-    }
-
-    int64_t active = 0, ready = 0, updated = 0;
-    for (const PodView* o : owned) {
-        if (o->terminating) continue;
-        ++active;
-        if (o->ready) ++ready;
-        if (o->hash == hash) ++updated;
-    }
-
-    // Scale up: create missing pods from the template
-    for (int64_t n = active; n < desired; ++n) {
-        models::JsonValue pod;
-        pod.type = models::JsonType::Object;
-        pod.set("kind", jstr("Pod"));
-        pod.set("apiVersion", jstr("v1"));
-        models::JsonValue pmeta;
-        pmeta.type = models::JsonType::Object;
-        const models::JsonValue* tmeta = tmpl->get("metadata");
-        if (tmeta && tmeta->is_object()) pmeta = *tmeta;
-        std::string suffix = models::generate_uid().substr(0, 5);
-        std::string pod_name = name + "-" + hash + "-" + suffix;
-        pmeta.set("name", jstr(pod_name));
-        pmeta.set("namespace", jstr(ns));
-        pmeta.set("generateName", jstr(name + "-" + hash + "-"));
-        pmeta.set("uid", jstr(models::generate_uid()));
-        std::string now = models::now_rfc3339();
-        if (!now.empty()) pmeta.set("creationTimestamp", jstr(now));
-        models::JsonValue* labels = pmeta.get_mut("labels");
-        if (!labels || !labels->is_object()) {
-            models::JsonValue l;
-            l.type = models::JsonType::Object;
-            pmeta.set("labels", std::move(l));
-            labels = pmeta.get_mut("labels");
+    for (auto& p : pods) {
+        if (p.owner_uid != uid || p.ns != ns) continue;
+        if (p.terminating) { ++terminating; continue; }
+        owned.push_back(&p);
+        if (p.terminal) {
+            if (p.hash == hash) ++finished;
+            continue;
         }
-        labels->set("pod-template-hash", jstr(hash));
-        models::JsonValue refs;
-        refs.type = models::JsonType::Array;
-        models::JsonValue ref;
-        ref.type = models::JsonType::Object;
-        ref.set("apiVersion", jstr("apps/v1"));
-        ref.set("kind", jstr("Deployment"));
-        ref.set("name", jstr(name));
-        ref.set("uid", jstr(uid));
-        ref.set("controller", jbool(true));
-        ref.set("blockOwnerDeletion", jbool(true));
-        refs.arr_val.push_back(std::move(ref));
-        pmeta.set("ownerReferences", std::move(refs));
-        pod.set("metadata", std::move(pmeta));
-        const models::JsonValue* tspec = tmpl->get("spec");
-        models::JsonValue pspec;
-        if (tspec && tspec->is_object()) pspec = *tspec; else pspec.type = models::JsonType::Object;
-        models::add_default_tolerations(pspec);   // as the API server's admission does for a created pod
-        pod.set("spec", std::move(pspec));
-        runtime::set_pod_overhead(pod);
-        models::JsonValue st;
-        st.type = models::JsonType::Object;
-        st.set("phase", jstr("Pending"));
-        pod.set("status", std::move(st));
-        std::string pod_json = pod.to_string();
-        if (scheduler_) scheduler_->schedule_pod_manifest(pod_json);
-        store_.put("/registry/pods/" + ns + "/" + pod_name, pod_json, false);
         ++active;
-        {
-            api::EventSpec ev;
-            ev.involved.kind = "Deployment";
-            ev.involved.name = name;
-            ev.involved.namespace_name = ns;
-            ev.involved.uid = uid;
-            ev.involved.api_version = "apps/v1";
-            ev.reason = "SuccessfulCreate";
-            ev.message = "Created pod: " + pod_name;
-            ev.component = "deployment-controller";
-            events_.record(ev);
+        if (p.hash == hash) ++updated;
+        if (!p.ready) continue;
+        ++ready;
+        if (p.hash == hash) ++updated_ready;
+        if (policy.min_ready_ms) {
+            const uint64_t since = ready_since_.emplace(p.ready_id, now_ms).first->second;
+            if (now_ms < since + policy.min_ready_ms) {
+                trigger_.wake_at(since + policy.min_ready_ms);
+                continue;
+            }
         }
+        p.available = true;
+        ++available;
+        if (p.hash == hash) ++updated_available;
     }
 
-    // Scale down: drop surplus (not-ready and stale first, then newest)
-    if (active > desired) {
-        std::vector<const PodView*> candidates;
-        for (const PodView* o : owned) if (!o->terminating) candidates.push_back(o);
-        std::stable_sort(candidates.begin(), candidates.end(), [&hash](const PodView* a, const PodView* b) {
-            if (a->ready != b->ready) return !a->ready;
+    auto& progress = progress_[uid];
+    const int64_t generation = meta->get_int("generation", 1);
+    if (progress.generation != generation) {
+        progress = Progress{};
+        progress.generation = generation;
+        progress.stale = active - updated;
+        progress.changed_ms = now_ms;
+    }
+    std::string failed, failure;
+    auto event = [&](const char* reason, const std::string& message, bool warning = false) {
+        api::EventSpec ev;
+        ev.involved = {"Deployment", name, ns, uid, "apps/v1"};
+        ev.reason = reason;
+        ev.message = message;
+        ev.warning = warning;
+        ev.component = "deployment-controller";
+        events_.record(ev);
+    };
+    size_t changes = 0;
+    int64_t deferred = 0;
+    if (!policy.paused) {
+        // A bad image can fail before the next pass. Keep those pods for
+        // diagnosis and reserve their places during an exponential backoff.
+        // Changing the template or scaling down must still work immediately.
+        if (finished && updated < desired) {
+            if (!progress.retry_ms) progress.retry_ms = now_ms + progress.delay_ms;
+            if (now_ms < progress.retry_ms) {
+                deferred = std::min(finished, desired - updated);
+                trigger_.wake_at(progress.retry_ms);
+            } else {
+                progress.retry_ms = 0;
+                progress.delay_ms = std::min<uint32_t>(60000, progress.delay_ms * 2);
+            }
+        } else {
+            progress.retry_ms = 0;
+        }
+        // Remove finished pods first. Within each revision, prefer pods that
+        // do not count toward availability. Never discard a pending surge
+        // pod just because the old revision is still serving.
+        std::sort(owned.begin(), owned.end(), [&](const PodView* a, const PodView* b) {
+            if (a->terminal != b->terminal) return a->terminal;
             if ((a->hash == hash) != (b->hash == hash)) return a->hash != hash;
+            if (a->available != b->available) return !a->available;
+            if (a->ready != b->ready) return !a->ready;
             return a->key > b->key;
         });
-        for (int64_t n = active; n > desired && !candidates.empty(); --n) {
-            const PodView* victim = candidates.front();
-            candidates.erase(candidates.begin());
-            delete_pod(victim->key);
-            size_t slash = victim->key.rfind('/');
-            api::EventSpec ev;
-            ev.involved.kind = "Deployment";
-            ev.involved.name = name;
-            ev.involved.namespace_name = ns;
-            ev.involved.uid = uid;
-            ev.involved.api_version = "apps/v1";
-            ev.reason = "SuccessfulDelete";
-            ev.message = "Deleted pod: " + victim->key.substr(slash + 1);
-            ev.component = "deployment-controller";
-            events_.record(ev);
+        int64_t keep = deferred;
+        for (const auto* p : owned) {
+            if (changes >= cfg_.max_changes_per_deployment) break;
+            const bool current = p->hash == hash;
+            if (current && p->terminal && keep) { --keep; continue; }
+            if (!p->terminal) {
+                if (current && updated <= desired) continue;
+                if (!current && !policy.recreate && (active <= minimum || (p->available && available <= minimum))) continue;
+            }
+            bool draining = false;
+            auto result = delete_pod(*p, draining);
+            if (!result.ok()) {
+                failed = "FailedDelete";
+                failure = result.message;
+                break;
+            }
+            ++changes;
+            if (draining) ++terminating;
+            if (!p->terminal) {
+                --active;
+                if (current) --updated;
+                if (p->ready) --ready;
+                if (p->available) --available;
+            }
+            event("SuccessfulDelete", "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1));
         }
-    } else if (updated < active) {
-        // Rolling update: replace one stale pod per pass once the set is full
-        for (const PodView* o : owned) {
-            if (o->terminating || o->hash == hash) continue;
-            delete_pod(o->key);
-            break;
+        // A terminating pod still holds RAM and peripherals. Reserve space
+        // until its kubelet actually releases it. Recreate waits for all of
+        // the previous revision, including its terminating pods.
+        const bool waiting = policy.recreate && (active != updated || terminating);
+        while (!waiting && failed.empty() && changes < cfg_.max_changes_per_deployment &&
+               updated + deferred < desired && active + terminating + deferred < desired + policy.surge) {
+            std::string pod_name;
+            auto result = create_pod(*tmpl, ns, name, uid, hash, pod_name);
+            if (!result.ok()) {
+                failed = "FailedCreate";
+                failure = result.message;
+                break;
+            }
+            ++changes;
+            ++active;
+            ++updated;
+            event("SuccessfulCreate", "Created pod: " + pod_name);
         }
     }
-
-    // Status from what exists right now
-    int64_t available = ready;
+    if (!failed.empty()) {
+        event(failed.c_str(), failure, true);
+        trigger_.wake_at(now_ms + 1000);
+    } else if (deferred) {
+        failed = "PodBackoff";
+        failure = "A pod terminated. Inspect the pod status and logs before the next retry.";
+    }
+    const bool min_available = available >= minimum;
+    const bool complete = updated == desired && available == desired && active == desired && !terminating && failed.empty();
+    bool timed_out = false;
+    if (policy.paused || complete) {
+        progress_.erase(uid);
+    } else {
+        // Repeatedly recreating the same failed replica is not progress.
+        if (updated > progress.updated || active - updated < progress.stale ||
+            updated_ready > progress.ready || updated_available > progress.available) {
+            progress.updated = std::max(progress.updated, updated);
+            progress.stale = std::min(progress.stale, active - updated);
+            progress.ready = std::max(progress.ready, updated_ready);
+            progress.available = std::max(progress.available, updated_available);
+            progress.changed_ms = now_ms;
+        }
+        const uint64_t due = progress.changed_ms + policy.deadline_ms;
+        timed_out = now_ms >= due;
+        if (!timed_out) trigger_.wake_at(due);
+    }
     int64_t unavailable = desired > available ? desired - available : 0;
     models::JsonValue status;
     const models::JsonValue* prev = dep.get("status");
     if (prev && prev->is_object()) status = *prev; else status.type = models::JsonType::Object;
-    status.set("observedGeneration", jnum(static_cast<double>(meta->get_int("generation", 1))));
+    status.set("observedGeneration", jnum(static_cast<double>(generation)));
     status.set("replicas", jnum(static_cast<double>(active)));
     status.set("updatedReplicas", jnum(static_cast<double>(updated)));
     status.set("readyReplicas", jnum(static_cast<double>(ready)));
     status.set("availableReplicas", jnum(static_cast<double>(available)));
     if (unavailable > 0) status.set("unavailableReplicas", jnum(static_cast<double>(unavailable)));
     else status.remove("unavailableReplicas");
-    // Conditions as kube-controller-manager reports them, without claiming
-    // ReplicaSets: this controller owns the pods directly.
-    int64_t max_unavailable = 0;
-    if (desired > 0) {
-        const models::JsonValue* strategy = spec->get("strategy");
-        const std::string stype = strategy ? strategy->get_string("type", "RollingUpdate") : "RollingUpdate";
-        if (stype == "RollingUpdate") {
-            const models::JsonValue* ru = strategy ? strategy->get("rollingUpdate") : nullptr;
-            const models::JsonValue* mu = ru ? ru->get("maxUnavailable") : nullptr;
-            if (mu && mu->is_string() && !mu->str_val.empty() && mu->str_val.back() == '%') {
-                max_unavailable = desired * std::atoi(mu->str_val.c_str()) / 100;
-            } else if (mu && !mu->is_string()) {
-                max_unavailable = ru->get_int("maxUnavailable", 0);
-            } else {
-                max_unavailable = desired * 25 / 100;
-            }
-        }
-    }
-    const bool min_available = available >= desired - max_unavailable;
-    const bool complete = (updated == desired && available == desired && active == desired);
+    if (terminating) status.set("terminatingReplicas", jnum(static_cast<double>(terminating)));
+    else status.remove("terminatingReplicas");
     const std::string now = models::now_rfc3339();
     const models::JsonValue* prev_conds = (prev && prev->is_object()) ? prev->get("conditions") : nullptr;
-    auto condition = [&](const char* type, bool ok, const std::string& reason, const std::string& message) {
+    auto condition = [&](const char* type, const char* value, const std::string& reason, const std::string& message) {
         models::JsonValue c;
         c.type = models::JsonType::Object;
         c.set("type", jstr(type));
-        c.set("status", jstr(ok ? "True" : "False"));
+        c.set("status", jstr(value));
         c.set("reason", jstr(reason));
         c.set("message", jstr(message));
         // Timestamps move only when the condition changes
-        std::string since;
+        std::string since, last_update;
         if (prev_conds && prev_conds->is_array()) {
             for (const auto& pc : prev_conds->arr_val) {
-                if (pc.get_string("type", "") == type && pc.get_string("status", "") == (ok ? "True" : "False") &&
-                    pc.get_string("reason", "") == reason) {
+                if (pc.get_string("type", "") == type && pc.get_string("status", "") == value) {
                     since = pc.get_string("lastTransitionTime", "");
+                    if (pc.get_string("reason", "") == reason && pc.get_string("message", "") == message)
+                        last_update = pc.get_string("lastUpdateTime", "");
                 }
             }
         }
         if (since.empty()) since = now;
         if (!since.empty()) {
-            c.set("lastUpdateTime", jstr(since));
+            c.set("lastUpdateTime", jstr(!last_update.empty() ? last_update : now.empty() ? since : now));
             c.set("lastTransitionTime", jstr(since));
         }
         return c;
     };
     models::JsonValue conds;
     conds.type = models::JsonType::Array;
-    conds.arr_val.push_back(condition("Available", min_available,
+    conds.arr_val.push_back(condition("Available", min_available ? "True" : "False",
                                       min_available ? "MinimumReplicasAvailable" : "MinimumReplicasUnavailable",
                                       min_available ? "Deployment has minimum availability." : "Deployment does not have minimum availability."));
-    conds.arr_val.push_back(condition("Progressing", true, complete ? "NewReplicaSetAvailable" : "PodsUpdating",
-                                      complete ? "Deployment \"" + name + "\" has successfully progressed."
-                                               : "Deployment \"" + name + "\" is progressing: " + std::to_string(updated) + " of " +
-                                                 std::to_string(desired) + " pods updated, " + std::to_string(available) + " available"));
+    if (policy.paused) {
+        conds.arr_val.push_back(condition("Progressing", "Unknown", "DeploymentPaused", "Deployment is paused."));
+    } else if (timed_out) {
+        conds.arr_val.push_back(condition("Progressing", "False", "ProgressDeadlineExceeded",
+                                         "Deployment \"" + name + "\" exceeded its progress deadline."));
+    } else {
+        conds.arr_val.push_back(condition("Progressing", "True", complete ? "NewReplicaSetAvailable" : "PodsUpdating",
+            complete ? "Deployment \"" + name + "\" has successfully progressed."
+                     : "Deployment \"" + name + "\" is progressing: " + std::to_string(updated) + " of " +
+                       std::to_string(desired) + " pods updated, " + std::to_string(available) + " available"));
+    }
+    if (!failed.empty()) conds.arr_val.push_back(condition("ReplicaFailure", "True", failed, failure));
     status.set("conditions", std::move(conds));
     std::string new_status = status.to_string();
     std::string old_status = (prev && prev->is_object()) ? prev->to_string() : "";
     if (new_status != old_status) {
         // Over the version read: a spec written meanwhile (kubectl scale) is
         // kept, and its change makes the next pass due
-        const std::string rv = meta->get_string("resourceVersion", "");
-        const uint64_t version = rv.empty() ? 0 : std::strtoull(rv.c_str(), nullptr, 10);
         dep.set("status", std::move(status));
-        store_.put_extended(key, dep.to_string(), true, true, version, nullptr);
+        if (!store_.put_extended(key, dep.to_string(), true, true, version).ok()) trigger_.wake_at(now_ms + 1000);
     }
 }
 
