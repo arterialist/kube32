@@ -131,6 +131,10 @@ void check_service_links(PodEnvContext& ctx, FakeApi& api) {
     api.requested.clear();
     assert(build_container_env(pod_manifest(R"(,"enableServiceLinks":false)", ""), ctx, env, err));
     assert(!has(env, "ECHO_API_SERVICE_HOST") && has(env, "KUBERNETES_SERVICE_HOST"));
+    assert(value_of(env, "HOSTNAME") == "me-1");
+    assert(build_container_env(pod_manifest(R"(,"enableServiceLinks":false,"hostname":"shard-2")",
+        R"json(,"env":[{"name":"SHARD","value":"$(HOSTNAME)"},{"name":"HOSTNAME","value":"override"}])json"), ctx, env, err));
+    assert(value_of(env, "SHARD") == "shard-2" && value_of(env, "HOSTNAME") == "override");
     assert(api.requested.empty());
 }
 

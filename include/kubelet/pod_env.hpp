@@ -7,7 +7,8 @@
 //      <NAME>_SERVICE_HOST / <NAME>_SERVICE_PORT[_<PORT NAME>] and the
 //      docker-link variables <NAME>_PORT, <NAME>_PORT_<port>_<PROTO>[_PROTO|_PORT|_ADDR].
 //      KUBERNETES_SERVICE_HOST/PORT name the API server for every pod.
-//   2. envFrom (configMapRef, secretRef, with prefix), in order.
+//   2. HOSTNAME from spec.hostname or the Pod name, then envFrom
+//      (configMapRef, secretRef, with prefix), in order.
 //   3. env, in order: value with $(VAR) references expanded, or valueFrom
 //      (configMapKeyRef, secretKeyRef, fieldRef).
 //

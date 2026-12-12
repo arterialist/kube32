@@ -381,6 +381,11 @@ bool build_container_env(const std::string& pod_manifest_json, const PodEnvConte
 
     EnvBuilder builder(ctx, ns);
     EnvVars vars;
+    // Wasm has no OS hostname. Supply the Pod identity (including the
+    // stable hostname of an Indexed Job) before user overrides and $(...).
+    std::string hostname = spec ? spec->get_string("hostname") : "";
+    if (hostname.empty() && meta) hostname = meta->get_string("name");
+    if (!hostname.empty()) vars.emplace_back("HOSTNAME", std::move(hostname));
 
     if (const JsonValue* env_from = c ? c->get("envFrom") : nullptr; env_from && env_from->is_array()) {
         for (const auto& src : env_from->arr_val) {

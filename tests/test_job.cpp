@@ -162,6 +162,7 @@ void indexed() {
         std::vector<std::pair<std::string, std::string>> env;
         std::string why;
         assert(kubelet::build_container_env(p.to_string(), ctx, env, why));
+        assert(std::find(env.begin(), env.end(), std::make_pair(std::string("HOSTNAME"), "sensor-" + i)) != env.end());
         assert(std::find(env.begin(), env.end(), std::make_pair(std::string("JOB_COMPLETION_INDEX"), i)) != env.end());
     }
     // A duplicate success never satisfies a second index.
