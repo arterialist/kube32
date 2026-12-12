@@ -590,6 +590,8 @@ Rebuild the firmware with `pio run -e esp32s3`, or reconfigure and build the hos
 | `spec.containers[0].image` | `wasm://blob/<name>`, `wasm://sd/<name>[:<tag>]`, `wasm://embedded/<name>`, or `wasm://inline/<name>-<digest>` |
 | `spec.nodeName`, `spec.nodeSelector` | Pins or selects nodes (such as `node-role.kubernetes.io/control-plane` or `kube32.io/board: cardputer`) |
 | `spec.restartPolicy` | `Always` (default), `OnFailure`, or `Never` |
+| `spec.hostname` | The default `HOSTNAME` seen by the module. Falls back to the Pod name. An explicit `env` or `envFrom` can override it. |
+| `startupProbe`, `readinessProbe`, `livenessProbe` on the container | [HTTP GET checks](architecture/wasm-runtime.md#pod-health-checks) on the request Pod's `k32_handle`. |
 | `spec.containers[0].env`, `envFrom` | Literal values, `valueFrom` (`configMapKeyRef`, `secretKeyRef`, `fieldRef`), `envFrom` with `prefix`, `$(VAR)` expansion, and `<SVC>_SERVICE_HOST` / `_PORT` links (unless `enableServiceLinks: false`). Missing refs hold the pod in `CreateContainerConfigError`. |
 | `resources.requests.memory`, `limits.memory` | Scheduler heap accounting and Wasm linear memory limit (supports sub-page limits below `64Ki`) |
 | `resources.requests["esp32.io/psram"]` | Places the Wasm sandbox in PSRAM and raises the sandbox size to `max(memory, psram)` |

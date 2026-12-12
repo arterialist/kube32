@@ -109,6 +109,31 @@ Guest faults terminate the container and leave the node running. Container statu
 | Wasm value stack exhausted (`the module's stack of N bytes is exhausted (raise it with the annotation kube32.io/wasm-stack)`) | 139 | `Error` |
 | Execution budget exhausted via `kube32.io/execution-budget` | 152 | `Error` |
 
+## Pod health checks
+
+The kubelet runs [HTTP probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/) on request Pods. Try the [echo example](https://github.com/arterialist/kube32/blob/main/examples/echo.yaml) on a board running this firmware.
+
+```bash
+kubectl apply -f examples/echo.yaml
+kubectl wait --for=condition=Ready pod/echo --timeout=60s
+kubectl describe pod echo
+kubectl get endpointslices -l kubernetes.io/service-name=echo
+```
+
+| Field on `spec.containers[0]` | What the kubelet checks |
+| --- | --- |
+| `startupProbe` | The container reports `started: false` and stays out of Service traffic until the first success. The readiness and liveness delays start at that success. |
+| `readinessProbe` | The Pod starts unready. After enough consecutive successes it becomes Ready. Consecutive failures withdraw it from traffic while the container continues to run. The next successes restore traffic. |
+| `livenessProbe` | Repeated failures stop the container. The kubelet applies [restartPolicy](#restarts) and the usual restart delay. |
+
+Use `httpGet` with a numeric port in 1–65535 or the name of a declared TCP port. When the container declares ports, the number must match one of them. A worker delivers the GET directly to the Pod's `k32_handle` export, so the node's own `/healthz` route cannot answer for it. Each Pod has one handler for its logical ports. The Wasm call uses the usual execution budget. The worker discards the response body and accepts status codes 200 through 399. Keep the handler fast and free of side effects. The echo Pod answers `/healthz` without incrementing its request counter.
+
+The default initial delay is 0 seconds, period 10 seconds and timeout 1 second. The default thresholds are one success and three failures. Only readiness allows a higher `successThreshold`. Time waiting for a busy Pod counts toward the timeout. Each check has its own deadline. The kubelet ignores late responses. A timeout by itself does not interrupt a host function that is already running. Probes pause during a checkpoint and a configured readiness probe must succeed again after thaw.
+
+Look for `Unhealthy` events and the Pod's `Ready` and `ContainersReady` conditions. A failed startup or liveness check that reaches its threshold ends the container with exit code 137 and reason `StartupProbeFailed` or `LivenessProbeFailed`. Inspect `state.terminated` or, after a restart, `lastState.terminated` under `status.containerStatuses[0]`.
+
+Change probes in the workload template or replace the Pod. Admission rejects external hosts, custom headers, HTTPS, explicit HTTP protocol overrides, TCP, gRPC, exec, and probe-specific termination grace periods. A module without `k32_handle` cannot answer an HTTP check. Use [API server health endpoints](../operations.md#probes) to monitor the control plane separately.
+
 ## Restarts
 
 When a container exits, the kubelet releases its memory, thread, open files, and firewall claims, then applies `restartPolicy`:
@@ -137,6 +162,5 @@ The [capability firewall](capability-firewall.md) gates hardware, storage, IPC, 
 
 ## Limitations
 
-- Liveness and readiness probes are not run by the kubelet.
 - Without PSRAM, one `80 KiB` pool block (`56 KiB` when free internal SRAM is under 260 KiB) and a separate `28 KiB` shared interpreter stack are reserved at boot. Entry-point (`app_main`) pods are not supported without PSRAM, and allocations beyond the pool block may fail once Wi-Fi fragments the internal heap.
 

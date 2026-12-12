@@ -15,6 +15,9 @@
  *   GET  /grow                  {"grow":<memory.grow(1) result>}
  *   GET  /touch?a=<address>     reads one byte of linear memory (traps past the backing)
  *   GET  /spin?ms=<ms>          returns after ms milliseconds of work
+ *   GET  /readyz, /healthz      local readiness and liveness
+ *   POST /drain, /resume        fail or recover the readiness check
+ *   POST /fault                 fail liveness until the container restarts
  *
  * Built with the stack first and small buffers so everything sits in the
  * first 16 KiB: make -C apps/svcprobe (output images/sd/svcprobe.wasm).
@@ -27,6 +30,7 @@ static unsigned char req_buf[4096];
 static unsigned char resp_buf[4096];
 static char out[512];
 static unsigned out_len;
+static int draining, fault;
 
 K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
     return size <= sizeof req_buf ? (uint32_t)(uintptr_t)req_buf : 0;
@@ -225,6 +229,22 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         if (m[i] == '\n' && m[i + 1] == '\n') { r.body = m + i + 2; break; }
     }
     r.blen = (unsigned)(m + len - r.body);
+
+    const int drain = starts(m, len, "POST /drain\n");
+    const int fail = starts(m, len, "POST /fault\n");
+    if (drain || fail || starts(m, len, "POST /resume\n")) {
+        if (fail) fault = 1;
+        else draining = drain;
+        reply(204, "text/plain");
+        return 204;
+    }
+    const int readiness = starts(m, len, "GET /readyz\n");
+    if (readiness || starts(m, len, "GET /healthz\n")) {
+        const int code = (readiness ? draining : fault) ? 503 : 200;
+        puts_(code == 200 ? "ok\n" : "unavailable\n");
+        reply(code, "text/plain");
+        return code;
+    }
 
     static const struct { const char* path; int32_t (*fn)(const struct req*); } routes[] = {
         {"/hello", r_hello}, {"/big", r_big}, {"/echo", r_echo}, {"/call", r_call}, {"/asset/", r_asset},

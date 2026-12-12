@@ -181,6 +181,25 @@ def indexed_job(board):
     print("Indexed Rust Job, suspension, outputs and TTL cleanup passed", flush=True)
 
 
+def failed_probe(board):
+    # Echo returns 404 for a missing asset. The board itself remains healthy.
+    path = PODS + "/unhealthy"
+    board.request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "unhealthy"},
+        "spec": {"restartPolicy": "Never", "containers": [{
+            "name": "echo", "image": "wasm://embedded/echo:v1",
+            "resources": {"requests": {"memory": "32Ki"}},
+            "livenessProbe": {"httpGet": {"port": 8080, "path": "/ui/missing"}, "periodSeconds": 1, "failureThreshold": 2},
+        }]},
+    }, expected=201)
+    result = board.wait("a failing liveness probe", path, lambda p: p.get("status", {}).get("phase") == "Failed")
+    state = result["status"]["containerStatuses"][0]["state"]["terminated"]
+    if ready(result) or state.get("reason") != "LivenessProbeFailed" or "404" not in state.get("message", ""):
+        raise RuntimeError(f"Wrong probe result: {result['status']}")
+    board.request(path, "DELETE")
+    board.wait("failed container cleanup", PODS, lambda obj: not obj["items"])
+
+
 def exercise(board, initial, upgrade):
     board.boot()
     node = board.join_wifi()
@@ -188,9 +207,13 @@ def exercise(board, initial, upgrade):
     if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
         raise RuntimeError("Unexpected initial firmware")
     indexed_job(board)
+    failed_probe(board)
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                 "startupProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 1},
+                                 "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080},
+                                                    "periodSeconds": 1, "successThreshold": 2},
                                  "resources": {"requests": {"memory": "32Ki"}}}]},
     }, expected=201)
 

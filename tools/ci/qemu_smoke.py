@@ -194,6 +194,10 @@ def exercise(control, worker, cp, monitor, partitions):
             "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [term]}}},
             "terminationGracePeriodSeconds": 1,
             "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                            "ports": [{"name": "http", "containerPort": 8080}],
+                            "startupProbe": {"httpGet": {"port": "http", "path": "/healthz"}, "periodSeconds": 1},
+                            "readinessProbe": {"httpGet": {"port": 8080, "path": "/healthz"},
+                                               "periodSeconds": 1, "successThreshold": 2},
                             "resources": {"requests": resources, "limits": resources}}],
         },
     }
@@ -225,6 +229,9 @@ def exercise(control, worker, cp, monitor, partitions):
         if pod["status"]["phase"] == "Failed":
             raise RuntimeError(f"Firmware pod failed: {pod['status']}")
         if pod["metadata"]["name"] != previous and pod["spec"].get("nodeName") == node and ready(pod):
+            state = pod["status"]["containerStatuses"][0]
+            if not state.get("started") or not state.get("ready") or state.get("restartCount"):
+                raise RuntimeError(f"C3 probe state disagrees with Pod readiness: {state}")
             return pod["metadata"]["name"]
 
     previous = None

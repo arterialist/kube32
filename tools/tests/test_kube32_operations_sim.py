@@ -1,5 +1,6 @@
 """Operator workflows using a real kubectl and a private, disposable simulator."""
 
+import base64
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 from kube32_under_test import REPO, cli_command, find_sim, free_port
@@ -242,6 +244,94 @@ class MultiBoard(Simulator):
         self.assertEqual(running(replicas()), {**before, "board-b": replacement["metadata"]["uid"]})
         self.kubectl("delete", "-f", budget)
         self.kubectl("delete", "-f", sample)
+
+
+class HealthProbes(Simulator):
+    def start(self):
+        self.ingress = free_port()
+        self.pod_port = int(self.command[self.command.index("--pod-port") + 1])
+        self.command.extend(["--ingress-port", str(self.ingress)])
+        super().start()
+
+    def test_application_health(self):
+        with open(os.path.join(REPO, "images", "sd", "svcprobe.wasm"), "rb") as f:
+            module = base64.b64encode(f.read()).decode("ascii")
+        labels = {"app": "sample"}
+        container = {
+            "name": "sample", "image": "wasm://inline/svcprobe",
+            "ports": [{"name": "http", "containerPort": 8080}],
+            "resources": {"requests": {"memory": "32Ki"}},
+            "startupProbe": {"httpGet": {"path": "/hello", "port": "http"}, "initialDelaySeconds": 2, "periodSeconds": 1},
+            "readinessProbe": {"httpGet": {"path": "/readyz", "port": 8080}, "periodSeconds": 1,
+                               "successThreshold": 2, "failureThreshold": 2},
+            "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http"}, "periodSeconds": 1, "failureThreshold": 2},
+        }
+
+        def create(version, kind, spec, meta=None):
+            return json.loads(self.kubectl("create", "-f", "-", "-o", "json", body={
+                "apiVersion": version, "kind": kind, "metadata": {"name": "sample", **(meta or {})}, "spec": spec,
+            }))
+
+        def control(path):
+            req = urllib.request.Request("http://127.0.0.1:%d/%s" % (self.pod_port, path),
+                                         headers={"X-Kube32-Pod": "default/sample"}, method="POST", data=b"")
+            with urllib.request.urlopen(req, timeout=3) as res:
+                self.assertEqual(res.status, 204)
+
+        def expect_route(expected):
+            deadline = time.monotonic() + 6
+            while True:
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/hello" % self.ingress, timeout=3) as resp:
+                        code = resp.status
+                        self.assertIn(b"hello from sample", resp.read())
+                except urllib.error.HTTPError as exc:
+                    code = exc.code
+                    exc.close()
+                if code == expected or time.monotonic() >= deadline:
+                    self.assertEqual(code, expected)
+                    return
+                time.sleep(0.1)
+
+        def check(ready, restarts):
+            self.kubectl("wait", "--for=condition=Ready=" + str(ready), "pod/sample", "--timeout=25s")
+            pod = json.loads(self.kubectl("get", "pod/sample", "-o", "json"))
+            self.assertEqual(pod["metadata"]["uid"], uid)
+            st = pod["status"]["containerStatuses"][0]
+            self.assertEqual(st["ready"], ready)
+            self.assertEqual(st["restartCount"], restarts)
+            slices = json.loads(self.kubectl("get", "endpointslices", "-o", "json"))["items"]
+            eps = [ep for s in slices if s["metadata"]["labels"]["kubernetes.io/service-name"] == "sample"
+                   for ep in s["endpoints"]]
+            self.assertEqual([ep["conditions"]["ready"] for ep in eps], [ready])
+            expect_route(200 if ready else 503)
+            return st
+
+        create("v1", "Service", {"selector": labels, "ports": [{"port": 80, "targetPort": "http"}]})
+        route = {"path": "/hello", "pathType": "Prefix", "backend": {"service": {"name": "sample", "port": {"number": 80}}}}
+        create("networking.k8s.io/v1", "Ingress", {"rules": [{"http": {"paths": [route]}}]})
+        create("policy/v1", "PodDisruptionBudget", {"minAvailable": 1, "selector": {"matchLabels": labels}})
+        created = create("v1", "Pod", {"containers": [container]},
+                         {"labels": labels, "annotations": {"kube32.io/wasm-base64": module}})
+        uid = created["metadata"]["uid"]
+        self.kubectl("wait", "--for=jsonpath={.status.phase}=Running", "pod/sample", "--timeout=20s")
+        self.assertFalse(check(False, 0)["started"])
+        self.assertTrue(check(True, 0)["started"])
+        self.kubectl("wait", "--for=jsonpath={.status.currentHealthy}=1", "pdb/sample", "--timeout=10s")
+        control("drain")
+        self.assertTrue(check(False, 0)["started"])
+        self.kubectl("wait", "--for=jsonpath={.status.currentHealthy}=0", "pdb/sample", "--timeout=10s")
+        control("resume")
+        self.assertTrue(check(True, 0)["started"])
+        control("fault")
+        backoff = check(False, 0)
+        self.assertEqual(backoff["state"]["waiting"]["reason"], "CrashLoopBackOff")
+        self.assertEqual(backoff["lastState"]["terminated"]["reason"], "LivenessProbeFailed")
+        self.assertIn("503", backoff["lastState"]["terminated"]["message"])
+        self.assertEqual(check(True, 1)["lastState"]["terminated"]["exitCode"], 137)
+        events = self.kubectl("get", "events", "-o", "json")
+        self.assertIn("Readiness probe failed", events)
+        self.assertIn("Liveness probe failed", events)
 
 
 class Operations(Simulator):

@@ -11,6 +11,13 @@ static unsigned long requests;
 
 static unsigned slen(const char* s) { unsigned n = 0; while (s[n]) n++; return n; }
 
+static int health_check(const unsigned char* req, uint32_t len) {
+    static const char line[] = "GET /healthz\n";
+    if (len < sizeof line - 1) return 0;
+    for (unsigned i = 0; i < sizeof line - 1; i++) if (req[i] != line[i]) return 0;
+    return 1;
+}
+
 K32_EXPORT("k32_init") int32_t k32_init(void) {
     char buf[64];
     int n = k32_env_get("GREETING", 8, buf, sizeof buf);
@@ -60,6 +67,13 @@ static int serve_ui(const unsigned char* req, uint32_t len) {
 
 K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     const unsigned char* req = (const unsigned char*)(uintptr_t)ptr;
+    /* Health checks never advance the application counter. */
+    if (health_check(req, len)) {
+        k32_resp_begin(200, "text/plain", 10);
+        k32_resp_write("ok\n", 3);
+        k32_resp_end();
+        return 200;
+    }
     if (serve_ui(req, len)) return 200;
     requests++;
     int is_post = (len > 4 && req[0] == 'P' && req[1] == 'O');

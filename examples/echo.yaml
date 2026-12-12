@@ -31,6 +31,20 @@ spec:
       ports:
         - containerPort: 7000
           name: http
+      # The kubelet calls this Pod's handler. Checks leave the echo count alone.
+      startupProbe:
+        httpGet: {path: /healthz, port: http}
+        periodSeconds: 1
+        failureThreshold: 15
+      readinessProbe:
+        httpGet: {path: /healthz, port: http}
+        periodSeconds: 2
+        successThreshold: 2
+        failureThreshold: 2
+      livenessProbe:
+        httpGet: {path: /healthz, port: http}
+        periodSeconds: 10
+        failureThreshold: 3
       env:
         - name: GREETING
           value: "hello from echo"

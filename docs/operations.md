@@ -11,6 +11,8 @@ kubectl get --raw /metrics
 
 ## Probes
 
+These URLs report control-plane health. Configure [Pod health checks](architecture/wasm-runtime.md#pod-health-checks) in each workload to control traffic and restarts for that application.
+
 Point a liveness probe at **/livez** and a readiness probe at **/readyz** on the API port. Both accept GET and HEAD without credentials. Check the HTTP status, since the text is for operators. A GET returns `ok` on success. The legacy `/healthz` path reports readiness.
 
 | Request | What it checks |
