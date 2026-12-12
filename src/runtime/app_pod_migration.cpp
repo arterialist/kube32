@@ -11,6 +11,7 @@
 #include "osal/system.hpp"
 
 #include <cstdio>
+#include <mutex>
 
 namespace kube32::runtime {
 
@@ -103,19 +104,19 @@ bool AppPodHost::is_frozen(const std::string& pod_id) const {
 }
 
 int AppPodHost::freeze(const std::string& pod_id, uint32_t timeout_ms, std::string& why) {
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     {
         osal::LockGuard guard(mutex_);
         Entry* e = find_locked(pod_id);
         if (!e) return -2;
         if (e->frozen) return 0;
         e->frozen = true;   // calls that have not begun see it once they hold the call lock
-        cm = e->call_mutex.get();
+        target = e->target;
     }
     // The call in progress, if any, returns first
-    if (!cm->try_lock(timeout_ms ? timeout_ms : 1)) {
+    if (!target->mutex.try_lock(timeout_ms ? timeout_ms : 1)) {
         osal::LockGuard guard(mutex_);
-        Entry* e = find_locked(pod_id);
+        Entry* e = find_locked(pod_id, target);
         char line[96];
         if (e) {
             e->frozen = false;
@@ -125,6 +126,11 @@ int AppPodHost::freeze(const std::string& pod_id, uint32_t timeout_ms, std::stri
         }
         why = line;
         return -1;
+    }
+    std::lock_guard<osal::Mutex> call_guard(target->mutex, std::adopt_lock);
+    {
+        osal::LockGuard guard(mutex_);
+        if (!find_locked(pod_id, target)) return -2;
     }
     // Events queued for the pod before it froze are held with the rest
     std::vector<HeldEvent> queued;
@@ -139,16 +145,15 @@ int AppPodHost::freeze(const std::string& pod_id, uint32_t timeout_ms, std::stri
     }
     {
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(pod_id)) {
+        if (Entry* e = find_locked(pod_id, target)) {
             for (auto& q : queued) {
                 if (e->held.size() < kMaxHeldEvents) e->held.push_back(std::move(q));
                 else e->held_dropped++;
             }
             e->frozen_pod_time_ms = static_cast<uint64_t>(static_cast<int64_t>(osal::System::get_uptime_ms()) + e->clock_offset_ms);
             e->frozen_unix_ms = osal::System::get_unix_time_ms();
-        }
+        } else return -2;
     }
-    cm->unlock();
     printf("[POD] %s: frozen\n", pod_id.c_str());
     return 0;
 }
@@ -185,8 +190,7 @@ bool AppPodHost::thaw(const std::string& pod_id) {
 }
 
 bool AppPodHost::snapshot(const std::string& pod_id, SnapshotWrite out, SnapshotSummary& summary, std::string& why) {
-    ContainerLifecycleController* ctrl = nullptr;
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     {
         osal::LockGuard guard(mutex_);
         Entry* e = find_locked(pod_id);
@@ -194,20 +198,20 @@ bool AppPodHost::snapshot(const std::string& pod_id, SnapshotWrite out, Snapshot
             why = e ? "the pod is not frozen" : "no such pod";
             return false;
         }
-        ctrl = e->ctrl;
-        cm = e->call_mutex.get();
+        target = e->target;
     }
     // Nothing runs in the pod while it is read; unregister_pod waits for this
-    if (!cm->try_lock(5000)) {
+    if (!target->mutex.try_lock(5000)) {
         why = "the pod is busy";
         return false;
     }
+    std::lock_guard<osal::Mutex> call_guard(target->mutex, std::adopt_lock);
     SnapshotExtras extras;
     std::vector<HeldEvent> held;
     bool frozen = false;
     {
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(pod_id); e && e->frozen) {
+        if (Entry* e = find_locked(pod_id, target); e && e->frozen) {
             frozen = true;
             extras.pod_time_ms = e->frozen_pod_time_ms;
             extras.unix_ms = e->frozen_unix_ms;
@@ -215,6 +219,7 @@ bool AppPodHost::snapshot(const std::string& pod_id, SnapshotWrite out, Snapshot
         }
     }
     if (frozen) {
+        auto* ctrl = target->ctrl;
         extras.channels = ipc::ChannelManager::instance().handles_of(pod_id);
         extras.events = &held;
         ctrl->image_sha256(summary.image_sha);
@@ -224,13 +229,11 @@ bool AppPodHost::snapshot(const std::string& pod_id, SnapshotWrite out, Snapshot
         why = "the pod is no longer frozen";
         summary.bytes = 0;
     }
-    cm->unlock();
     return summary.bytes > 0;
 }
 
 int AppPodHost::restore_pod(const std::string& pod_id, const SnapshotStream& stream, std::string& why) {
-    ContainerLifecycleController* ctrl = nullptr;
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     bool has_event = false;
     {
         osal::LockGuard guard(mutex_);
@@ -239,16 +242,23 @@ int AppPodHost::restore_pod(const std::string& pod_id, const SnapshotStream& str
             why = std::string(kRestoreErrorPrefix) + "the module exports no request entry point (k32_handle, k32_tick or k32_event)";
             return -1;
         }
-        ctrl = e->ctrl;
-        cm = e->call_mutex.get();
+        target = e->target;
         has_event = e->has_event;
     }
+    osal::LockGuard call_guard(target->mutex);
+    {
+        osal::LockGuard guard(mutex_);
+        if (!find_locked(pod_id, target)) {
+            why = std::string(kRestoreErrorPrefix) + "the pod stopped before restore";
+            return -1;
+        }
+    }
+    auto* ctrl = target->ctrl;
     if (const char* entry = entry_point(*ctrl)) {
         why = std::string(kRestoreErrorPrefix) + "entry point " + entry + " runs on its own thread";
         return -1;
     }
     const bool has_restored = ctrl->has_export(K32_EXPORT_RESTORED);
-    osal::LockGuard call_guard(*cm);
     uint8_t sha[32];
     ctrl->image_sha256(sha);
     SnapshotRestorer r(*ctrl, sha);
@@ -271,7 +281,7 @@ int AppPodHost::restore_pod(const std::string& pod_id, const SnapshotStream& str
     set_pod_clock_offset(ctrl->m3_runtime_handle(), offset);
     {
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(pod_id)) e->clock_offset_ms = offset;
+        if (Entry* e = find_locked(pod_id, target)) e->clock_offset_ms = offset;
     }
     if (has_restored) {
         const int32_t rc = call_export(pod_id, ctrl, K32_EXPORT_RESTORED);
@@ -282,7 +292,7 @@ int AppPodHost::restore_pod(const std::string& pod_id, const SnapshotStream& str
     }
     {
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(pod_id)) {
+        if (Entry* e = find_locked(pod_id, target)) {
             e->ticking = true;
             e->next_tick_ms = 0;
         }

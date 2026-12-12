@@ -1143,17 +1143,17 @@ uint64_t AppPodHost::events_dropped() const {
 bool AppPodHost::register_pod(const std::string& pod_id, ContainerLifecycleController* ctrl) {
     if (!ctrl) return false;
     Entry e;
-    e.ctrl = ctrl;
     e.has_handle = ctrl->has_export(K32_EXPORT_HANDLE);
     e.has_event = ctrl->has_export(K32_EXPORT_EVENT);
     e.has_tick = ctrl->has_export(K32_EXPORT_TICK);
-    e.has_alloc = ctrl->has_export(K32_EXPORT_ALLOC);
     e.has_init = ctrl->has_export(K32_EXPORT_INIT);
     if (!e.has_handle && !e.has_event && !e.has_tick && !e.has_init) return false;
     // The tick thread may look at the pod between this and init_pod: its
     // first tick waits for k32_init to return
     e.ticking = !e.has_init;
-    e.call_mutex = std::make_unique<osal::Mutex>();
+    e.target = std::make_shared<CallTarget>();
+    e.target->ctrl = ctrl;
+    e.target->has_alloc = ctrl->has_export(K32_EXPORT_ALLOC);
     osal::LockGuard guard(mutex_);
     auto interval = tick_intervals_.find(pod_id);
     if (interval != tick_intervals_.end()) e.tick_interval_ms = interval->second;
@@ -1182,12 +1182,12 @@ AppAssetSource AppPodHost::assets(const std::string& pod_id) const {
 }
 
 void AppPodHost::unregister_pod(const std::string& pod_id) {
-    std::unique_ptr<osal::Mutex> hold;
+    std::shared_ptr<CallTarget> hold;
     {
         osal::LockGuard guard(mutex_);
         auto it = pods_.find(pod_id);
         if (it != pods_.end()) {
-            hold = std::move(it->second.call_mutex);
+            hold = std::move(it->second.target);
             pods_.erase(it);
         }
         env_.erase(pod_id);
@@ -1199,9 +1199,9 @@ void AppPodHost::unregister_pod(const std::string& pod_id) {
         sync_topic_subscriptions_locked();
     }
     if (hold) {
-        // Wait for any in-flight call on this pod to finish before the mutex dies
-        hold->lock();
-        hold->unlock();
+        // A running call still uses the controller. Queued calls will
+        // observe the unregistration once they acquire this same lock.
+        osal::LockGuard wait(hold->mutex);
     }
 }
 
@@ -1247,6 +1247,11 @@ AppPodHost::Entry* AppPodHost::find_locked(const std::string& pod_id) {
     return (it == pods_.end()) ? nullptr : &it->second;
 }
 
+AppPodHost::Entry* AppPodHost::find_locked(const std::string& pod_id, const std::shared_ptr<CallTarget>& target) {
+    auto* e = find_locked(pod_id);
+    return e && e->target == target ? e : nullptr;
+}
+
 std::string AppPodHost::in_flight(uint32_t& out_age_ms) const {
     // The call that has run longest
     std::lock_guard<std::mutex> lk(s_inflight_mutex);
@@ -1265,23 +1270,23 @@ AppPodStats AppPodHost::stats(const std::string& pod_id) const {
 }
 
 int32_t AppPodHost::init_pod(const std::string& pod_id) {
-    ContainerLifecycleController* ctrl = nullptr;
-    osal::Mutex* cm = nullptr;
-    bool has_init = false;
+    std::shared_ptr<CallTarget> target;
     {
         osal::LockGuard guard(mutex_);
         Entry* e = find_locked(pod_id);
         if (!e) return -2;
-        ctrl = e->ctrl;
-        cm = e->call_mutex.get();
-        has_init = e->has_init;
+        if (!e->has_init) return 0;
+        target = e->target;
     }
-    if (!has_init) return 0;
-    osal::LockGuard call_guard(*cm);
-    int32_t init_rc = call_export(pod_id, ctrl, K32_EXPORT_INIT);
+    osal::LockGuard call_guard(target->mutex);
+    {
+        osal::LockGuard guard(mutex_);
+        if (!find_locked(pod_id, target)) return -2;
+    }
+    int32_t init_rc = call_export(pod_id, target->ctrl, K32_EXPORT_INIT);
     if (init_rc == 0) {
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(pod_id)) {
+        if (Entry* e = find_locked(pod_id, target)) {
             e->ticking = true;
             e->next_tick_ms = 0;
         }
@@ -1292,10 +1297,10 @@ int32_t AppPodHost::init_pod(const std::string& pod_id) {
 
 // Copies a block into guest memory via k32_alloc and calls `fn(ptr,len)` or
 // `fn(topic_ptr, topic_len, ptr, len)` for events.
-int32_t AppPodHost::call_with_block(Entry& e, const std::string& pod_id, const char* fn, std::string_view topic,
+int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic,
                                     const uint8_t* data, size_t len, AppResponseSink* sink, const AppRequest* req) {
-    ContainerLifecycleController* ctrl = e.ctrl;
-    if (!e.has_alloc) return -1;
+    ContainerLifecycleController* ctrl = target.ctrl;
+    if (!target.has_alloc) return -1;
 
     // The call's CPU time goes to the pod; a pod it calls on this thread is
     // charged its own
@@ -1304,7 +1309,7 @@ int32_t AppPodHost::call_with_block(Entry& e, const std::string& pod_id, const c
         const std::string& id;
         PodCpuRegion cpu;
         ~Charge() { host->add_cpu(id, cpu.finish()); }
-    } charge{this, pod_id};
+    } charge{this, pod_id, {}};
     uint32_t total = static_cast<uint32_t>(len + topic.size());
     set_busy(pod_id, fn);
     struct Idle { AppPodHost* h; const std::string& id; ~Idle() { h->set_busy(id, nullptr); } } idle{this, pod_id};
@@ -1420,15 +1425,14 @@ static int32_t send_frozen(AppResponseSink& sink) {
 }
 
 int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, AppResponseSink& sink, uint32_t wait_ms, bool nested) {
-    Entry* e = nullptr;
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     bool stack_held_by_chain = false;
     {
         osal::LockGuard guard(mutex_);
-        e = find_locked(pod_id);
+        const auto* e = find_locked(pod_id);
         if (!e || !e->has_handle) return nested ? K32_ERR_NOENT : -2;
         if (e->frozen) return send_frozen(sink);
-        cm = e->call_mutex.get();
+        target = e->target;
         // The caller, last in the chain, and this pod go to one worker
         if (nested && worker_n_.load() > 1 && !req.call_chain.empty()) {
             const size_t comma = req.call_chain.rfind(',');
@@ -1480,17 +1484,17 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
     {
         // A nested call waits for a busy pod at most its timeout: two pods
         // calling each other from two threads time out instead of deadlocking
-        if (wait_ms == 0) cm->lock();
-        else if (!cm->try_lock(wait_ms)) return K32_ERR_TIMEOUT;
-        struct Unlock { osal::Mutex* m; ~Unlock() { m->unlock(); } } call_guard{cm};
+        if (wait_ms == 0) target->mutex.lock();
+        else if (!target->mutex.try_lock(wait_ms)) return K32_ERR_TIMEOUT;
+        std::lock_guard<osal::Mutex> call_guard(target->mutex, std::adopt_lock);
         // Entry may have been unregistered (or frozen) while we waited
         {
             osal::LockGuard guard(mutex_);
-            e = find_locked(pod_id);
+            const auto* e = find_locked(pod_id, target);
             if (!e) return nested ? K32_ERR_NOENT : -2;
             if (e->frozen) return send_frozen(sink);
         }
-        status = call_with_block(*e, pod_id, K32_EXPORT_HANDLE, std::string_view(), reinterpret_cast<const uint8_t*>(block.data()), block.size(), &sink, &req);
+        status = call_with_block(*target, pod_id, K32_EXPORT_HANDLE, std::string_view(), reinterpret_cast<const uint8_t*>(block.data()), block.size(), &sink, &req);
     }
     if (nested && status < 0) status = 500;   // the callee trapped or gave no response
     uint32_t us = static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
@@ -1500,7 +1504,7 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
     }
     {
         osal::LockGuard guard(mutex_);
-        Entry* e2 = find_locked(pod_id);
+        Entry* e2 = find_locked(pod_id, target);
         if (e2) {
             e2->stats.requests++;
             e2->stats.last_us = us;
@@ -1512,29 +1516,28 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
 }
 
 int32_t AppPodHost::tick(const std::string& pod_id, uint32_t uptime_ms) {
-    ContainerLifecycleController* ctrl = nullptr;
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     {
         osal::LockGuard guard(mutex_);
         Entry* e = find_locked(pod_id);
         if (!e || !e->has_tick) return -2;
-        ctrl = e->ctrl;
-        cm = e->call_mutex.get();
+        target = e->target;
     }
     int32_t rc;
     uint64_t cpu_us = 0;
     {
-        osal::LockGuard call_guard(*cm);
+        osal::LockGuard call_guard(target->mutex);
         int64_t offset = 0;
         {
             osal::LockGuard guard(mutex_);
-            Entry* e = find_locked(pod_id);
+            Entry* e = find_locked(pod_id, target);
             if (!e || e->frozen) return 0;
             offset = e->clock_offset_ms;
             e->busy_fn = K32_EXPORT_TICK;
             e->busy_since_ms = osal::System::get_uptime_ms();
         }
         PodCpuRegion cpu;
+        auto* ctrl = target->ctrl;
         arm_call_budget(ctrl);
         rc = ctrl->call_function(K32_EXPORT_TICK, {static_cast<int32_t>(static_cast<int64_t>(uptime_ms) + offset)});
         note_call_cost(ctrl, K32_EXPORT_TICK);
@@ -1584,8 +1587,7 @@ uint32_t AppPodHost::tick_due(uint64_t now_ms, uint32_t max_wait_ms) {
 }
 
 int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, const uint8_t* data, size_t len) {
-    Entry* e = nullptr;
-    osal::Mutex* cm = nullptr;
+    std::shared_ptr<CallTarget> target;
     if (topic.empty() || len > K32_MAX_MESSAGE_BYTES) return K32_ERR_INVAL;
     // A frozen pod holds the event; it is delivered after a thaw or a restore
     auto hold = [&](Entry& f) {
@@ -1598,21 +1600,21 @@ int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, con
     };
     {
         osal::LockGuard guard(mutex_);
-        e = find_locked(pod_id);
+        auto* e = find_locked(pod_id);
         if (!e || !e->has_event) return -2;
         if (e->frozen) return hold(*e);
-        cm = e->call_mutex.get();
+        target = e->target;
     }
     int32_t rc;
     {
-        osal::LockGuard call_guard(*cm);
+        osal::LockGuard call_guard(target->mutex);
         {
             osal::LockGuard guard(mutex_);
-            e = find_locked(pod_id);
+            auto* e = find_locked(pod_id, target);
             if (!e) return -2;
             if (e->frozen) return hold(*e);
         }
-        rc = call_with_block(*e, pod_id, K32_EXPORT_EVENT, topic, data, len, nullptr);
+        rc = call_with_block(*target, pod_id, K32_EXPORT_EVENT, topic, data, len, nullptr);
     }
     return rc;
 }

@@ -17,6 +17,7 @@
 #include "runtime/pod_snapshot.hpp"
 #include "storage/store.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -301,6 +302,50 @@ int main() {
         busy.join();
         assert(count_of("default/slow") == "2");
         assert(rt->terminate("default/slow"));
+    }
+
+    // Queued requests and a freeze wait on the same in-flight handler.
+    // Termination removes the registration first. No waiter may enter a
+    // replacement, unlock a destroyed mutex or touch the old interpreter.
+    {
+        const std::string id = "default/replaced";
+        k32test::deploy(*rt, id, wasm, 64 * 1024, "", probe_spec());
+        struct BlockedResponse : k32test::Collect {
+            std::atomic<bool> active{false}, release{false};
+            void begin(int, std::string_view) override {
+                active.store(true);
+                assert(wait_for([&] { return release.load(); }, 10000));
+            }
+        } response;
+        runtime::AppRequest req;
+        req.method = "GET";
+        req.path_and_query = "/count";
+        std::thread current([&] { host.handle(id, req, response); });
+        assert(wait_for([&] { return response.active.load(); }));
+        std::atomic<int> waiting{0};
+        std::vector<std::thread> callers;
+        for (int i = 0; i < 8; ++i) callers.emplace_back([&] {
+            k32test::Collect answer;
+            ++waiting;
+            const int rc = host.handle(id, req, answer);
+            assert(rc == -2 || rc == 503);
+        });
+        assert(wait_for([&] { return waiting == 8; }));
+        std::thread freezer([&] {
+            std::string why;
+            assert(host.freeze(id, 8000, why) == -2);
+        });
+        assert(wait_for([&] { return host.is_frozen(id); }));
+        std::thread stop([&] { assert(rt->terminate(id)); });
+        assert(wait_for([&] { return !host.has_pod(id); }));
+        response.release.store(true);
+        current.join();
+        stop.join();
+        for (auto& t : callers) t.join();
+        freezer.join();
+        k32test::deploy(*rt, id, wasm, 64 * 1024, "", probe_spec());
+        assert(!host.is_frozen(id) && count_of(id) == "1");
+        assert(rt->terminate(id));
     }
 
     // --- The kubelet endpoints, on the pod HTTP server ---

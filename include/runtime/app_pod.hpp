@@ -347,18 +347,24 @@ public:
 
 private:
     AppPodHost() = default;
-    struct Entry {
+    // Each registration has a distinct call lock. A waiter keeps that lock
+    // alive, then checks that the same target is still registered before
+    // using ctrl. Unregister waits for the current holder before teardown.
+    struct CallTarget {
+        osal::Mutex mutex;
         ContainerLifecycleController* ctrl{nullptr};
+        bool has_alloc{false};
+    };
+    struct Entry {
+        std::shared_ptr<CallTarget> target;
         bool has_handle{false};
         bool has_event{false};
         bool has_tick{false};
-        bool has_alloc{false};
         bool has_init{false};
         bool ticking{false};      // k32_init has returned 0 (or there is none): ticks may run
         uint32_t tick_interval_ms{1000};
         uint64_t next_tick_ms{0};
         AppPodStats stats;
-        std::unique_ptr<osal::Mutex> call_mutex; // serializes host-initiated calls per pod
         const char* busy_fn{nullptr};            // the export running now
         uint64_t busy_since_ms{0};
         bool frozen{false};
@@ -474,12 +480,13 @@ private:
     void wake_workers();
 
     Entry* find_locked(const std::string& pod_id);
+    Entry* find_locked(const std::string& pod_id, const std::shared_ptr<CallTarget>& target);
     // Subscribes the topics wanted by registered k32_event pods, drops the rest.
     void sync_topic_subscriptions_locked();
     // Hands one channel message to every pod subscribed to its topic: each
     // queued event holds the message (`owner`), data lies in it
     void deliver_topic(std::string_view topic, std::shared_ptr<const void> owner, const uint8_t* data, size_t len);
-    int32_t call_with_block(Entry& e, const std::string& pod_id, const char* fn, std::string_view topic, const uint8_t* data, size_t len,
+    int32_t call_with_block(const CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic, const uint8_t* data, size_t len,
                             AppResponseSink* sink, const AppRequest* req = nullptr);
     // handle() and call_nested(): `wait_ms` 0 waits for a busy pod indefinitely
     int32_t dispatch(const std::string& pod_id, const AppRequest& req, AppResponseSink& sink, uint32_t wait_ms, bool nested);
