@@ -407,8 +407,15 @@ int main() {
         assert(k32test::http(ao.port, "PUT", base + "/two/data", "", body).status == 200);
         assert(k32test::http(ao.port, "PUT", base + "/three/data", "", body).status == 200);
         assert(data.count() == 2 && k32test::http(ao.port, "GET", base + "/one/data").status == 404);
-        // Larger than the cap
-        assert(k32test::http(ao.port, "PUT", base + "/one/data", "", body + body + body).status == 413);
+        // Both streaming and buffered handlers must return a complete error
+        // even when the client has already started a large upload.
+        const std::string too_big = body + body + body;
+        for (int i = 0; i < 8; ++i) {
+            r = k32test::http(ao.port, "PUT", base + "/one/data", "", too_big);
+            assert(r.status == 413 && r.body.find("RequestEntityTooLarge") != std::string::npos);
+            assert(k32test::http(ao.port, "POST", base, "", too_big).status == 413);
+        }
+        assert(data.count() == 2 && data.used_bytes() == body.size() * 2);
         // Deleting the Checkpoint drops its data
         assert(k32test::http(ao.port, "DELETE", base + "/two").status == 200);
         assert(data.count() == 1 && data.used_bytes() == body.size());

@@ -99,6 +99,11 @@ public:
     long read_body(void* dst, size_t cap);
     // Bytes left (Content-Length), or 1 while a chunked body has not ended
     size_t body_remaining() const { return body_left_; }
+    // Excludes bytes already read into the worker buffer. Chunked uploads
+    // have no known length until the decoder reads the final chunk.
+    size_t body_unbuffered() const {
+        return chunked_body_ ? (body_left_ ? SIZE_MAX : 0) : body_left_ - (pre_len_ - pre_off_);
+    }
     bool body_chunked() const { return chunked_body_; }
     void set_body_stream(size_t buffered, size_t total, bool chunked) {
         pre_len_ = buffered; pre_off_ = 0; body_left_ = chunked ? 1 : total; chunked_body_ = chunked;

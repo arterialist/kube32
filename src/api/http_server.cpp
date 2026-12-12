@@ -5,7 +5,6 @@
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
-#include <cstring>
 #include <cctype>
 #include <vector>
 #include <algorithm>
@@ -566,6 +565,32 @@ bool HttpServer::send_status_only(osal::Socket& sock, int status, const char* re
     return n > 0 && sock.send_all(buf, static_cast<size_t>(n));
 }
 
+// Closing a socket with unread upload data can reset the connection before
+// the client sees the error. Send the response first, then discard in-flight
+// bytes using the worker's existing buffer. Bound both the work and the time
+// even if the sender keeps writing or waits for a 100 Continue.
+static void finish_rejected_upload(osal::Socket& sock, char* buf, size_t cap, size_t unread) {
+    if (!unread) return;
+    if (!sock.is_tls()) sock.shutdown(osal::ShutdownMode::Write);
+    const int fd = sock.native_handle();
+    if (fd < 0 || fd >= FD_SETSIZE || !sock.set_nonblocking(true)) return;
+    size_t left = std::min<size_t>(unread, 256 * 1024);
+    const uint64_t start = osal::Thread::get_time_us();
+    while (left && osal::Thread::get_time_us() - start < 50000) {
+        const ssize_t n = sock.recv(buf, std::min(left, cap));
+        if (n > 0) {
+            left -= static_cast<size_t>(n);
+            continue;
+        }
+        if (!n || (errno != EAGAIN && errno != EWOULDBLOCK)) return;
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(fd, &reads);
+        timeval timeout{0, 10000};
+        if (select(fd + 1, &reads, nullptr, nullptr, &timeout) <= 0) return;
+    }
+}
+
 static bool header_is(std::string_view key, const char* name) {
     size_t n = std::strlen(name);
     return key.size() == n && strncasecmp(key.data(), name, n) == 0;
@@ -710,9 +735,14 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
 
     if (req.invalid_content_length) { send_status_only(sock, 400, "Bad Request"); metrics_.errors.fetch_add(1); return static_cast<size_t>(-1); }
     const bool stream_body = handler_ && (req.content_length > 0 || req.chunked_body) && handler_->streams_body(req);
-    if (!stream_body && req.content_length > options_.max_body_size) { send_status_only(sock, 413, http_reason_phrase(413)); metrics_.errors.fetch_add(1); return static_cast<size_t>(-1); }
-
     size_t body_in_buf = have - header_bytes;
+    if (!stream_body && req.content_length > options_.max_body_size) {
+        send_status_only(sock, 413, http_reason_phrase(413));
+        finish_rejected_upload(sock, buf, cap, req.content_length - std::min(req.content_length, body_in_buf));
+        metrics_.errors.fetch_add(1);
+        return static_cast<size_t>(-1);
+    }
+    size_t body_read = 0;
     // A request the body cannot be read for is answered with a Status and
     // the connection closes: the rest of the body is still on the wire
     auto refuse_body = [&](int status, const char* reason, const std::string& why) {
@@ -720,13 +750,13 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
         c.set_close();
         HttpResponse r = RouteHandler::make_status(status, reason, why);
         c.send_simple(r.status_code, r.content_type, r.body);
+        finish_rejected_upload(sock, buf, cap, req.chunked_body ? SIZE_MAX : req.content_length - body_read);
         metrics_.errors.fetch_add(1, std::memory_order_relaxed);
         return static_cast<size_t>(-1);
     };
     // Inline images in a Pod or workload body go to the image store as they
     // arrive (api/inline_images.hpp); the body keeps their digests
     std::unique_ptr<InlineImageFilter> filter;
-    size_t body_read = 0;
     auto add_body = [&](const char* data, size_t n) {
         body_read += n;
         if (!filter) {
@@ -756,6 +786,7 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
                 if (n < 0) { send_status_only(sock, 400, "Bad Request"); metrics_.errors.fetch_add(1); return static_cast<size_t>(-1); }
                 if (body_read + static_cast<size_t>(n) > options_.max_body_size) {
                     send_status_only(sock, 413, http_reason_phrase(413));
+                    finish_rejected_upload(sock, buf, cap, SIZE_MAX);
                     metrics_.errors.fetch_add(1);
                     return static_cast<size_t>(-1);
                 }
@@ -856,7 +887,10 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
     } else if (!conn.responded()) {
         conn.send_simple(500, "application/json", "{\"error\":\"handler_no_response\"}");
     }
-    if (stream_body && conn.body_remaining() > 0) conn.set_close();   // unread body bytes would be taken for the next request
+    if (stream_body && conn.body_remaining() > 0) {
+        conn.set_close();
+        finish_rejected_upload(sock, buf, cap, conn.body_unbuffered());
+    }
 
     uint32_t took_us = static_cast<uint32_t>(osal::Thread::get_time_us() - t_start);
     metrics_.record(took_us);
