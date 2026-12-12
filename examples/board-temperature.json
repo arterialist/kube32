@@ -1,0 +1,40 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "DaemonSet",
+  "metadata": {"name": "board-temperature"},
+  "spec": {
+    "selector": {"matchLabels": {"app": "board-temperature"}},
+    "minReadySeconds": 3,
+    "updateStrategy": {
+      "type": "RollingUpdate",
+      "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}
+    },
+    "template": {
+      "metadata": {
+        "labels": {"app": "board-temperature"},
+        "annotations": {"kube32.io/tick-interval": "2s"}
+      },
+      "spec": {
+        "enableServiceLinks": false,
+        "terminationGracePeriodSeconds": 1,
+        "containers": [{
+          "name": "sensor",
+          "image": "wasm://embedded/driver-chip-temp",
+          "ports": [{"name": "http", "containerPort": 7000}],
+          "env": [
+            {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
+            {"name": "DEVICE_NAME", "value": "chip-temp-$(NODE_NAME)"},
+            {"name": "DEVICE_INTERVAL_MS", "value": "2000"}
+          ],
+          "resources": {
+            "requests": {"memory": "3Ki", "hardware.kube32.io/chip-temp": "1", "hardware.kube32.io/ipc": "1"},
+            "limits": {"memory": "3Ki"}
+          },
+          "securityContext": {"capabilities": {"add": ["CHANNEL_IPC"]}},
+          "readinessProbe": {"httpGet": {"path": "/", "port": "http"}, "periodSeconds": 1, "failureThreshold": 2},
+          "livenessProbe": {"httpGet": {"path": "/describe", "port": "http"}, "periodSeconds": 10}
+        }]
+      }
+    }
+  }
+}

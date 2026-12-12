@@ -84,6 +84,8 @@ bash tools/ci/test_esp_emu.sh
 
 The test packages two standard ESP32-S3 builds with the release script. It runs the first with 8 MiB of PSRAM, provisions the emulator's Wi-Fi access point over virtual UART and checks the DHCP address on the Node. It resumes a suspended Indexed Job, checks each Rust Pod's output and waits for TTL cleanup. All API requests use the board's serial gateway on a temporary loopback port.
 
+The test deploys `examples/board-temperature.json`. It checks that the original sensor keeps sampling while the replacement fails its readiness check and then rolls out a working revision. This exercises the ESP-IDF sensor API on the emulator. Temperature accuracy needs a physical board.
+
 With an echo Pod running, the test uploads an image through the firmware API in 32 KiB ranges. It checks that pause and a PodDisruptionBudget each prevent activation, then confirms a new boot in the second slot. It stages the first image again, resets during verification and checks bootloader rollback, the failed rollout and the original Pod UID.
 
 The two emulators cover different hardware paths. QEMU runs the mixed cluster over OpenCores Ethernet. On QEMU 9.2.2 (20260417) the S3 image verifier rejected a newly written slot even when the backing file matched the upload byte for byte. The OTA test uses esp-emu with the standard firmware and all ESP-IDF image checks enabled. Physical power loss, RF behavior, flash wear and electrical I/O still need board tests.

@@ -195,10 +195,35 @@ One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets and J
 
 ### DaemonSet
 
-- Places one pod per node eligible under the template's selector, node affinity and tolerations by setting a `kubernetes.io/hostname` node selector and `controller-revision-hash` label.
-- Deletes pods on nodes that leave or no longer match. DaemonSet pods stay on unreachable nodes. They tolerate cordons and the disk, memory and PID pressure `NoSchedule` taints.
-- Performs node-by-node rolling updates on template changes under `RollingUpdate`, with `maxUnavailable` defaulting to 1. The controller replaces not-ready pods first and waits for terminating pods to leave the node before creating replacements. `OnDelete` leaves updates to the user.
-- Rejects DaemonSets whose pod template sets `restartPolicy` to anything other than `Always`.
+Run the [board-temperature example](https://github.com/arterialist/kube32/blob/main/examples/board-temperature.json) to sample each board's internal temperature every two seconds. The driver publishes on `device.chip-temp-<node>`. A failed read removes the Pod from readiness. The liveness check calls `/describe`, so a missing reading alone does not restart a responsive driver. In the simulator the values come from the mock sensor. On hardware they measure the chip die, which can be warmer than the room.
+
+```sh
+kubectl apply -f examples/board-temperature.json
+kubectl rollout status daemonset/board-temperature --timeout=120s
+kubectl get pods -l app=board-temperature -o wide -L controller-revision-hash
+kubectl rollout restart daemonset/board-temperature
+kubectl rollout status daemonset/board-temperature --timeout=120s
+```
+
+To read a specific Pod on the default simulator, use its HTTP server on port 7000. For a physical cluster, use the address of the board hosting that Pod.
+
+```sh
+pod=$(kubectl get pods -l app=board-temperature -o jsonpath='{.items[0].metadata.name}')
+curl -fsS -H "X-Kube32-Pod: default/$pod" http://127.0.0.1:7000/
+kubectl delete daemonset/board-temperature
+```
+
+The controller targets each eligible node with a `kubernetes.io/hostname` selector. The scheduler still checks memory, hardware reservations, taints and affinity before binding. Nodes that leave or stop matching lose their Pods. DaemonSet Pods tolerate cordons, disk, memory and PID pressure `NoSchedule` taints and an unreachable node. Set `restartPolicy` to `Always` or omit it. A supplied `spec.selector` must be nonempty, match the template labels and stay unchanged. Older kube32 manifests without selectors continue to work through owner references.
+
+| Board constraint | `spec.updateStrategy` | What happens on a template change |
+| --- | --- | --- |
+| Exclusive peripheral or limited RAM | `RollingUpdate` with `maxUnavailable: 1` and `maxSurge: 0` (default) | The old Pod stops before its replacement starts. The next board waits for availability. |
+| Spare memory and a shareable sensor | `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` | The old Pod keeps serving while the new one starts on the same board. Both may publish samples during handoff. |
+| Operator chooses each board | `OnDelete` | Delete a Pod to replace it with the new template. |
+
+Set the budgets under `spec.updateStrategy.rollingUpdate`. Exactly one must be positive. Percentages round up against the current number of eligible boards. An extra Pod waiting for memory takes a surge slot. If both revisions cannot fit, restore the previous template or switch to `maxUnavailable`. A board that already lost readiness can receive a replacement without waiting for a surge slot.
+
+`numberReady` and `numberAvailable` count boards once during overlap. A Pod becomes available after staying Ready for `spec.minReadySeconds`, as measured by the [control plane](../api-reference.md#pod-status). The controller counts the update after the replacement binds and the old copy leaves. A terminal failure keeps its logs for five seconds before replacement. Repeated failures on that board double the delay up to five minutes. Recovery or a new template resets the delay.
 
 ### Job
 

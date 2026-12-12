@@ -25,11 +25,12 @@ class Simulator(unittest.TestCase):
         self.env = dict(os.environ, KUBECONFIG=os.path.join(tmp.name, "kubeconfig"), HOME=tmp.name)
         self.env.pop("KUBE32_API_TOKEN", None)
         self.port = free_port()
+        self.pod_port = free_port()
         self.api = "http://127.0.0.1:%d" % self.port
         self.log = open(os.path.join(tmp.name, "sim.log"), "w+b")
         self.addCleanup(self.log.close)
         self.command = [find_sim(), "--role", "standalone", "--workers", self.workers, "--port", str(self.port),
-                        "--ipc-port", str(free_port()), "--pod-port", str(free_port()), "--reconcile-interval", "200",
+                        "--ipc-port", str(free_port()), "--pod-port", str(self.pod_port), "--reconcile-interval", "200",
                         "--enable-flash", "--data-dir", os.path.join(tmp.name, "data")]
         self.addCleanup(self.stop)
         self.start()
@@ -67,6 +68,89 @@ class Simulator(unittest.TestCase):
 
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
+
+    def test_temperature_daemonset(self):
+        target = "daemonset/board-temperature"
+        example = os.path.join(REPO, "examples", "board-temperature.json")
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("create", "-f", example)
+
+        def pods():
+            return json.loads(self.kubectl("get", "pods", "-l", "app=board-temperature", "-o", "json"))["items"]
+
+        def sample(p):
+            req = urllib.request.Request(f"http://127.0.0.1:{self.pod_port}/",
+                                         headers={"X-Kube32-Pod": "default/" + p["metadata"]["name"]})
+            with urllib.request.urlopen(req, timeout=4) as response:
+                result = json.load(response)
+            self.assertEqual(result["node"], p["spec"]["nodeName"])
+            self.assertEqual(result["device"], "chip-temp-" + result["node"])
+            self.assertTrue(result["ok"])
+            self.assertIsInstance(result["readings"]["temperature_c"], (int, float))
+            return result["uptime_ms"]
+
+        def rollout():
+            self.kubectl("rollout", "status", target, "--timeout=30s")
+            current = json.loads(self.kubectl("get", target, "-o", "json"))
+            self.assertEqual(current["status"]["observedGeneration"], current["metadata"]["generation"])
+            for key in ("desiredNumberScheduled", "currentNumberScheduled", "numberReady",
+                        "numberAvailable", "updatedNumberScheduled"):
+                self.assertEqual(current["status"][key], 3, current)
+            group = pods()
+            self.assertEqual(len(group), 3)
+            self.assertTrue(all(p["status"]["containerStatuses"][0]["ready"] for p in group))
+            return {p["spec"]["nodeName"]: p["metadata"]["uid"] for p in group}
+
+        original = rollout()
+        nodes = json.loads(self.kubectl("get", "nodes", "-o", "json"))["items"]
+        self.assertEqual(set(original), {n["metadata"]["name"] for n in nodes})
+        readings = {p["metadata"]["uid"]: sample(p) for p in pods()}
+        # With an explicit Pod target, /healthz belongs to the application.
+        url = f"http://127.0.0.1:{self.pod_port}/healthz"
+        with urllib.request.urlopen(url, timeout=4) as response:
+            self.assertEqual(response.status, 200)
+        req = urllib.request.Request(url, headers={"X-Kube32-Pod": "default/" + pods()[0]["metadata"]["name"]})
+        with self.assertRaises(urllib.error.HTTPError) as missing:
+            urllib.request.urlopen(req, timeout=4)
+        self.assertEqual(missing.exception.code, 404)
+        missing.exception.close()
+        # A read that returns HTTP 404 must stall the surge on just one
+        # board, while all three original sensors keep reporting.
+        bad = '{"spec":{"template":{"spec":{"containers":[{"name":"sensor","readinessProbe":{"httpGet":{"path":"/missing"}}}]}}}}'
+        self.kubectl("patch", target, "--type=strategic", "-p", bad)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            group = pods()
+            extra = [p for p in group if p["metadata"]["uid"] not in original.values()]
+            if len(extra) == 1 and extra[0].get("status", {}).get("phase") == "Running":
+                break
+            time.sleep(0.2)
+        else:
+            self.fail(f"missing the surge Pod in {group}")
+        timeout = self.kubectl("rollout", "status", target, "--timeout=2s", success=False)
+        self.assertIn("timed out", timeout)
+        group = pods()
+        self.assertEqual(len(group), 4)
+        self.assertEqual({p["spec"]["nodeName"]: p["metadata"]["uid"] for p in group
+                          if p["status"]["containerStatuses"][0]["ready"] and "deletionTimestamp" not in p["metadata"]}, original)
+        for p in group:
+            if p["metadata"]["uid"] in readings:
+                last = readings[p["metadata"]["uid"]]
+                deadline = time.monotonic() + 5
+                while sample(p) <= last:
+                    if time.monotonic() >= deadline:
+                        self.fail(f"no new sample on {p['spec']['nodeName']} during the stalled rollout")
+                    time.sleep(0.2)
+        # A newer revision supersedes the stalled one on that board.
+        self.kubectl("replace", "-f", example)
+        self.assertEqual(rollout(), original)
+        self.kubectl("rollout", "restart", target)
+        after = rollout()
+        self.assertEqual(set(after), set(original))
+        self.assertFalse(set(after.values()) & set(original.values()))
+        self.kubectl("delete", target, "--timeout=10s")
+        self.kubectl("wait", "--for=delete", "pod", "-l", "app=board-temperature", "--timeout=15s")
+        self.assertFalse(pods())
 
     def test_indexed_job(self):
         with open(os.path.join(REPO, "examples", "indexed-job.json")) as f:
@@ -249,7 +333,6 @@ class MultiBoard(Simulator):
 class HealthProbes(Simulator):
     def start(self):
         self.ingress = free_port()
-        self.pod_port = int(self.command[self.command.index("--pod-port") + 1])
         self.command.extend(["--ingress-port", str(self.ingress)])
         super().start()
 

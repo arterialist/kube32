@@ -51,7 +51,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Secret | | get, list, watch, create, update, patch, delete | Stored in the object store |
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
-| `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | Template `restartPolicy` must be `Always` or unset, 422 otherwise |
+| `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | [One Pod per eligible board](architecture/scheduler.md#daemonset). Supports RollingUpdate with maxUnavailable or maxSurge, minReadySeconds and OnDelete. |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
 | `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete, read `status` | [Indexed tasks, work queues, suspension, deadlines, retries and cleanup](architecture/scheduler.md#job) |
 | `coordination.k8s.io/v1` | Lease | | get, list, watch, create, update, patch, delete | Kept in RAM for node heartbeats with duration `max(15 s, 3 * heartbeat)`. `POST` and `PUT` upsert. When a lease expires, the node is marked `Ready=Unknown` (`NodeStatusUnknown`) with `node.kubernetes.io/unreachable:NoSchedule`. Its Ready Pods become `Ready=False` with reason `NodeNotReady`. After the eviction timeout (30 s by default) `node.kubernetes.io/unreachable:NoExecute` is added and pods are unbound and rescheduled once their matching `tolerationSeconds` elapses |
@@ -219,9 +219,9 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
 
-The decoder covers the fields kube32 uses. In Deployment and Job templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, HTTP probes, hostnames, service links and termination grace periods. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
+The decoder covers the fields kube32 uses. In Deployment, DaemonSet and Job templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, HTTP probes, hostnames, service links and termination grace periods. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
 
 ## Limitations
 

@@ -18,6 +18,7 @@ ROLLOUTS = FIRMWARE + "rollouts"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
 JOBS = "/apis/batch/v1/namespaces/default/jobs"
+DAEMONSETS = "/apis/apps/v1/namespaces/default/daemonsets"
 
 
 def connect(emulator, port):
@@ -62,14 +63,18 @@ class Board:
                 return line.split(token, 1)[1]
         raise TimeoutError(f"Missing UART output {token!r}")
 
-    def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False):
+    def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False, pod=None):
+        target = ""
+        if pod:
+            port = 7000
+            target = f"X-Kube32-Pod: default/{pod}\r\n"
         binary = isinstance(body, bytes)
         if not binary:
             body = json.dumps(body).encode()
         media = "application/octet-stream" if binary else "application/json"
         if method == "PATCH":
             media = "application/merge-patch+json"
-        raw = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {media}\r\n"
+        raw = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{target}Content-Type: {media}\r\n"
                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
         self.sock.sendall(f"K32_HTTP {port} {len(raw)} {zlib.crc32(raw):08x}\n".encode() + raw)
         size = int(self.until(b"K32_RESP "))
@@ -200,6 +205,58 @@ def failed_probe(board):
     board.wait("failed container cleanup", PODS, lambda obj: not obj["items"])
 
 
+def temperature_daemonset(board, node):
+    manifest = json.loads((Path(__file__).resolve().parents[2] / "examples" / "board-temperature.json").read_text())
+    path = DAEMONSETS + "/" + manifest["metadata"]["name"]
+    board.request(DAEMONSETS, "POST", manifest, expected=201)
+
+    def available(obj):
+        status = obj.get("status", {})
+        return (status.get("observedGeneration") == obj["metadata"]["generation"]
+                and status.get("updatedNumberScheduled") == status.get("numberAvailable") == 1)
+
+    def sample(pod):
+        reading = board.request("/", pod=pod["metadata"]["name"])
+        if (reading["node"] != node or reading["device"] != "chip-temp-" + node or not reading["ok"]
+                or not isinstance(reading["readings"]["temperature_c"], (int, float))):
+            raise RuntimeError(f"Unexpected emulated sensor response: {reading}")
+        return reading["uptime_ms"]
+
+    board.wait("an available temperature sensor", path, available)
+    old = board.request(PODS)["items"][0]
+    stamp = sample(old)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    container["readinessProbe"]["httpGet"]["path"] = "/missing"
+    board.request(path, "PATCH", {"spec": manifest["spec"]})
+
+    def stalled(obj):
+        group = obj["items"]
+        if len(group) != 2:
+            return False
+        for p in group:
+            if p["metadata"]["uid"] == old["metadata"]["uid"]:
+                if not ready(p) or "deletionTimestamp" in p["metadata"]:
+                    raise RuntimeError("The serving sensor was taken down before its replacement was available")
+            elif p.get("status", {}).get("phase") != "Running" or ready(p):
+                return False
+        return sample(old) > stamp
+
+    board.wait("a stalled surge with new readings from the original sensor", PODS, stalled)
+    if available(board.request(path)):
+        raise RuntimeError("The failing sensor was counted as updated")
+    container["readinessProbe"]["httpGet"]["path"] = "/"
+    manifest["spec"]["template"]["metadata"]["labels"]["revision"] = "fixed"
+    board.request(path, "PATCH", {"spec": manifest["spec"]})
+    board.wait("a healthy second sensor revision", path, available)
+    current = board.request(PODS)["items"]
+    if len(current) != 1 or current[0]["metadata"]["labels"].get("revision") != "fixed":
+        raise RuntimeError("The sensor rollout did not converge")
+    sample(current[0])
+    board.request(path, "DELETE")
+    board.wait("DaemonSet Pod cleanup", PODS, lambda obj: not obj["items"])
+    print("Temperature sensor handoff and readiness on ESP32-S3 passed", flush=True)
+
+
 def exercise(board, initial, upgrade):
     board.boot()
     node = board.join_wifi()
@@ -208,6 +265,7 @@ def exercise(board, initial, upgrade):
         raise RuntimeError("Unexpected initial firmware")
     indexed_job(board)
     failed_probe(board)
+    temperature_daemonset(board, node["name"])
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
