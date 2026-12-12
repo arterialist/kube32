@@ -5,6 +5,7 @@
 #include "api/selectors.hpp"
 #include "api/watch_hub.hpp"
 #include "api/version_info.hpp"
+#include "controller/disruption_budget.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
@@ -144,6 +145,9 @@ bool retry_update(const storage::Status& s, int attempt) {
 constexpr int kTurnAfter = 8;
 std::atomic<bool> g_turn_held{false};
 osal::Mutex g_turn;
+// Separate HTTP and serial handlers may serve the same store. An eviction
+// must publish its reservation before another drain checks availability.
+osal::Mutex g_eviction;
 
 class WriteTurn {
 public:
@@ -832,6 +836,38 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         }
     }
 
+    if (path == "/apis/policy" || path == "/apis/policy/v1") {
+        match.category = path == "/apis/policy" ? RouteCategory::DiscoveryApisPolicyGroup : RouteCategory::DiscoveryApisPolicyV1;
+        return match;
+    }
+    if (path == "/apis/policy/v1/poddisruptionbudgets") {
+        match.category = RouteCategory::PodDisruptionBudgetsCollection;
+        match.api_group = "policy";
+        return match;
+    }
+    static constexpr std::string_view kPolicyPrefix = "/apis/policy/v1/namespaces/";
+    if (path.rfind(kPolicyPrefix, 0) == 0) {
+        auto rest = path.substr(kPolicyPrefix.size());
+        const auto slash = rest.find('/');
+        if (slash == std::string_view::npos || !valid_resource_segment(rest.substr(0, slash), 63)) return match;
+        match.namespace_name = rest.substr(0, slash);
+        match.api_group = "policy";
+        rest.remove_prefix(slash + 1);
+        if (rest == "poddisruptionbudgets") match.category = RouteCategory::PodDisruptionBudgetsCollection;
+        else if (rest.rfind("poddisruptionbudgets/", 0) == 0) {
+            rest.remove_prefix(sizeof("poddisruptionbudgets/") - 1);
+            const auto sep = rest.find('/');
+            if (!valid_resource_segment(rest.substr(0, sep))) return match;
+            match.resource_name = rest.substr(0, sep);
+            if (sep == std::string_view::npos) match.category = RouteCategory::PodDisruptionBudgetItem;
+            else if (rest.substr(sep) == "/status") {
+                match.category = RouteCategory::PodDisruptionBudgetStatus;
+                match.subresource = "status";
+            }
+        }
+        return match;
+    }
+
     // 8. networking.k8s.io Ingresses and NetworkPolicies
     if (path == "/apis/networking.k8s.io") {
         match.category = RouteCategory::DiscoveryApisNetworkingGroup;
@@ -929,6 +965,7 @@ HttpResponse RouteHandler::make_status(int status_code,
     if (!name.empty() || !kind.empty()) {
         details_str = "{\"name\":\"" + escape_json(name) + "\",\"kind\":\"" + escape_json(kind) + "\"}";
     }
+    if (status_code == 429) details_str.insert(1, details_str.size() > 2 ? "\"retryAfterSeconds\":1," : "\"retryAfterSeconds\":1");
 
     resp.body = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},"
                 "\"status\":\"" + is_failure + "\","
@@ -1123,6 +1160,8 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DiscoveryApisCoordinationV1:
         case RouteCategory::DiscoveryApisAuthorizationV1:
         case RouteCategory::DiscoveryApisBatchV1:
+        case RouteCategory::DiscoveryApisPolicyGroup:
+        case RouteCategory::DiscoveryApisPolicyV1:
         case RouteCategory::DiscoveryApisNetworkingGroup:
         case RouteCategory::DiscoveryApisNetworkingV1:
         case RouteCategory::DiscoveryApisDiscoveryGroup:
@@ -1133,6 +1172,18 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::SelfSubjectRulesReviews:
         case RouteCategory::DiscoveryOpenApiV3:
             return handle_discovery(req, match.category);
+
+        case RouteCategory::PodDisruptionBudgetsCollection:
+        case RouteCategory::PodDisruptionBudgetItem:
+        case RouteCategory::PodDisruptionBudgetStatus: {
+            ResourceInfo info;
+            resource_info(match.category, info);
+            if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) return handle_generic(req, match, info, client_sock);
+            if (match.category == RouteCategory::PodDisruptionBudgetStatus)
+                return make_status(405, "MethodNotAllowed", "The disruption controller owns PodDisruptionBudget status");
+            osal::LockGuard<osal::Mutex> guard(g_eviction);
+            return handle_generic(req, match, info, client_sock);
+        }
 
         case RouteCategory::NamespacesCollection:
         case RouteCategory::NamespaceItem:
@@ -1189,8 +1240,10 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::PodLog:
             return handle_pod_log(req, match, client_sock);
 
-        case RouteCategory::PodEviction:
+        case RouteCategory::PodEviction: {
+            osal::LockGuard<osal::Mutex> guard(g_eviction);
             return handle_pod_eviction(req, match);
+        }
 
         case RouteCategory::DeviceActivate:
             return handle_device_activate(req, match);
@@ -1286,6 +1339,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "\"preferredVersion\":{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}},"
                         "{\"name\":\"batch\",\"versions\":[{\"groupVersion\":\"batch/v1\",\"version\":\"v1\"}],"
                         "\"preferredVersion\":{\"groupVersion\":\"batch/v1\",\"version\":\"v1\"}},"
+                        "{\"name\":\"policy\",\"versions\":[{\"groupVersion\":\"policy/v1\",\"version\":\"v1\"}],"
+                        "\"preferredVersion\":{\"groupVersion\":\"policy/v1\",\"version\":\"v1\"}},"
                         "{\"name\":\"events.k8s.io\",\"versions\":[{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}],"
                         "\"preferredVersion\":{\"groupVersion\":\"events.k8s.io/v1\",\"version\":\"v1\"}},"
                         "{\"name\":\"coordination.k8s.io\",\"versions\":[{\"groupVersion\":\"coordination.k8s.io/v1\",\"version\":\"v1\"}],"
@@ -1366,6 +1421,17 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "{\"name\":\"deployments/scale\",\"singularName\":\"deployment\",\"namespaced\":true,\"group\":\"autoscaling\",\"version\":\"v1\",\"kind\":\"Scale\","
                         "\"verbs\":[\"get\",\"patch\",\"update\"]}"
                         "]}";
+            break;
+
+        case RouteCategory::DiscoveryApisPolicyGroup:
+            resp.body = R"({"kind":"APIGroup","apiVersion":"v1","name":"policy","versions":[{"groupVersion":"policy/v1","version":"v1"}],"preferredVersion":{"groupVersion":"policy/v1","version":"v1"}})";
+            break;
+
+        case RouteCategory::DiscoveryApisPolicyV1:
+            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"policy/v1","resources":[)"
+                        R"({"name":"poddisruptionbudgets","singularName":"poddisruptionbudget","namespaced":true,"kind":"PodDisruptionBudget",)"
+                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["pdb"]},)"
+                        R"({"name":"poddisruptionbudgets/status","singularName":"","namespaced":true,"kind":"PodDisruptionBudget","verbs":["get"]}]})";
             break;
 
         case RouteCategory::DiscoveryApisNetworkingGroup:
@@ -2588,6 +2654,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Ingress", "networking.k8s.io/v1", "IngressList", "ingresses", "/registry/ingresses/", true}; return true;
         case RouteCategory::NetworkPoliciesCollection: case RouteCategory::NetworkPolicyItem:
             out = {"NetworkPolicy", "networking.k8s.io/v1", "NetworkPolicyList", "networkpolicies", "/registry/networkpolicies/", true}; return true;
+        case RouteCategory::PodDisruptionBudgetsCollection: case RouteCategory::PodDisruptionBudgetItem: case RouteCategory::PodDisruptionBudgetStatus:
+            out = {"PodDisruptionBudget", "policy/v1", "PodDisruptionBudgetList", "poddisruptionbudgets", controller::kBudgetPrefix, true}; return true;
         case RouteCategory::FirmwareRolloutsCollection: case RouteCategory::FirmwareRolloutItem:
             out = {"FirmwareRollout", "kube32.io/v1", "FirmwareRolloutList", "firmwarerollouts", "/registry/firmwarerollouts/", false}; return true;
         case RouteCategory::DevicesCollection: case RouteCategory::DeviceItem: case RouteCategory::DeviceStatus:
@@ -2617,6 +2685,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
+        {"apis/policy/v1", "policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", true},
         {"apis/coordination.k8s.io/v1", "coordination.k8s.io", "v1", "Lease", "leases", true},
         {"apis/networking.k8s.io/v1", "networking.k8s.io", "v1", "Ingress", "ingresses", true},
         {"apis/networking.k8s.io/v1", "networking.k8s.io", "v1", "NetworkPolicy", "networkpolicies", true},
@@ -2977,6 +3046,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::ServiceItem ||
                           match.category == RouteCategory::IngressItem ||
                           match.category == RouteCategory::NetworkPolicyItem ||
+                          match.category == RouteCategory::PodDisruptionBudgetItem ||
+                          match.category == RouteCategory::PodDisruptionBudgetStatus ||
                           match.category == RouteCategory::FirmwareRolloutItem ||
                           match.category == RouteCategory::DeviceItem ||
                           match.category == RouteCategory::DeviceStatus ||
@@ -3012,6 +3083,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             const models::JsonValue* meta = doc.get("metadata");
             std::string name = meta ? meta->get_string("name", "") : "";
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
+            if (match.category == RouteCategory::PodDisruptionBudgetsCollection) {
+                if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
+                    return make_status(422, "Invalid", "Invalid PodDisruptionBudget name or namespace");
+                models::DisruptionBudget budget;
+                if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
+                doc.remove("status");
+                auto* m = doc.get_mut("metadata");
+                for (const char* field : {"uid", "generation", "resourceVersion", "creationTimestamp", "deletionTimestamp"}) m->remove(field);
+            }
             std::string key = prefix + name;
             std::string existing;
             if (store_.get(key, existing).ok()) {
@@ -3054,12 +3134,13 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 doc.set("status", std::move(st));
             }
             std::string json = doc.to_string();
-            storage::Status ps = store_.put(key, json, false);
+            uint64_t written = 0;
+            storage::Status ps = store_.put_extended(key, json, false, true, 0, &written);
             if (!ps.ok()) return store_failure(ps, plural, name);
             HttpResponse resp;
             resp.status_code = 201;
             resp.content_type = "application/json";
-            resp.body = json;
+            resp.body = dry_run() ? std::move(json) : storage::inject_resource_version(json, written);
             return resp;
         }
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on collection endpoint " + req.path);
@@ -3068,7 +3149,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
     std::string name(match.resource_name);
     std::string key = prefix + name;
     std::string existing;
-    bool exists = store_.get(key, existing).ok();
+    uint64_t version = 0;
+    auto lookup = store_.get_extended(key, existing, &version);
+    if (!lookup.ok() && lookup.code != storage::StatusCode::NotFound) return store_failure(lookup, plural, name);
+    const bool exists = lookup.ok();
 
     if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
         if (!exists) return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
@@ -3087,7 +3171,19 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             return make_status(405, "MethodNotAllowed", "DELETE not allowed on " + req.path);
         }
         if (!exists) return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
-        store_.remove(key);
+        if (!req.body.empty()) {
+            models::JsonValue opts;
+            std::string err;
+            if (!models::parse_json(req.body, opts, err) || !opts.is_object()) return make_status(400, "BadRequest", "Expected a DeleteOptions object");
+            if (const auto* pre = opts.get("preconditions")) {
+                models::JsonValue doc;
+                if (!models::parse_json(existing, doc, err) || !doc.get("metadata"))
+                    return make_status(500, "InternalError", "Cannot parse stored object");
+                if (!identity_matches(pre, doc.get("metadata")->get_string("uid"), version))
+                    return store_failure(storage::Status::VersionConflict(), plural, name);
+            }
+        }
+        if (auto removed = store_.remove(key, version); !removed.ok()) return store_failure(removed, plural, name);
         return make_status(200, "Success", plural + " \"" + name + "\" deleted", name, plural);
     }
     if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
@@ -3133,12 +3229,31 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             net::default_network_policy(target);
         }
+        if (match.category == RouteCategory::PodDisruptionBudgetItem) {
+            const auto* old_meta = old_doc.get("metadata");
+            auto* meta = target.get_mut("metadata");
+            if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
+                return store_failure(storage::Status::VersionConflict(), plural, name);
+            if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
+                return make_status(422, "Invalid", "PodDisruptionBudget name and namespace are immutable");
+            models::DisruptionBudget budget;
+            if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
+            for (const char* field : {"name", "namespace", "uid", "creationTimestamp", "deletionTimestamp"}) {
+                if (const auto* value = old_meta->get(field)) meta->set(field, *value);
+                else meta->remove(field);
+            }
+            target.set("kind", jstr(info.kind));
+            target.set("apiVersion", jstr(info.api_version));
+            if (const auto* st = old_doc.get("status")) target.set("status", *st);
+            else target.remove("status");
+        }
         std::string updated = target.to_string();
-        if (storage::Status ps = store_.put(key, updated, true); !ps.ok()) return store_failure(ps, plural, name);
+        uint64_t written = 0;
+        if (auto ps = store_.put_extended(key, updated, true, true, version, &written); !ps.ok()) return store_failure(ps, plural, name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = updated;
+        resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
         return resp;
     }
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -3765,6 +3880,14 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     const auto* preconditions = opts ? opts->get("preconditions") : nullptr;
     if (!identity_matches(preconditions, uid, version))
         return store_failure(storage::Status::VersionConflict(), "pods", name);
+    const auto check = controller::check_eviction(store_, ns, pod);
+    switch (check.result) {
+        case controller::EvictionCheck::Exhausted: return make_status(429, "TooManyRequests", check.message, name, "pods");
+        case controller::EvictionCheck::Overlap: return make_status(500, "InternalError", check.message, name, "pods");
+        case controller::EvictionCheck::Unavailable: return make_status(503, "ServiceUnavailable", check.message, name, "pods");
+        case controller::EvictionCheck::InProgress: return make_status(201, "", "Pod eviction already in progress");
+        case controller::EvictionCheck::Allow: break;
+    }
     const models::JsonValue* st = pod.get("status");
     const models::JsonValue* spec = pod.get("spec");
     if (!uid.empty() && st && spec && !spec->get_string("nodeName", "").empty() && st->get_string("phase", "") == "Running" &&
@@ -3794,7 +3917,10 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
         if (!ps.ok()) return store_failure(ps, "checkpoints", ck);
         return make_status(201, "", models::str_cat({"pods \"", name, "\" moves to another node"}));
     }
-    HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace, preconditions);
+    // A status or selector change requires admission to be run again.
+    models::JsonValue observed = jobject();
+    observed.set("resourceVersion", jstr(std::to_string(version)));
+    HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace, &observed);
     return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }
 

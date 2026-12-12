@@ -143,6 +143,25 @@ class TestDrain(BaseTestCase):
         for name in (web_name, "solo", "keep"):
             self.assertNotIn("deletionTimestamp", self._pod(name)["metadata"])
 
+        # A drain must respect the last healthy replica, including when
+        # that Pod could otherwise move by Checkpoint.
+        r = self._kubectl("create", "pdb", "web", "--selector=app=web", "--min-available=100%")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._kubectl("wait", "--for=condition=DisruptionAllowed=false", "pdb/web", "--timeout=15s")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._kubectl("get", "pdb")
+        self.assertIn("ALLOWED DISRUPTIONS", r.stdout.upper())
+        self.assertIn("100%", r.stdout)
+        r = self._kubectl("drain", src, "--ignore-daemonsets", "--pod-selector=app=web", "--timeout=2s")
+        self.assertTrue(r.returncode != 0, r.stdout + r.stderr)
+        self.assertIn("disruption budget", (r.stdout + r.stderr).lower())
+        self.assertEqual(self._running_on(web_name, src)["metadata"]["uid"], web_uid)
+        self.assertFalse(self.api.get("/apis/kube32.io/v1/namespaces/default/checkpoints").json().get("items"))
+        r = self._kubectl("patch", "pdb/web", "--type=merge", "-p", '{"spec":{"minAvailable":null,"maxUnavailable":1}}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._kubectl("wait", "--for=condition=DisruptionAllowed", "pdb/web", "--timeout=15s")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
         t0 = time.time()
         r = self._kubectl("drain", src, "--ignore-daemonsets", "--force", "--timeout=120s")
         self.assertEqual(r.returncode, 0, f"kubectl drain {src}: {r.stdout}{r.stderr}")

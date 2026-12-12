@@ -4,34 +4,15 @@
 
 namespace kube32::models {
 
-bool valid_replica_count(const JsonValue& v) {
-    return v.is_number() && v.num_val >= 0 && v.num_val <= INT32_MAX && v.num_val == static_cast<int64_t>(v.num_val);
-}
-
 namespace {
 
 // The zero check applies before rounding: a positive percentage can round
 // down to zero for a small deployment with no surge capacity.
 bool budget(const JsonValue* v, int64_t desired, bool surge, int64_t& count, bool& zero) {
-    int64_t percent = 25;
-    zero = false;
-    if (v && !v->is_null()) {
-        if (valid_replica_count(*v)) {
-            count = static_cast<int64_t>(v->num_val);
-            zero = count == 0;
-            return true;
-        }
-        if (!v->is_string() || v->str_val.size() < 2 || v->str_val.back() != '%') return false;
-        percent = 0;
-        for (size_t i = 0; i + 1 < v->str_val.size(); ++i) {
-            char c = v->str_val[i];
-            if (c < '0' || c > '9') return false;
-            percent = percent * 10 + (c - '0');
-            if (percent > INT32_MAX || (!surge && percent > 100)) return false;
-        }
-        zero = percent == 0;
-    }
-    count = (desired * percent + (surge ? 99 : 0)) / 100;
+    AvailabilityTarget target{25, true};
+    if (v && !v->is_null() && !target.parse(*v, surge ? INT32_MAX : 100)) return false;
+    zero = target.value == 0;
+    count = target.count(desired, surge);
     return true;
 }
 

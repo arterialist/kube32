@@ -14,6 +14,7 @@
 #include "app/ingress_controller.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
+#include "controller/disruption_budget.hpp"
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/workload_controller.hpp"
@@ -1027,7 +1028,43 @@ static board::Window placement_memory(int nodes, bool spread = false, bool hardw
     return usage;
 }
 
+// Budget accounting must also stream the Pod set. One 1 KiB annotation
+// per replica makes retaining all the raw manifests exceed this limit.
+static void disruption_memory() {
+    storage::StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = storage::create_radix_store(opts);
+    const std::string detail(1024, 'a');
+    const std::string budget = R"({"metadata":{"namespace":"default","name":"web","generation":1},)"
+                               R"("spec":{"selector":{"matchLabels":{"app":"web"}},"maxUnavailable":1}})";
+    const std::string key = std::string(controller::kBudgetPrefix) + "default/web";
+    assert(store->put(key, budget, false).ok());
+    assert(store->put("/registry/deployments/default/web", R"({"metadata":{"name":"web","uid":"d"},"spec":{"replicas":64}})", false).ok());
+    models::JsonValue target;
+    std::string err;
+    for (int i = 0; i < 64; ++i) {
+        const auto id = "web-" + std::to_string(i);
+        const auto pod = R"({"metadata":{"name":")" + id + R"(","uid":")" + id +
+            R"(","labels":{"app":"web"},"annotations":{"detail":")" + detail +
+            R"("},"ownerReferences":[{"name":"web","kind":"Deployment","apiVersion":"apps/v1","controller":true,"uid":"d"}]},)"
+            R"("status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
+        assert(store->put("/registry/pods/default/" + id, pod, false).ok());
+        if (i == 0) assert(models::parse_json(pod, target, err));
+    }
+    const auto mark = board::mark();
+    assert(controller::reconcile_disruption_budgets(*store));
+    assert(controller::check_eviction(*store, "default", target).result == controller::EvictionCheck::Allow);
+    const auto usage = board::since(mark);
+    std::printf("Disruption budget (64 Pods): %zu bytes peak, %zu largest\n", usage.peak_total, usage.largest);
+    assert(usage.peak_total <= 24 * 1024 && usage.largest <= 4096);
+    std::string raw;
+    models::JsonValue doc;
+    assert(store->get(key, raw).ok() && models::parse_json(raw, doc, err));
+    assert(doc.get("status")->get_int("disruptionsAllowed") == 1);
+}
+
 int main(int argc, char** argv) {
+    disruption_memory();
     const auto single = placement_memory(1);
     const auto fleet = placement_memory(32);
     // Allow for host STL layout differences. Holding all 32 annotated

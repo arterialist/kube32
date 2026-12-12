@@ -1,0 +1,62 @@
+#include "models/availability.hpp"
+#include "models/label_selector.hpp"
+
+namespace kube32::models {
+
+bool valid_replica_count(const JsonValue& v) {
+    return v.is_number() && v.num_val >= 0 && v.num_val <= INT32_MAX && v.num_val == static_cast<int64_t>(v.num_val);
+}
+
+bool AvailabilityTarget::parse(const JsonValue& input, int64_t max_percent) {
+    if (valid_replica_count(input)) {
+        value = static_cast<int64_t>(input.num_val);
+        percent = false;
+        return true;
+    }
+    if (!input.is_string() || input.str_val.size() < 2 || input.str_val.back() != '%') return false;
+    int64_t p = 0;
+    for (size_t i = 0; i + 1 < input.str_val.size(); ++i) {
+        const char c = input.str_val[i];
+        if (c < '0' || c > '9') return false;
+        p = p * 10 + (c - '0');
+        if (p > max_percent) return false;
+    }
+    value = p;
+    percent = true;
+    return true;
+}
+
+const JsonValue* pod_ready_condition(const JsonValue& pod) {
+    const auto* st = pod.get("status");
+    if (!st || st->get_string("phase") != "Running") return nullptr;
+    if (const auto* conditions = st->get("conditions")) {
+        for (const auto& c : conditions->arr_val) {
+            if (c.get_string("type") == "Ready") return c.get_string("status") == "True" ? &c : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+std::string DisruptionBudget::parse(const JsonValue& doc) {
+    const auto* spec = doc.get("spec");
+    if (!spec || !spec->is_object()) return "spec: expected an object";
+    const auto* min = spec->get("minAvailable");
+    const auto* max = spec->get("maxUnavailable");
+    maximum_unavailable = max && !max->is_null();
+    if (maximum_unavailable == (min && !min->is_null()))
+        return "spec: set exactly one of minAvailable and maxUnavailable";
+    if (!target.parse(maximum_unavailable ? *max : *min)) {
+        return std::string(maximum_unavailable ? "spec.maxUnavailable" : "spec.minAvailable") +
+               ": expected a non-negative integer or a percentage from 0% to 100%";
+    }
+    const auto* policy = spec->get("unhealthyPodEvictionPolicy");
+    always_allow_unhealthy = policy && policy->is_string() && policy->str_val == "AlwaysAllow";
+    if (policy && !policy->is_null() && !always_allow_unhealthy &&
+        (!policy->is_string() || policy->str_val != "IfHealthyBudget"))
+        return "spec.unhealthyPodEvictionPolicy: expected IfHealthyBudget or AlwaysAllow";
+    std::string why;
+    if (!validate_label_selector(spec->get("selector"), "spec.selector", why)) return why;
+    return {};
+}
+
+} // namespace kube32::models

@@ -26,6 +26,32 @@ A RAM-only server can be ready. To require persistence, monitor `kube32_journal_
 
 A ready API can have no schedulable nodes. Check Node conditions, Pod scheduling events and [Deployment status](deployments.md) separately.
 
+## Draining a board
+
+Use a [PodDisruptionBudget](api-reference.md#poddisruptionbudget) to keep at least two of three replicas ready during planned maintenance. The [Deployment](https://github.com/arterialist/kube32/blob/main/examples/spread.yaml) spreads replicas across three hostnames. The [budget](https://github.com/arterialist/kube32/blob/main/examples/disruption-budget.yaml) selects those replicas in the same namespace.
+
+From a checkout with at least three Ready, schedulable boards, run
+
+```sh
+kubectl apply -f examples/spread.yaml -f examples/disruption-budget.yaml
+kubectl rollout status deployment/distributed --timeout=90s
+kubectl wait --for=condition=DisruptionAllowed pdb/distributed --timeout=30s
+kubectl get pdb
+kubectl get pods -l app=distributed -o wide
+```
+
+Three ready replicas give you one allowed disruption. Pick a worker from the Pod listing. Replace `board-b` with its name and preview the drain first.
+
+```sh
+kubectl drain board-b --ignore-daemonsets --dry-run=server --timeout=30s
+kubectl drain board-b --ignore-daemonsets --timeout=2m
+kubectl get pdb/distributed -o yaml
+```
+
+On exactly three boards, the spread constraint may leave a replacement Pending until the serviced board returns. While only two replicas are healthy, a second drain that would evict a healthy replica receives HTTP 429. A timed-out drain leaves the board cordoned. Restore capacity and run `kubectl uncordon board-b` when it is ready for work. Wait for `DisruptionAllowed` to become true before servicing the next board.
+
+The budget applies to the Eviction API, including drain previews. Direct Pod deletion, `--disable-eviction`, Deployment updates, explicit Checkpoint moves, `NoExecute` taints and board outages can still take replicas down. Check [rollout settings](deployments.md) and leave room for replacements.
+
 ## Scraping Prometheus metrics
 
 Scrape `/metrics` on the control plane. It uses the API's [authentication and TLS settings](cluster-access.md). If a bearer token is configured, the scraper needs it. This token grants full API access. Mount it as a credentials file and restrict access to the collector. The example assumes the server name appears on the control plane's certificate.

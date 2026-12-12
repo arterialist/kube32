@@ -1,0 +1,10 @@
+# Pair with examples/spread.yaml on three or more Ready boards.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: distributed
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: distributed

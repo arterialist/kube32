@@ -56,6 +56,7 @@ set(KUBE32_APP_SRCS
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
     controller/workload_controller.cpp
+    controller/disruption_budget.cpp
     controller/firmware_rollout_controller.cpp
     controller/device_controller.cpp
     controller/checkpoint_controller.cpp
@@ -89,6 +90,7 @@ set(KUBE32_APP_SRCS
     mem/monotonic_arena.cpp
     models/kube_lease.cpp
     models/kube_models.cpp
+    models/availability.cpp
     models/deployment.cpp
     models/json_patch.cpp
     models/label_selector.cpp

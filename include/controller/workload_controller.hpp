@@ -1,6 +1,6 @@
 #pragma once
 
-// DaemonSet (apps/v1) and Job (batch/v1) reconciliation on the control plane.
+// DaemonSet, Job and PodDisruptionBudget reconciliation on the control plane.
 //
 // DaemonSet: one pod per node eligible by selector, node affinity and taints.
 // Each pod carries a nodeSelector on kubernetes.io/hostname, so the scheduler
@@ -78,6 +78,7 @@ private:
     scheduler::Scheduler* scheduler_;
     WorkloadControllerConfig cfg_;
     api::EventRecorder events_;
+    std::atomic<bool> budgets_{false};
     ReconcileTrigger trigger_;
     std::unique_ptr<osal::Thread> thread_;
     std::atomic<bool> running_{false};

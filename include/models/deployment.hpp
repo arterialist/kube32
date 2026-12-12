@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/kube_models.hpp"
+#include "models/availability.hpp"
 
 namespace kube32::models {
 
@@ -18,6 +18,5 @@ struct DeploymentPolicy {
 
 // Returns an empty string on success, otherwise a field-specific error.
 std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out);
-bool valid_replica_count(const JsonValue& value);
 
 } // namespace kube32::models

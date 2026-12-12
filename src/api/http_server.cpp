@@ -879,7 +879,8 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
             // kept-alive session spares kubectl and k9s a handshake per call.
             // Streamed lists announce Connection: close themselves.
             if (!sock.is_tls() || !req.keep_alive || resp.is_chunked) conn.set_close();
-            if (!resp.is_chunked) conn.send_simple(resp.status_code, resp.content_type, resp.body);
+            if (!resp.is_chunked) conn.send_simple(resp.status_code, resp.content_type, resp.body,
+                                                    resp.status_code == 429 ? "Retry-After: 1\r\n" : "");
             else conn.mark_responded(resp.status_code);
         } else {
             conn.send_simple(404, "application/json", "{\"error\":\"not_found\"}");

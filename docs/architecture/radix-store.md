@@ -20,6 +20,7 @@ The control plane stores API objects as JSON strings in a single-process, in-mem
 | Job | `/registry/jobs/<namespace>/<name>` |
 | Lease | `/registry/leases/<namespace>/<name>` |
 | Ingress | `/registry/ingresses/<namespace>/<name>` |
+| PodDisruptionBudget | `/registry/poddisruptionbudgets/<namespace>/<name>` |
 | NetworkPolicy | `/registry/networkpolicies/<namespace>/<name>` |
 | FirmwareRollout | `/registry/firmwarerollouts/<name>` |
 | Device | `/registry/devices/<namespace>/<name>` |

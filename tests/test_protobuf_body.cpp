@@ -170,6 +170,12 @@ int main() {
                     "resources":{"limits":{"cpu":"100m"},"requests":{"memory":"16Mi"}}}]}}}})");
 
     const std::string opts = pbv(1, 0) + pb(2, pb(1, "abc") + pb(2, "27")) + pb(5, "All");
+    const auto budget = pb(2, pb(1, pb(1, "app") + pb(2, "echo"))) + pb(3, pbv(1, 1) + pb(3, "50%")) + pb(4, "AlwaysAllow");
+    expect(envelope("policy/v1", "PodDisruptionBudget", pb(1, pb(1, "echo")) + pb(2, budget)),
+           R"({"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"echo"},
+               "spec":{"selector":{"matchLabels":{"app":"echo"}},"maxUnavailable":"50%","unhealthyPodEvictionPolicy":"AlwaysAllow"}})");
+    expect(envelope("policy/v1", "PodDisruptionBudget", pb(2, pb(1, pbv(2, 0)) + pb(2, ""))),
+           R"({"apiVersion":"policy/v1","kind":"PodDisruptionBudget","spec":{"minAvailable":0,"selector":{}}})");
     expect(envelope("policy/v1", "Eviction", pb(1, pb(1, "echo")) + pb(2, opts)),
            R"({"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"echo"},
                "deleteOptions":{"gracePeriodSeconds":0,"preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]}})");

@@ -145,6 +145,7 @@ else()
         src/storage/persist_policy.cpp
         src/storage/store.cpp
         src/models/kube_models.cpp
+        src/models/availability.cpp
         src/models/deployment.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp
@@ -162,6 +163,7 @@ else()
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
         src/controller/workload_controller.cpp
+        src/controller/disruption_budget.cpp
         src/controller/firmware_rollout_controller.cpp
         src/controller/device_controller.cpp
         src/controller/checkpoint_controller.cpp
@@ -406,6 +408,10 @@ else()
     add_executable(test_peripheral_placement tests/test_peripheral_placement.cpp)
     target_link_libraries(test_peripheral_placement PRIVATE kube32_core)
     add_test(NAME test_peripheral_placement COMMAND test_peripheral_placement)
+
+    add_executable(test_disruption_budget tests/test_disruption_budget.cpp)
+    target_link_libraries(test_disruption_budget PRIVATE kube32_core)
+    add_test(NAME test_disruption_budget COMMAND test_disruption_budget)
 
     # 8. Scheduler quantity parsing, capacity boundaries and OCC binding
     add_executable(test_scheduler_edge_cases

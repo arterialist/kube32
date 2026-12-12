@@ -1,4 +1,7 @@
 #include "controller/workload_controller.hpp"
+#include "controller/disruption_budget.hpp"
+#include "models/availability.hpp"
+#include "models/migration.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
@@ -45,25 +48,17 @@ struct WorkloadController::PodView {
     bool ready{false};
 };
 
-static bool pod_ready(const models::JsonValue& pod) {
-    const models::JsonValue* st = pod.get("status");
-    if (!st || st->get_string("phase", "") != "Running") return false;
-    const models::JsonValue* conds = st->get("conditions");
-    if (conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
-            if (c.get_string("type", "") == "Ready") return c.get_string("status", "") == "True";
-        }
-    }
-    return false;
-}
-
 WorkloadController::WorkloadController(storage::Store& store, scheduler::Scheduler* scheduler, WorkloadControllerConfig cfg)
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
     trigger_.watch("/registry/daemonsets/");
     trigger_.watch("/registry/jobs/");
-    trigger_.watch("/registry/pods/", [](const storage::WatchEvent& ev) {
-        return ev.json.find("\"DaemonSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
+    trigger_.watch(kBudgetPrefix);
+    auto has_budget = [this](const storage::WatchEvent&) { return budgets_.load(); };
+    trigger_.watch("/registry/deployments/", has_budget);
+    trigger_.watch(models::kCheckpointPrefix, has_budget);
+    trigger_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
+        return budgets_.load() || ev.json.find("\"DaemonSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
     });
     // Which nodes a DaemonSet runs on: their names, labels and taints
     trigger_.watch_fields("/registry/nodes/", [](const models::JsonValue& node) {
@@ -236,6 +231,7 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
 
 void WorkloadController::reconcile() {
     passes_.fetch_add(1);
+    budgets_.store(reconcile_disruption_budgets(store_));
     // Pods a DaemonSet or a Job owns, read in place: only they are parsed and copied
     std::vector<PodView> pods;
     bool complete = true;
@@ -263,7 +259,7 @@ void WorkloadController::reconcile() {
         if (v.target_node.empty()) v.target_node = v.node;
         const models::JsonValue* st = p.get("status");
         v.phase = st ? st->get_string("phase", "") : "";
-        v.ready = pod_ready(p);
+        v.ready = models::pod_ready_condition(p) != nullptr;
         const models::JsonValue* plabels = meta->get("labels");
         v.revision = plabels ? plabels->get_string(kRevisionLabel, "") : "";
         pods.push_back(std::move(v));

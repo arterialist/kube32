@@ -67,9 +67,15 @@ class MultiBoard(Simulator):
 
     def test_replica_spread(self):
         sample = os.path.join(REPO, "examples", "spread.yaml")
+        budget = os.path.join(REPO, "examples", "disruption-budget.yaml")
         self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
         self.kubectl("apply", "-f", sample)
+        self.kubectl("apply", "-f", budget)
         watch = ("rollout", "status", "deployment/distributed", "--timeout=25s")
+
+        def allowed(count):
+            self.kubectl("wait", "--for=jsonpath={.status.disruptionsAllowed}=" + str(count),
+                         "pdb/distributed", "--timeout=20s")
 
         def replicas():
             return json.loads(self.kubectl("get", "pods", "-l", "app=distributed", "-o", "json"))["items"]
@@ -79,6 +85,7 @@ class MultiBoard(Simulator):
                     if p["status"]["phase"] == "Running" and "deletionTimestamp" not in p["metadata"]}
 
         self.kubectl(*watch)
+        allowed(1)
         before = running(replicas())
         self.assertEqual(len(before), 3)
         evicted = before.pop("board-b")
@@ -93,11 +100,14 @@ class MultiBoard(Simulator):
         else:
             self.fail(f"expected two surviving replicas and a pending replacement, got {pods}")
         replacement = pending[0]
+        allowed(0)
         self.assertNotEqual(replacement["metadata"]["uid"], evicted)
         self.assertIn("topology spread", str(replacement["status"]["conditions"]))
         self.kubectl("taint", "node", "board-b", "example.com/service:NoExecute-")
         self.kubectl(*watch)
+        allowed(1)
         self.assertEqual(running(replicas()), {**before, "board-b": replacement["metadata"]["uid"]})
+        self.kubectl("delete", "-f", budget)
         self.kubectl("delete", "-f", sample)
 
 

@@ -609,7 +609,7 @@ static std::string format_label_selector(const models::JsonValue* sel) {
 bool TableSerializer::has_generic_table(std::string_view kind) {
     return kind == "Event" || kind == "Namespace" || kind == "Service" || kind == "ConfigMap" || kind == "Secret" || kind == "Lease" ||
            kind == "Ingress" || kind == "NetworkPolicy" || kind == "Endpoints" || kind == "EndpointSlice" || kind == "FirmwareRollout" ||
-           kind == "Device" || kind == "Checkpoint";
+           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget";
 }
 
 std::string TableSerializer::build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons, uint64_t resource_version) {
@@ -635,6 +635,9 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
                col("PORTS", 0) + "," + col("AGE", 0);
     } else if (kind == "NetworkPolicy") {
         out += col("NAME", 0) + "," + col("POD-SELECTOR", 0) + "," + col("AGE", 0);
+    } else if (kind == "PodDisruptionBudget") {
+        out += col("NAME", 0) + "," + col("MIN AVAILABLE", 0) + "," + col("MAX UNAVAILABLE", 0) + "," +
+               col("ALLOWED DISRUPTIONS", 0) + "," + col("AGE", 0);
     } else if (kind == "Endpoints") {
         out += col("NAME", 0) + "," + col("ENDPOINTS", 0) + "," + col("AGE", 0);
     } else if (kind == "EndpointSlice") {
@@ -758,6 +761,16 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
         } else if (kind == "NetworkPolicy") {
             const models::JsonValue* spec = doc.get("spec");
             cells = {name, format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
+        } else if (kind == "PodDisruptionBudget") {
+            const auto* spec = doc.get("spec");
+            const auto* st = doc.get("status");
+            auto target = [&](const char* field) {
+                const auto* v = spec ? spec->get(field) : nullptr;
+                if (!v || v->is_null()) return std::string("N/A");
+                return v->is_string() ? v->str_val : v->to_string();
+            };
+            cells = {name, target("minAvailable"), target("maxUnavailable"),
+                     std::to_string(st ? st->get_int("disruptionsAllowed") : 0), age};
         } else if (kind == "FirmwareRollout") {
             const models::JsonValue* spec = doc.get("spec");
             const models::JsonValue* st = doc.get("status");

@@ -21,9 +21,10 @@ POD_PORT = 27000
 INGRESS_PORT = 28080
 DEPLOYMENTS = "/apis/apps/v1/namespaces/default/deployments"
 PODS = "/api/v1/namespaces/default/pods"
+BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 
 
-def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False):
+def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None):
     if pod:
         port = POD_PORT
     headers = {"X-Kube32-Pod": "default/" + pod} if pod else {}
@@ -36,8 +37,10 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
         data = response.read()
         if starting and response.status in (404, 502, 503, 504):
             return None
-        if not 200 <= response.status < 300:
+        if not (response.status == expected if expected else 200 <= response.status < 300):
             raise RuntimeError(f"{method} {path} returned {response.status}: {data[:600]!r}")
+        if expected == 429 and response.getheader("Retry-After") != "1":
+            raise RuntimeError("A blocked eviction must tell drain when to retry")
         if text:
             return data.decode("ascii")
         return json.loads(data) if data and method != "DELETE" else None
@@ -258,6 +261,30 @@ def exercise(control, worker, cp):
                 and {p["spec"].get("nodeName") for p in pods} == {cp, node})
 
     wait_for("two Ready replicas on separate boards", distributed, control, worker)
+    request(BUDGETS, "POST", {
+        "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "distributed"},
+        "spec": {"minAvailable": "100%", "selector": {"matchLabels": labels}},
+    })
+    target = next(p for p in request(PODS)["items"] if p["spec"]["nodeName"] == node)
+    path = PODS + "/" + target["metadata"]["name"] + "/eviction"
+    eviction = {"kind": "Eviction", "apiVersion": "policy/v1", "deleteOptions": {"gracePeriodSeconds": 0}}
+    blocked = request(path, "POST", eviction, expected=429)
+    if blocked.get("reason") != "TooManyRequests" or "distributed" not in blocked.get("message", ""):
+        raise RuntimeError(f"Missing budget diagnostic: {blocked}")
+    budget = BUDGETS + "/distributed"
+
+    def allowance(expected):
+        status = request(budget + "/status").get("status", {})
+        return (status.get("disruptionsAllowed") == expected and status.get("currentHealthy") == 2
+                and status.get("expectedPods") == 2 and status.get("desiredHealthy") == 2 - expected)
+
+    wait_for("the S3 to protect both replicas during a drain", lambda: allowance(0), control, worker)
+    request(budget, "PATCH", {"spec": {"minAvailable": None, "maxUnavailable": "50%"}})
+    wait_for("a disruption budget allowing one eviction", lambda: allowance(1), control, worker)
+    request(path + "?dryRun=All", "POST", eviction, expected=201)
+    if not distributed() or not allowance(1):
+        raise RuntimeError("A drain preview consumed the budget")
+    request(budget, "DELETE")
     request(DEPLOYMENTS + "/distributed", "DELETE")
     wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
 

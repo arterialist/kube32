@@ -467,6 +467,29 @@ bool service_port(std::string_view in, models::JsonValue& out) {
     });
 }
 
+bool budget_spec(std::string_view in, models::JsonValue& out) {
+    out = jobject();
+    Reader r = reader(in);
+    std::string_view s;
+    uint32_t n;
+    uint64_t v;
+    while (r.more() && r.field(n, s, v)) {
+        if (n == 0 || n > 4) continue;
+        if (r.wire != 2) return false;
+        models::JsonValue field;
+        if (n == 1 || n == 3) {
+            if (!int_or_string(s, field)) return false;
+            out.set(n == 1 ? "minAvailable" : "maxUnavailable", std::move(field));
+        } else if (n == 2) {
+            if (!label_selector(s, field)) return false;
+            out.set("selector", std::move(field));
+        } else {
+            out.set("unhealthyPodEvictionPolicy", jstring(s));
+        }
+    }
+    return r.ok;
+}
+
 // ServiceSpec: ports = 1, selector = 2, clusterIP = 3, type = 4,
 // sessionAffinity = 7, externalName = 10
 bool service_spec(std::string_view in, models::JsonValue& out) {
@@ -513,8 +536,9 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
     const bool core = (api_version == "v1" && (kind == "ConfigMap" || kind == "Secret" || kind == "Namespace" || kind == "Service"));
     const bool workload = (api_version == "apps/v1" && kind == "Deployment") || (api_version == "batch/v1" && kind == "Job");
     const bool eviction = api_version == "policy/v1" && kind == "Eviction";
-    if (!core && !workload && !eviction) {
-        out_error = api_version + " " + kind + " in protobuf is not supported (ConfigMap, Secret, Namespace, Service, Deployment, Job and Eviction are), send application/json";
+    const bool pdb = api_version == "policy/v1" && kind == "PodDisruptionBudget";
+    if (!core && !workload && !eviction && !pdb) {
+        out_error = api_version + " " + kind + " in protobuf is not supported, send application/json";
         return false;
     }
     if (eviction && !raw.data()) {
@@ -543,9 +567,10 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
             }
             continue;
         }
-        if (workload || kind == "Service") {   // metadata = 1, spec = 2
+        if (workload || kind == "Service" || pdb) {   // metadata = 1, spec = 2
             if (n == 2) {
-                bool ok = kind == "Deployment" ? deployment_spec(s, spec) : kind == "Job" ? job_spec(s, spec) : service_spec(s, spec);
+                bool ok = kind == "Deployment" ? deployment_spec(s, spec) : kind == "Job" ? job_spec(s, spec) :
+                          pdb ? budget_spec(s, spec) : service_spec(s, spec);
                 if (!ok) r.ok = false;
             }
             continue;

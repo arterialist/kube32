@@ -6,7 +6,7 @@
 // secret`, `create namespace`, `create deployment`, `create job` and `create
 // service` send them and do not fall back to JSON.
 // Supported kinds: v1 ConfigMap, Secret, Namespace and Service, apps/v1
-// Deployment, batch/v1 Job and policy/v1 Eviction.
+// Deployment, batch/v1 Job, policy/v1 Eviction and PodDisruptionBudget.
 
 #include <string>
 #include <string_view>

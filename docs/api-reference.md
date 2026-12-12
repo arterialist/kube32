@@ -50,6 +50,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
 | `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete | Template `restartPolicy` must be `Always` or unset, 422 otherwise |
+| `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
 | `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete | Template `restartPolicy` must be `Never` or `OnFailure`, 422 otherwise |
 | `coordination.k8s.io/v1` | Lease | | get, list, watch, create, update, patch, delete | Kept in RAM for node heartbeats with duration `max(15 s, 3 * heartbeat)`. `POST` and `PUT` upsert. When a lease expires, the node is marked `Ready=Unknown` (`NodeStatusUnknown`) with `node.kubernetes.io/unreachable:NoSchedule`; after the eviction timeout (30 s by default) `node.kubernetes.io/unreachable:NoExecute` is added and pods are unbound and rescheduled once their matching `tolerationSeconds` elapses |
 | `networking.k8s.io/v1` | Ingress | `ing` | get, list, watch, create, update, patch, delete | Routes HTTP traffic on port 80 |
@@ -69,7 +70,17 @@ Discovery endpoints accept `GET` and `HEAD`.
 - A pod that cannot move is deleted as `DELETE` deletes it, with `deleteOptions.gracePeriodSeconds` when the body gives one. A pod cannot move when its spec holds a blocker, when its policy is `Never`, or when it is not running.
 - A queued move records the source Pod UID and grace period. If the move fails before replacement, the controller uses that grace period to delete the original Pod. A different Pod that reused its name is left alone.
 - Set `deleteOptions.preconditions.uid` or `resourceVersion` to reject changes to the target with HTTP 409. Both JSON and protobuf evictions support `deleteOptions.dryRun: ["All"]` and `?dryRun=All`. A preview creates no Checkpoint and deletes no Pod.
-- `404` for an unknown pod. There are no PodDisruptionBudgets, so the answer is never `429`.
+- An unknown Pod returns `404`. A PodDisruptionBudget that prevents eviction returns `429 TooManyRequests` with `Retry-After` and the budget name. An eviction matching multiple budgets returns `500`. A Pending, Succeeded, Failed or already terminating Pod bypasses this check.
+
+### PodDisruptionBudget
+
+Use `/apis/policy/v1/namespaces/<ns>/poddisruptionbudgets`. Set one of `spec.minAvailable` and `spec.maxUnavailable` to a nonnegative integer or a percentage from `"0%"` to `"100%"`. Both percentages round up. A missing or null `selector` matches nothing. An empty `selector: {}` matches every Pod in the namespace. Selectors support `matchLabels` and `matchExpressions`.
+
+- An integer `minAvailable` supports arbitrary Pods. Percentages and `maxUnavailable` require a Deployment owner. The control plane sums the desired scales of distinct owning Deployments using their UIDs. An unknown scale produces `DisruptionAllowed=False` with reason `SyncFailed` and zero permitted disruptions.
+- A healthy Pod is Running, Ready, and neither terminating nor reserved by an eviction. A running Pod that is not Ready may be evicted when `currentHealthy >= desiredHealthy` under the default `IfHealthyBudget` policy. Set `unhealthyPodEvictionPolicy: AlwaysAllow` to allow eviction of an unhealthy Pod even below that threshold.
+- The workload controller publishes `observedGeneration`, `expectedPods`, `currentHealthy`, `desiredHealthy`, `disruptionsAllowed`, `conditions` and any `disruptedPods` awaiting a move. Eviction checks the current objects, including queued moves, even before status catches up. Only the controller writes status.
+
+See the upstream [PodDisruptionBudget guide](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) for selector and percentage examples.
 
 See [Pod migration](migration.md#drain-and-evictions).
 
@@ -198,7 +209,7 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 ## Limitations
 
 - Server-side apply returns `415 UnsupportedMediaType`; use `kubectl apply` without `--server-side`.
-- Request bodies must be JSON, except `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `Eviction`, `SelfSubjectAccessReview` and `SelfSubjectRulesReview`, which also accept protobuf (`kubectl create configmap|secret|namespace|deployment|job|service` and `kubectl drain` work); other kinds in protobuf return `415 UnsupportedMediaType` with the reason.
+- Request bodies must be JSON, except `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `PodDisruptionBudget`, `Eviction`, `SelfSubjectAccessReview` and `SelfSubjectRulesReview`, which also accept protobuf (`kubectl create configmap|secret|namespace|deployment|job|service` and `kubectl drain` work); other kinds in protobuf return `415 UnsupportedMediaType` with the reason.
 - A persisted create or update that exceeds the object store capacity returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`), checked before writing; shrinking writes always pass, and a lost create race returns `409 AlreadyExists`.
 - There is no RBAC; authenticated callers have full access to all resources.
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.

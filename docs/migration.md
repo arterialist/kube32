@@ -139,7 +139,7 @@ kubectl uncordon cardputer
 
 `kubectl drain` evicts each pod through `POST /api/v1/namespaces/<ns>/pods/<name>/eviction`. A running pod that can move, by its spec and its `kube32.io/migration` policy, moves to another node. Its replacement has a new uid, which is what `kubectl drain` waits for. Any other pod is deleted, and its owner starts a new one elsewhere. Pods without an owner need `--force`, as in Kubernetes. They move with their names when they can.
 
-When a move that an eviction asked for fails before the replacement, the pod is deleted as an eviction deletes it, so the drain completes.
+A [PodDisruptionBudget](operations.md#draining-a-board) can delay an eviction. Once accepted, a pending move reserves the Pod's place in the budget until the controller replaces it or the move ends. If the move fails before replacement, the controller applies the requested deletion grace period to the original Pod. It checks the source UID so it cannot delete a successor with the same name.
 
 A `kube32-sim` worker stopped with Ctrl-C or `SIGTERM` drains itself before it exits. It cordons its Node, marks it with the annotation `kube32.io/left: "true"`, evicts its pods other than DaemonSet pods and waits up to 20 s for them to leave. When every pod has left, the worker deletes its Node and its Lease after its kubelet stops. A Node that still has pods stays cordoned with the annotation, so the node lifecycle controller evicts those pods once the Node is NotReady. The worker makes its Node schedulable again when it starts.
 

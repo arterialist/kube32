@@ -106,19 +106,6 @@ static std::string owner_uid_of(const models::JsonValue& pod) {
     return "";
 }
 
-static const models::JsonValue* ready_condition(const models::JsonValue& pod) {
-    const models::JsonValue* st = pod.get("status");
-    if (!st) return nullptr;
-    if (st->get_string("phase", "") != "Running") return nullptr;
-    const models::JsonValue* conds = st->get("conditions");
-    if (conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
-            if (c.get_string("type", "") == "Ready") return c.get_string("status", "") == "True" ? &c : nullptr;
-        }
-    }
-    return nullptr;
-}
-
 storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
                                                   const std::string& uid, const std::string& hash, std::string& pod_name) {
     models::JsonValue pod;
@@ -218,7 +205,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         const auto* st = p.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
         v.terminal = phase == "Failed" || phase == "Succeeded";
-        if (const auto* cond = ready_condition(p)) {
+        if (const auto* cond = models::pod_ready_condition(p)) {
             v.ready = true;
             v.ready_id = ReconcileTrigger::hash({key, pm->get_string("uid", ""), cond->get_string("lastTransitionTime", "")});
         }
