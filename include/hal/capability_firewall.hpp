@@ -2,6 +2,7 @@
 
 #include "hal/chip_caps.hpp"
 #include "hal/hal_types.hpp"
+#include "hal/node_storage.hpp"
 #include "hal/pod_buses.hpp"
 #include "hal/pod_rmt.hpp"
 #include "models/peripherals.hpp"
@@ -73,16 +74,23 @@ struct PeripheralSnapshot {
     models::PeripheralInventory available;
 };
 
+enum class BusyResource : uint8_t { None, Bus, Volume };
+
+struct VolumeGrant {
+    std::string claim;
+    std::string uid; // empty for an inline directory
+    uint64_t capacity{0};
+    StorageMedium required{StorageMedium::None};
+    bool exclusive{false};
+    bool read_only{false};
+};
+
 struct PodSecurityRecord {
     std::string pod_id;
     DeviceGrant grant;
     SecurityAction action{SecurityAction::LogAndDeny};
     uint32_t violation_count{0};
-    // Volume claim: a directory under <node storage root>/kube32/volumes/
-    // (hal/node_storage.hpp), from a persistentVolumeClaim or kube32.io/sd volume
-    std::string sd_claim;
-    bool volume_read_only{false};
-    bool card_required{false};   // kube32.io/sd volume or hardware.kube32.io/sd: only a microSD card will do
+    VolumeGrant volume;
     std::vector<BusAssignment> buses;   // I2C/UART controllers with their pins (drivers installed)
     std::vector<RmtAssignment> rmt;     // RMT channels with their pins and settings (channels created)
     // Device grant (kube32.io/i2c-device): the one address the pod may use
@@ -143,6 +151,7 @@ public:
     // is refused with `out_busy` set (the kubelet keeps such a pod Pending and
     // admits it again later).
     bool register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, bool* out_busy = nullptr);
+    bool register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, BusyResource& busy);
 
     // Direct registration with pre-compiled grant
     bool grant_capabilities(const std::string& pod_id, const DeviceGrant& grant, std::string& out_error);
@@ -163,6 +172,7 @@ public:
 
     // Volume claim of a pod (persistentVolumeClaim, kube32.io/sd); empty otherwise.
     std::string sd_claim(const std::string& pod_id) const;
+    VolumeGrant volume_grant(const std::string& pod_id) const;
     // True when the pod's volume must be on a microSD card.
     bool volume_needs_card(const std::string& pod_id) const;
     // A claim is a directory name: 1..32 characters of [a-z0-9-], no leading '-'.
@@ -261,12 +271,12 @@ private:
     bool claim_rmt_pins(const std::string& pod_id, const DeviceGrant& grant, const std::map<std::string, std::string>& annotations,
                         std::vector<RmtAssignment>& out_rmt, std::vector<uint32_t>& out_claimed_pins, std::string& out_error);
     bool register_pod_locked(const std::string& pod_id, const std::string& pod_manifest_json, std::vector<BusAssignment>& out_buses,
-                             std::vector<RmtAssignment>& out_rmt, std::string& out_error, bool& out_busy);
+                             std::vector<RmtAssignment>& out_rmt, std::string& out_error, BusyResource& out_busy);
     // The device grant of a pod being admitted: the bus offered, not claimed
     // whole by anyone, the part not granted to another pod, the bus's pins
     // claimed for it when it is the first grant
     bool claim_i2c_device(const std::string& pod_id, const std::string& annotation, const DeviceGrant& grant, models::I2cLocation& out_loc,
-                          std::string& out_error, bool& out_busy);
+                          std::string& out_error, BusyResource& out_busy);
     // A shared bus lost its last user: its pins are free again
     void release_shared_i2c_locked(uint8_t bus);
     bool grant_capabilities_locked(const std::string& pod_id, const DeviceGrant& grant, std::vector<BusAssignment>& out_buses,

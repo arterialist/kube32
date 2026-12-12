@@ -104,6 +104,7 @@ bool mount_internal_flash(std::string& error) {
 }
 
 void refresh_space_locked() {
+    s_info.total_bytes = s_info.free_bytes = 0;
     uint64_t total = 0, free_b = 0;
     if (!s_info.root.empty() && esp_vfs_fat_info(s_info.root.c_str(), &total, &free_b) == ESP_OK) {
         s_info.total_bytes = total;
@@ -114,6 +115,7 @@ void refresh_space_locked() {
 #else
 
 void refresh_space_locked() {
+    s_info.total_bytes = s_info.free_bytes = 0;
     struct statvfs vfs;
     if (!s_info.root.empty() && statvfs(s_info.root.c_str(), &vfs) == 0) {
         s_info.total_bytes = static_cast<uint64_t>(vfs.f_blocks) * vfs.f_frsize;
@@ -217,10 +219,10 @@ StorageMedium node_storage_medium() {
     return s_info.medium;
 }
 
-std::string node_storage_root(bool require_card) {
+std::string node_storage_root(StorageMedium required) {
     std::lock_guard<std::mutex> lock(s_mutex);
     follow_card_locked();
-    if (require_card && s_info.medium != StorageMedium::SdCard) return {};
+    if (required != StorageMedium::None && s_info.medium != required) return {};
     return s_info.root;
 }
 

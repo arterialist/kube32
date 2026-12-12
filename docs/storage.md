@@ -11,7 +11,9 @@ On the host simulator, `KUBE32_SD_ROOT=/some/directory` mounts a directory as `/
 ```
 <root>/kube32/
   store/journal.img             object store journal (microSD card and simulator)
-  volumes/<claim>/              one directory per volume claim
+  volumes/_pvc/<uid>/           managed PersistentVolumeClaim
+  volumes/<claim>/              inline volume in the default namespace
+  volumes/_ns/<ns>/<claim>/     inline volume in another namespace
   logs/<ns>_<pod>/<container>.log  container logs (microSD card and simulator)
   images/<name>.wasm            wasm://sd/<name> (card only)
   images/<name>-<tag>.wasm      wasm://sd/<name>:<tag> (card only)
@@ -104,7 +106,65 @@ Started   Started container sdnote
 
 ## Pod volumes
 
-Declare a volume with `persistentVolumeClaim` to mount `<root>/kube32/volumes/<claim>/` on the node's storage root (microSD card or internal flash). To require a microSD card, use the `kube32.io/sd` volume type or request `hardware.kube32.io/sd: "1"` (or add `securityContext.capabilities.add: ["SD"]`):
+### Bind a claim to a board
+
+Create a `v1` PersistentVolumeClaim (PVC) and mount it in a Pod in the same namespace. The example in `examples/local-volume/` includes the Wasm image. It appends a line to `boot.log` each time the container starts. On a simulator started with `--pod-port 17000`, run the following commands from the repository root.
+
+```sh
+kubectl --context kube32 create -f examples/local-volume/
+kubectl --context kube32 wait --for=condition=Ready pod/writer --timeout=60s
+kubectl --context kube32 get pvc notes -o wide
+curl -H 'X-Kube32-Pod: default/writer' http://127.0.0.1:17000/log
+kubectl --context kube32 delete pod writer
+kubectl --context kube32 create -f examples/local-volume/writer.json
+kubectl --context kube32 wait --for=condition=Ready pod/writer --timeout=60s
+curl -H 'X-Kube32-Pod: default/writer' http://127.0.0.1:17000/log
+```
+
+The second request returns both boot records. To stop the example, delete the writer and then the claim.
+
+```sh
+kubectl --context kube32 delete pod writer
+kubectl --context kube32 delete pvc notes
+```
+
+The scheduler delays binding until it can place the first consumer. It considers Pod placement constraints, the storage medium, available space and existing reservations. The claim stays `Pending` until a board qualifies. Inspect `kubectl describe pod writer` for placement failures. Use `nodeSelector` to select a board. Setting `spec.nodeName` would bypass binding and is rejected.
+
+| PVC field | Supported values |
+| --- | --- |
+| `metadata.name` | DNS label of at most 32 characters |
+| `spec.storageClassName` | `kube32-local` (default) uses either medium. `kube32-sd` requires a mounted microSD card. |
+| `spec.volumeMode` | `Filesystem` |
+| `spec.accessModes` | One entry. `ReadWriteOnce` permits several Pods on one board. `ReadWriteOncePod` permits a single Pod, including when mounted read-only. |
+| `spec.resources.requests.storage` | Positive byte quantity such as `64Ki`. Immutable once created. |
+
+The board reports `kube32.io/storage-medium`, `kube32.io/storage-capacity` and `kube32.io/storage-free` on the Node. The scheduler persists the selected board (`volume.kubernetes.io/selected-node`) and medium (`kube32.io/volume-medium`) before assigning the Pod. The PVC becomes `Bound` and its `spec.volumeName` is `pvc-<uid>`. Kube32 implements these local classes directly. There is no separate PersistentVolume, StorageClass or CSI driver to install.
+
+The Pod references the claim in `spec.volumes` and names the same volume in `volumeMounts`.
+
+```yaml
+spec:
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: notes
+  containers:
+    - name: writer
+      image: wasm://inline/sdnote
+      volumeMounts:
+        - name: data
+          mountPath: /data
+```
+
+The Wasm guest opens `boot.log` relative to its single mount. The runtime limits the total file lengths in the claim to the requested bytes, shared across consumers. A write can be short at the limit and returns `K32_ERR_NOSPC` when further growth is impossible. Truncation and deletion release space. Managed claims use files at the volume root. Close a writable file before reopening it or removing it, or the operation returns `K32_ERR_BUSY`. Allow space for filesystem metadata, allocation units and other users of the board's storage. Physical storage can fill before the logical limit.
+
+Local data stays on that board. A replacement Pod waits for the same board and medium to return. Keep the original card with the board and back up important files. A different card of the same type does not contain the original data. The controller does not replicate files or transfer them with a checkpoint.
+
+Deleting a mounted claim marks it for deletion and blocks new mounts. Once its consumers exit, the claim disappears. The directory `<root>/kube32/volumes/_pvc/<uid>/` stays on disk. Record the UID before deletion to [back up or remove the files](#uploading-files). Recreating the name gives the claim a fresh UID. Stop all consumers before administrative changes through the node proxy.
+
+### Inline directories
+
+For compatibility, a `persistentVolumeClaim` entry **without** `volumeMounts` names a directory on the board that runs the Pod. This shorthand does not look up a PVC, reserve capacity or pin future Pods. The `kube32.io/sd` volume type also names a directory directly. To require a card for either source, request `hardware.kube32.io/sd: "1"` or add `securityContext.capabilities.add: ["SD"]`.
 
 ```yaml
 spec:
@@ -123,13 +183,15 @@ spec:
           hardware.kube32.io/sd: "1"
 ```
 
-The default namespace keeps the original path. Other namespaces use `<root>/kube32/volumes/_ns/<namespace>/<claim>/`. When upgrading a non-default namespace, stop writers and copy its data to the new directory before restarting the Pod. Check ownership first if several namespaces shared the old path.
+The default namespace keeps the original path. Other namespaces use `<root>/kube32/volumes/_ns/<namespace>/<claim>/`. When upgrading a non-default namespace, stop writers and copy its data to the new directory before restarting the Pod. Check ownership first if several namespaces shared the old path. To migrate to a managed PVC, create the claim, bind it with a consumer and copy the files to its UID directory while the writers are stopped.
+
+### Mount permissions
 
 Set `persistentVolumeClaim.readOnly: true` to make the claim read-only. A container can also request `volumeMounts[].readOnly: true`. Either setting prevents file creation, modification, truncation and deletion. The Wasm filesystem uses paths relative to its single volume. A mount must name that volume, use an absolute `mountPath` and omit subpaths. Replace the Pod to change its volume.
 
 The capability firewall enforces these admission rules.
 
-* Claim names must be 1 to 32 characters of `a-z`, `0-9`, and `-`, with no leading `-`. A pod can declare one claim, and multiple pods can share a claim.
+* Inline claim names must be 1 to 32 characters of `a-z`, `0-9`, and `-`, with no leading `-`. A Pod can declare one filesystem claim.
 * Requesting `hardware.kube32.io/sd` without a volume claim fails with `CapabilityAdmissionFailed`.
 * Without a volume claim, every `k32_fs_*` call returns `K32_ERR_PERM` and logs a firewall violation.
 * Scheduling a pod with `kube32.io/sd` or `hardware.kube32.io/sd` onto a node without a mounted card fails admission.

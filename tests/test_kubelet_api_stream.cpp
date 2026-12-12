@@ -380,9 +380,15 @@ int main() {
     r = raw_http(o.port, "POST", "/api/v1/namespaces", "application/vnd.kubernetes.protobuf", k8s_pb("Namespace", pb(1, pb(1, "team-a"))));
     assert(r.find("HTTP/1.1 201") == 0);
 
-    // Other kinds are refused with a reason; malformed bodies too
+    // Typed Pod creation goes through ordinary admission.
     r = raw_http(o.port, "POST", "/api/v1/namespaces/default/pods", "application/vnd.kubernetes.protobuf", k8s_pb("Pod", pb(1, pb(1, "x"))));
-    assert(r.find("HTTP/1.1 415") == 0 && r.find("v1 Pod in protobuf is not supported") != std::string::npos);
+    assert(r.find("HTTP/1.1 400") == 0);
+    auto pod = pb(1, pb(1, "typed")) + pb(2, pb(2, pb(1, "app") + pb(2, "wasm://embedded/echo")));
+    r = raw_http(o.port, "POST", "/api/v1/namespaces/default/pods", "application/vnd.kubernetes.protobuf", k8s_pb("Pod", pod));
+    assert(r.find("HTTP/1.1 201") == 0 && r.find("wasm://embedded/echo") != std::string::npos);
+    // Other kinds are refused with a reason; malformed bodies too
+    r = raw_http(o.port, "POST", "/api/v1/namespaces/default/pods", "application/vnd.kubernetes.protobuf", k8s_pb("ReplicationController", pb(1, pb(1, "x"))));
+    assert(r.find("HTTP/1.1 415") == 0 && r.find("v1 ReplicationController in protobuf is not supported") != std::string::npos);
     r = raw_http(o.port, "POST", "/api/v1/namespaces/default/configmaps", "application/vnd.kubernetes.protobuf", std::string("k8s\0\x0a\x7f", 6));
     assert(r.find("HTTP/1.1 415") == 0);
 

@@ -1,5 +1,6 @@
 #include "api/table_serializer.hpp"
 #include "models/device.hpp"
+#include "models/volume.hpp"
 #include "osal/thread.hpp"
 
 #include <cinttypes>
@@ -609,7 +610,8 @@ static std::string format_label_selector(const models::JsonValue* sel) {
 bool TableSerializer::has_generic_table(std::string_view kind) {
     return kind == "Event" || kind == "Namespace" || kind == "Service" || kind == "ConfigMap" || kind == "Secret" || kind == "Lease" ||
            kind == "Ingress" || kind == "NetworkPolicy" || kind == "Endpoints" || kind == "EndpointSlice" || kind == "FirmwareRollout" ||
-           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget" || kind == "Job" || kind == "DaemonSet";
+           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget" || kind == "Job" || kind == "DaemonSet" ||
+           kind == "PersistentVolumeClaim";
 }
 
 static void workload_cells(std::vector<std::string>& cells, bool job, const models::JsonValue& doc,
@@ -687,6 +689,9 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
                col("PORT(S)", 0) + "," + col("AGE", 0) + "," + col("SELECTOR", 1);
     } else if (kind == "ConfigMap") {
         out += col("NAME", 0) + "," + col("DATA", 0) + "," + col("AGE", 0);
+    } else if (kind == "PersistentVolumeClaim") {
+        out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("VOLUME", 0) + "," + col("CAPACITY", 0) + "," +
+               col("ACCESS MODES", 0) + "," + col("STORAGECLASS", 0) + "," + col("AGE", 0) + "," + col("NODE", 1);
     } else if (kind == "Secret") {
         out += col("NAME", 0) + "," + col("TYPE", 0) + "," + col("DATA", 0) + "," + col("AGE", 0);
     } else if (kind == "Lease") {
@@ -780,6 +785,16 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
                 }
             }
             cells = {name, type, cluster_ip, "<none>", ports.empty() ? "<none>" : ports, age, selector.empty() ? "<none>" : selector};
+        } else if (kind == "PersistentVolumeClaim") {
+            const auto* spec = doc.get("spec");
+            const auto* status = doc.get("status");
+            const auto* cap = status ? status->get("capacity") : nullptr;
+            const auto phase = models::claim_deleting(doc) ? "Terminating" : status ? status->get_string("phase") : "Pending";
+            models::ClaimSpec claim;
+            claim.parse(doc);
+            cells = {name, phase, spec ? spec->get_string("volumeName") : "", cap ? cap->get_string("storage") : "",
+                     cap ? (claim.single_pod ? "RWOP" : "RWO") : "", spec ? spec->get_string("storageClassName") : "", age,
+                     models::volume_annotation(doc, models::kSelectedNode)};
         } else if (kind == "ConfigMap" || kind == "Secret") {
             size_t n = 0;
             const models::JsonValue* data = doc.get("data");

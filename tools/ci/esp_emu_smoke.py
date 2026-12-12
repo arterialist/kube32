@@ -18,6 +18,7 @@ FIRMWARE = "/apis/kube32.io/v1/firmware"
 ROLLOUTS = FIRMWARE + "rollouts"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
+CLAIMS = "/api/v1/namespaces/default/persistentvolumeclaims"
 JOBS = "/apis/batch/v1/namespaces/default/jobs"
 DAEMONSETS = "/apis/apps/v1/namespaces/default/daemonsets"
 
@@ -292,6 +293,30 @@ def temperature_daemonset(board, node):
     print("Temperature sensor handoff and readiness on ESP32-S3 passed", flush=True)
 
 
+def record_boot(board, node, earlier=None):
+    # Use the production FAT partition and the normal Wasm filesystem ABI.
+    # Only the claim and its file remain while the OTA tests reboot the board.
+    example = Path(__file__).resolve().parents[2] / "examples" / "local-volume"
+    if not earlier:
+        board.request(CLAIMS, "POST", json.loads((example / "claim.json").read_text(encoding="utf-8")), expected=201)
+    board.request(PODS, "POST", json.loads((example / "writer.json").read_text(encoding="utf-8")), expected=201)
+    claim = board.wait("a bound local flash volume", CLAIMS + "/notes",
+                       lambda obj: obj["status"]["phase"] == "Bound")
+    meta = claim["metadata"]
+    pod = board.wait("the flash writer", PODS + "/writer", ready)
+    if (pod["metadata"]["annotations"]["kube32.io/volume-uid"] != meta["uid"] or
+            meta["annotations"]["volume.kubernetes.io/selected-node"] != node or
+            meta["annotations"]["kube32.io/volume-medium"] != "flash"):
+        raise RuntimeError("Unexpected local volume binding")
+    lines = board.request("/log", pod="writer", text=True).splitlines()
+    if not lines or not lines[-1].startswith("boot at uptime_ms=") or lines[:-1] != (earlier or []):
+        raise RuntimeError(f"Local volume contents changed across firmware restart: {lines}")
+    board.request(PODS + "/writer", "DELETE")
+    board.wait("the writer to exit", PODS, lambda obj: all(p["metadata"]["name"] != "writer" for p in obj["items"]))
+    print(f"ESP32-S3 local volume contains {len(lines)} boot records", flush=True)
+    return lines
+
+
 def exercise(board, initial, upgrade):
     board.boot()
     node = board.join_wifi()
@@ -302,6 +327,7 @@ def exercise(board, initial, upgrade):
     indexed_job(board)
     failed_probe(board)
     temperature_daemonset(board, node["name"])
+    boots = record_boot(board, node["name"])
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
@@ -342,6 +368,7 @@ def exercise(board, initial, upgrade):
         raise RuntimeError(f"The S3 did not confirm the new firmware: {st}")
     check_pod()
 
+    boots = record_boot(board, node["name"], boots)
     # Reinstall the first image and reset it before its Ready interval has
     # elapsed. The ESP-IDF bootloader must boot the confirmed slot instead.
     attempted = board.stage(initial)
@@ -357,6 +384,8 @@ def exercise(board, initial, upgrade):
             ann["kube32.io/firmware-failed"] != attempted or ann["kube32.io/firmware-state"] != "Confirmed"):
         raise RuntimeError("The bootloader did not restore the confirmed firmware")
     check_pod()
+    record_boot(board, node["name"], boots)
+    board.request(CLAIMS + "/notes", "DELETE")
     print("ESP32-S3 rollout, confirmation, rollback and Pod recovery passed", flush=True)
 
 

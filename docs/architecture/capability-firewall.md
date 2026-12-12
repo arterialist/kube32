@@ -37,6 +37,8 @@ The [scheduler](scheduler.md#peripheral-reservations) checks claims before bindi
 
 A volume declared with `persistentVolumeClaim` grants `k32_fs_*` on the node storage root without `hardware.kube32.io/sd`. Adding `hardware.kube32.io/sd: "1"`, `SD`, or a `kube32.io/sd` volume requires a mounted microSD card. Unrecognized capability names in `securityContext.capabilities.add` are ignored.
 
+A [mounted PVC](../storage.md#bind-a-claim-to-a-board) requires a scheduler binding. The firewall checks its UID, medium, byte limit and access mode and holds a `ReadWriteOncePod` grant until the previous writer stops. Either a read-only source or a read-only mount denies mutation. The runtime accounts for file growth across Pods sharing a claim.
+
 ## Hardware-following pods
 
 A pod with the annotations `kube32.io/migration: Auto` and `kube32.io/placement: hardware` lists every on-board device of its life ([Hardware-following pods](../migration.md#hardware-following-pods)). On each node, its grant holds the devices it lists that the node has: the board profile's on-board devices (`BoardProfile::onboard_devices`) and, where the board reads it, the chip's temperature. Admission does not fail for a listed device the node lacks; a call to it returns `K32_ERR_PERM` and logs a violation, as any ungranted call does. The record keeps the devices the spec lists (`PodSecurityRecord::listed_devices`), which `k32_need` checks a step's list against: a device outside them is `K32_ERR_PERM`. Pins, buses, channels, I2C device grants and volumes are claimed as for any pod.

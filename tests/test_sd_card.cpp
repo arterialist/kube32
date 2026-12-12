@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -339,12 +340,27 @@ void test_namespaced_volumes() {
     assert(fs.open("default/app", "reading", K32_FS_O_RDONLY) == K32_ERR_NOENT);
     assert(!fw.register_pod("../bad", writable, err));
     assert(!fw.register_pod("factory/bad", manifest(R"(,"readOnly":"false")", ""), err));
+    const auto binding = R"("metadata":{"annotations":{"kube32.io/volume-uid":"12345678-1234-1234-1234-123456789abc",
+        "kube32.io/volume-medium":"sd","kube32.io/volume-access":"ReadWriteOnce","kube32.io/volume-capacity":"65536"}},)";
+    const auto managed = manifest("", R"(,"volumeMounts":[{"name":"data","mountPath":"/data"}])");
+    assert(!fw.register_pod("factory/unbound", managed, err));
+    assert(fw.register_pod("factory/managed", std::string(managed).insert(1, binding), err));
+    auto exclusive = std::string(managed).insert(1, binding);
+    exclusive.insert(exclusive.find("ReadWriteOnce") + sizeof("ReadWriteOnce") - 1, "Pod");
+    hal::BusyResource busy;
+    assert(!fw.register_pod("factory/waiting", exclusive, err, busy));
+    assert(busy == hal::BusyResource::Volume);
+    assert(fs.volume_root("factory/managed") == g_root + "/kube32/volumes/_pvc/12345678-1234-1234-1234-123456789abc");
+    fd = fs.open("factory/managed", "reading", K32_FS_O_CREAT | K32_FS_O_RDWR);
+    assert(fd >= 0 && fs.write("factory/managed", fd, reinterpret_cast<const uint8_t*>("42"), 2) == 2);
+    assert(fs.close("factory/managed", fd) == 0);
     for (const std::string& readonly : {manifest(R"(,"readOnly":true)", ""),
              manifest("", R"(,"volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}])"),
              manifest(R"(,"readOnly":true)", R"(,"volumeMounts":[{"name":"data","mountPath":"/data","readOnly":false}])")}) {
         const std::string pod = "factory/reader";
-        assert(fw.register_pod(pod, readonly, err));
-        assert(fs.volume_root(pod) == fs.volume_root("factory/app"));
+        const bool mounted = readonly.find("volumeMounts") != std::string::npos;
+        assert(fw.register_pod(pod, mounted ? std::string(readonly).insert(1, binding) : readonly, err));
+        assert(fs.volume_root(pod) == fs.volume_root(mounted ? "factory/managed" : "factory/app"));
         int r = fs.open(pod, "reading", K32_FS_O_RDONLY);
         assert(r >= 0 && fs.size(pod, r) == 2);
         uint8_t bytes[2];
@@ -374,6 +390,7 @@ void test_namespaced_volumes() {
     assert(read_file(other + "/reading") == "42");
     assert(unlink((root + "/other").c_str()) == 0 && unlink((root + "/link").c_str()) == 0);
     fs.release_pod("factory/app");
+    fs.release_pod("factory/managed");
     fs.release_pod("default/app");
     fw.reset();
 }
@@ -631,6 +648,65 @@ void test_sdnote_guest_end_to_end() {
     std::cout << "[PASS] test_sdnote_guest_end_to_end" << std::endl;
 }
 
+static void test_shared_claim_capacity() {
+    auto& fw = hal::CapabilityFirewall::instance();
+    auto& fs = runtime::PodFs::instance();
+    fw.reset();
+    std::string err;
+    const std::string managed = R"({
+        "metadata":{"annotations":{"kube32.io/volume-uid":"32345678-1234-1234-1234-123456789abc",
+          "kube32.io/volume-medium":"sd","kube32.io/volume-access":"ReadWriteOnce","kube32.io/volume-capacity":"12"}},
+        "spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"shared"}}],
+                "containers":[{"volumeMounts":[{"name":"data","mountPath":"/data"}]}]}})";
+    const std::string a = "ns/a", b = "ns/b";
+    assert(fw.register_pod(a, managed, err) && fw.register_pod(b, managed, err));
+    constexpr auto create = K32_FS_O_WRONLY | K32_FS_O_CREAT;
+    const uint8_t bytes[] = "0123456789";
+    auto first = fs.open(a, "first", create);
+    auto second = fs.open(b, "second", create);
+    assert(first >= 0 && second >= 0);
+    assert(fs.open(b, "FIRST", create | K32_FS_O_TRUNC) == K32_ERR_BUSY);
+    assert(fs.remove(b, "first") == K32_ERR_BUSY);
+    assert(fs.open(b, "sub/dir", create) == K32_ERR_INVAL);
+    int32_t x = 0, y = 0;
+    std::thread writer([&] { x = fs.write(a, first, bytes, 10); });
+    std::thread other([&] { y = fs.write(b, second, bytes, 10); });
+    writer.join();
+    other.join();
+    assert(x + y == 12 && (x == 10 || y == 10));
+    assert(fs.write(a, first, bytes, 1) == K32_ERR_NOSPC);
+    assert(fs.write(b, second, bytes, 1) == K32_ERR_NOSPC);
+    assert(fs.close(a, first) == 0 && fs.close(b, second) == 0);
+
+    // Reopen with no in-memory usage counter, overwrite without extending,
+    // then recover space by truncating and removing the other file.
+    fs.release_pod(a);
+    fs.release_pod(b);
+    first = fs.open(a, "first", K32_FS_O_WRONLY);
+    assert(first >= 0 && fs.write(a, first, bytes, 10) == x);
+    assert(fs.write(a, first, bytes, 1) == K32_ERR_NOSPC);
+    assert(fs.close(a, first) == 0);
+    second = fs.open(b, "second", create | K32_FS_O_TRUNC);
+    assert(second >= 0 && fs.write(b, second, bytes, 10) == y);
+    assert(fs.close(b, second) == 0);
+    first = fs.open(a, "first", create | K32_FS_O_APPEND);
+    assert(first >= 0 && fs.write(a, first, bytes, 1) == K32_ERR_NOSPC);
+    assert(fs.remove(b, "second") == 0);
+    assert(fs.write(a, first, bytes, 10) == y && fs.size(a, first) == 12);
+    fs.release_pod(a);
+    fs.release_pod(b);
+    fw.unregister_pod(a);
+    fw.unregister_pod(b);
+    auto exclusive = managed;
+    exclusive.insert(exclusive.find("ReadWriteOnce") + sizeof("ReadWriteOnce") - 1, "Pod");
+    assert(fw.register_pod(a, exclusive, err));
+    hal::BusyResource busy;
+    assert(!fw.register_pod(b, exclusive, err, busy) && busy == hal::BusyResource::Volume);
+    fw.unregister_pod(a);
+    assert(fw.register_pod(b, exclusive, err, busy) && busy == hal::BusyResource::None);
+    fw.unregister_pod(b);
+}
+
 int main() {
     g_root = make_temp_root();
     // The embedded registry as the firmware and simulator populate it at boot
@@ -645,6 +721,7 @@ int main() {
     test_firewall_sd_grant();
     test_pod_fs_abi();
     test_namespaced_volumes();
+    test_shared_claim_capacity();
     test_sd_image_refs();
     test_kubelet_pulls_image_from_sd();
     test_sdnote_guest_end_to_end();

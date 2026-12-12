@@ -1,6 +1,7 @@
 """Operator workflows using a real kubectl and a private, disposable simulator."""
 
 import base64
+import copy
 import json
 import os
 import shutil
@@ -68,6 +69,75 @@ class Simulator(unittest.TestCase):
 
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
+
+    def test_local_volume(self):
+        example = os.path.join(REPO, "examples", "local-volume")
+        with open(os.path.join(example, "claim.json"), encoding="utf-8") as f:
+            claim = json.load(f)
+        with open(os.path.join(example, "writer.json"), encoding="utf-8") as f:
+            writer = json.load(f)
+        with open(os.path.join(REPO, "images", "sd", "sdnote.wasm"), "rb") as f:
+            self.assertEqual(base64.b64decode(writer["metadata"]["annotations"]["kube32.io/wasm-base64"]), f.read())
+        target = "pvc/notes"
+
+        def create(obj):
+            return json.loads(self.kubectl("create", "-f", "-", "-o", "json", body=obj))
+
+        def get(name):
+            return json.loads(self.kubectl("get", name, "-o", "json"))
+
+        def consumer(name, board=None):
+            pod = copy.deepcopy(writer)
+            pod["metadata"]["name"] = name
+            if board:
+                pod["spec"]["nodeSelector"] = {"kubernetes.io/hostname": board}
+            return create(pod)
+
+        def readings(name):
+            self.kubectl("wait", "--for=condition=Ready", "pod/" + name, "--timeout=25s")
+            req = urllib.request.Request(f"http://127.0.0.1:{self.pod_port}/log",
+                                         headers={"X-Kube32-Pod": "default/" + name})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.read().decode().splitlines()
+
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        first = consumer("first", "board-b")
+        self.assertFalse(first["spec"].get("nodeName"))
+        original = create(claim)
+        self.assertEqual(original["status"]["phase"], "Pending")
+        self.kubectl("wait", "--for=jsonpath={.status.phase}=Bound", target, "--timeout=20s")
+        bound = get(target)
+        self.assertEqual(bound["metadata"]["annotations"]["volume.kubernetes.io/selected-node"], "board-b")
+        self.assertEqual(bound["status"]["capacity"]["storage"], "64Ki")
+        table = self.kubectl("get", "pvc", "-o", "wide")
+        for column in ("notes", "Bound", "64Ki", "RWOP", "board-b"):
+            self.assertIn(column, table)
+        before = readings("first")
+        self.assertEqual(len(before), 1)
+        consumer("second")
+        self.kubectl("wait", "--for=condition=PodScheduled=False", "pod/second", "--timeout=20s")
+        self.assertIn("ReadWriteOncePod", str(get("pod/second")["status"]))
+        self.kubectl("delete", "pod/first", "--timeout=20s")
+        after = readings("second")
+        self.assertEqual(after[:-1], before)
+        self.assertEqual(get("pod/second")["spec"]["nodeName"], "board-b")
+
+        self.sim.kill()
+        self.sim.wait(timeout=10)
+        self.start()
+        self.assertEqual(get(target)["spec"]["volumeName"], bound["spec"]["volumeName"])
+        restarted = readings("second")
+        self.assertEqual(restarted[:-1], after)
+        self.kubectl("delete", target, "--wait=false")
+        self.assertIn("deletionTimestamp", get(target)["metadata"])
+        self.kubectl("delete", "pod/second", "--timeout=20s")
+        self.kubectl("wait", "--for=delete", target, "--timeout=20s")
+        self.kubectl("create", "-f", example)
+        self.assertNotEqual(get(target)["metadata"]["uid"], original["metadata"]["uid"])
+        self.assertEqual(len(readings("writer")), 1)
+        self.kubectl("delete", "pod/writer", "--timeout=20s")
+        self.kubectl("create", "-f", os.path.join(example, "writer.json"))
+        self.assertEqual(len(readings("writer")), 2)
 
     def test_temperature_daemonset(self):
         target = "daemonset/board-temperature"

@@ -310,11 +310,18 @@ bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant
 }
 
 bool CapabilityFirewall::register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, bool* out_busy) {
+    BusyResource busy;
+    const bool ok = register_pod(pod_id, pod_manifest_json, out_error, busy);
+    if (out_busy) *out_busy = busy != BusyResource::None;
+    return ok;
+}
+
+bool CapabilityFirewall::register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, BusyResource& busy) {
     std::vector<BusAssignment> buses;
     std::vector<RmtAssignment> rmt;
     BusAssignment shared;
     bool has_shared = false;
-    bool busy = false;
+    busy = BusyResource::None;
     begin_admission();
     bool ok;
     {
@@ -333,7 +340,6 @@ bool CapabilityFirewall::register_pod(const std::string& pod_id, const std::stri
         }
     }
     end_admission();
-    if (out_busy) *out_busy = busy;
     return ok && install_drivers(pod_id, buses, rmt, has_shared ? &shared : nullptr, out_error);
 }
 
@@ -429,7 +435,7 @@ void CapabilityFirewall::release_shared_i2c_locked(uint8_t bus) {
 }
 
 bool CapabilityFirewall::claim_i2c_device(const std::string& pod_id, const std::string& annotation, const DeviceGrant& grant,
-                                          models::I2cLocation& out_loc, std::string& out_error, bool& out_busy) {
+                                          models::I2cLocation& out_loc, std::string& out_error, BusyResource& out_busy) {
     std::string why;
     if (!models::parse_i2c_device_annotation(annotation, out_loc, why)) {
         out_error = "Invalid kube32.io/i2c-device \"" + annotation + "\": " + why + " (want \"bus=<n>,addr=0x<hh>[,mux=0x<hh>:<channel>]\")";
@@ -453,7 +459,7 @@ bool CapabilityFirewall::claim_i2c_device(const std::string& pod_id, const std::
         return false;
     }
     if (!i2c_owners_[bus].empty()) {
-        out_busy = true;
+        out_busy = BusyResource::Bus;
         out_error = "I2C bus " + n + " is claimed whole by " + i2c_owners_[bus] + " (esp32.io/i2c-bus-" + n +
                     "): the device grant waits until it is released";
         return false;
@@ -461,7 +467,7 @@ bool CapabilityFirewall::claim_i2c_device(const std::string& pod_id, const std::
     // One driver per part
     for (const auto& kv : pod_records_) {
         if (kv.first == pod_id || !kv.second.has_i2c_device || kv.second.i2c_device != out_loc) continue;
-        out_busy = true;
+        out_busy = BusyResource::Bus;
         out_error = "I2C" + n + " device " + models::i2c_location_text(out_loc) + " is granted to " + kv.first;
         return false;
     }
@@ -481,7 +487,7 @@ bool CapabilityFirewall::claim_i2c_device(const std::string& pod_id, const std::
                 allocated_gpio_mask_ &= ~(1ULL << pin);
             }
             // Held by another pod (a GPIO, a UART on the same pins): free once it goes
-            out_busy = true;
+            out_busy = BusyResource::Bus;
             return false;
         }
     }
@@ -502,7 +508,7 @@ bool CapabilityFirewall::install_drivers(const std::string& pod_id, const std::v
 }
 
 bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const std::string& pod_manifest_json, std::vector<BusAssignment>& out_buses,
-                                             std::vector<RmtAssignment>& out_rmt, std::string& out_error, bool& out_busy) {
+                                             std::vector<RmtAssignment>& out_rmt, std::string& out_error, BusyResource& out_busy) {
     if (pod_records_.find(pod_id) != pod_records_.end()) {
         out_error = "Pod already registered in capability firewall: " + pod_id;
         return false;
@@ -516,7 +522,6 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
 
     DeviceGrant grant;
     models::PodVolume volume;
-    bool sd_requested = false;
     uint32_t generic_gpio_count = 0;
     uint32_t generic_i2c_count = 0;
     uint32_t generic_uart_count = 0;
@@ -709,7 +714,7 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         }
                         if (i2c_sharers_[bus] > 0 || i2c_shared_scans_[bus] > 0) {
                             cleanup_claimed();
-                            out_busy = true;
+                            out_busy = BusyResource::Bus;
                             out_error = "I2C bus " + std::to_string(bus) + " is shared by " + std::to_string(i2c_sharers_[bus]) +
                                         " device grant(s) (kube32.io/i2c-device): the pod claims it whole (esp32.io/i2c-bus-" +
                                         std::to_string(bus) + ") once they are released";
@@ -785,10 +790,6 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                     else if (key == "hardware.kube32.io/chip-temp") {
                         if (val_str != "0") grant.capabilities_mask |= KUBE32_CAP_CHIP_TEMP;
                     }
-                    // microSD volume: "hardware.kube32.io/sd": "1" plus a spec.volumes claim
-                    else if (key == "hardware.kube32.io/sd") {
-                        if (val_str != "0") sd_requested = true;
-                    }
                 }
             }
 
@@ -816,7 +817,6 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                     else if (name == "IMU") grant.capabilities_mask |= KUBE32_CAP_IMU;
                     else if (name == "MOTOR") grant.capabilities_mask |= KUBE32_CAP_MOTOR;
                     else if (name == "QR_SCANNER") grant.capabilities_mask |= KUBE32_CAP_QR_SCANNER;
-                    else if (name == "SD" || name == "SD_CARD") sd_requested = true;
                     else if (name == "SERVICE_CALL") grant.capabilities_mask |= KUBE32_CAP_SERVICE_CALL;
                     else if (name == "CHIP_TEMP") grant.capabilities_mask |= KUBE32_CAP_CHIP_TEMP;
                 }
@@ -836,10 +836,41 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
         out_error = "Invalid namespace for volume claim";
         return false;
     }
-    if (sd_requested && volume.claim.empty()) {
+    if (volume.requires_card && volume.claim.empty()) {
         cleanup_claimed();
         out_error = "hardware.kube32.io/sd requested but spec.volumes names no kube32.io/sd claim";
         return false;
+    }
+    VolumeGrant mount;
+    mount.read_only = volume.read_only;
+    if (volume.requires_card) mount.required = StorageMedium::SdCard;
+    if (volume.managed()) {
+        mount.uid = models::volume_annotation(doc, models::kClaimUid);
+        const auto medium = models::volume_annotation(doc, models::kClaimMedium);
+        const auto access = models::volume_annotation(doc, models::kClaimAccess);
+        const auto* meta = doc.get("metadata");
+        const auto* annotations = meta ? meta->get("annotations") : nullptr;
+        const auto capacity = models::quantity(annotations ? annotations->get(models::kClaimCapacity) : nullptr);
+        mount.exclusive = access == "ReadWriteOncePod";
+        mount.capacity = capacity.value;
+        if (mount.uid.size() != 36 || mount.uid.find_first_not_of("0123456789abcdef-") != std::string::npos ||
+            (!mount.exclusive && access != "ReadWriteOnce") || !capacity.valid || capacity.fractional || !mount.capacity ||
+            (medium != "sd" && medium != "flash") || (volume.requires_card && medium != "sd")) {
+            cleanup_claimed();
+            out_error = "The volume has no valid binding on this node";
+            return false;
+        }
+        // Forced deletion releases the API object before the old Wasm task
+        // has necessarily stopped. Keep its exclusive mount until teardown.
+        for (const auto& entry : pod_records_) {
+            const auto& active = entry.second.volume;
+            if (active.uid != mount.uid || !(active.exclusive || mount.exclusive)) continue;
+            cleanup_claimed();
+            out_busy = BusyResource::Volume;
+            out_error = "ReadWriteOncePod volume is still mounted by " + entry.first;
+            return false;
+        }
+        mount.required = medium == "sd" ? StorageMedium::SdCard : StorageMedium::InternalFlash;
     }
     // A volume lives on the node's storage root; kube32.io/sd volumes and
     // hardware.kube32.io/sd requests insist on the card
@@ -894,9 +925,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
     record.follows_hardware = follows;
     record.action = SecurityAction::LogAndDeny;
     record.violation_count = 0;
-    record.sd_claim = std::move(volume.claim);
-    record.card_required = sd_requested || volume.card;
-    record.volume_read_only = volume.read_only;
+    mount.claim = std::move(volume.claim);
+    record.volume = std::move(mount);
     record.buses = buses;
     record.rmt = rmt;
     record.has_i2c_device = !i2c_device_annotation.empty();
@@ -915,14 +945,21 @@ bool CapabilityFirewall::valid_sd_claim(const std::string& claim) {
 bool CapabilityFirewall::volume_needs_card(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    return it != pod_records_.end() && it->second.card_required;
+    return it != pod_records_.end() && it->second.volume.required == StorageMedium::SdCard;
 }
 
 std::string CapabilityFirewall::sd_claim(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
     if (it == pod_records_.end() || !it->second.grant.has_capability(KUBE32_CAP_SD)) return std::string();
-    return it->second.sd_claim;
+    return it->second.volume.claim;
+}
+
+VolumeGrant CapabilityFirewall::volume_grant(const std::string& pod_id) const {
+    osal::LockGuard guard(mutex_);
+    auto it = pod_records_.find(pod_id);
+    if (it == pod_records_.end() || !it->second.grant.has_capability(KUBE32_CAP_SD)) return {};
+    return it->second.volume;
 }
 
 bool CapabilityFirewall::grant_capabilities(const std::string& pod_id, const DeviceGrant& grant, std::string& out_error) {
@@ -1392,7 +1429,7 @@ bool CapabilityFirewall::check_permission(const std::string& pod_id, PeripheralT
             permitted = grant.has_capability(KUBE32_CAP_QR_SCANNER);
             break;
         case PeripheralType::SdCard:
-            permitted = grant.has_capability(KUBE32_CAP_SD) && (!it->second.volume_read_only || mode == AccessMode::Read);
+            permitted = grant.has_capability(KUBE32_CAP_SD) && (!it->second.volume.read_only || mode == AccessMode::Read);
             break;
         case PeripheralType::ServiceCall:
             permitted = grant.has_capability(KUBE32_CAP_SERVICE_CALL);

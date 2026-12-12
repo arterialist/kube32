@@ -184,3 +184,54 @@ func TestIndexedJobOverProtobuf(t *testing.T) {
 		t.Fatalf("unsupported completion policy accepted or wrong error: %v", err)
 	}
 }
+
+func TestLocalVolumeOverProtobuf(t *testing.T) {
+	client := typedClient(t).CoreV1()
+	ctx := context.Background()
+	dry := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
+	cls, mode := "kube32-sd", v1.PersistentVolumeFilesystem
+	claim := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "typed-storage"}, Spec: v1.PersistentVolumeClaimSpec{
+		StorageClassName: &cls, VolumeMode: &mode,
+		AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOncePod},
+		Resources:   v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("96Ki")}},
+	}}
+	pvcs := client.PersistentVolumeClaims("default")
+	created, err := pvcs.Create(ctx, claim, dry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(claim.Spec, created.Spec) || created.Status.Phase != v1.ClaimPending {
+		t.Fatal("claim changed on the wire", diff.Diff(claim.Spec, created.Spec), created.Status)
+	}
+	if _, err = pvcs.Get(ctx, claim.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatal("dry-run persisted a claim", err)
+	}
+	claim.Spec.DataSource = &v1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "other"}
+	if _, err = pvcs.Create(ctx, claim, dry); !apierrors.IsInvalid(err) {
+		t.Fatal("unsupported data source was dropped", err)
+	}
+
+	vol := v1.Volume{Name: "log", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+		ClaimName: claim.Name, ReadOnly: true,
+	}}}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "typed-reader"}, Spec: v1.PodSpec{
+		Volumes: []v1.Volume{vol},
+		Containers: []v1.Container{{
+			Name: "reader", Image: "wasm://embedded/echo",
+			VolumeMounts: []v1.VolumeMount{{Name: "log", MountPath: "/data", ReadOnly: true}},
+		}},
+	}}
+	pods := client.Pods("default")
+	result, err := pods.Create(ctx, pod, dry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(result.Spec.Volumes, pod.Spec.Volumes) ||
+		!equality.Semantic.DeepEqual(result.Spec.Containers, pod.Spec.Containers) {
+		t.Fatal("volume or read-only mount lost on the wire", diff.Diff(pod.Spec, result.Spec))
+	}
+	pod.Spec.Containers[0].VolumeMounts[0].SubPath = "restricted"
+	if _, err = pods.Create(ctx, pod, dry); !apierrors.IsInvalid(err) {
+		t.Fatal("unsupported volume subpath was dropped", err)
+	}
+}

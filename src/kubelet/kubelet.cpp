@@ -1,6 +1,7 @@
 #include "kubelet/kubelet.hpp"
 #include "kubelet/probes.hpp"
 #include "models/resources.hpp"
+#include "models/volume.hpp"
 #include "kubelet/pod_env.hpp"
 #include <cstdlib>
 #include <new>
@@ -383,6 +384,18 @@ void Kubelet::patch_node_annotations() {
         found[kAnnotationSdCapacity] = bytes_quantity(sd.total_bytes);
         found[kAnnotationSdFree] = std::to_string(sd.free_bytes >> 20) + "Mi";
     }
+    // The scheduler needs the backing medium and size before selecting
+    // a board for a new local volume. Round down to avoid Node churn.
+    if (hal::node_storage_call_available()) {
+        hal::NodeStorageInfo storage;
+        hal::node_storage_call([&]() { storage = hal::node_storage_info(); });
+        if (storage.total_bytes && !storage.root.empty()) {
+            found[models::kStorageMedium] = hal::storage_medium_name(storage.medium);
+            found[models::kStorageCapacity] = bytes_quantity(storage.total_bytes);
+            const auto unit = storage.total_bytes < 16 * 1024 * 1024 ? 4096u : 1024u * 1024u;
+            found[models::kStorageFree] = bytes_quantity(storage.free_bytes / unit * unit);
+        }
+    }
     if (found == found_annotations_ && annotations_sent_) return;
     if (registered_.load()) {
         std::string patch = "{\"metadata\":{\"annotations\":{";
@@ -397,15 +410,16 @@ void Kubelet::patch_node_annotations() {
             first = false;
         }
         // Card annotations a Node from an earlier boot may still carry
-        for (const char* key : {kAnnotationSdCapacity, kAnnotationSdFree}) {
+        for (const char* key : {kAnnotationSdCapacity, kAnnotationSdFree,
+                                models::kStorageMedium, models::kStorageCapacity, models::kStorageFree}) {
             if (found.count(key) || found_annotations_.count(key) || annotations_sent_) continue;
             patch += (first ? "\"" : ",\"") + std::string(key) + "\":null";
             first = false;
         }
         patch += "}}}";
         annotations_sent_ = api_client_->patch_node_status(config_.node_name, patch);   // tried again next round
+        if (annotations_sent_) found_annotations_ = std::move(found);
     }
-    found_annotations_ = std::move(found);
 }
 
 static void add_status_uid(std::string& patch, const std::string& uid) {
@@ -792,7 +806,8 @@ void Kubelet::sync_assigned_pods() {
                     rec.running_status_synced = false;
                 }
                 if ((phase == PodExecutionPhase::CrashLoopBackOff || phase == PodExecutionPhase::CreateContainerConfigError ||
-                     phase == PodExecutionPhase::InsufficientMemory || phase == PodExecutionPhase::BusInUse) &&
+                     phase == PodExecutionPhase::InsufficientMemory || phase == PodExecutionPhase::BusInUse ||
+                     phase == PodExecutionPhase::VolumeInUse) &&
                     now_ms >= rec.next_restart_allowed_ms) {
                     // A pod waiting for memory is tried again once the room
                     // admission asked for exists; until then the wait goes on
@@ -1173,15 +1188,15 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     // of memory) may have left the pod's claims behind: they are its own.
     hal::CapabilityFirewall::instance().unregister_pod(pod_key);
     std::string firewall_err;
-    bool busy = false;
-    if (!hal::CapabilityFirewall::instance().register_pod(pod_key, manifest_json, firewall_err, &busy)) {
-        // An I2C bus claimed whole while the pod shares it (or the other way
-        // round) is free once the other pods go: the pod waits, Pending
-        if (busy) {
+    hal::BusyResource busy;
+    if (!hal::CapabilityFirewall::instance().register_pod(pod_key, manifest_json, firewall_err, busy)) {
+        if (busy != hal::BusyResource::None) {
             if (previous) {
                 rec.restart_count = previous->restart_count;
                 rec.restart_due = previous->restart_due || restarting;
             }
+            if (busy == hal::BusyResource::Volume)
+                return wait_for(pod_key, rec, PodExecutionPhase::VolumeInUse, "VolumeInUse", firewall_err, previous);
             return wait_for(pod_key, rec, PodExecutionPhase::BusInUse, "BusInUse", firewall_err, previous);
         }
         rec.execution_phase = PodExecutionPhase::Failed;
@@ -1209,12 +1224,12 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
 
     // A pod with a volume needs node storage, and a kube32.io/sd volume the
     // card; say so instead of letting every k32_fs_* call fail later.
-    const bool has_volume = !hal::CapabilityFirewall::instance().sd_claim(pod_key).empty();
-    const bool needs_card = hal::CapabilityFirewall::instance().volume_needs_card(pod_key);
-    if ((needs_card && !hal::sd_is_mounted()) || (has_volume && hal::node_storage_root().empty())) {
+    const auto volume = hal::CapabilityFirewall::instance().volume_grant(pod_key);
+    const bool needs_card = volume.required == hal::StorageMedium::SdCard;
+    if (!volume.claim.empty() && hal::node_storage_root(volume.required).empty()) {
         std::string reason = needs_card ? hal::sd_info().error : hal::node_storage_info().error;
         std::string why = (needs_card ? "the pod's volume needs a microSD card (kube32.io/sd) and none is mounted on this node"
-                                      : "the pod has a volume and this node has no storage mounted") +
+                                      : "the pod's required volume medium is not mounted on this node") +
                           (reason.empty() ? std::string() : " (" + reason + ")");
         hal::CapabilityFirewall::instance().unregister_pod(pod_key);
         rec.execution_phase = PodExecutionPhase::Failed;

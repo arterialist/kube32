@@ -57,7 +57,7 @@ std::string pod_log_storage_root() {
     // erases that freeze both CPU cores for tens of milliseconds and wear out
     // on-chip flash. Persist logs automatically only when an SD card is
     // mounted; the in-memory rings still serve current and previous logs.
-    return hal::node_storage_root(true);
+    return hal::node_storage_root(hal::StorageMedium::SdCard);
 #else
     return hal::node_storage_root();
 #endif

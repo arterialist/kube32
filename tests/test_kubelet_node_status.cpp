@@ -753,7 +753,11 @@ void test_node_resources_come_and_go() {
     }
     bool annotated = false;
     for (const auto& p : client->all_node_patches) {
-        annotated = annotated || (p.find("\"kube32.io/sd-capacity\":\"") != std::string::npos && p.find("\"kube32.io/sd-free\":\"") != std::string::npos);
+        annotated = annotated || (p.find("\"kube32.io/sd-capacity\":\"") != std::string::npos &&
+                                  p.find("\"kube32.io/sd-free\":\"") != std::string::npos &&
+                                  p.find("\"kube32.io/storage-medium\":\"sd\"") != std::string::npos &&
+                                  p.find("\"kube32.io/storage-free\":\"") != std::string::npos &&
+                                  p.find("\"kube32.io/storage-capacity\":\"") != std::string::npos);
     }
     assert(annotated);
 
@@ -770,6 +774,7 @@ void test_node_resources_come_and_go() {
     kubelet.refresh_node_labels();   // patches the annotations as well
     assert(!client->all_node_patches.empty());
     assert(client->all_node_patches.back().find("\"kube32.io/sd-capacity\":null") != std::string::npos);
+    assert(client->all_node_patches.back().find("\"kube32.io/storage-medium\":null") != std::string::npos);
 
     // A new boot over the Node: everything this boot lacks is taken off
     auto owned2 = std::make_unique<RecordingKubeClient>();

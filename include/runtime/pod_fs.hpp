@@ -4,7 +4,7 @@
 //
 // A pod with a volume claim (spec.volumes: persistentVolumeClaim, or
 // kube32.io/sd for one that must be on the microSD card) owns one directory
-// on the node's storage root, <root>/kube32/volumes/<claim>/ (see
+// on the node's storage root, under <root>/kube32/volumes/ (see
 // hal/node_storage.hpp). Every call checks the CapabilityFirewall, then runs
 // plain POSIX file operations through the VFS (FATFS on the board, host
 // directories in the simulator), so firmware and simulator share this code.
@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -54,13 +55,25 @@ private:
         int host_fd{-1};
         bool readable{false};
         bool writable{false};
+        bool append{false};
         std::string path;   // as the pod opened it
+    };
+    // One counter for all Pods consuming the same managed claim. The first
+    // writer measures the persistent files. Later writes only charge growth.
+    struct Usage {
+        std::string root;
+        uint64_t capacity{0};
+        uint64_t used{0};
+        bool measured{false};
+        int32_t measure();
     };
     struct Table {
         Slot slots[4];
+        std::shared_ptr<Usage> usage;
         bool dir_ready{false};
     };
 
+    int32_t prepare_file(const Table& table, const std::string& rel, bool writing);
     // Returns 0 and the volume root, or K32_ERR_PERM / K32_ERR_NODEV.
     int32_t resolve_root(const std::string& pod_id, std::string& out_root, bool writing);
     static int32_t errno_to_k32(int err);

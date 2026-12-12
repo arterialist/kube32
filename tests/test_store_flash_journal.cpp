@@ -183,12 +183,28 @@ static void test_node_heartbeats_are_deferred() {
     assert(written >= 1);
     // Heartbeats: free memory moves, nothing durable changes
     for (int i = 0; i < 20; ++i) {
-        assert(store->put(key, node_json("board-1", "True", 100 + i), true).ok());
+        auto node = node_json("board-1", "True", 100 + i);
+        auto n = std::to_string(i);
+        node.insert(node.find("\"labels\""), R"("annotations":{"kube32.io/memory-free":")" + n +
+            R"(Ki","kube32.io/heap-free":")" + n + R"(Ki","kube32.io/psram-free":")" + n +
+            R"(Ki","kube32.io/sd-free":")" + n + R"(Mi","kube32.io/storage-free":")" + n +
+            R"(Mi","kube32.io/free-peripherals":")" + n + R"("},)");
+        assert(store->put(key, node, true).ok());
         assert(store->flush(false).ok());
     }
     store->persistence_stats(ps);
     assert(ps.records_written == written);
     assert(ps.pending_keys == 1);
+    // Storage identity and user annotations still commit immediately.
+    for (const char* annotation : {"kube32.io/storage-medium", "kube32.io/storage-capacity", "example.com/free"}) {
+        auto node = node_json("board-1", "True", 119);
+        node.insert(node.find("\"labels\""), std::string(R"("annotations":{")") + annotation + R"(":"changed"},)");
+        assert(store->put(key, node, true).ok());
+        assert(store->commit().ok());
+        store->persistence_stats(ps);
+        assert(ps.records_written > written);
+        written = ps.records_written;
+    }
     // NotReady is written right away, and so is a label change
     assert(store->put(key, node_json("board-1", "Unknown", 120), true).ok());
     assert(store->flush(false).ok());

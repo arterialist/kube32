@@ -4,6 +4,7 @@
 #include "peripheral_placement.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
+#include "controller/local_volume.hpp"
 #include "models/kube_models.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
@@ -499,7 +500,10 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
     return controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
                                                models::firmware_update_pending(node) ? "updating" : "",
                                                allocatable ? allocatable->to_string() : std::string(),
-                                               ann ? ann->get_string(models::kFreePeripherals) : std::string()});
+                                               ann ? ann->get_string(models::kFreePeripherals) : std::string(),
+                                               models::volume_annotation(node, models::kStorageMedium),
+                                               models::volume_annotation(node, models::kStorageCapacity),
+                                               models::volume_annotation(node, models::kStorageFree)});
 }
 
 class SchedulerImpl : public Scheduler {
@@ -508,6 +512,7 @@ public:
         : store_(store), config_(config),
           trigger_(store, controller::ReconcileTriggerConfig{config.reconcile_interval_ms, config.resync_interval_ms}) {
         trigger_.watch("/registry/pods/");
+        trigger_.watch(models::kClaimPrefix);
         trigger_.watch("/registry/namespaces/");
         trigger_.watch_fields("/registry/nodes/", node_fingerprint);
         // Resource predicates follow the parsed node and placement checks.
@@ -627,6 +632,9 @@ public:
                 if (read_version) *read_version = version;
                 const std::string stored = pod_json;
 
+                osal::UniqueLock<osal::Mutex> volume_lock;
+                if (pod_json.find("persistentVolumeClaim") != std::string::npos)
+                    volume_lock = osal::UniqueLock<osal::Mutex>(controller::volume_mutex());
                 result = evaluate_and_bind_manifest(pod_json, &event, pod_key);
                 // Still unschedulable for the same reasons: nothing to write
                 if (!result.scheduled && pod_json == stored) {
@@ -680,6 +688,7 @@ private:
     }
 
     void pass(uint64_t now, bool resync) {
+        controller::finalize_volume_claims(store_);
         // 1. Nodes in the cluster registry
         static const size_t kNodePrefix = std::string("/registry/nodes/").size();
         std::set<std::string> existing_nodes;
@@ -776,6 +785,19 @@ private:
             return {false, "", "Invalid pod manifest"};
         }
 
+        const auto* pod_spec = pod_doc.get("spec");
+        std::unique_ptr<controller::LocalVolume> volume;
+        if (pod_spec && pod_spec->get("volumes")) {
+            // Insert a managed consumer before reserving its volume. A
+            // failed create or an admission preview must have no side effects.
+            if (event && exclude_pod_key.empty()) {
+                models::PodVolume source;
+                if (models::parse_volume(*pod_spec, source).empty() && source.managed())
+                    return {false, "", "waiting for volume binding"};
+            }
+            volume = std::make_unique<controller::LocalVolume>(store_, pod_doc, exclude_pod_key);
+        }
+
         PeripheralRequest peripheral_request;
         ResourceSpec pod_req = pod_resource_requests(pod_doc, peripheral_request);
         // A hardware-following pod fits only nodes with its current need;
@@ -808,7 +830,6 @@ private:
         // Score one node at a time outside the store lock. Reuse its parsed
         // fields for all built-in filters. Map order breaks ties by name.
         std::string winner;
-        const auto* pod_spec = pod_doc.get("spec");
         int best_rank = 0;
         int64_t best_score = 0;
         auto consider = [&](const std::string& name, int priority, int64_t score) {
@@ -848,6 +869,10 @@ private:
             }
             if (const auto* t = taints.blocking) {
                 ++reasons["node(s) had untolerated taint {" + t->get_string("key") + ": " + t->get_string("value") + "}"];
+                continue;
+            }
+            if (volume && !volume->fits(n_doc, name, reason)) {
+                ++reasons[reason];
                 continue;
             }
             if (!peripheral_request.empty() && (!usage.hardware || !usage.hardware->fits(peripheral_request, reason))) {
@@ -890,6 +915,11 @@ private:
             }
         }
 
+        if (event && volume && !winner.empty() && !volume->bind(store_, winner, pod_doc)) {
+            winner.clear();
+            reasons.clear();
+            reasons["node(s) could not commit the volume binding"] = nodes.size();
+        }
         if (winner.empty()) {
             // Unschedulable. The message has kube-scheduler's shape: one count
             // per reason, sorted ("0/2 nodes are available: 1 Insufficient

@@ -6,7 +6,7 @@
 //              their writers after a restart; kept in RAM only.
 //   Deferred   Nodes: the kubelet heartbeat rewrites status (allocatable
 //              memory, heartbeat conditions) every few seconds. A change to
-//              labels, annotations, taints or other spec fields, or to the
+//              labels, non-telemetry annotations, taints, spec or the
 //              Ready condition, is written like any other object; heartbeat
 //              churn is written at most once per deferred interval.
 //   Immediate  Everything else: written within the flush delay (one second),

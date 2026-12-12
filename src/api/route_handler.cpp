@@ -8,6 +8,7 @@
 #include "api/watch_hub.hpp"
 #include "api/version_info.hpp"
 #include "controller/disruption_budget.hpp"
+#include "controller/local_volume.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
@@ -245,6 +246,23 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
         if (!write.read(store, key, plural, name, doc, failure)) return failure;
         if (!identity_matches(opts.get("preconditions"), write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), plural, name);
+        if (plural == "persistentvolumeclaims" && controller::claim_in_use(store, doc)) {
+            // A pending deletion closes the claim to new consumers. The
+            // scheduler completes it after the last active Pod goes away.
+            if (!models::claim_deleting(doc)) {
+                auto* meta = doc.get_mut("metadata");
+                auto now = models::now_rfc3339();
+                if (!now.empty()) meta->set("deletionTimestamp", jstr(now));
+                meta->set("deletionGracePeriodSeconds", jnum(0));
+                auto ps = store.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
+                if (write.retry(ps)) continue;
+                if (!ps.ok()) return store_failure(ps, plural, name);
+            }
+            HttpResponse resp;
+            resp.status_code = 202;
+            resp.body = storage::inject_resource_version(doc.to_string(), write.version);
+            return resp;
+        }
         auto removed = store.remove(key, write.version);
         if (write.retry(removed)) continue;
         if (!removed.ok()) return store_failure(removed, plural, name);
@@ -519,6 +537,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::ConfigMapsCollection;
         return match;
     }
+    if (path == "/api/v1/persistentvolumeclaims") {
+        match.category = RouteCategory::ClaimsCollection;
+        return match;
+    }
     if (path == "/api/v1/secrets") {
         match.category = RouteCategory::SecretsCollection;
         return match;
@@ -663,6 +685,16 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             } else if (rest.rfind("events/", 0) == 0) {
                 match.category = RouteCategory::EventItem;
                 match.resource_name = rest.substr(7);
+                return match;
+            } else if (rest == "persistentvolumeclaims") {
+                match.category = RouteCategory::ClaimsCollection;
+                return match;
+            } else if (rest.rfind("persistentvolumeclaims/", 0) == 0) {
+                auto item = rest.substr(sizeof("persistentvolumeclaims/") - 1);
+                auto slash = item.find('/');
+                match.resource_name = item.substr(0, slash);
+                if (slash == std::string_view::npos) match.category = RouteCategory::ClaimItem;
+                else if (item.substr(slash) == "/status") match.category = RouteCategory::ClaimStatus;
                 return match;
             } else if (rest == "configmaps") {
                 match.category = RouteCategory::ConfigMapsCollection;
@@ -1130,9 +1162,7 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
         }
     }
 
-    // Typed clients send ConfigMaps, Secrets, Namespaces, Services,
-    // Deployments, DaemonSets and Jobs as protobuf (kubectl create ...) and do not retry
-    // as JSON
+    // Typed clients can send objects as protobuf without retrying as JSON.
     HttpRequest converted;
     const HttpRequest* effective = &req;
     if (!req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0) {
@@ -1268,6 +1298,20 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DiscoveryOpenApiV3:
             return handle_discovery(req, match.category);
 
+        case RouteCategory::ClaimsCollection:
+        case RouteCategory::ClaimItem:
+        case RouteCategory::ClaimStatus: {
+            if (!match.namespace_name.empty() && !models::valid_namespace_name(match.namespace_name))
+                return make_status(422, "Invalid", "Invalid volume claim namespace");
+            ResourceInfo info;
+            resource_info(match.category, info);
+            if (req.method == HttpMethod::Get || req.method == HttpMethod::Head)
+                return handle_generic(req, match, info, client_sock);
+            if (match.category == RouteCategory::ClaimStatus)
+                return make_status(405, "MethodNotAllowed", "The scheduler owns PersistentVolumeClaim status");
+            osal::LockGuard lock(controller::volume_mutex());
+            return handle_generic(req, match, info, client_sock);
+        }
         case RouteCategory::PodDisruptionBudgetsCollection:
         case RouteCategory::PodDisruptionBudgetItem:
         case RouteCategory::PodDisruptionBudgetStatus: {
@@ -1490,6 +1534,10 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"patch\",\"update\",\"delete\"],\"shortNames\":[\"ev\"]},"
                         "{\"name\":\"configmaps\",\"singularName\":\"configmap\",\"namespaced\":true,\"kind\":\"ConfigMap\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"cm\"]},"
+                        "{\"name\":\"persistentvolumeclaims\",\"singularName\":\"persistentvolumeclaim\",\"namespaced\":true,"
+                        "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"pvc\"]},"
+                        "{\"name\":\"persistentvolumeclaims/status\",\"singularName\":\"\",\"namespaced\":true,"
+                        "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\"]},"
                         "{\"name\":\"secrets\",\"singularName\":\"secret\",\"namespaced\":true,\"kind\":\"Secret\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"]},"
                         "{\"name\":\"endpoints\",\"singularName\":\"endpoints\",\"namespaced\":true,\"kind\":\"Endpoints\","
@@ -1649,6 +1697,11 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
     auto why = models::validate_pod_placement(*spec);
     models::PodVolume volume;
     if (why.empty()) why = models::parse_volume(*spec, volume);
+    if (why.empty() && !old_volume && volume.managed() && !spec->get_string("nodeName").empty())
+        why = "nodeName bypasses local volume binding. Use nodeSelector instead";
+    const auto* pod = is_template ? object.get("spec")->get("template") : &object;
+    if (why.empty() && !old_volume && models::volume_binding(*pod) != models::VolumeBinding{})
+        why = "volume binding annotations are owned by the scheduler";
     if (why.empty() && old_volume && !(volume == *old_volume))
         why = "volumes and volume mounts are immutable. Replace the Pod to change its volume";
     std::shared_ptr<const models::ProbePlan> probes;
@@ -2213,9 +2266,13 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
             std::shared_ptr<const models::ProbePlan> before_probes;
             models::PodVolume before_volume;
+            models::VolumeBinding binding;
+            std::string volume_node;
             if (!status_only && target.get("spec")) {
                 models::parse_probes(*target.get("spec"), before_probes);
                 models::parse_volume(*target.get("spec"), before_volume);
+                binding = models::volume_binding(target);
+                if (before_volume.managed()) volume_node = target.get("spec")->get_string("nodeName");
             }
             PodReadyWindow window;
             models::JsonValue saved_status;
@@ -2255,6 +2312,9 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 else target.remove("status");
                 if (auto why = pod_spec_error(target, false, &before_probes, &before_volume); !why.empty())
                     return make_status(422, "Invalid", why);
+                if (binding != models::volume_binding(target) ||
+                    (before_volume.managed() && volume_node != target.get("spec")->get_string("nodeName")))
+                    return make_status(422, "Invalid", "The scheduler owns local volume binding");
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 runtime::set_pod_overhead(target);
             }
@@ -2854,6 +2914,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Event", "v1", "EventList", "events", "/registry/events/", true}; return true;
         case RouteCategory::ConfigMapsCollection: case RouteCategory::ConfigMapItem:
             out = {"ConfigMap", "v1", "ConfigMapList", "configmaps", "/registry/configmaps/", true}; return true;
+        case RouteCategory::ClaimsCollection: case RouteCategory::ClaimItem: case RouteCategory::ClaimStatus:
+            out = {"PersistentVolumeClaim", "v1", "PersistentVolumeClaimList", "persistentvolumeclaims", models::kClaimPrefix, true}; return true;
         case RouteCategory::SecretsCollection: case RouteCategory::SecretItem:
             out = {"Secret", "v1", "SecretList", "secrets", "/registry/secrets/", true}; return true;
         case RouteCategory::IngressesCollection: case RouteCategory::IngressItem:
@@ -2886,6 +2948,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"api/v1", "", "v1", "Namespace", "namespaces", false},
         {"api/v1", "", "v1", "Service", "services", true},
         {"api/v1", "", "v1", "ConfigMap", "configmaps", true},
+        {"api/v1", "", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", true},
         {"api/v1", "", "v1", "Secret", "secrets", true},
         {"api/v1", "", "v1", "Event", "events", true},
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
@@ -3231,6 +3294,8 @@ static void default_service(models::JsonValue& svc) {
 HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMatch& match, const ResourceInfo& info, osal::Socket* client_sock) {
     const bool is_item = (match.category == RouteCategory::NamespaceItem ||
                           match.category == RouteCategory::ConfigMapItem ||
+                          match.category == RouteCategory::ClaimItem ||
+                          match.category == RouteCategory::ClaimStatus ||
                           match.category == RouteCategory::SecretItem ||
                           match.category == RouteCategory::DaemonSetItem ||
                           match.category == RouteCategory::DaemonSetStatus ||
@@ -3278,7 +3343,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
             if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
                 return make_status(422, "Invalid", "Invalid Namespace name");
-            if (match.category == RouteCategory::PodDisruptionBudgetsCollection || match.category == RouteCategory::FirmwareRolloutsCollection ||
+            if (match.category == RouteCategory::ClaimsCollection || match.category == RouteCategory::PodDisruptionBudgetsCollection ||
+                match.category == RouteCategory::FirmwareRolloutsCollection ||
                 match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::DaemonSetsNsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
                     return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
@@ -3304,6 +3370,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
             }
             stamp_new_object(doc, ns, info);
+            if (match.category == RouteCategory::ClaimsCollection) {
+                doc.get_mut("metadata")->remove("deletionGracePeriodSeconds");
+                if (auto why = models::admit_claim(doc); !why.empty()) return make_status(422, "Invalid", why);
+            }
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection) {
                 if (auto why = workload_error(doc, match.category == RouteCategory::JobsNsCollection); !why.empty())
@@ -3427,7 +3497,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             net::default_network_policy(target);
         }
-        if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem ||
+        if (match.category == RouteCategory::ClaimItem || match.category == RouteCategory::PodDisruptionBudgetItem ||
+            match.category == RouteCategory::FirmwareRolloutItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem) {
             const auto* old_meta = old_doc.get("metadata");
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
@@ -3438,7 +3509,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 models::DisruptionBudget budget;
                 if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
             }
-            for (const char* field : {"name", "namespace", "uid", "creationTimestamp", "deletionTimestamp"}) {
+            for (const char* field : {"name", "namespace", "uid", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
                 if (const auto* value = old_meta->get(field)) meta->set(field, *value);
                 else meta->remove(field);
             }
@@ -3446,6 +3517,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             target.set("apiVersion", jstr(info.api_version));
             if (const auto* st = old_doc.get("status")) target.set("status", *st);
             else target.remove("status");
+        }
+        if (match.category == RouteCategory::ClaimItem) {
+            if (auto why = models::admit_claim(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
         }
         if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
             if (auto why = workload_error(target, match.category == RouteCategory::JobItem, &old_doc); !why.empty())

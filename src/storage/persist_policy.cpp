@@ -1,5 +1,7 @@
 #include "storage/persist_policy.hpp"
 #include "models/kube_models.hpp"
+#include "models/peripherals.hpp"
+#include "models/volume.hpp"
 
 namespace kube32::storage {
 
@@ -22,14 +24,23 @@ static uint64_t fnv(uint64_t h, const std::string& s) {
 }
 
 uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
-    (void)key;
     models::JsonValue doc;
     std::string err;
     uint64_t h = 1469598103934665603ull;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return fnv(h, json);
     if (const models::JsonValue* meta = doc.get("metadata")) {
         if (const models::JsonValue* l = meta->get("labels")) h = fnv(h, l->to_string());
-        if (const models::JsonValue* a = meta->get("annotations")) h = fnv(h, a->to_string());
+        if (const auto* a = meta->get("annotations")) {
+            // The scheduler sees live availability in RAM. Rewriting the
+            // Node on flash for each reading would defeat deferred flushes.
+            if (!a->is_object() || key.rfind("/registry/nodes/", 0) != 0) h = fnv(h, a->to_string());
+            else for (const auto& [name, value] : a->obj_val) {
+                if (name == "kube32.io/memory-free" || name == "kube32.io/heap-free" ||
+                    name == "kube32.io/psram-free" || name == "kube32.io/sd-free" ||
+                    name == models::kStorageFree || name == models::kFreePeripherals) continue;
+                h = fnv(fnv(h, name), value.to_string());
+            }
+        }
         h = fnv(h, meta->get_string("uid", ""));
         h = fnv(h, meta->get_string("deletionTimestamp", ""));
     }

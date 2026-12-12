@@ -57,6 +57,7 @@ set(KUBE32_APP_SRCS
     controller/deployment_controller.cpp
     controller/workload_controller.cpp
     controller/job_controller.cpp
+    controller/local_volume.cpp
     controller/disruption_budget.cpp
     controller/firmware_rollout_controller.cpp
     controller/device_controller.cpp

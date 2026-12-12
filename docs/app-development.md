@@ -598,7 +598,7 @@ Rebuild the firmware with `pio run -e esp32s3`, or reconfigure and build the hos
 | `resources.requests["hardware.kube32.io/*"]` | Grants `ipc`, `tft-display`, `keyboard`, `speaker`, `microphone`, `touch`, `led`, `sd`, `chip-temp`, `camera`, `interact`, `imu`, `motor` |
 | `resources.requests["esp32.io/*"]` | Claims `gpio-<N>`, `gpio-input-<N>`, `gpio`, `adc`, `adc1-channel-<0..9>`, `i2c`, `i2c-bus-<N>`, `uart`, `uart-<N>`, `rmt-tx`, `rmt-rx` |
 | `securityContext.capabilities.add` | Grants `CHANNEL_IPC` (`IPC`), `DISPLAY` (`TFT_DISPLAY`), `KEYBOARD`, `SPEAKER` (`AUDIO`), `MICROPHONE` (`MIC`), `TOUCH`, `LED`, `SD` (`SD_CARD`), `SERVICE_CALL`, `CHIP_TEMP`, `CAMERA`, `INTERACT`, `IMU`, `MOTOR` |
-| `spec.volumes[].persistentVolumeClaim.claimName` | Mounts `<root>/kube32/volumes/<claim>` on card or internal flash (`kube32.io/sd: {claim: ...}` requires a card) |
+| `spec.volumes[].persistentVolumeClaim.claimName` | With `volumeMounts`, binds a [local PVC](storage.md#bind-a-claim-to-a-board) to a board. Omitting the mount uses an [inline directory](storage.md#inline-directories). `kube32.io/sd: {claim: ...}` requires a card. |
 | `ports[].containerPort` | Target port named by Services (`7000` is the node's pod HTTP server port) |
 
 ### Annotations

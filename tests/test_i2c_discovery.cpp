@@ -321,11 +321,23 @@ void test_kubelet_patches_annotation() {
     NodeClient* c = client.get();
     kubelet::Kubelet k(cfg, *rt, std::move(client));
     k.reconcile_node_registration();
-    // Sent after registering, as an escaped JSON string; the card annotations
-    // a Node from an earlier boot may carry are removed (no card here)
-    const std::string sent = R"({"metadata":{"annotations":{"kube32.io/i2c-devices":"[{\"bus\":0,\"mux\":\"0x70\",\"channel\":2,\"address\":\"0x77\",\"chip\":\"BME688\",\"driver\":\"bme688\"}]",)"
-                             R"("kube32.io/sd-capacity":null,"kube32.io/sd-free":null}}})";
-    assert(std::find(c->patches.begin(), c->patches.end(), sent) != c->patches.end());
+    // The device report is one escaped JSON string. Clear any stale
+    // storage annotations from a previous boot (no filesystem here).
+    bool sent = false;
+    for (const auto& json : c->patches) {
+        models::JsonValue patch;
+        std::string err;
+        assert(models::parse_json(json, patch, err));
+        const auto* meta = patch.get("metadata");
+        const auto* annotations = meta ? meta->get("annotations") : nullptr;
+        if (!annotations || !annotations->get("kube32.io/i2c-devices")) continue;
+        assert(annotations->get_string("kube32.io/i2c-devices") == report);
+        for (const auto* key : {"kube32.io/sd-capacity", "kube32.io/sd-free", "kube32.io/storage-medium",
+                                "kube32.io/storage-capacity", "kube32.io/storage-free"})
+            assert(annotations->get(key) && annotations->get(key)->is_null());
+        sent = true;
+    }
+    assert(sent);
     c->patches.clear();
     k.refresh_node_labels();
     assert(c->patches.empty());

@@ -30,6 +30,7 @@ enum class PodExecutionPhase {
     CreateContainerConfigError,   // env references could not be resolved; retried after next_restart_allowed_ms
     InsufficientMemory,           // the node cannot give the pod its memory now; retried after next_restart_allowed_ms
     BusInUse,                     // its I2C bus is claimed the other way (whole or shared); retried after next_restart_allowed_ms
+    VolumeInUse,                  // waiting for the previous exclusive mount to close
     Terminating,
     Completed,
     Failed

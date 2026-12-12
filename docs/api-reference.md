@@ -48,6 +48,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Resolves Ready backends for Ingress, `k32_http_call` and Service links |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
+| core `v1` | PersistentVolumeClaim | `pvc` | get, list, watch, create, update, patch, delete, read `status` | [Local flash and microSD volumes](storage.md#bind-a-claim-to-a-board) bind on first use. The spec is immutable. `kubectl get pvc -o wide` shows the board. |
 | core `v1` | Secret | | get, list, watch, create, update, patch, delete | Stored in the object store |
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
@@ -219,9 +220,9 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
 
-The decoder covers the fields kube32 uses. In Deployment, DaemonSet and Job templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, HTTP probes, hostnames, service links and termination grace periods. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
+The decoder covers the fields kube32 uses. In Pods and workload templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, HTTP probes, hostnames, service links, termination grace periods, PVC references and volume mounts. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
 
 ## Limitations
 

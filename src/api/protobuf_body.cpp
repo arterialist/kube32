@@ -224,7 +224,7 @@ bool quantity_entry(std::string_view entry, models::JsonValue& map) {
 // The acyclic tables live in flash. Only a known nested message can descend
 // another level, so an unknown field cannot increase stack depth.
 enum class F : uint8_t {
-    Text, Strings, Labels, Quantities, Int, Nonzero, Bool, TrueOnly,
+    Text, OptionalText, Strings, Labels, Quantities, Int, Nonzero, Bool, TrueOnly,
     IntOrString, Message, Repeated, Inline
 };
 
@@ -317,14 +317,30 @@ constexpr Field probe[] = {
     {4, "periodSeconds", F::Nonzero}, {5, "successThreshold", F::Nonzero}, {6, "failureThreshold", F::Nonzero},
     {7, "terminationGracePeriodSeconds", F::Int}, {}
 };
+constexpr Field claim_source[] = {{1, "claimName", F::Text}, {2, "readOnly", F::TrueOnly}, {}};
+constexpr Field volume_source[] = {{10, "persistentVolumeClaim", F::Message, claim_source}, {}};
+constexpr Field volume[] = {{1, "name", F::Text}, {2, "", F::Inline, volume_source}, {}};
+constexpr Field mount[] = {
+    {1, "name", F::Text}, {2, "readOnly", F::TrueOnly}, {3, "mountPath", F::Text}, {4, "subPath", F::Text},
+    {5, "mountPropagation", F::Text}, {6, "subPathExpr", F::Text}, {7, "recursiveReadOnly", F::Text},
+    {8, "bindMountOptions", F::Strings}, {}
+};
+constexpr Field claim_spec[] = {
+    {1, "accessModes", F::Strings}, {2, "resources", F::Message, resources}, {3, "volumeName", F::Text},
+    {4, "selector", F::Message, selector}, {5, "storageClassName", F::OptionalText}, {6, "volumeMode", F::OptionalText},
+    {7, "dataSource", F::Message, presence_only}, {8, "dataSourceRef", F::Message, presence_only},
+    {9, "volumeAttributesClassName", F::OptionalText}, {}
+};
 constexpr Field container[] = {
     {1, "name", F::Text}, {2, "image", F::Text}, {3, "command", F::Strings}, {4, "args", F::Strings},
     {6, "ports", F::Repeated, port}, {7, "env", F::Repeated, env}, {8, "resources", F::Message, resources},
+    {9, "volumeMounts", F::Repeated, mount},
     {10, "livenessProbe", F::Message, probe}, {11, "readinessProbe", F::Message, probe},
     {14, "imagePullPolicy", F::Text}, {15, "securityContext", F::Message, security_context},
     {19, "envFrom", F::Repeated, env_from}, {22, "startupProbe", F::Message, probe}, {}
 };
 constexpr Field pod_spec[] = {
+    {1, "volumes", F::Repeated, volume},
     {2, "containers", F::Repeated, container}, {3, "restartPolicy", F::Text},
     {4, "terminationGracePeriodSeconds", F::Int}, {5, "activeDeadlineSeconds", F::Int},
     {7, "nodeSelector", F::Labels}, {8, "serviceAccountName", F::Text}, {10, "nodeName", F::Text},
@@ -369,6 +385,8 @@ constexpr Field service_spec[] = {
 constexpr Field namespace_spec[] = {{1, "finalizers", F::Strings}, {}};
 
 const Field* spec_fields(std::string_view version, std::string_view kind) {
+    if (version == "v1" && kind == "PersistentVolumeClaim") return claim_spec;
+    if (version == "v1" && kind == "Pod") return pod_spec;
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
     if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
     if (version == "batch/v1" && kind == "Job") return job_spec;
@@ -401,8 +419,8 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
             case F::Bool: case F::TrueOnly:
                 if (v || f->kind == F::Bool) out.set(key, jbool(v != 0));
                 break;
-            case F::Text:
-                if (!s.empty()) out.set(key, jstring(s));
+            case F::Text: case F::OptionalText:
+                if (!s.empty() || f->kind == F::OptionalText) out.set(key, jstring(s));
                 break;
             case F::Strings:
                 append_string(s, key, out);

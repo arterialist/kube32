@@ -84,7 +84,8 @@ Each board mounts one node storage root: `/sd` when a microSD card is inserted, 
 | Path under `<root>/kube32/` | Contents |
 | --- | --- |
 | `store/journal.img` (microSD) or raw `journal` partition (internal flash) | Control-plane [object store](radix-store.md) log-structured journal with CRC-checked records (`1 MiB` on S3/S31 or `128 KiB` on C3 in the `journal` partition, `4 MiB` on microSD). API writes commit before the server responds; controller writes flush within 1 s, node heartbeats flush at most every 10 min, and Leases and Events stay in RAM. |
-| `volumes/<claim>` | Pod directories mounted from a `persistentVolumeClaim` (`claimName: <claim>`) and accessed via the `k32_fs_*` ABI. |
+| `volumes/_pvc/<uid>` | [PersistentVolumeClaim](../storage.md#bind-a-claim-to-a-board) directories accessed through `k32_fs_*`. |
+| `volumes/<claim>` or `volumes/_ns/<ns>/<claim>` | [Inline Pod directories](../storage.md#inline-directories) in the default namespace or another namespace. |
 | `logs/<ns>_<pod>/<container>.log` | Container logs on microSD and the host simulator (capped at 32 KiB, rotated to `.log.1` on restart, and served by `kubectl logs --previous`; deleted when the pod is deleted). On ESP32 boards without a microSD card, logs stay in in-RAM rings (`16 KiB` active / `4 KiB` previous with PSRAM, `1 KiB` without PSRAM) and are never written to internal flash. |
 | `images/<name>.wasm` | Wasm binaries loaded via `wasm://sd/<name>` (microSD only) and optional static assets under `images/<name>/` served by `k32_resp_asset`. |
 

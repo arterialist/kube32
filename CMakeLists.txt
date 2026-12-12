@@ -170,6 +170,7 @@ else()
         src/controller/deployment_controller.cpp
         src/controller/workload_controller.cpp
         src/controller/job_controller.cpp
+        src/controller/local_volume.cpp
         src/controller/disruption_budget.cpp
         src/controller/firmware_rollout_controller.cpp
         src/controller/device_controller.cpp
@@ -428,6 +429,10 @@ else()
     add_executable(test_daemonset tests/test_daemonset.cpp)
     target_link_libraries(test_daemonset PRIVATE kube32_core)
     add_test(NAME test_daemonset COMMAND test_daemonset)
+
+    add_executable(test_volume_claim tests/test_volume_claim.cpp)
+    target_link_libraries(test_volume_claim PRIVATE kube32_core)
+    add_test(NAME test_volume_claim COMMAND test_volume_claim)
 
     add_executable(test_probes tests/test_probes.cpp)
     target_link_libraries(test_probes PRIVATE kube32_core)

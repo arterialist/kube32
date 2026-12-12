@@ -13,7 +13,9 @@
 //
 // Layout under the root:
 //   kube32/store/journal.img   object store journal (control plane)
-//   kube32/volumes/<claim>/    pod volumes (persistentVolumeClaim, kube32.io/sd)
+//   kube32/volumes/_pvc/<uid>/ managed PersistentVolumeClaim
+//   kube32/volumes/<claim>/    default namespace inline volumes
+//   kube32/volumes/_ns/<ns>/   other namespaces' inline volumes
 //   kube32/logs/               container logs
 //   kube32/images/             wasm://sd/<name> images (card only)
 //
@@ -51,7 +53,7 @@ const char* storage_medium_name(StorageMedium medium);
 
 // Look up the path and medium together without querying filesystem space.
 // "" when no suitable volume is mounted.
-std::string node_storage_root(bool require_card = false);
+std::string node_storage_root(StorageMedium required = StorageMedium::None);
 // <root>/kube32/<relative>, "" when nothing is mounted.
 std::string node_storage_path(const std::string& relative);
 

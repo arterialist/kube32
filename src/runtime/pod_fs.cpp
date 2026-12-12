@@ -3,11 +3,13 @@
 #include "hal/capability_firewall.hpp"
 #include "hal/node_storage.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -115,21 +117,20 @@ bool PodFs::validate_relative_path(std::string_view path, bool allow_empty, std:
 
 // The volume's directory on the node storage root, "" without a claim, a
 // root, or the card the claim insists on.
-static std::string claim_root(const std::string& pod_id) {
-    const hal::CapabilityFirewall& fw = hal::CapabilityFirewall::instance();
-    std::string claim = fw.sd_claim(pod_id);
-    if (claim.empty()) return std::string();
-    auto root = hal::node_storage_root(fw.volume_needs_card(pod_id));
+static std::string claim_root(const std::string& pod_id, const hal::VolumeGrant& mount) {
+    if (mount.claim.empty()) return {};
+    auto root = hal::node_storage_root(mount.required);
     if (root.empty()) return {};
+    if (!mount.uid.empty()) return root + "/kube32/volumes/_pvc/" + mount.uid;
     // Reserve a prefix that cannot itself be a legacy claim. Keep the
     // default namespace at the original path for existing installations.
     const auto slash = pod_id.find('/');
     const auto ns = slash == std::string::npos ? "default" : pod_id.substr(0, slash);
-    return root + "/kube32/volumes/" + (ns == "default" ? "" : "_ns/" + ns + "/") + claim;
+    return root + "/kube32/volumes/" + (ns == "default" ? "" : "_ns/" + ns + "/") + mount.claim;
 }
 
 std::string PodFs::volume_root(const std::string& pod_id) const {
-    return claim_root(pod_id);
+    return claim_root(pod_id, hal::CapabilityFirewall::instance().volume_grant(pod_id));
 }
 
 int32_t PodFs::resolve_root(const std::string& pod_id, std::string& out_root, bool writing) {
@@ -137,19 +138,88 @@ int32_t PodFs::resolve_root(const std::string& pod_id, std::string& out_root, bo
     if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::SdCard, 0, mode)) {
         return K32_ERR_PERM;
     }
-    if (hal::CapabilityFirewall::instance().sd_claim(pod_id).empty()) return K32_ERR_PERM;
-    out_root = claim_root(pod_id);
+    auto mount = hal::CapabilityFirewall::instance().volume_grant(pod_id);
+    if (mount.claim.empty()) return K32_ERR_PERM;
+    out_root = claim_root(pod_id, mount);
     if (out_root.empty()) return K32_ERR_NODEV;
 
-#if defined(KUBE32_TARGET_ESP32)
-    std::lock_guard<std::mutex> lock(mutex_);
     Table& t = tables_[pod_id];
+#if defined(KUBE32_TARGET_ESP32)
     if (!t.dir_ready) {
         if (!hal::node_storage_make_dirs(out_root)) return K32_ERR_IO;
         t.dir_ready = true;
     }
 #endif
+    if (!mount.capacity) return t.usage ? K32_ERR_PERM : 0;
+    if (!t.usage) {
+        for (const auto& entry : tables_) {
+            const auto& usage = entry.second.usage;
+            if (usage && usage->root == out_root) {
+                t.usage = usage;
+                break;
+            }
+        }
+        if (!t.usage) t.usage = std::make_shared<Usage>(Usage{out_root, mount.capacity});
+    }
+    if (t.usage->root != out_root || t.usage->capacity != mount.capacity) return K32_ERR_PERM;
     return 0;
+}
+
+// Called under mutex_ through node_storage_call. The Wasm ABI has no mkdir.
+// Managed claims expose files at the volume root only, so recovery needs one
+// directory handle, independent of the number of files.
+int32_t PodFs::Usage::measure() {
+#if defined(KUBE32_TARGET_ESP32)
+    DIR* d = ::opendir(root.c_str());
+#else
+    HostDir parent;
+    if (!parent.volume(root)) return errno_to_k32(errno);
+    DIR* d = ::fdopendir(parent.fd);
+    if (d) parent.fd = -1;
+#endif
+    if (!d) return errno_to_k32(errno);
+    std::unique_ptr<DIR, decltype(&::closedir)> guard(d, ::closedir);
+    uint64_t total = 0;
+    for (;;) {
+        errno = 0;
+        const auto* e = ::readdir(d);
+        if (!e) {
+            if (errno) return errno_to_k32(errno);
+            break;
+        }
+        const char* name = e->d_name;
+        if (!std::strcmp(name, ".") || !std::strcmp(name, "..")) continue;
+        struct stat st;
+#if defined(KUBE32_TARGET_ESP32)
+        if (::stat((root + "/" + name).c_str(), &st)) return errno_to_k32(errno);
+#else
+        if (::fstatat(::dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW)) return errno_to_k32(errno);
+        if (st.st_nlink != 1) return K32_ERR_PERM;
+#endif
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) return K32_ERR_PERM;
+        if (static_cast<uint64_t>(st.st_size) > UINT64_MAX - total) return K32_ERR_NOSPC;
+        total += static_cast<uint64_t>(st.st_size);
+    }
+    used = total;
+    measured = true;
+    return 0;
+}
+
+int32_t PodFs::prepare_file(const Table& table, const std::string& rel, bool writing) {
+    if (!table.usage) return 0;
+    if (rel.find('/') != std::string::npos || rel.back() == '.') return K32_ERR_INVAL;
+    // FatFs keeps the current length in the open FIL until close. Prevent
+    // a second writer or unlink from observing a stale directory entry.
+    for (const auto& entry : tables_) {
+        if (entry.second.usage != table.usage) continue;
+        for (const auto& s : entry.second.slots)
+            if (s.host_fd >= 0 && (writing || s.writable) && !::strcasecmp(s.path.c_str(), rel.c_str()))
+                return K32_ERR_BUSY;
+    }
+    int32_t rc = 0;
+    if (writing && !table.usage->measured)
+        hal::node_storage_call([&]() { rc = table.usage->measure(); });
+    return rc;
 }
 
 int32_t PodFs::open(const std::string& pod_id, std::string_view path, uint32_t flags) {
@@ -160,6 +230,7 @@ int32_t PodFs::open(const std::string& pod_id, std::string_view path, uint32_t f
 
     std::string root;
     const bool writing = flags & (K32_FS_O_WRONLY | K32_FS_O_RDWR | K32_FS_O_CREAT | K32_FS_O_TRUNC | K32_FS_O_APPEND);
+    std::lock_guard<std::mutex> lock(mutex_);
     int32_t rc = resolve_root(pod_id, root, writing);
     if (rc != 0) return rc;
 
@@ -172,30 +243,48 @@ int32_t PodFs::open(const std::string& pod_id, std::string_view path, uint32_t f
     if (flags & K32_FS_O_TRUNC) oflags |= O_TRUNC;
     if (flags & K32_FS_O_APPEND) oflags |= O_APPEND;
 
-    std::lock_guard<std::mutex> lock(mutex_);
     Table& t = tables_[pod_id];
     int slot = -1;
     for (int i = 0; i < K32_FS_MAX_FDS; ++i) {
         if (t.slots[i].host_fd < 0) { slot = i; break; }
     }
     if (slot < 0) return K32_ERR_MFILE;
+    if (auto prep = prepare_file(t, rel, writing)) return prep;
 
     int fd = -1, err = 0;
+    uint64_t released = 0;
 #if defined(KUBE32_TARGET_ESP32)
     std::string full = root + "/" + rel;
-    hal::node_storage_call([&]() { fd = ::open(full.c_str(), oflags, 0666); err = errno; });
+    hal::node_storage_call([&]() {
+        if (t.usage && (oflags & O_TRUNC)) {
+            struct stat st;
+            if (::stat(full.c_str(), &st) == 0) released = st.st_size;
+            else if (errno != ENOENT) { err = errno; return; }
+        }
+        fd = ::open(full.c_str(), oflags, 0666);
+        err = errno;
+    });
 #else
     HostDir dir;
     if (!dir.volume(root)) return errno_to_k32(errno);
     const auto* file = dir.parent(rel);
     if (!file) return errno_to_k32(errno);
+    if (t.usage) {
+        struct stat st;
+        if (::fstatat(dir.fd, file, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return K32_ERR_PERM;
+            if (oflags & O_TRUNC) released = st.st_size;
+        } else if (errno != ENOENT) return errno_to_k32(errno);
+    }
     fd = ::openat(dir.fd, file, oflags | O_NOFOLLOW | O_CLOEXEC, 0666);
     err = errno;
 #endif
     if (fd < 0) return errno_to_k32(err);
+    if (t.usage) t.usage->used -= std::min(t.usage->used, released);
     t.slots[slot].host_fd = fd;
     t.slots[slot].readable = (acc != K32_FS_O_WRONLY);
     t.slots[slot].writable = (acc != K32_FS_O_RDONLY);
+    t.slots[slot].append = flags & K32_FS_O_APPEND;
     t.slots[slot].path = std::move(rel);
     return slot;
 }
@@ -255,7 +344,28 @@ int32_t PodFs::write(const std::string& pod_id, int32_t fd, const uint8_t* buf, 
     if (len == 0) return 0;
     ssize_t n = -1;
     int err = 0;
-    hal::node_storage_call([&]() { n = staged_write(s.host_fd, buf, len); err = errno; });
+    auto* usage = it->second.usage.get();
+    hal::node_storage_call([&]() {
+        uint64_t overwrite = 0;
+        if (usage) {
+            if (!s.append) {
+                struct stat st;
+                const auto pos = ::lseek(s.host_fd, 0, SEEK_CUR);
+                if (pos < 0 || ::fstat(s.host_fd, &st)) { err = errno; return; }
+                // Guests cannot seek. A hole would mean the file changed
+                // outside this mount while it was open.
+                if (pos > st.st_size) { err = EIO; return; }
+                overwrite = static_cast<uint64_t>(st.st_size - pos);
+            }
+            const auto free = usage->capacity - std::min(usage->used, usage->capacity);
+            len = static_cast<uint32_t>(std::min<uint64_t>(len, overwrite + free));
+            if (!len) { err = ENOSPC; return; }
+        }
+        n = staged_write(s.host_fd, buf, len);
+        err = errno;
+        if (usage && n > 0 && static_cast<uint64_t>(n) > overwrite)
+            usage->used += static_cast<uint64_t>(n) - overwrite;
+    });
     if (n < 0) return errno_to_k32(err);
     return static_cast<int32_t>(n);
 }
@@ -294,8 +404,10 @@ int32_t PodFs::list(const std::string& pod_id, std::string_view dir, char* out, 
     std::string rel;
     if (!validate_relative_path(dir, true, rel)) return dir.size() > K32_FS_MAX_PATH ? K32_ERR_NAMETOOLONG : K32_ERR_INVAL;
     std::string root;
+    std::lock_guard<std::mutex> lock(mutex_);
     int32_t rc = resolve_root(pod_id, root, false);
     if (rc != 0) return rc;
+    if (tables_.at(pod_id).usage && !rel.empty()) return K32_ERR_INVAL;
     if (cap > K32_FS_MAX_IO) cap = K32_FS_MAX_IO;
 
     int32_t result = 0;
@@ -347,26 +459,31 @@ int32_t PodFs::remove(const std::string& pod_id, std::string_view path) {
     std::string rel;
     if (!validate_relative_path(path, false, rel)) return path.size() > K32_FS_MAX_PATH ? K32_ERR_NAMETOOLONG : K32_ERR_INVAL;
     std::string root;
+    std::lock_guard<std::mutex> lock(mutex_);
     int32_t rc = resolve_root(pod_id, root, true);
     if (rc != 0) return rc;
+    const auto& t = tables_.at(pod_id);
+    if (auto prep = prepare_file(t, rel, true)) return prep;
+    struct stat st;
 #if defined(KUBE32_TARGET_ESP32)
     std::string full = root + "/" + rel;
     int r = -1, err = 0;
     hal::node_storage_call([&]() {
-        struct stat st;
         if (::stat(full.c_str(), &st) != 0) { err = errno; return; }
         r = S_ISDIR(st.st_mode) ? ::rmdir(full.c_str()) : ::unlink(full.c_str());
         err = errno;
     });
-    return r == 0 ? 0 : errno_to_k32(err);
+    if (r) return errno_to_k32(err);
 #else
     HostDir parent;
     if (!parent.volume(root)) return errno_to_k32(errno);
     const auto* file = parent.parent(rel);
-    struct stat st;
     if (!file || ::fstatat(parent.fd, file, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno_to_k32(errno);
-    return ::unlinkat(parent.fd, file, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) == 0 ? 0 : errno_to_k32(errno);
+    if (::unlinkat(parent.fd, file, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0)) return errno_to_k32(errno);
 #endif
+    if (t.usage && S_ISREG(st.st_mode) && st.st_size > 0)
+        t.usage->used -= std::min<uint64_t>(t.usage->used, st.st_size);
+    return 0;
 }
 
 void PodFs::release_pod(const std::string& pod_id) {
