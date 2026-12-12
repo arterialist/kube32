@@ -627,6 +627,39 @@ static void test_json_int_out_of_range() {
     assert(v.get_int("missing", 5) == 5);
 }
 
+static void test_pod_admission() {
+    auto store = ram_store();
+    auto scheduler = kube32::scheduler::create_scheduler(*store);
+    RouteHandler h(*store, scheduler.get());
+    const std::string nodes = "/api/v1/nodes";
+    const std::string pods = "/api/v1/namespaces/default/pods";
+    const std::string long_name = std::string(55, 'a') + "." + std::string(55, 'b') + "." + std::string(55, 'c');
+    const auto node = R"({"metadata":{"name":")" + long_name +
+                      R"("},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"memory":"32Ki"}}})";
+    assert(call(h, HttpMethod::Post, nodes, node).status_code == 201);
+    assert(call(h, HttpMethod::Get, nodes + "/" + long_name).status_code == 200);
+    auto pod = [](const std::string& name) {
+        return R"({"metadata":{"name":")" + name + R"(","uid":"copied","resourceVersion":"999"},"spec":{
+            "containers":[{"name":"one","image":"test","resources":{"requests":{"memory":"32Ki"}}}]}})";
+    };
+    for (const auto* invalid : {"a/b", "..", "a%2Fb", "a b"}) {
+        assert(call(h, HttpMethod::Post, pods, pod(invalid)).status_code == 422);
+    }
+    const auto start = store->current_version();
+    assert(call(h, HttpMethod::Post, pods, pod("dry"), "dryRun=All").status_code == 201);
+    assert(store->current_version() == start);
+    const auto created = call(h, HttpMethod::Post, pods, pod(long_name));
+    assert(created.status_code == 201);
+    auto bound = parse(created.body);
+    const auto* metadata = bound.get("metadata");
+    assert(metadata->get_string("uid") != "copied" && !metadata->get_string("uid").empty());
+    assert(metadata->get_string("resourceVersion") == std::to_string(start + 1));
+    assert(bound.get("spec")->get_string("nodeName") == long_name);
+    assert(call(h, HttpMethod::Get, pods + "/" + long_name).body == created.body);
+    const auto pending = call(h, HttpMethod::Post, pods, pod("next"));
+    assert(pending.status_code == 201 && pending.body.find("Insufficient memory") != std::string::npos);
+}
+
 static void test_probes_and_metrics() {
     auto store = ram_store();
     RouteHandler h(*store);
@@ -672,6 +705,7 @@ static void test_probes_and_metrics() {
 }
 
 int main() {
+    test_pod_admission();
     test_probes_and_metrics();
     test_node_condition_times_through_api();
     test_bearer_token_authentication();

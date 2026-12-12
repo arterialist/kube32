@@ -231,8 +231,13 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     pod.set("status", std::move(st));
 
     std::string pod_json = pod.to_string();
-    if (scheduler_) scheduler_->schedule_pod_manifest(pod_json);
-    store_.put("/registry/pods/" + ns + "/" + pod_name, pod_json, false);
+    const std::string key = "/registry/pods/" + ns + "/" + pod_name;
+    auto created = scheduler_ ? scheduler_->create_pod(key, pod_json) : store_.put(key, pod_json, false);
+    if (!created.ok()) {
+        record(owner_kind, owner_api, owner_name, ns, owner_uid, "FailedCreate", "Could not create pod: " + created.message, true);
+        trigger_.wake_at(osal::System::get_uptime_ms() + 5000);
+        return "";
+    }
     record(owner_kind, owner_api, owner_name, ns, owner_uid, "SuccessfulCreate", "Created pod: " + pod_name, false);
     return pod_name;
 }
@@ -492,7 +497,7 @@ void WorkloadController::reconcile_job(const std::string& key, const std::string
         } else {
             int64_t want = std::min(parallelism, completions - succeeded);
             for (int64_t n = static_cast<int64_t>(active.size()); n < want; ++n) {
-                create_pod("Job", "batch/v1", name, uid, ns, tmpl->to_string(), "", "");
+                if (create_pod("Job", "batch/v1", name, uid, ns, tmpl->to_string(), "", "").empty()) break;
             }
         }
     }

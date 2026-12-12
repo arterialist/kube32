@@ -612,15 +612,30 @@ public:
         scorers_.emplace_back(std::move(scorer), weight);
     }
 
+    storage::Status create_pod(const std::string& key, std::string& manifest, uint64_t* version, bool bind) override {
+        api::EventSpec event;
+        storage::Status status;
+        {
+            osal::LockGuard guard(mutex_);
+            if (bind) evaluate_and_bind_manifest(manifest, &event);
+            status = store_.put_extended(key, manifest, false, true, 0, version);
+        }
+        if (status.ok() && bind) record_decision(event);
+        return status;
+    }
+
     ScheduleResult schedule_pod_manifest(std::string& in_out_pod_json) override {
         osal::LockGuard guard(mutex_);
-        return evaluate_and_bind_manifest(in_out_pod_json);
+        api::EventSpec event;
+        auto result = evaluate_and_bind_manifest(in_out_pod_json, &event);
+        record_decision(event);
+        return result;
     }
 
     ScheduleResult pick_node(const std::string& pod_json, const std::string& exclude_node) override {
         osal::LockGuard guard(mutex_);
         std::string copy = pod_json;
-        return evaluate_and_bind_manifest(copy, "", exclude_node, true);
+        return evaluate_and_bind_manifest(copy, nullptr, "", exclude_node);
     }
 
     ScheduleResult schedule_pod(const std::string& pod_name, const std::string& pod_namespace) override {
@@ -629,31 +644,43 @@ public:
 
     // Binds the stored pod, or writes why it does not fit when that changed.
     // `read_version` (optional): the pod's version the attempt started from.
-    ScheduleResult schedule_key(const std::string& pod_key, uint64_t* read_version) {
+    ScheduleResult schedule_key(const std::string& pod_key, uint64_t* read_version, uint64_t observed_version = 0) {
         std::string pod_json;
         uint64_t version = 0;
 
         for (int retry = 0; retry < 3; ++retry) {
             ScheduleResult result;
             storage::Status put_s;
+            api::EventSpec event;
             {
                 osal::LockGuard guard(mutex_);
                 storage::Status s = store_.get_extended(pod_key, pod_json, &version);
                 if (!s.ok()) {
                     return {false, "", "Pod not found in store: " + pod_key};
                 }
+                // Never rebind a replacement Pod or undo a bind, terminal
+                // status or deletion that won the race with this pass.
+                if (observed_version && observed_version != version) {
+                    if (read_version) *read_version = 0;
+                    return {false, "", "Pod changed during scheduling"};
+                }
                 if (read_version) *read_version = version;
                 const std::string stored = pod_json;
 
-                result = evaluate_and_bind_manifest(pod_json, pod_key);
+                result = evaluate_and_bind_manifest(pod_json, &event, pod_key);
                 // Still unschedulable for the same reasons: nothing to write
-                if (!result.scheduled && pod_json == stored) return result;
-
-                uint64_t next_ver = 0;
-                put_s = store_.put_extended(pod_key, pod_json, true, true, version, &next_ver);
+                if (!result.scheduled && pod_json == stored) {
+                    put_s = storage::Status::Ok();
+                } else {
+                    // Keep the version the attempt evaluated. Clearing a
+                    // vanished node changes the Pod and makes it eligible
+                    // for the next pass without waiting for backoff.
+                    put_s = store_.put_extended(pod_key, pod_json, true, true, version, nullptr);
+                }
             }
 
             if (put_s.ok()) {
+                record_decision(event);
                 return result;
             }
             if (put_s.code != storage::StatusCode::VersionConflict) {
@@ -718,6 +745,9 @@ private:
             bool is_daemon = models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset", "") == "true");
             if (is_daemon && !assigned_node.empty() && assigned_node != "<none>") return true;
             if (meta && !meta->get_string("deletionTimestamp", "").empty()) return true; // being torn down
+            const auto* status = doc.get("status");
+            const std::string phase = status ? status->get_string("phase", "") : "";
+            if (phase == "Succeeded" || phase == "Failed") return true;
 
             // Unbound (new, or evicted by NodeLifecycleController), or bound to a
             // node deleted from /registry/nodes/: evict and re-schedule. A bound
@@ -736,7 +766,7 @@ private:
                 continue;
             }
             uint64_t version = 0;
-            const ScheduleResult r = schedule_key(key, &version);
+            const ScheduleResult r = schedule_key(key, &version, pod_version);
             if (r.scheduled || version == 0) continue;
             Attempt& a = attempts_[key];
             a.delay_ms = a.delay_ms ? std::min(a.delay_ms * 2, config_.backoff_max_ms) : config_.backoff_initial_ms;
@@ -766,9 +796,20 @@ private:
         }
     }
 
-    // `dry`: the choice only, the manifest is left as it is and no event recorded
-    ScheduleResult evaluate_and_bind_manifest(std::string& in_out_pod_json, const std::string& exclude_pod_key = "",
-                                              const std::string& exclude_node = "", bool dry = false) {
+    void record_decision(const api::EventSpec& event) {
+        if (event.reason.empty()) return;
+        try {
+            events_.record(event);
+        } catch (const std::bad_alloc&) {
+            // A best-effort Event must not turn a successful write into a
+            // failed create as observed by a client or workload controller.
+        }
+    }
+
+    // Without an event this is a preview. Build the Event here, then let
+    // the caller publish it only after a successful store operation.
+    ScheduleResult evaluate_and_bind_manifest(std::string& in_out_pod_json, api::EventSpec* event,
+                                              const std::string& exclude_pod_key = "", const std::string& exclude_node = "") {
         models::JsonValue pod_doc;
         std::string err;
         if (!models::parse_json(in_out_pod_json, pod_doc, err) || !pod_doc.is_object()) {
@@ -870,7 +911,7 @@ private:
                 for (size_t k = 0; k < parts.size(); ++k) message += (k ? ", " : "") + parts[k];
                 message += ".";
             }
-            if (dry) return {false, "", message};
+            if (!event) return {false, "", message};
             models::JsonValue* spec = pod_doc.get_mut("spec");
             if (spec) spec->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, "", {}, {}});
 
@@ -913,7 +954,7 @@ private:
 
             in_out_pod_json = pod_doc.to_string();
             {
-                api::EventSpec ev;
+                auto& ev = *event;
                 const models::JsonValue* pmeta = pod_doc.get("metadata");
                 ev.involved.kind = "Pod";
                 ev.involved.name = pmeta ? pmeta->get_string("name", "") : "";
@@ -923,7 +964,6 @@ private:
                 ev.message = message;
                 ev.warning = true;
                 ev.component = "default-scheduler";
-                events_.record(ev);
             }
             return {false, "", message};
         }
@@ -935,7 +975,7 @@ private:
         });
 
         const Candidate& winner = qualified.front();
-        if (dry) return {true, winner.name, ""};
+        if (!event) return {true, winner.name, ""};
 
         // Mutate spec.nodeName
         models::JsonValue* spec = pod_doc.get_mut("spec");
@@ -969,7 +1009,7 @@ private:
         status_val.remove("containerStatuses");
 
         {
-            api::EventSpec ev;
+            auto& ev = *event;
             const models::JsonValue* pmeta = pod_doc.get("metadata");
             std::string pname = pmeta ? pmeta->get_string("name", "") : "";
             std::string pns = pmeta ? pmeta->get_string("namespace", "default") : "default";
@@ -980,7 +1020,6 @@ private:
             ev.reason = "Scheduled";
             ev.message = "Successfully assigned " + pns + "/" + pname + " to " + winner.name;
             ev.component = "default-scheduler";
-            events_.record(ev);
         }
 
         pod_doc.set("status", std::move(status_val));

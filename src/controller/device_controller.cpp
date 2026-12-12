@@ -587,11 +587,18 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     const std::string desired = pod_json(d, node, hash);
     if (!pod) {
         std::string bound = desired;
-        if (scheduler_) scheduler_->schedule_pod_manifest(bound);
-        if (store_.put(kPodPrefix + d.ns + "/" + pod_name, bound, false).ok()) {
+        const std::string key = kPodPrefix + d.ns + "/" + pod_name;
+        auto result = scheduler_ ? scheduler_->create_pod(key, bound) : store_.put(key, bound, false);
+        if (result.ok()) {
             event(d, "SuccessfulCreate", "Created driver pod: " + pod_name, false);
             if (on_demand) event(d, "Activated", has_subscriber ? "a pod subscribes to device." + d.name : "the Device is in use", false);
             created = true;
+        } else {
+            const std::string why = "Could not create driver pod: " + result.message;
+            event(d, "FailedCreate", why, true);
+            trigger_.wake_at(now + 5000);
+            finish("Pending", why);
+            return;
         }
         finish("Pending", message.empty() ? "driver pod " + pod_name + " created" : message);
         return;

@@ -257,6 +257,66 @@ void test_node_failure_and_reconciliation() {
     std::cout << "[PASS] test_node_failure_and_reconciliation" << std::endl;
 }
 
+static void test_simultaneous_placements() {
+    StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = create_radix_store(opts);
+    const std::string node = R"({"kind":"Node","metadata":{"name":"board"},"status":{
+        "conditions":[{"type":"Ready","status":"True"}],"allocatable":{"memory":"64Ki","esp32.io/gpio":"2"}}})";
+    assert(store->put("/registry/nodes/board", node, false).ok());
+    auto sched = create_scheduler(*store);
+    constexpr int count = 16;
+    const std::string prefix = "/registry/pods/default/";
+    auto manifest = [](const std::string& name) {
+        return R"({"kind":"Pod","metadata":{"namespace":"default","name":")" + name +
+               R"("},"spec":{"containers":[{"resources":{"requests":{"memory":"32Ki","esp32.io/gpio":"1"}}}]}})";
+    };
+    std::atomic<int> waiting{0};
+    std::vector<std::thread> producers;
+    for (int i = 0; i < count; ++i) {
+        producers.emplace_back([&, i] {
+            const auto name = "p-" + std::to_string(i);
+            auto pod = manifest(name);
+            ++waiting;
+            while (waiting.load() != count) std::this_thread::yield();
+            uint64_t version = 0;
+            assert(sched->create_pod(prefix + name, pod, &version).ok());
+            assert(version > 0);
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    std::vector<std::string> pods, events;
+    store->list(prefix, pods);
+    store->list("/registry/events/", events);
+    assert(pods.size() == count && events.size() == count);
+    int bound = 0;
+    for (const auto& pod : pods) {
+        if (pod.find(R"("nodeName":"board")") != std::string::npos) ++bound;
+        else assert(pod.find(R"("reason":"Unschedulable")") != std::string::npos);
+    }
+    assert(bound == 2);
+
+    // Neither a duplicate create nor its scheduling decision is published.
+    auto duplicate = manifest("p-0");
+    const uint64_t before = store->current_version();
+    assert(sched->create_pod(prefix + "p-0", duplicate).code == StatusCode::AlreadyExists);
+    assert(store->current_version() == before);
+}
+
+static void test_terminal_pods_stay_terminal() {
+    StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = create_radix_store(opts);
+    auto sched = create_scheduler(*store);
+    for (const std::string phase : {"Succeeded", "Failed"}) {
+        auto pod = R"({"metadata":{"name":"done"},"spec":{"nodeName":"gone"},"status":{"phase":")" + phase + R"("}})";
+        assert(store->put("/registry/pods/default/done", pod, true).ok());
+        const auto version = store->current_version();
+        sched->reconcile_cluster();
+        assert(store->current_version() == version);
+    }
+}
+
 int main() {
     std::cout << "========================================================" << std::endl;
     std::cout << "  Kube32 Scheduler Edge Case Tests                    " << std::endl;
@@ -266,6 +326,8 @@ int main() {
     test_capacity_exhaustion_boundary();
     test_occ_atomic_binding();
     test_node_failure_and_reconciliation();
+    test_simultaneous_placements();
+    test_terminal_pods_stay_terminal();
 
     std::cout << "========================================================" << std::endl;
     std::cout << "  Scheduler Edge Case Tests Completed                 " << std::endl;

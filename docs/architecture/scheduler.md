@@ -14,7 +14,9 @@ The Deployment, DaemonSet and Job, Device and Checkpoint controllers watch the o
 
 ## Scheduler
 
-The scheduler binds pods created without `spec.nodeName` during the create request. Pods created with `nodeName` set skip the scheduler. A loop binds the other unbound pods, and pods whose node was deleted, as kube-scheduler's queue does:
+The scheduler binds pods created without `spec.nodeName` during the create request. It holds the same lock across selection and insertion for API requests, Deployments, Jobs, DaemonSets and Devices. Each decision sees the reservations made by earlier creates. A successful insert publishes the corresponding scheduling event. A Pod submitted with `nodeName` set bypasses selection and capacity checks. Use a node selector to keep those checks.
+
+The scheduling loop handles unbound pods and pods whose node was deleted. It skips completed and terminating pods and checks the resource version before acting on a queued pod.
 
 - It tries a pod that it has not tried yet, or one that changed since its last attempt, at its next pass.
 - It tries a pod that did not fit again after a change that can make it fit: a pod created, changed or deleted, or a Node whose labels, spec, `Ready` condition or resources change. Node heartbeats that change nothing else are not such a change.

@@ -195,7 +195,14 @@ public:
     // Evaluates a pod and updates store atomically
     virtual ScheduleResult schedule_pod(const std::string& pod_name, const std::string& pod_namespace) = 0;
 
-    // Synchronously evaluates and mutates pod manifest in-place before initial store insertion
+    // Choose a node and insert the Pod under the same lock as other
+    // bindings. An unschedulable Pod is still stored, with its condition.
+    // A pre-bound API Pod bypasses selection but serializes its insertion.
+    virtual storage::Status create_pod(const std::string& key, std::string& manifest,
+                                       uint64_t* version = nullptr, bool bind = true) = 0;
+
+    // Evaluates and mutates a manifest in place, without reserving capacity.
+    // Use create_pod for new Pods and pick_node for a read-only preview.
     virtual ScheduleResult schedule_pod_manifest(std::string& in_out_pod_json) = 0;
 
     // The node a binding of the pod would choose, never `exclude_node`

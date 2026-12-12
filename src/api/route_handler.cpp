@@ -52,6 +52,14 @@ struct RequestScope {
 
 bool dry_run() { return t_request && t_request->dry_run; }
 
+bool valid_resource_segment(std::string_view name, size_t limit = 253) {
+    if (name.empty() || name.size() > limit || name == "." || name == "..") return false;
+    for (unsigned char c : name) {
+        if (c <= 32 || c == 127 || c == '/' || c == '%' || c == '?' || c == '#') return false;
+    }
+    return true;
+}
+
 // A store write that did not happen, as kube-apiserver reports it: a full
 // object store is a 500 with the reason, a lost race on create a 409.
 HttpResponse store_failure(const storage::Status& s, const std::string& plural, const std::string& name) {
@@ -1457,6 +1465,7 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
 }
 
 HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
+    (void)arena;
     std::string name(match.resource_name);
 
     if (match.category == RouteCategory::NodesCollection) {
@@ -1511,9 +1520,8 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
                 return make_status(400, "BadRequest", "Node is invalid: metadata.name is required");
             }
 
-            char* nkey_buf = static_cast<char*>(arena.allocate(128, 4));
-            int nklen = snprintf(nkey_buf, 128, "/registry/nodes/%.*s", static_cast<int>(node_name.size()), node_name.data());
-            std::string key(nkey_buf, nklen > 0 ? static_cast<size_t>(nklen) : 0);
+            if (!valid_resource_segment(node_name)) return make_status(422, "Invalid", "Invalid Node metadata.name");
+            const std::string key = "/registry/nodes/" + node_name;
 
             std::string existing;
             if (store_.get(key, existing).ok()) {
@@ -1556,9 +1564,8 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         return make_status(405, "MethodNotAllowed", "POST not allowed on resource instance " + req.path);
     }
 
-    char* key_buf = static_cast<char*>(arena.allocate(128, 4));
-    int klen = snprintf(key_buf, 128, "/registry/nodes/%.*s", static_cast<int>(match.resource_name.size()), match.resource_name.data());
-    std::string key(key_buf, klen > 0 ? static_cast<size_t>(klen) : 0);
+    if (!valid_resource_segment(name)) return make_status(422, "Invalid", "Invalid Node name");
+    const std::string key = "/registry/nodes/" + name;
 
     if (req.method == HttpMethod::Put) {
         if (req.body.empty()) {
@@ -1678,6 +1685,7 @@ static void omit_inline_images(const HttpRequest& req, std::vector<std::string>&
 }
 
 HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
+    (void)arena;
     if (match.category == RouteCategory::PodsClusterCollection) {
         if (req.method == HttpMethod::Head) {
             HttpResponse resp;
@@ -1723,6 +1731,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
     }
 
     std::string ns = match.namespace_name.empty() ? "default" : std::string(match.namespace_name);
+    if (!valid_resource_segment(ns, 63)) return make_status(422, "Invalid", "Invalid Pod namespace");
 
     if (match.category == RouteCategory::PodsNsCollection) {
         if (req.method == HttpMethod::Head) {
@@ -1787,11 +1796,10 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return make_status(400, "BadRequest", "Pod is invalid: spec.containers: Required value");
             }
 
-            char* pkey_buf = static_cast<char*>(arena.allocate(128, 4));
-            int pklen = snprintf(pkey_buf, 128, "/registry/pods/%.*s/%.*s",
-                                 static_cast<int>(ns.size()), ns.data(),
-                                 static_cast<int>(pod_name.size()), pod_name.data());
-            std::string key(pkey_buf, pklen > 0 ? static_cast<size_t>(pklen) : 0);
+            if (!valid_resource_segment(pod_name) ||
+                (!meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
+                return make_status(422, "Invalid", "Pod metadata must match the request path");
+            const std::string key = "/registry/pods/" + ns + "/" + pod_name;
 
             std::string existing;
             if (store_.get(key, existing).ok()) {
@@ -1805,6 +1813,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             // Namespace, uid and creationTimestamp are the API server's to set
             ResourceInfo pinfo;
             resource_info(RouteCategory::PodsNsCollection, pinfo);
+            auto* new_meta = doc.get_mut("metadata");
+            for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion"}) new_meta->remove(field);
             stamp_new_object(doc, ns, pinfo);
             if (!doc.get("status")) {
                 models::JsonValue st;
@@ -1820,19 +1830,16 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 
             std::string pod_json = doc.to_string();
 
-            // Run autonomous scheduler if pod does not already have an assigned node
-            if (scheduler_ && !dry_run()) {
-                if (explicit_node.empty() || explicit_node == "<none>") {
-                    scheduler_->schedule_pod_manifest(pod_json);
-                }
-            }
-
-            if (storage::Status ps = store_.put(key, pod_json, false); !ps.ok()) return store_failure(ps, "pods", pod_name);
+            uint64_t version = 0;
+            const bool schedule = explicit_node.empty() || explicit_node == "<none>";
+            auto ps = scheduler_ && !dry_run() ? scheduler_->create_pod(key, pod_json, &version, schedule)
+                                               : store_.put_extended(key, pod_json, false, true, 0, &version);
+            if (!ps.ok()) return store_failure(ps, "pods", pod_name);
 
             HttpResponse resp;
             resp.status_code = 201;
             resp.content_type = "application/json";
-            resp.body = pod_json;
+            resp.body = dry_run() ? std::move(pod_json) : storage::inject_resource_version(pod_json, version);
             return resp;
         } else if (req.method == HttpMethod::Put) {
             return make_status(405, "MethodNotAllowed", "PUT not allowed on collection endpoint " + req.path);
@@ -1847,11 +1854,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
     }
 
     std::string name(match.resource_name);
-    char* key_buf = static_cast<char*>(arena.allocate(128, 4));
-    int klen = snprintf(key_buf, 128, "/registry/pods/%.*s/%.*s",
-                        static_cast<int>(ns.size()), ns.data(),
-                        static_cast<int>(name.size()), name.data());
-    std::string key(key_buf, klen > 0 ? static_cast<size_t>(klen) : 0);
+    if (!valid_resource_segment(name)) return make_status(422, "Invalid", "Invalid Pod name");
+    const std::string key = "/registry/pods/" + ns + "/" + name;
 
     if (req.method == HttpMethod::Put) {
         if (req.body.empty()) {

@@ -169,8 +169,8 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     st.set("phase", jstr("Pending"));
     pod.set("status", std::move(st));
     std::string pod_json = pod.to_string();
-    if (scheduler_) scheduler_->schedule_pod_manifest(pod_json);
-    return store_.put("/registry/pods/" + ns + "/" + pod_name, pod_json, false);
+    const std::string key = "/registry/pods/" + ns + "/" + pod_name;
+    return scheduler_ ? scheduler_->create_pod(key, pod_json) : store_.put(key, pod_json, false);
 }
 
 storage::Status DeploymentController::delete_pod(const PodView& pod, bool& terminating) {
