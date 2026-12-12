@@ -995,6 +995,13 @@ FAKE_FIRMWARE_KUBECTL = textwrap.dedent('''\
             st["rollout"] = None
             save()
             print("{}")
+        elif verb == "replace":
+            ro = json.loads(body)
+            if ro["metadata"] != st["rollout"]["metadata"]:
+                fail("Error from server (Conflict): rollout identity changed")
+            st["rollout"] = ro
+            save()
+            print(json.dumps(ro))
     elif url.path == "/apis/kube32.io/v1/firmwarerollouts" and verb == "create":
         st["rollout"] = json.loads(body)
         save()
@@ -1173,6 +1180,40 @@ class TestFirmware(TempDirCase):
         self.assertEqual(self.calls("delete")[-1]["path"], "/apis/kube32.io/v1/firmwarerollouts/firmware")
         rc, _, err = self.fw("rollout", "--no-wait", "--sha256", "0" * 64)
         self.assertEqual(rc, 1)
+
+    def test_rollout_selection_pause_resume(self):
+        st, sha = self.staged(firmware_image("v2"), "v2")
+        self.set_state(staged=st, rollout={"status": {"phase": "Complete"}})
+        # Older servers ignore unknown spec fields. Never send an accidental
+        # fleet-wide update or even delete the old result in that case.
+        for opts in (("--paused",), ("--selector", "chip=s3"), ("--selector", ""),
+                     ("-l", "chip"), ("-l", "a=b,a=c"), ("-l", "key=a="),
+                     ("--node-timeout", "0"), ("--node-timeout", "-1"), ("--node-timeout", "2147483648")):
+            rc, _, err = self.fw("rollout", "--no-wait", *opts)
+            self.assertEqual(rc, 1, err)
+        self.assertFalse(self.calls("create") or self.calls("delete"))
+        st["rolloutFeatures"] = ["nodeSelector", "paused", "podDisruptionBudget"]
+        self.set_state(staged=st)
+        rc, out, err = self.fw("rollout", "--paused", "-l", "kube32.io/chip=esp32s3,ring=canary",
+                               "--selector", "node-role.kubernetes.io/worker=")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("created paused", out)
+        ro = self.get_state()["rollout"]
+        self.assertEqual(ro["spec"], {"sha256": sha, "paused": True, "nodeSelector": {
+            "kube32.io/chip": "esp32s3", "ring": "canary", "node-role.kubernetes.io/worker": ""}})
+        ro["status"] = {"phase": "Paused", "targets": {"w2": "worker2", "w1": "worker1"}}
+        ro["metadata"].update({"uid": "rollout-id", "resourceVersion": "28"})
+        self.set_state(staged=st, rollout=ro)
+        self.assertIn("selected nodes: w1, w2", self.fw("status")[1])
+        self.assertEqual(self.fw("resume")[0], 0)
+        self.assertFalse(self.get_state()["rollout"]["spec"]["paused"])
+        self.assertEqual(self.fw("pause")[0], 0)
+        self.assertEqual(self.fw("pause")[0], 0)
+        self.assertEqual(len(self.calls("replace")), 2)
+        self.assertEqual(self.get_state()["rollout"], ro)
+        self.set_state(staged=st, rollout={"status": {"phase": "Failed"}})
+        self.assertEqual(self.fw("resume")[0], 1)
+        self.assertEqual(len(self.calls("replace")), 2)
 
     def test_rollout_failure_status_and_abort(self):
         st, sha = self.staged(firmware_image("v3"), "v3")

@@ -9,7 +9,8 @@ import time
 import unittest
 import urllib.request
 
-from kube32_under_test import REPO, find_sim, free_port
+from kube32_under_test import REPO, cli_command, find_sim, free_port
+from test_kube32_cli import firmware_image
 
 
 @unittest.skipUnless(find_sim() and shutil.which("kubectl"), "requires kube32-sim and kubectl")
@@ -64,6 +65,53 @@ class Simulator(unittest.TestCase):
 
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
+
+    def test_canary_firmware(self):
+        def firmware(*args):
+            result = subprocess.run([*cli_command(), "firmware", *args, "--server", self.api],
+                                    env=self.env, text=True, capture_output=True, timeout=35)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def versions():
+            nodes = json.loads(self.kubectl("get", "nodes", "-o", "json"))["items"]
+            return {n["metadata"]["name"]: n["metadata"]["annotations"]["kube32.io/firmware-sha256"] for n in nodes}
+
+        def phase(value, timeout=30):
+            self.kubectl("wait", "--for=jsonpath={.status.phase}=" + value, "fwr/firmware", "--timeout=%ds" % timeout)
+
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("label", "node/board-b", "ring=canary")
+        before = versions()
+        with tempfile.NamedTemporaryFile(suffix=".bin") as image:
+            image.write(firmware_image("canary-v2", size=30000))
+            image.flush()
+            firmware("push", image.name)
+        firmware("rollout", "--selector", "ring=canary", "--paused")
+        phase("Paused")
+        self.assertIn("selected nodes: board-b", firmware("status"))
+        self.kubectl("label", "node/board-c", "ring=canary")
+        self.assertEqual(versions(), before)
+        firmware("resume")
+        # Confirmation includes 30 seconds of uninterrupted Ready heartbeats.
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            ro = json.loads(self.kubectl("get", "fwr/firmware", "-o", "json"))
+            if ro["status"]["phase"] in ("Failed", "Complete"):
+                break
+            time.sleep(1)
+        self.assertEqual(ro["status"]["phase"], "Complete", ro["status"])
+        self.assertEqual(ro["status"]["updatedNodes"], 1)
+        self.assertNotEqual(ro["spec"]["sha256"], before["board-b"])
+        before["board-b"] = ro["spec"]["sha256"]
+        self.assertEqual(versions(), before)
+        # A second operation replaces a terminal rollout by UID/version.
+        firmware("rollout", "-l", "kubernetes.io/hostname=board-c", "--paused")
+        phase("Paused")
+        self.assertIn("selected nodes: board-c", firmware("status"))
+        firmware("abort")
+        self.assertIn("rollout: none", firmware("status"))
+        self.assertEqual(versions(), before)
 
     def test_pod_affinity(self):
         sample = os.path.join(REPO, "examples", "pod-affinity.yaml")

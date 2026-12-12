@@ -9,7 +9,8 @@
                                             (a mounted card with --to, or a node's card over the network with --node)
     kube32 push    <file|dir>               upload a file or directory tree to a node's storage (kube32/<path>) through the API server
     kube32 firmware push <firmware.bin>     stage a firmware image on the control plane
-    kube32 firmware rollout                 update every node to the staged image, one at a time
+    kube32 firmware rollout                 update selected nodes to the staged image, one at a time
+    kube32 firmware pause|resume            hold or resume assignments between nodes
     kube32 firmware status|abort|info       the rollout and each node's firmware; stop a rollout; read an image file
     kube32 devices [<name>...]              every Device with the latest reading of its driver (starts Idle ones)
     kube32 mcp                              a Model Context Protocol server: AI agents read and operate Devices
@@ -43,7 +44,8 @@ from . import common, version
 from .build import cmd_build, cmd_check
 from .cluster import cmd_checkpoint, cmd_checkpoints, cmd_devices
 from .common import EXIT_CODES_HELP, EXIT_INPUT, EXIT_OK, EXIT_USAGE, err_exit
-from .firmware import cmd_firmware_abort, cmd_firmware_discard, cmd_firmware_info, cmd_firmware_push, cmd_firmware_rollout, cmd_firmware_status
+from .firmware import (cmd_firmware_abort, cmd_firmware_discard, cmd_firmware_info, cmd_firmware_pause, cmd_firmware_push,
+                       cmd_firmware_rollout, cmd_firmware_status)
 from .kube import kubectl_base, kubectl_flags, kubectl_missing
 from .wasm import HARDWARE_ORDER
 from .pods import cmd_deploy, cmd_embed, cmd_push, cmd_sd_push
@@ -200,7 +202,7 @@ def build_parser(prog="kube32"):
     kubectl_flags(u)
     u.set_defaults(func=cmd_push)
 
-    fw = sub.add_parser("firmware", help="stage a firmware image on the control plane and roll it out to every node")
+    fw = sub.add_parser("firmware", help="stage a firmware image on the control plane and roll it out to selected boards")
     fws = fw.add_subparsers(dest="firmware_command")
     fp = fws.add_parser("push", help="upload firmware.bin into the control plane's update slot, in ranges (resumes an interrupted upload)")
     fp.add_argument("file", help="the image, e.g. .pio/build/esp32s3/firmware.bin")
@@ -208,7 +210,10 @@ def build_parser(prog="kube32"):
     fp.add_argument("--retries", type=int, default=5, help="failed requests in a row before giving up (default 5)")
     kubectl_flags(fp)
     fp.set_defaults(func=cmd_firmware_push)
-    fr = fws.add_parser("rollout", help="update every node to the staged image: workers one at a time, then the control plane")
+    fr = fws.add_parser("rollout", help="update matching workers one at a time, then the control plane if selected")
+    fr.add_argument("-l", "--selector", action="append", default=[], metavar="KEY=VALUE",
+                    help="match Node labels (repeat or separate with commas, defaults to all nodes)")
+    fr.add_argument("--paused", action="store_true", help="check the selection and return before assigning any node")
     fr.add_argument("--sha256", help="refuse unless this is the staged image")
     fr.add_argument("--node-timeout", type=int, help="seconds a node has to switch to the image and confirm it (default 900)")
     fr.add_argument("--no-wait", action="store_true", help="start the rollout and return")
@@ -216,6 +221,11 @@ def build_parser(prog="kube32"):
     fr.add_argument("--interval", type=float, default=5.0, help="seconds between status reads while waiting (default 5)")
     kubectl_flags(fr)
     fr.set_defaults(func=cmd_firmware_rollout)
+    for action, help_text in (("pause", "hold the next board while the current update finishes"),
+                              ("resume", "allow the controller to assign the next board")):
+        change = fws.add_parser(action, help=help_text)
+        kubectl_flags(change)
+        change.set_defaults(func=cmd_firmware_pause)
     fs = fws.add_parser("status", help="the staged image, the rollout and each node's firmware")
     kubectl_flags(fs)
     fs.set_defaults(func=cmd_firmware_status)

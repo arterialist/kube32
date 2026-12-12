@@ -1,6 +1,6 @@
 # Firmware updates
 
-The cluster updates the firmware of its own boards. You stage one image on the control plane. A rollout then updates every node in turn, starting with workers one at a time and ending with the control plane. Each node writes the image to its second app slot, checks the SHA-256, switches its boot slot, and reboots. The target image confirms itself only after the node reports Ready for 30 seconds. A reset before confirmation, or a failure to reach the API server, causes the bootloader to revert to the previous image. The rollout stops at the first node that fails.
+The cluster updates the firmware of its own boards. You stage one image on the control plane. A rollout updates selected workers one at a time, then the control plane if it is selected. With no selector it includes every registered Node. Each node writes the image to its second app slot, checks the SHA-256, switches its boot slot, and reboots. The target image confirms itself only after the node reports Ready for 30 seconds. A reset before confirmation, or a failure to reach the API server, causes the bootloader to revert to the previous image. The rollout stops at the first node that fails.
 
 ```
 kube32 firmware push .pio/build/esp32s3/firmware.bin
@@ -9,9 +9,36 @@ kube32 firmware rollout
 
 ## Fleet compatibility
 
-One rollout carries one image for the whole cluster. Before assigning it to the first worker, the controller checks the reported update capacity of every node that needs the image. On an ESP32 control plane the controller also compares the ESP-IDF chip targets. The rollout fails with the incompatible node in `status.node` and an explanation in `status.message`.
+Each rollout carries one image. Before assigning it to the first worker, the controller checks the reported update capacity of every selected Node that needs the image. On an ESP32 control plane the controller also compares the ESP-IDF chip targets. The rollout fails with the incompatible node in `status.node` and an explanation in `status.message`.
 
 An older kubelet can lack these annotations. Its local checks still apply when it receives the image. Confirm board profiles and partition layouts before updating. The 4 MB ESP32-C3 layout has just one app slot. Update it over USB. The app slot is also unavailable for blob storage.
+
+## Canary updates in a mixed cluster
+
+For example, label one ESP32-S3 worker, stage an S3 image and inspect the exact selection before allowing the first reboot. The ESP-IDF build target appears in the Node label `kube32.io/chip`. Older workers can be selected by hostname or an operator-managed label.
+
+```bash
+kubectl get nodes -L kube32.io/chip,kube32.io/board
+kubectl label node esp32-node-02 ring=canary
+kube32 firmware push .pio/build/esp32s3/firmware.bin
+kube32 firmware rollout -l kube32.io/chip=esp32s3,ring=canary --paused
+kubectl wait --for=jsonpath='{.status.phase}'=Paused fwr/firmware --timeout=60s
+kube32 firmware status
+kube32 firmware resume
+kubectl get firmwarerollouts -w
+```
+
+Use `-l KEY=VALUE` or `--selector KEY=VALUE`. Repeat the flag or separate entries with commas. Every label must match. An empty value matches a label such as `node-role.kubernetes.io/worker=`. An empty selector map, an unknown spec field or an invalid timeout yields HTTP 422. A selector that matches no board fails the rollout. The CLI checks the control plane's advertised features before sending a selector or pause. For direct API use, check `status.rolloutFeatures` on the staged image first. Older controllers can ignore these fields and start a fleet-wide update.
+
+When the controller first evaluates the rollout it records the selected names and UIDs in `status.targets`. A board joining later or gaining a label stays outside the rollout. Losing a selected Node, changing its UID or removing a required label stops the rollout. A controller restart retains the selection and the current board. The SHA-256 and selector are immutable. To expand a successful canary, start another rollout with `kube32 firmware rollout -l kube32.io/chip=esp32s3`. Confirmed boards already running that image are counted without another reboot.
+
+`kube32 firmware pause` lets an assigned board finish and holds the next assignment. The controller continues to watch the current board for failure or timeout. Use `kube32 firmware resume` to release the hold. A paused rollout retains the staged image. `kube32 firmware abort` deletes the rollout and withdraws pending targets. A board that already switched slots still has to confirm or roll back.
+
+## Availability during maintenance
+
+Before a new assignment, the controller waits for the board to be Ready and evaluates every applicable [PodDisruptionBudget](api-reference.md#poddisruptionbudget) against the loss of **all** matching healthy Pods on that board. If three replicas are healthy and two must remain available, a board hosting two replicas must wait. `status.phase` becomes `Blocked` and `status.message` names the budget or readiness check. The controller retries automatically. Restore the missing replicas or [spread them across boards](architecture/scheduler.md#spread-replicas-across-boards) to make room.
+
+The reservation starts when the controller sets the firmware target. A concurrent drain sees that reservation even while the board is downloading. The scheduler skips boards with pending updates. Explicit Pod bindings through `spec.nodeName` bypass scheduling. Firmware maintenance does not move Pods, create extra replicas or keep a single control plane reachable during its own reboot. Use a [drain](operations.md#draining-a-board) first when a workload needs migration.
 
 ## Partition layout
 
@@ -47,7 +74,7 @@ Any later USB flash with `scripts/flash.sh` also erases `otadata`. The board the
 
 ## Staging an image
 
-`kube32 firmware push <firmware.bin>` uploads the image through the API server to the passive app slot on the control plane. It sends 16 KiB ranges by default (`--chunk`). The control plane holds one range in memory while writing it to flash. Each range stays under the 60 KiB request limit of `kube32 gateway`, so the command works over both USB serial and Wi-Fi. An interrupted upload resumes at the byte the control plane reports. Running the command again continues an unfinished upload of the same image. The control plane hashes the incoming data, compares the SHA-256 with the value from the CLI, and verifies that the slot holds a bootable image. The staged image survives a control plane restart.
+`kube32 firmware push <firmware.bin>` uploads the image through the API server to the passive app slot on the control plane. It sends 16 KiB ranges by default (`--chunk`). The control plane streams each range through its HTTP buffer into flash. Each range stays under the 60 KiB request limit of `kube32 gateway`, so the command works over both USB serial and Wi-Fi. An interrupted upload resumes at the byte the control plane reports. Running the command again continues an unfinished upload of the same image. The control plane verifies that the slot holds a bootable image and compares the SHA-256 read back from flash with the digest supplied by the CLI. The staged image survives a control plane restart.
 
 You cannot stage an image while a rollout is in progress.
 
@@ -55,16 +82,16 @@ You cannot stage an image while a rollout is in progress.
 
 ## Rolling out
 
-`kube32 firmware rollout` creates a `FirmwareRollout` named `firmware` for the staged image and watches it until completion or failure (`--no-wait` returns immediately). The rollout controller on the control plane iterates through the nodes. It updates workers first in alphabetical order and updates the control plane last. On the first node that has not confirmed the target image, the controller sets the `kube32.io/firmware` annotation to the image SHA-256:
+`kube32 firmware rollout` creates a `FirmwareRollout` named `firmware` for the staged image and watches it until completion or failure (`--no-wait` returns immediately). The rollout controller visits selected workers in alphabetical order and the selected control plane last. On the first node that has not confirmed the target image, the controller sets the `kube32.io/firmware` annotation to the image SHA-256:
 
-1. The kubelet reads the staged image size from the control plane. Between pod syncs, it downloads the image into its passive slot in ranges (32 KiB per request with PSRAM, 16 KiB without) and hashes the data as it arrives. A board without PSRAM streams the download through the 2 KiB HTTP client buffer without allocating memory for the full image.
+1. The kubelet reads the staged image size from the control plane. Between pod syncs, it downloads the image into its passive slot in ranges (32 KiB per request with PSRAM, 16 KiB without) and checks the written slot on completion. A board without PSRAM streams the download through the 2 KiB HTTP client buffer without allocating memory for the full image.
 2. When the SHA-256 matches and the slot holds a bootable image, the kubelet sets that slot for the next boot and reboots the node.
 3. The bootloader boots the unconfirmed image. After the node registers and reports Ready in its heartbeats for 30 s without failing, the image confirms itself.
-4. The controller advances to the next node once the current node reports the image as confirmed.
+4. The controller advances to the next node once the current node reports Ready and the image is confirmed.
 
-Last, the control plane writes its object store journal and boots the image directly from the staging slot. It restores its state from the journal partition, confirms the image the same way, and marks the rollout complete.
+If selected, the control plane writes its object store journal and boots the image directly from the staging slot. It restores its state from the journal partition, confirms the image the same way, and marks the rollout complete.
 
-Each node has 15 minutes to confirm the target image (`kube32 firmware rollout --node-timeout <s>`, `spec.nodeTimeoutSeconds`).
+Each node has 15 minutes to confirm the target image (`kube32 firmware rollout --node-timeout <s>`, `spec.nodeTimeoutSeconds`). The timer starts at assignment. Time spent waiting for approval or availability before assignment is excluded. After a control-plane restart the timer starts again for the in-flight node.
 
 ## Rollback
 
@@ -128,11 +155,11 @@ Each [release](releases.md) publishes the application image as `kube32-firmware-
 
 | Request | Effect |
 | --- | --- |
-| `GET /apis/kube32.io/v1/firmware` | Returns the staged `FirmwareImage` with `status.phase` (`Empty`, `Receiving`, `Staged`, `Failed`), `sha256`, `size`, `received`, `version`, `slot`, `slotSize`, and `message` |
+| `GET /apis/kube32.io/v1/firmware` | Returns the staged `FirmwareImage` with `status.phase` (`Empty`, `Receiving`, `Staged`, `Failed`), `sha256`, `size`, `received`, `version`, `slot`, `slotSize`, `message` and `rolloutFeatures` |
 | `PUT /apis/kube32.io/v1/firmware/image?offset=<n>&size=<bytes>&sha256=<hex>` | Writes the request body at `offset`. Offset `0` starts an upload. Subsequent ranges must start at `received` (`409 Conflict` returns the expected offset). The server streams the body to flash, so ranges can be any size. Returns `422` if the SHA-256 or image check fails |
 | `GET /apis/kube32.io/v1/firmware/image?sha256=<hex>&offset=<n>&length=<n>` | Reads bytes from the staged image, up to 256 KiB per request. Returns `409` if a different image is staged |
 | `DELETE /apis/kube32.io/v1/firmware` | Discards the staged image (phase `Empty`). Returns `409` while a rollout is in progress or an upload is being written |
-| `/apis/kube32.io/v1/firmwarerollouts[/<name>]` | Manages `FirmwareRollout` resources (cluster-scoped, short name `fwr`): get, list, watch, create, update, patch, delete. Accepts `spec.sha256` (required) and `spec.nodeTimeoutSeconds`. The controller updates `status.phase` (`Progressing`, `Complete`, `Failed`), `version`, `node`, `updatedNodes`, `totalNodes`, and `message`. `Complete` and `Failed` are terminal states. Only one rollout runs at a time |
+| `/apis/kube32.io/v1/firmwarerollouts[/<name>]` | Manages `FirmwareRollout` resources (cluster-scoped, short name `fwr`): get, list, watch, create, update, patch, delete. Accepts `spec.sha256` (required), `spec.nodeSelector`, `spec.paused` and `spec.nodeTimeoutSeconds`. The controller owns `status.phase` (`Paused`, `Blocked`, `Progressing`, `Complete`, `Failed`), `observedGeneration`, `targets`, `version`, `node`, `updatedNodes`, `totalNodes` and `message`. `Complete` and `Failed` are terminal states. Only one rollout runs at a time |
 
 All firmware endpoints require standard API authentication.
 
@@ -142,7 +169,11 @@ kind: FirmwareRollout
 metadata:
   name: firmware
 spec:
-  sha256: 5e0c2a9d41f7...
+  sha256: 5e0c2a9d41f73140d4c89cd0f582b6f0e1eead671cabb88afa311433e0d958b5  # replace with the staged digest
+  nodeSelector:
+    kube32.io/chip: esp32s3
+    ring: canary
+  paused: true
   nodeTimeoutSeconds: 900
 ```
 

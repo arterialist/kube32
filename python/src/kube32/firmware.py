@@ -1,4 +1,4 @@
-"""`kube32 firmware`: stage an image on the control plane and roll it out to every node."""
+"""Stage an image and update selected boards one at a time."""
 import hashlib
 import json
 import sys
@@ -174,6 +174,10 @@ def print_firmware_status(args, staged=True):
         print("rollout: %s  %s (%s)  %s/%s nodes%s  %s" % (rs.get("phase", "Pending"), rs.get("version") or "-", short(ro.get("spec", {}).get("sha256")),
                                                          rs.get("updatedNodes", 0), rs.get("totalNodes", 0),
                                                          ("  node " + rs["node"]) if rs.get("node") else "", rs.get("message", "")))
+        if rs.get("targets"):
+            print("selected nodes: " + ", ".join(sorted(rs["targets"])))
+        if ro.get("spec", {}).get("paused") and rs.get("phase") == "Progressing":
+            print("pause requested after the current board finishes")
     else:
         print("rollout: none")
     rows = node_rows(args)
@@ -193,9 +197,50 @@ def cmd_firmware_status(args):
     return EXIT_OK
 
 
+def delete_rollout(args, ro):
+    meta = ro.get("metadata", {})
+    pre = {key: meta[key] for key in ("uid", "resourceVersion") if meta.get(key)}
+    body = json.dumps({"preconditions": pre}).encode() if pre else None
+    api_call(args, "delete", "%s/%s" % (ROLLOUTS_PATH, ROLLOUT_NAME), body)
+
+
+def cmd_firmware_pause(args):
+    paused = args.firmware_command == "pause"
+    try:
+        ro = get_rollout(args)
+        if not ro or (ro.get("status") or {}).get("phase") in ("Complete", "Failed"):
+            return err_exit("no active firmware rollout", EXIT_INPUT)
+        if "paused" not in (staged_status(args).get("rolloutFeatures") or []):
+            return err_exit("the control plane does not support pausing firmware rollouts", EXIT_INPUT)
+        if ro["spec"].get("paused", False) != paused:
+            ro["spec"]["paused"] = paused
+            # Carry the observed UID and resourceVersion through the PUT.
+            api_call(args, "replace", "%s/%s" % (ROLLOUTS_PATH, ROLLOUT_NAME), json.dumps(ro).encode())
+    except ApiError as e:
+        return err_exit(str(e), EXIT_KUBECTL)
+    print("pause requested before the next board" if paused else "firmware rollout resumed")
+    return EXIT_OK
+
+
 def cmd_firmware_rollout(args):
+    selector = {}
+    for group in args.selector:
+        for pair in group.split(","):
+            key, equal, value = pair.partition("=")
+            if not equal or not key or "=" in value or any(c.isspace() for c in pair) or key in selector:
+                return err_exit("--selector requires distinct KEY=VALUE pairs", EXIT_INPUT)
+            selector[key] = value
+    if args.node_timeout is not None and not 0 < args.node_timeout <= 2147483647:
+        return err_exit("--node-timeout must be a positive 32-bit integer", EXIT_INPUT)
+    if args.timeout <= 0 or args.interval < 0:
+        return err_exit("--timeout must be positive and --interval cannot be negative", EXIT_INPUT)
     try:
         st = staged_status(args)
+        # An older controller accepts unknown fields and would update
+        # every node, even on a supposedly paused canary.
+        features = st.get("rolloutFeatures") or []
+        if (selector and "nodeSelector" not in features) or (args.paused and "paused" not in features):
+            return err_exit("the control plane does not support the requested rollout options", EXIT_INPUT)
         if st.get("phase") != "Staged":
             return err_exit("no image is staged (phase %s): %s firmware push <firmware.bin> first" % (st.get("phase", "?"), common.PROG),
                             EXIT_INPUT)
@@ -208,15 +253,24 @@ def cmd_firmware_rollout(args):
             if phase not in ("Complete", "Failed"):
                 return err_exit("rollout %s is in progress (%s firmware status; %s firmware abort stops it)" % (ROLLOUT_NAME, common.PROG, common.PROG),
                                 EXIT_EXISTS)
-            api_call(args, "delete", "%s/%s" % (ROLLOUTS_PATH, ROLLOUT_NAME))
+            delete_rollout(args, ro)
         spec = {"sha256": sha}
+        if selector:
+            spec["nodeSelector"] = selector
+        if args.paused:
+            spec["paused"] = True
         if args.node_timeout:
             spec["nodeTimeoutSeconds"] = args.node_timeout
         manifest = {"apiVersion": "kube32.io/v1", "kind": "FirmwareRollout", "metadata": {"name": ROLLOUT_NAME}, "spec": spec}
-        api_call(args, "create", ROLLOUTS_PATH, json.dumps(manifest).encode())
+        created = api_call(args, "create", ROLLOUTS_PATH, json.dumps(manifest).encode())
+        uid = (created or {}).get("metadata", {}).get("uid")
     except ApiError as e:
         return err_exit(str(e), EXIT_KUBECTL)
-    print("rolling out %s (%s): workers one at a time, then the control plane" % (st.get("version") or "image", short(sha)))
+    scope = ", ".join("%s=%s" % item for item in selector.items()) if selector else "all nodes"
+    print("firmware %s (%s) for %s" % (st.get("version") or "image", short(sha), scope))
+    if args.paused:
+        print("created paused, check the selection with %s firmware status before resuming" % common.PROG)
+        return EXIT_OK
     if args.no_wait:
         print("follow it with: %s firmware status, kubectl get firmwarerollouts, kubectl get events" % common.PROG)
         return EXIT_OK
@@ -240,6 +294,8 @@ def cmd_firmware_rollout(args):
             last = line
         if not ro:
             return err_exit("the rollout was deleted", EXIT_KUBECTL)
+        if uid and ro.get("metadata", {}).get("uid") != uid:
+            return err_exit("the rollout was replaced", EXIT_ROLLOUT)
         if phase == "Complete":
             try:
                 print_firmware_status(args, staged=False)
@@ -253,10 +309,11 @@ def cmd_firmware_rollout(args):
 
 def cmd_firmware_abort(args):
     try:
-        if not get_rollout(args):
+        ro = get_rollout(args)
+        if not ro:
             print("no rollout")
             return EXIT_OK
-        api_call(args, "delete", "%s/%s" % (ROLLOUTS_PATH, ROLLOUT_NAME))
+        delete_rollout(args, ro)
     except ApiError as e:
         return err_exit(str(e), EXIT_KUBECTL)
     print("rollout deleted: nodes that have not switched yet keep their firmware")
