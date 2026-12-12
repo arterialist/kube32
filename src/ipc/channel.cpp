@@ -23,7 +23,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-static const char* TAG = "Kube32Ipc";
 #endif
 
 namespace kube32::ipc {
@@ -247,16 +246,20 @@ int32_t RingBuffer::pop(uint8_t* out_buf, size_t max_len, uint32_t timeout_ms, u
 }
 
 // =============================================================================
-// Transport Implementations: PeerUdpTransport (Host Sim)
+// UDP transport for host simulations and boards with an IP address
 // =============================================================================
 class PeerUdpTransport : public IChannelTransport {
 public:
     // Host simulations share one machine, so each node takes base_port + id;
     // boards have their own address and all listen on the base port.
-    PeerUdpTransport(uint32_t node_id, uint16_t base_port, bool fixed_port = false, size_t rx_stack = 32768)
-        : node_id_(node_id),
-          port_(fixed_port ? (base_port > 0 ? base_port : 7400) : (base_port > 0 ? (base_port + node_id) : (7400 + node_id))),
-          rx_stack_(rx_stack) {}
+    PeerUdpTransport(uint32_t node_id, uint16_t base_port)
+        : port_(base_port ? base_port : 7400) {
+#if !defined(KUBE32_TARGET_ESP32)
+        port_ += node_id;
+#else
+        (void)node_id;
+#endif
+    }
 
     ~PeerUdpTransport() override { stop(); }
 
@@ -284,7 +287,11 @@ public:
         running_.store(true);
         osal::Thread::Config cfg;
         cfg.name = "udp_ipc_rx";
-        cfg.stack_size = rx_stack_;
+#if defined(KUBE32_TARGET_ESP32)
+        cfg.stack_size = 4096;
+#else
+        cfg.stack_size = 32768;
+#endif
         rx_thread_ = std::make_unique<osal::Thread>();
         return rx_thread_->start(rx_thread_entry, this, cfg);
     }
@@ -337,9 +344,7 @@ private:
         }
     }
 
-    [[maybe_unused]] uint32_t node_id_;
     uint16_t port_;
-    size_t rx_stack_;
     osal::Socket sock_;
     std::atomic<bool> running_{false};
     std::unique_ptr<osal::Thread> rx_thread_;
@@ -442,7 +447,7 @@ volatile bool EspNowTransport::s_last_send_ok = false;
 // whichever transport the peer was discovered through.
 class DualTransport : public IChannelTransport {
 public:
-    DualTransport(uint32_t node_id, uint16_t udp_port) : udp_(node_id, udp_port, true, 4096) {}
+    DualTransport(uint32_t node_id, uint16_t udp_port) : udp_(node_id, udp_port) {}
     bool start() override {
         bool a = espnow_.start();
         bool b = udp_.start();
