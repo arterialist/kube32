@@ -40,8 +40,8 @@ enum class ScoringStrategy {
 
 struct SchedulerConfig {
     ScoringStrategy strategy{ScoringStrategy::LeastAllocated};
-    // The loop runs a pass after a pod changes or a Node changes what the
-    // filters read, at most every reconcile_interval_ms, and every
+    // The loop runs after a Pod or Namespace changes or a Node changes
+    // what the filters read, at most every reconcile_interval_ms, and every
     // resync_interval_ms without a change (kube-scheduler's 5 minutes: an
     // attempt costs about 0.3 s on the board). A pod that does not fit is
     // tried again after such a change once its back-off is over:

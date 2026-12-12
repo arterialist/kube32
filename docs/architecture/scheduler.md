@@ -19,13 +19,13 @@ The scheduler binds pods created without `spec.nodeName` during the create reque
 The scheduling loop handles unbound pods and pods whose node was deleted. It skips completed and terminating pods and checks the resource version before acting on a queued pod.
 
 - It tries a pod that it has not tried yet, or one that changed since its last attempt, at its next pass.
-- It tries a pod that did not fit again after a change that can make it fit: a pod created, changed or deleted, or a Node whose labels, spec, `Ready` condition or resources change. Node heartbeats that change nothing else are not such a change.
+- It tries a pod that did not fit again after a change that can make it fit: a Pod or Namespace created, changed or deleted, or a Node whose labels, spec, `Ready` condition or resources change. Node heartbeats that change nothing else are not such a change.
 - After each attempt that fails, a pod waits for its back-off before the next one: 1 s, doubled per attempt up to 10 s.
 - Without a change, it tries every pod that does not fit every 5 minutes.
 
 Passes are at least 3 s apart on hardware and `--reconcile-interval` apart on the simulator. An attempt that ends with the same verdict leaves the pod unchanged and records a `FailedScheduling` event.
 
-Each decision reads bound Pods in one pass, then parses and scores one Node at a time. For topology rules the scheduler keeps counts per board and domain. A Pod requesting peripherals also needs a temporary inventory per Node. Run `build/test_api_memory --placement` after a host build to measure temporary heap use. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods, or 32 KiB with two spread constraints and a pin claim. It excludes storage for the cluster itself. Larger individual manifests or more rules can require more space.
+Each decision reads bound Pods in one pass, then parses and scores one Node at a time. For topology rules the scheduler keeps counts per board and domain. A Pod requesting peripherals also needs a temporary inventory per Node. Run `build/test_api_memory --placement` after a host build to measure temporary heap use. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods, or 32 KiB with two spread constraints, inter-Pod affinity and a pin claim. It excludes storage for the cluster itself. Larger individual manifests or more rules can require more space.
 
 ### Filters
 
@@ -40,7 +40,7 @@ Candidate nodes must pass each filter in order:
 7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
 8. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
 9. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
-10. The placement satisfies every hard topology spread constraint.
+10. Required Pod affinity, anti-affinity and topology spread constraints all hold.
 
 Memory and PSRAM accept byte counts as numbers or [Kubernetes quantities](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/). `Ki`, `Mi` and `Gi` are binary, `k`, `M` and `G` decimal, and `m` is milli. A fraction of a byte rounds up. Each missing request defaults to its corresponding limit, even if another resource has a request. For example, a Pod with `requests.esp32.io/gpio: 1` and `limits.memory: 96Ki` reserves 96 KiB plus overhead.
 
@@ -86,6 +86,26 @@ Each replica needs a different `kubernetes.io/hostname`. If a board picks up an 
 - With `ScheduleAnyway`, each rule adds up to 100 points in favor of less populated domains. A board missing an optional key receives no spread preference. `minDomains` applies only to hard constraints.
 - By default the domain count respects the Pod's node selector and node affinity (`nodeAffinityPolicy: Honor`) and includes tainted boards (`nodeTaintsPolicy: Ignore`). Both policies support `Honor` and `Ignore`. They affect counting only. A full board can still contribute to the distribution.
 
+### Place Pods together or apart
+
+A collector can share a board with a sensor driver. A standby can stay off the board running the primary. Use [inter-Pod affinity and anti-affinity](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity) for these relationships.
+
+Try the [three-Pod example](https://github.com/arterialist/kube32/blob/main/examples/pod-affinity.yaml) on two or more boards with capacity for three echo Pods. The companion waits until the primary has a board. It then runs on the same board. The primary's anti-affinity rule sends the standby to another board even though the standby has no rules of its own.
+
+```sh
+kubectl apply -f examples/pod-affinity.yaml
+kubectl wait --for=condition=Ready pod -l demo=pod-affinity --timeout=90s
+kubectl get pods -l demo=pod-affinity -o wide
+kubectl delete -f examples/pod-affinity.yaml
+```
+
+Under `spec.affinity.podAffinity` or `spec.affinity.podAntiAffinity`, set `topologyKey` to `kubernetes.io/hostname` for a single board, or use a shared Node label for a zone. Label all boards consistently. A board missing a key cannot meet a positive requirement, but can escape an exclusion on that key.
+
+- `requiredDuringSchedulingIgnoredDuringExecution` checks bound, unfinished Pods. A peer must match all required positive terms. The first Pod in a group can start if it matches its own terms and no matching domain exists yet. Each anti-affinity term can block placement independently. The scheduler also honors hard exclusions on existing Pods.
+- `labelSelector` selects Pods. An empty selector `{}` matches all and an omitted selector matches none. `matchLabelKeys` and `mismatchLabelKeys` compare values with those on the Pod declaring the term. Keys missing from that Pod have no effect.
+- A term searches its own Namespace by default. `namespaces` and `namespaceSelector` together select the union of their matches. `namespaceSelector: {}` searches every Namespace. Use `kubernetes.io/metadata.name` to select by name. Relabeling a Namespace can release a Pending Pod. Changes to these labels leave bound Pods in place.
+- `preferredDuringSchedulingIgnoredDuringExecution` accepts a `weight` from 1 through 100 and a `podAffinityTerm`. Each matching peer adds the weight for affinity or subtracts it for anti-affinity. Preferences on existing Pods count too. An existing Pod's positive requirement contributes one point per match. The scheduler scales the combined preference across boards to 0–100 points, with no preference for a tie.
+
 ### Reserve a board
 
 Use a spare board for this example. The [sample Deployment](https://github.com/arterialist/kube32/blob/main/examples/reserved-board.yaml) runs an embedded echo probe. The label selects the production line. The taint reserves capacity for Pods with a matching toleration. If several boards match, the probe prefers a worker.
@@ -116,7 +136,7 @@ For custom `NoExecute` taints, a finite `tolerationSeconds` starts when the cont
 
 ### Scoring
 
-The default `LeastAllocated` score averages the percentages of free memory and GPIO after placement. Each matching `preferredDuringSchedulingIgnoredDuringExecution` term adds its weight (1–100). Each unmatched `PreferNoSchedule` taint subtracts 100 points. An explicit `kube32.io/prefer-nodes` ranking takes precedence over the resulting score among eligible boards. An alphabetical comparison of node names breaks ties.
+The default `LeastAllocated` score averages the percentages of free memory and GPIO after placement. Each matching node affinity `preferredDuringSchedulingIgnoredDuringExecution` term adds its weight (1–100). Each unmatched `PreferNoSchedule` taint subtracts 100 points. An explicit `kube32.io/prefer-nodes` ranking takes precedence over the resulting score among eligible boards. An alphabetical comparison of node names breaks ties.
 
 ### Unschedulable pods
 

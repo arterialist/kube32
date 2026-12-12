@@ -185,7 +185,9 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
         const models::JsonValue* status = doc.get("status");
         std::string phase = status ? status->get_string("phase", "") : "";
         if (phase == "Succeeded" || phase == "Failed") return true;
-        if (topology && !topology->empty()) topology->account(node->second.index, doc);
+        // Even a Pod with no affinity rules must honor the anti-affinity
+        // of Pods that already occupy this domain.
+        if (topology) topology->account(node->second.index, doc);
         node->second.allocated.pods++;   // a pod count is not in any report: every bound pod counts
 
         PeripheralRequest io;
@@ -500,6 +502,7 @@ public:
         : store_(store), config_(config),
           trigger_(store, controller::ReconcileTriggerConfig{config.reconcile_interval_ms, config.resync_interval_ms}) {
         trigger_.watch("/registry/pods/");
+        trigger_.watch("/registry/namespaces/");
         trigger_.watch_fields("/registry/nodes/", node_fingerprint);
         // Resource predicates follow the parsed node and placement checks.
         add_predicate(std::make_shared<NodePodCountPredicate>());
@@ -793,6 +796,7 @@ private:
             return true;
         });
         Topology topology(pod_doc, nodes.size());
+        if (!topology.load_namespaces(store_)) return {false, "", "could not read Namespace labels for Pod affinity"};
         account_pods(store_, nodes, exclude_pod_key, &topology, event ? nullptr : pod_doc.get("metadata"));
 
         // Score one node at a time outside the store lock. Reuse its parsed

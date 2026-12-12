@@ -263,6 +263,11 @@ void test_egress_evaluation() {
     assert(allows(ps, {{"app", "nsonly"}}, to_redis, &redis));
     assert(!allows(ps, {{"app", "nsonly"}}, to_redis, nullptr));            // the target pod could not be read
 
+    // A name label from an older journal cannot override the real namespace.
+    const auto stale = json(R"({"metadata":{"labels":{"kubernetes.io/metadata.name":"default"}}})");
+    const auto peer = net::peer_pod_of(json("{}"), &stale, "caches");
+    assert(peer.namespace_labels.size() == 1 && peer.namespace_labels.front().second == "caches");
+
     // UDP ports and IPv6 blocks never match a TCP connection over IPv4
     assert(!allows(ps, {{"app", "dns"}}, external("10.0.0.53", 53)));
     // An empty rule allows everything

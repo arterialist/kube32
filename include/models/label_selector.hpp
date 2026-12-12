@@ -8,6 +8,7 @@ namespace kube32::models {
 // An absent selector matches nothing. An empty object matches every label set.
 bool validate_label_selector(const JsonValue* selector, const std::string& field, std::string& error);
 bool matches_labels(const JsonValue* selector, const JsonValue* labels);
+bool valid_namespace_name(std::string_view name);
 
 // A selector key bound to the incoming Pod's value must not also appear
 // explicitly in the selector.

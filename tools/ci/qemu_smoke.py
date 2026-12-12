@@ -398,6 +398,23 @@ def serve_local(control, node):
         "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "echo"},
         "spec": {"rules": [{"http": {"paths": [{"path": "/echo", "pathType": "Prefix", "backend": backend}]}}]},
     })
+    # The peer must start on the board that hosts echo. Its own hard
+    # anti-affinity excludes a later Pod even when that Pod has no rules.
+    required = "requiredDuringSchedulingIgnoredDuringExecution"
+    host = "kubernetes.io/hostname"
+
+    def together(app):
+        return {required: [{"topologyKey": host, "labelSelector": {"matchLabels": {"app": app}}}]}
+
+    small = [{"name": "echo", "image": "wasm://embedded/echo:v1", "resources": {"limits": {"memory": "16Ki"}}}]
+    peer = request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "peer"},
+        "spec": {"containers": small, "terminationGracePeriodSeconds": 0,
+                 "affinity": {"podAffinity": together("echo"), "podAntiAffinity": together("separate")}},
+    })
+    if peer["spec"].get("nodeName") or "pod affinity" not in str(peer["status"]["conditions"]):
+        raise RuntimeError("Peer scheduled before its dependency existed")
+
     resources = {"memory": "64Ki", "esp32.io/psram": "64Ki"}
     pod = request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "local", "labels": {"app": "echo"}},
@@ -408,6 +425,23 @@ def serve_local(control, node):
     if pod["spec"].get("nodeName") != node:
         raise RuntimeError("Pod requesting PSRAM was not assigned to the S3")
     wait_for("the S3 pod to become Ready", lambda: ready(request(PODS + "/local")), control)
+
+    def companion():
+        current = request(PODS + "/peer")
+        if current["metadata"]["uid"] != peer["metadata"]["uid"] or current["spec"].get("nodeName") not in (None, "", node):
+            raise RuntimeError("The waiting peer was replaced or placed on another board")
+        return ready(current)
+
+    wait_for("the original peer to join echo on the S3", companion, control)
+    blocked = request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "separate", "labels": {"app": "separate"}},
+        "spec": {"containers": small, "nodeSelector": {host: node}},
+    })
+    if blocked["spec"].get("nodeName") or "existing pods' anti-affinity" not in str(blocked["status"]["conditions"]):
+        raise RuntimeError(f"The scheduler ignored the peer's exclusion: {blocked['status']}")
+    request(PODS + "/separate", "DELETE")
+    request(PODS + "/peer", "DELETE")
+    wait_for("the S3 to release the companion", lambda: len(request(PODS)["items"]) == 1, control)
     ingress(control, "/echo/before")
     return pod["metadata"]["uid"]
 

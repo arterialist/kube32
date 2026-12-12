@@ -65,6 +65,50 @@ class Simulator(unittest.TestCase):
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
 
+    def test_pod_affinity(self):
+        sample = os.path.join(REPO, "examples", "pod-affinity.yaml")
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("apply", "-f", sample)
+        self.kubectl("wait", "--for=condition=Ready", "pod", "-l", "demo=pod-affinity", "--timeout=20s")
+        pods = json.loads(self.kubectl("get", "pods", "-l", "demo=pod-affinity", "-o", "json"))["items"]
+        where = {p["metadata"]["name"]: p["spec"]["nodeName"] for p in pods}
+        self.assertEqual(where["primary"], where["companion"])
+        self.assertNotEqual(where["primary"], where["standby"])
+        self.kubectl("delete", "-f", sample)
+
+    def test_namespace_affinity(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
+        label = "kubernetes.io/metadata.name"
+        lab = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))
+        self.assertEqual(lab["metadata"]["labels"][label], "lab")
+        lab = json.loads(self.kubectl("patch", "namespace/lab", "--type=merge", "-p",
+                                      json.dumps({"metadata": {"labels": {label: "default"}}}), "-o", "json"))
+        self.assertEqual(lab["metadata"]["labels"][label], "lab")
+        containers = [{"name": "echo", "image": "wasm://embedded/echo:v1", "resources": {"limits": {"memory": "16Ki"}}}]
+        host = "kubernetes.io/hostname"
+        self.kubectl("create", "-n", "lab", "-f", "-", body={
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "source", "labels": {"app": "sensor"}},
+            "spec": {"nodeSelector": {host: "board-b"}, "containers": containers}})
+        self.kubectl("wait", "-n", "lab", "--for=condition=Ready", "pod/source", "--timeout=20s")
+        term = {"labelSelector": {"matchLabels": {"app": "sensor"}},
+                "namespaceSelector": {"matchLabels": {"team": "instruments"}}}
+        spec = {"containers": containers, "affinity": {"podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [term]}}}
+        pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "collector"}, "spec": spec}
+        error = self.kubectl("create", "-f", "-", "--validate=false", body=pod, success=False)
+        self.assertIn("topologyKey", error)
+        term["topologyKey"] = host
+        waiting = json.loads(self.kubectl("create", "-f", "-", "-o", "json", body=pod))
+        self.assertFalse(waiting["spec"].get("nodeName"))
+        self.assertIn("pod affinity", str(waiting["status"]["conditions"]))
+        self.kubectl("label", "namespace/lab", "team=instruments")
+        self.kubectl("wait", "--for=condition=Ready", "pod/collector", "--timeout=20s")
+        self.kubectl("label", "namespace/lab", "team-")
+        running = json.loads(self.kubectl("get", "pod/collector", "-o", "json"))
+        self.assertEqual(waiting["metadata"]["uid"], running["metadata"]["uid"])
+        self.assertEqual(running["spec"]["nodeName"], "board-b")
+        self.assertEqual(running["status"]["phase"], "Running")
+
     def test_replica_spread(self):
         sample = os.path.join(REPO, "examples", "spread.yaml")
         budget = os.path.join(REPO, "examples", "disruption-budget.yaml")

@@ -150,6 +150,113 @@ void preview_move() {
     assert(c.scheduler->pick_node(pod.to_string(), "a").target_node == "b");
 }
 
+std::string peer(const std::string& match, const std::string& domain = "kubernetes.io/hostname", const std::string& extra = "") {
+    return R"({"topologyKey":")" + domain + R"(","labelSelector":)" + match + extra + "}";
+}
+
+std::string required(const std::string& terms, bool anti = false) {
+    return std::string(R"(,"affinity":{")") + (anti ? "podAntiAffinity" : "podAffinity") +
+           R"(":{"requiredDuringSchedulingIgnoredDuringExecution":[)" + terms + "]}}";
+}
+
+std::string preferred(const std::string& term, int weight, bool anti = false) {
+    return std::string(R"(,"affinity":{")") + (anti ? "podAntiAffinity" : "podAffinity") +
+           R"(":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":)" + std::to_string(weight) +
+           R"(,"podAffinityTerm":)" + term + "}]}}";
+}
+
+void peer_placement() {
+    Cluster c;
+    c.node("a", "west");
+    c.node("b", "east");
+    c.node("c", "east");
+    const auto driver = R"({"matchLabels":{"role":"driver"}})";
+    const auto input = R"({"role":"driver","app":"probe","revision":"red"})";
+    const auto local = manifest("", required(peer(driver)));
+    assert(!c.pick(local).scheduled);
+    // A first replica matching its own terms can bootstrap, but a second
+    // one must use the domain the first occupies.
+    const auto self = manifest("", required(peer(selector)));
+    assert(c.pick(self).scheduled);
+    c.bound("scale", "b", input, "default", "Pending");
+    assert(c.pick(self).target_node == "b");
+    assert(c.pick(local).target_node == "b");
+    assert(c.pick(manifest("", required(peer(driver, "zone"), true))).target_node == "a");
+    assert(c.pick(manifest("", required(peer(driver, "zone")))).target_node == "c");
+    assert(c.pick(manifest("", preferred(peer(driver), 75))).target_node == "b");
+    assert(c.pick(manifest("", preferred(peer(driver, "zone"), 100, true))).target_node == "a");
+    assert(c.pick(manifest("", required(peer(driver, "zone", R"(,"mismatchLabelKeys":["revision"])")))).target_node == "c");
+    assert(!c.pick(manifest("", required(peer(driver, "zone", R"(,"matchLabelKeys":["revision"])")))).scheduled);
+    // Two unrelated Pods cannot jointly satisfy one required conjunction.
+    c.bound("alt", "b", R"({"model":"v2"})");
+    const auto second = R"({"matchLabels":{"model":"v2"}})";
+    auto together = manifest("", required(peer(driver) + "," + peer(second, "zone")));
+    assert(!c.pick(together).scheduled);
+    c.bound("scale", "b", R"({"role":"driver","model":"v2"})");
+    assert(c.pick(together).target_node == "b");
+    // A full, cordoned board can still establish the domain.
+    c.node("b", "east", R"({"unschedulable":true})");
+    assert(!c.pick(local).scheduled);
+    assert(c.pick(manifest("", required(peer(driver, "zone")))).target_node == "c");
+    c.node("c", "");
+    assert(!c.pick(manifest("", required(peer(driver, "zone")))).scheduled);
+    c.bound("scale", "b", input, "default", "Succeeded");
+    assert(!c.pick(manifest("", required(peer(driver, "zone")))).scheduled);
+}
+
+void namespace_and_reverse_placement() {
+    Cluster c;
+    c.node("a", "west");
+    c.node("b", "east");
+    c.node("c", "east");
+    auto label = [&](const std::string& ns, const std::string& team) {
+        const auto doc = R"({"metadata":{"name":")" + ns + R"(","labels":{"team":")" + team + R"("}}})";
+        assert(c.store->put("/registry/namespaces/" + ns, doc, true).ok());
+    };
+    const auto worker = R"({"matchLabels":{"role":"sensor"}})";
+    const auto sensor = R"({"role":"sensor"})";
+    const auto teams = R"(,"namespaceSelector":{"matchLabels":{"team":"instruments"}})";
+    const auto remote = [&](const std::string& extra) {
+        return c.pick(manifest("", required(peer(worker, "zone", extra))));
+    };
+    c.bound("sense", "b", sensor, "lab");
+    assert(!remote("").scheduled);
+    assert(remote(R"(,"namespaceSelector":{})").target_node == "c");
+    assert(remote(R"(,"namespaces":["lab"])").target_node == "c");
+    assert(!remote(teams).scheduled);
+    label("lab", "instruments");
+    assert(remote(teams).target_node == "c");
+    assert(remote(R"(,"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"lab"}})").target_node == "c");
+    label("lab", "other");
+    assert(!remote(teams).scheduled);
+    assert(remote(std::string(teams) + R"(,"namespaces":["lab"])").target_node == "c");
+
+    label("default", "instruments");
+    c.bound("guard", "a", sensor, "lab", "Running", false, required(peer(selector, "zone", teams), true));
+    c.bound("second", "b", sensor, "default", "Running", false, required(peer(selector, "zone"), true));
+    const auto rejected = c.pick(manifest(""));
+    assert(!rejected.scheduled && rejected.failure_reason.find("existing pods' anti-affinity") != std::string::npos);
+    label("default", "other");
+    assert(c.pick(manifest("")).target_node == "a");
+    assert(c.pick(manifest("", "", app, "other")).scheduled);
+    c.bound("second", "b", sensor, "default", "Failed");
+    c.bound("ask", "b", sensor, "default", "Running", false, preferred(peer(selector), 80));
+    assert(c.pick(manifest("")).target_node == "b");
+}
+
+void peer_validation() {
+    for (const auto& rule : {required(peer(selector, "")), required(peer(selector, "zone", R"(,"namespaces":"default")")),
+            required(peer(selector, "zone", R"(,"namespaces":["a/b"])")), required(peer(selector, "zone", R"(,"namespaceSelector":false)")),
+            required(peer(selector, "zone", R"(,"matchLabelKeys":["revision"],"mismatchLabelKeys":["revision"])")),
+            required(peer(selector, "zone", R"(,"mismatchLabelKeys":["app"])"), true),
+            required(R"({"topologyKey":"zone","matchLabelKeys":["app"]})"), preferred(peer(selector), 101),
+            preferred(peer(selector), 0, true), std::string(R"(,"affinity":{"podAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{}]}})")}) {
+        const auto doc = parse(manifest("", rule));
+        const auto reason = models::validate_pod_placement(*doc.get("spec"));
+        assert(reason.find("affinity.pod") == 0);
+    }
+}
+
 void validation() {
     Cluster c;
     api::RouteHandler api(*c.store, c.scheduler.get());
@@ -166,6 +273,7 @@ void validation() {
                             rule("zone", "DoNotSchedule", R"(,"minDomains":1.2)"),
                             rule("zone", "DoNotSchedule", R"(,"nodeTaintsPolicy":"bad")"),
                             rule("zone", "DoNotSchedule", R"(,"matchLabelKeys":["app"])"),
+                            rule("zone", "DoNotSchedule", R"(,"mismatchLabelKeys":["revision"])"),
                             rule("zone", "DoNotSchedule", "", R"({"matchExpressions":[{"key":"app","operator":"In","values":[3]}]})"),
                             std::string(R"({"maxSkew":0,"topologyKey":"zone","whenUnsatisfiable":"DoNotSchedule"})")}) {
         const auto response = create(bad);
@@ -181,6 +289,9 @@ int main() {
     domain_inclusion();
     soft_and_revisions();
     preview_move();
+    peer_placement();
+    namespace_and_reverse_placement();
+    peer_validation();
     validation();
     std::cout << "Topology placement tests passed" << std::endl;
 }

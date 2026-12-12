@@ -329,9 +329,12 @@ PeerPod peer_pod_of(const models::JsonValue& pod, const models::JsonValue* ns, s
     PeerPod out;
     out.labels = labels_of(pod);
     if (ns) out.namespace_labels = labels_of(*ns);
-    if (!find_label(out.namespace_labels, "kubernetes.io/metadata.name")) {
-        out.namespace_labels.emplace_back("kubernetes.io/metadata.name", std::string(ns_name));
+    // Older journals can predate the API server's automatic name label.
+    bool named = false;
+    for (auto& [key, value] : out.namespace_labels) {
+        if (key == "kubernetes.io/metadata.name") { value = ns_name; named = true; }
     }
+    if (!named) out.namespace_labels.emplace_back("kubernetes.io/metadata.name", std::string(ns_name));
     const models::JsonValue* spec = pod.get("spec");
     const models::JsonValue* containers = spec ? spec->get("containers") : nullptr;
     if (!containers || !containers->is_array()) return out;

@@ -103,6 +103,58 @@ std::string check_spread(const JsonValue& list) {
         std::string why;
         if (!validate_label_selector(selector, path + "labelSelector", why)) return why;
         if (why = check_selector_keys(rule, selector, "matchLabelKeys"); !why.empty()) return path + why;
+        if (field(rule, "mismatchLabelKeys")) return path + "mismatchLabelKeys is only supported for Pod affinity terms";
+    }
+    return {};
+}
+
+std::string check_peer_term(const JsonValue& term, const std::string& path) {
+    if (!term.is_object()) return path + " must be an object";
+    if (term.get_string("topologyKey").empty()) return path + ".topologyKey is required";
+    const auto* selector = field(term, "labelSelector");
+    std::string why;
+    if (!validate_label_selector(selector, path + ".labelSelector", why) ||
+        !validate_label_selector(field(term, "namespaceSelector"), path + ".namespaceSelector", why)) return why;
+    if (const auto* list = field(term, "namespaces")) {
+        if (!list->is_array()) return path + ".namespaces must be an array";
+        for (const auto& ns : list->arr_val) {
+            if (!ns.is_string() || !valid_namespace_name(ns.str_val))
+                return path + ".namespaces must contain namespace names";
+        }
+    }
+    for (const auto* key : {"matchLabelKeys", "mismatchLabelKeys"}) {
+        if (why = check_selector_keys(term, selector, key); !why.empty()) return path + "." + why;
+    }
+    const auto* same = field(term, "matchLabelKeys");
+    const auto* other = field(term, "mismatchLabelKeys");
+    if (same && other) {
+        for (const auto& a : same->arr_val) for (const auto& b : other->arr_val) {
+            if (a.str_val == b.str_val) return path + ".mismatchLabelKeys conflicts with matchLabelKeys for " + a.str_val;
+        }
+    }
+    return {};
+}
+
+std::string check_peer_affinity(const JsonValue& affinity, const char* key) {
+    const auto* peer = field(affinity, key);
+    if (!peer) return {};
+    const auto path = std::string("affinity.") + key;
+    if (!peer->is_object()) return path + " must be an object";
+    for (bool weighted : {false, true}) {
+        const auto* phase = weighted ? kPreferred : kRequired;
+        const auto* list = field(*peer, phase);
+        if (!list) continue;
+        const auto prefix = path + "." + phase;
+        if (!list->is_array()) return prefix + " must be an array";
+        size_t i = 0;
+        for (const auto& item : list->arr_val) {
+            const auto at = prefix + "[" + std::to_string(i++) + "]";
+            const auto* term = weighted ? field(item, "podAffinityTerm") : &item;
+            if (!term) return at + ".podAffinityTerm is required";
+            if (weighted && (!positive_int(item.get("weight")) || item.get_int("weight") > 100))
+                return at + ".weight must be an integer between 1 and 100";
+            if (auto why = check_peer_term(*term, weighted ? at + ".podAffinityTerm" : at); !why.empty()) return why;
+        }
     }
     return {};
 }
@@ -219,6 +271,9 @@ std::string validate_pod_placement(const JsonValue& spec) {
     const auto* affinity = field(spec, "affinity");
     if (!affinity) return {};
     if (!affinity->is_object()) return "affinity must be an object";
+    for (const auto* key : {"podAffinity", "podAntiAffinity"}) {
+        if (auto why = check_peer_affinity(*affinity, key); !why.empty()) return why;
+    }
     const auto* na = node_affinity(spec);
     if (!na) return {};
     if (!na->is_object()) return "affinity.nodeAffinity must be an object";

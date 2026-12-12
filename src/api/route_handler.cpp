@@ -13,6 +13,7 @@
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
+#include "models/label_selector.hpp"
 #include "models/service.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "net/network_policy.hpp"
@@ -2873,6 +2874,19 @@ bool RouteHandler::page_list(const HttpRequest& req, std::vector<std::string>& j
     return true;
 }
 
+// Namespace selectors can rely on this label even when an update
+// replaces metadata.labels or tries to give another namespace's name.
+static void stamp_namespace_name(models::JsonValue& meta, const std::string& name) {
+    models::JsonValue* labels = meta.get_mut("labels");
+    if (!labels || !labels->is_object()) {
+        models::JsonValue empty;
+        empty.type = models::JsonType::Object;
+        meta.set("labels", std::move(empty));
+        labels = meta.get_mut("labels");
+    }
+    labels->set("kubernetes.io/metadata.name", jstr(name));
+}
+
 void RouteHandler::stamp_new_object(models::JsonValue& doc, const std::string& ns, const ResourceInfo& info) const {
     if (!doc.get("kind")) doc.set("kind", jstr(info.kind));
     if (!doc.get("apiVersion")) doc.set("apiVersion", jstr(info.api_version));
@@ -2884,6 +2898,7 @@ void RouteHandler::stamp_new_object(models::JsonValue& doc, const std::string& n
         meta = doc.get_mut("metadata");
     }
     if (info.namespaced && !ns.empty()) meta->set("namespace", jstr(ns));
+    if (std::string_view(info.kind) == "Namespace") stamp_namespace_name(*meta, meta->get_string("name"));
     if (meta->get_string("uid", "").empty()) meta->set("uid", jstr(models::generate_uid()));
     if (doc.get("spec") && meta->get_int("generation", 0) < 1) meta->set("generation", jnum(1));
     if (meta->get_string("creationTimestamp", "").empty()) {
@@ -3073,6 +3088,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             const models::JsonValue* meta = doc.get("metadata");
             std::string name = meta ? meta->get_string("name", "") : "";
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
+            if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
+                return make_status(422, "Invalid", "Invalid Namespace name");
             if (match.category == RouteCategory::PodDisruptionBudgetsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
                     return make_status(422, "Invalid", "Invalid PodDisruptionBudget name or namespace");
@@ -3197,6 +3214,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
             if (auto why = placement_error(target, true); !why.empty()) return make_status(422, "Invalid", why);
+        }
+        if (match.category == RouteCategory::NamespaceItem) {
+            auto* meta = target.get_mut("metadata");
+            const auto* old_meta = old_doc.get("metadata");
+            if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
+                return store_failure(storage::Status::VersionConflict(), plural, name);
+            if (meta->get_string("name", name) != name) return make_status(422, "Invalid", "Namespace name is immutable");
+            meta->set("name", jstr(name));
+            stamp_namespace_name(*meta, name);
         }
         if (match.category == RouteCategory::ServiceItem) default_service(target);
         // The status subresource writes status alone, the object everything

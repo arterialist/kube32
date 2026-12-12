@@ -70,7 +70,7 @@ For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout insid
 - A two-replica Deployment requires two hostnames. One Pod becomes Ready on the S3. Its sibling waits until the test removes the C3 taint. The test then requires a Ready replica on each chip.
 - The S3 rejects a drain under a 100% PodDisruptionBudget and accepts a dry run after the budget allows one disruption. QEMU then disconnects the C3 Ethernet link. The S3 marks its Pod unready when the lease expires and refuses to evict the last healthy Pod. After reconnection, the original C3 container must serve the next request.
 - The C3 rejects a PSRAM requirement and admits an echo Pod requesting GPIO 0, which the S3 reserves for input only. A second Pod waits for the C3 to release the pin. The test checks the heartbeat and both Pod identities. The echo module does no electrical I/O.
-- A Pod that requests PSRAM lands on the S3. The test calls it through a Service and Ingress, writes a ConfigMap and kills the S3 emulator immediately after acknowledgement. A second boot from the same flash must recover the ConfigMap, Pod identity and working Ingress.
+- A companion waits for a Pod that requests PSRAM. Both must run on the S3. The companion blocks a later Pod through anti-affinity. After removing the companion, the test calls the PSRAM Pod through a Service and Ingress, writes a ConfigMap and kills the S3 emulator immediately after acknowledgement. A second boot from the same flash must recover the ConfigMap, Pod identity and working Ingress.
 
 Both CPUs run FreeRTOS. The test uses QEMU's OpenCores Ethernet interfaces and user-mode forwarding. Wi-Fi, ESP-NOW, real sensors, flash wear, power loss during a physical erase and timing under load still need hardware tests.
 

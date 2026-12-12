@@ -2,6 +2,11 @@
 
 namespace kube32::models {
 
+bool valid_namespace_name(std::string_view name) {
+    return !name.empty() && name.size() <= 63 && name.front() != '-' && name.back() != '-' &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
+}
+
 bool validate_label_selector(const JsonValue* sel, const std::string& field, std::string& why) {
     auto fail = [](std::string& error, std::initializer_list<std::string_view> parts) {
         error.clear();

@@ -969,13 +969,17 @@ static void test_deployment_on_fragmented_heap(uint16_t port) {
 
 // A small board must have room to schedule even when the Node documents
 // (including kubelet annotations) collectively exceed its free heap.
-static board::Window placement_memory(int nodes, bool spread = false, bool hardware = false) {
+static board::Window placement_memory(int nodes, bool spread = false, bool hardware = false, bool peers = false) {
     storage::StoreOptions opts;
     opts.enable_flash_persistence = false;
     auto store = storage::create_radix_store(opts);
     auto sched = scheduler::create_scheduler(*store);
     const std::string detail(1024, 'a');
     const std::string contents = R"("containers":[{"resources":{"requests":{"memory":"16Ki"}}}])";
+    const std::string sensor = peers ? R"(,"labels":{"role":"sensor"})" : "";
+    const std::string prefer_gateway = peers ? R"("affinity":{"podAffinity":{
+        "preferredDuringSchedulingIgnoredDuringExecution":[{"weight":80,"podAffinityTerm":{
+            "topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"role":"gateway"}}}}]}},)" : "";
     std::string inventory;
     if (hardware) {
         models::PeripheralInventory free;
@@ -992,8 +996,8 @@ static board::Window placement_memory(int nodes, bool spread = false, bool hardw
         assert(store->put("/registry/nodes/" + name, node, false).ok());
         for (int p = 0; p < 2; ++p) {
             auto id = "sensor-" + name + "-" + std::to_string(p);
-            const auto pod = R"({"metadata":{"name":")" + id + R"("},"spec":{"nodeName":")" + name + "\"," + contents +
-                             R"(},"status":{"phase":"Running"}})";
+            const auto pod = R"({"metadata":{"name":")" + id + "\"" + sensor + R"(},"spec":{"nodeName":")" + name +
+                             "\"," + prefer_gateway + contents + R"(},"status":{"phase":"Running"}})";
             assert(store->put("/registry/pods/default/" + id, pod, false).ok());
         }
     }
@@ -1017,7 +1021,14 @@ static board::Window placement_memory(int nodes, bool spread = false, bool hardw
         {"maxSkew":1,"topologyKey":"zone","whenUnsatisfiable":"ScheduleAnyway","labelSelector":{}}],)" : "";
     const std::string requested = hardware ?
         R"("containers":[{"resources":{"requests":{"memory":"16Ki","esp32.io/gpio-2":1}}}])" : contents;
-    const auto pod = R"({"metadata":{"name":"next"},"spec":{"nodeSelector":{"zone":"plant"},)" + constraints + requested + "}}";
+    const std::string affinity = peers ? R"("affinity":{
+        "podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{
+            "topologyKey":"zone","labelSelector":{"matchLabels":{"role":"sensor"}},
+            "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}}}]},
+        "podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{
+            "topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"role":"gateway"}}}]}},)" : "";
+    const auto pod = R"({"metadata":{"name":"next","labels":{"role":"gateway"}},"spec":{"nodeSelector":{"zone":"plant"},)" +
+                     constraints + affinity + requested + "}}";
     auto start = std::chrono::steady_clock::now();
     auto mark = board::mark();
     for (int i = 0; i < 10; ++i) {
@@ -1026,8 +1037,9 @@ static board::Window placement_memory(int nodes, bool spread = false, bool hardw
     }
     auto usage = board::since(mark);
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-    std::printf("Placement (nodes=%d, bound pods=%d, spread rules=%d, hardware=%d): %zu bytes peak, %zu largest, %lld us/decision\n",
-                nodes, nodes * 2, spread ? 2 : 0, hardware, usage.peak_total, usage.largest, static_cast<long long>(elapsed.count() / 10));
+    std::printf("Placement (nodes=%d, bound pods=%d, spread rules=%d, hardware=%d, peers=%d): "
+                "%zu bytes peak, %zu largest, %lld us/decision\n", nodes, nodes * 2, spread ? 2 : 0, hardware, peers,
+                usage.peak_total, usage.largest, static_cast<long long>(elapsed.count() / 10));
     return usage;
 }
 
@@ -1157,6 +1169,8 @@ int main(int argc, char** argv) {
     assert(spread.peak_total <= 32 * 1024 && spread.largest <= 4096);
     const auto hardware = placement_memory(32, true, true);
     assert(hardware.peak_total <= 32 * 1024 && hardware.largest <= 4096);
+    const auto peers = placement_memory(32, true, true, true);
+    assert(peers.peak_total <= 32 * 1024 && peers.largest <= 4096);
     if (argc == 2 && std::strcmp(argv[1], "--placement") == 0) return 0;
     std::cout << "=== API server memory with inline images ===" << std::endl;
     osal::Socket::init_networking();

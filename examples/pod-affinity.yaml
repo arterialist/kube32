@@ -1,0 +1,64 @@
+# Apply on two or more boards. The first Pod waits for its peer.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: companion
+  labels:
+    demo: pod-affinity
+spec:
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              demo: pod-affinity
+              role: primary
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: echo
+      image: wasm://embedded/echo:v1
+      resources:
+        limits:
+          memory: 16Ki
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: primary
+  labels:
+    demo: pod-affinity
+    role: primary
+spec:
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              demo: pod-affinity
+              role: standby
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: echo
+      image: wasm://embedded/echo:v1
+      resources:
+        limits:
+          memory: 16Ki
+---
+# The primary's rule applies to later arrivals, too.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: standby
+  labels:
+    demo: pod-affinity
+    role: standby
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: echo
+      image: wasm://embedded/echo:v1
+      resources:
+        limits:
+          memory: 16Ki
