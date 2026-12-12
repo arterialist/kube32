@@ -23,6 +23,7 @@ public:
     std::string last_pod_status_patch;
     std::string finalized_uid;
     int register_count{0};
+    NodeHeartbeat heartbeat{NodeHeartbeat::Accepted};
     bool complete_list{true};
 
     bool for_each_node_pod(kube32::mem::FunctionRef<void(const PodListEntry&)> visit) override {
@@ -42,6 +43,10 @@ public:
         node_patched = true;
         last_node_patch = patch_json;
         return true;
+    }
+    NodeHeartbeat patch_node_heartbeat(const std::string& node, std::string_view patch) override {
+        if (heartbeat == NodeHeartbeat::Accepted) patch_node_status(node, patch);
+        return heartbeat;
     }
 
     bool list_pods(std::vector<KubePod>& out_pods) override {
@@ -213,11 +218,27 @@ void test_kubelet_mock_registration_and_heartbeat() {
     // Ready follows the pod sync loop: NotReady until a pass completes
     kubelet.report_heartbeat();
     assert(client_ref->node_patched);
+    assert(kubelet.last_api_ok_ms() > 0);
+    assert(kubelet.last_sync_ok_ms() == 0);
     assert(client_ref->last_node_patch.find("{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"KubeletNotReady\"") != std::string::npos);
     kubelet.sync_assigned_pods();
     kubelet.report_heartbeat();
     assert(client_ref->last_node_patch.find("{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"KubeletReady\"") != std::string::npos);
 
+    // Missing replies cannot prove object loss. Re-register exactly once
+    // after an explicit 404, including after a partition.
+    client_ref->heartbeat = NodeHeartbeat::Unavailable;
+    for (int i = 0; i < 6; ++i) {
+        assert(kubelet.report_heartbeat() == NodeHeartbeat::Unavailable);
+        kubelet.reconcile_node_registration();
+    }
+    assert(client_ref->register_count == 1);
+    client_ref->heartbeat = NodeHeartbeat::Missing;
+    assert(kubelet.report_heartbeat() == NodeHeartbeat::Missing);
+    client_ref->heartbeat = NodeHeartbeat::Accepted;
+    kubelet.reconcile_node_registration();
+    kubelet.reconcile_node_registration();
+    assert(client_ref->register_count == 2);
     std::cout << "[PASS] test_kubelet_mock_registration_and_heartbeat" << std::endl;
 }
 

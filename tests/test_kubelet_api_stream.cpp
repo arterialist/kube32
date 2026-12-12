@@ -160,6 +160,16 @@ int main() {
         assert(!minimal(get) && get.find("Ready") != std::string::npos && get.find(std::string(3100, 'z')) != std::string::npos);
         std::cout << "[heartbeat] " << full.size() << " bytes with a Node, " << ack.size() << " bytes minimal" << std::endl;
         assert(ack.size() < 180);
+        assert(client.patch_node_heartbeat("n1", patch) == kubelet::NodeHeartbeat::Accepted);
+        assert(client.patch_node_heartbeat("gone", patch) == kubelet::NodeHeartbeat::Missing);
+        for (const auto& reply : {"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                  "HTTP/1.1 404 Not Found\r\nContent-Length: 14\r\n\r\ncut"}) {
+            osal::Socket l;
+            auto server = serve_once(l, 18695, reply);
+            kubelet::HttpKubeClient interrupted("127.0.0.1", 18695);
+            assert(interrupted.patch_node_heartbeat("n1", patch) == kubelet::NodeHeartbeat::Unavailable);
+            server.join();
+        }
 
         // A client must still send and receive writes larger than its stack buffer.
         const auto large = R"({"metadata":{"annotations":{"note":")" + std::string(3100, 'y') + R"("}}})";

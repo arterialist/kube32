@@ -29,12 +29,19 @@ struct PodListEntry {
     const models::KubePod* pod{nullptr};   // the pod as the client parsed it, if it did
 };
 
+enum class NodeHeartbeat { Accepted, Missing, Unavailable };
+
 class KubeApiClient {
 public:
     virtual ~KubeApiClient() = default;
 
     virtual bool register_node(std::string_view node_json, bool& out_conflict) = 0;
     virtual bool patch_node_status(const std::string& node_name, std::string_view patch_json) = 0;
+    // Only the server can establish that the Node needs to be recreated.
+    // A timeout or a rejected write leaves its identity intact.
+    virtual NodeHeartbeat patch_node_heartbeat(const std::string& name, std::string_view patch) {
+        return patch_node_status(name, patch) ? NodeHeartbeat::Accepted : NodeHeartbeat::Unavailable;
+    }
     virtual bool renew_node_lease(const std::string& /*node_name*/, uint32_t /*duration_sec*/, std::string_view /*renew_time_iso8601*/) { return true; }
     virtual bool list_pods(std::vector<models::KubePod>& out_pods) = 0;
     virtual bool list_pods_raw(std::vector<std::pair<models::KubePod, std::string>>& out_pods_with_manifest) = 0;
@@ -98,6 +105,7 @@ public:
 
     bool register_node(std::string_view node_json, bool& out_conflict) override;
     bool patch_node_status(const std::string& node_name, std::string_view patch_json) override;
+    NodeHeartbeat patch_node_heartbeat(const std::string& node_name, std::string_view patch_json) override;
     bool renew_node_lease(const std::string& node_name, uint32_t duration_sec, std::string_view renew_time_iso8601) override;
     bool list_pods(std::vector<models::KubePod>& out_pods) override;
     bool list_pods_raw(std::vector<std::pair<models::KubePod, std::string>>& out_pods_with_manifest) override;

@@ -9,6 +9,7 @@
 #include "osal/thread.hpp"
 #include "osal/mutex.hpp"
 
+#include <algorithm>
 #include <string>
 #include <functional>
 #include <vector>
@@ -172,11 +173,11 @@ public:
 
     // Core reconciler loops (invoked sequentially by the main task loop)
     void reconcile_node_registration();
-    void refresh_node_ip();
+    void refresh_node_ip(bool publish = true);
     bool node_address_reported_{false};   // status.addresses written since start
     void refresh_node_labels();
     void drop_stale_node_labels();
-    void report_heartbeat();
+    NodeHeartbeat report_heartbeat();
     void sync_assigned_pods();
     void monitor_and_report_pod_statuses();
     // Writes each change of a hardware-following pod's need (k32_need) to
@@ -192,6 +193,9 @@ public:
     bool get_pod_record(const std::string& pod_key, LocalPodRecord& out_record) const;
     // Uptime of the last pod sync pass that listed pods from the API server, 0 before the first
     uint64_t last_sync_ok_ms() const { return last_sync_ok_ms_.load(); }
+    // Recovery of the network and TX heap needs evidence of reachability.
+    // Node readiness still requires a complete Pod list.
+    uint64_t last_api_ok_ms() const { return std::max(last_sync_ok_ms(), last_contact_ms_.load()); }
     // The API server moved: requests from now on go to host:port. Pods keep
     // running; only a container created later gets the new address in its
     // environment. False when the kubelet's client has one fixed server.
@@ -283,7 +287,7 @@ private:
     std::map<std::string, std::string> found_labels_;   // from node_label_source, as on the Node
     std::map<std::string, std::string> found_annotations_;   // from node_annotation_source
     bool annotations_sent_{false};                          // found_annotations_ are on the Node
-    uint32_t heartbeat_failures_{0};
+    std::atomic<uint64_t> last_contact_ms_{0};     // successful registration, lease or heartbeat
     // The status each posted condition has and the uptime it took it on;
     // status -1 before the first post. Registration and heartbeats run on
     // two threads: condition_mutex_.

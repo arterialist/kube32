@@ -311,7 +311,9 @@ void Kubelet::run_loop() {
 }
 
 void Kubelet::reconcile_node_registration() {
-    refresh_node_ip();
+    // Include the current address in registration. Do not send a separate
+    // PATCH to a Node that may not exist yet.
+    refresh_node_ip(registered_.load());
     if (registered_.load()) return;
     if (config_.node_label_source && last_label_refresh_ms_ == 0) refresh_node_labels();
 
@@ -333,6 +335,7 @@ void Kubelet::reconcile_node_registration() {
     bool conflict = false;
     bool ok = api_client_->register_node(reg_json, conflict);
     if (ok) {
+        last_contact_ms_.store(std::max<uint64_t>(1, osal::System::get_uptime_ms()));
         status_reporter_->set_node_resources(NodeStatusReporter::resource_bits(t));
         // The Node object survived this kubelet (a worker reboot): bring its
         // labels, nodeInfo and capacity up to date with this boot. The
@@ -351,9 +354,9 @@ void Kubelet::reconcile_node_registration() {
         }
         // Send the initial heartbeat before handing its state to the
         // heartbeat thread. Only that thread renews leases after this.
-        heartbeat_failures_ = 0;
-        report_heartbeat();
+        if (report_heartbeat() == NodeHeartbeat::Missing) return;
         registered_.store(true);
+        sync_due_.store(true);
         // The firmware annotations again: a Node that outlived this kubelet
         // may carry ones this boot no longer has
         if (firmware_) firmware_->mark_annotations_dirty();
@@ -504,7 +507,7 @@ bool Kubelet::set_api_server(const std::string& host, uint16_t port) {
     return true;
 }
 
-void Kubelet::refresh_node_ip() {
+void Kubelet::refresh_node_ip(bool publish) {
     if (config_.node_ip_provider) {
         std::string ip = config_.node_ip_provider();
         if (!ip.empty() && ip != "0.0.0.0" && ip != config_.node_ip) {
@@ -517,14 +520,14 @@ void Kubelet::refresh_node_ip() {
     // Heartbeats carry no addresses, and registering over an existing Node
     // can keep the old ones: write the address once after a start and after
     // each change, so that clients that dial the node reach this board
-    if (node_address_reported_ || config_.node_ip.empty() || config_.node_ip == "0.0.0.0") return;
+    if (!publish || node_address_reported_ || config_.node_ip.empty() || config_.node_ip == "0.0.0.0") return;
     std::string patch = "{\"status\":{\"addresses\":[{\"type\":\"InternalIP\",\"address\":\"";
     patch += config_.node_ip;
     patch += "\"}]}}";
     node_address_reported_ = api_client_->patch_node_status(config_.node_name, patch);
 }
 
-void Kubelet::report_heartbeat() {
+NodeHeartbeat Kubelet::report_heartbeat() {
     uint64_t now_ms = osal::System::get_uptime_ms();
     // renewTime carries the real wall clock, or nothing while it is unset
     // The lease outlives three missed heartbeats: the control plane marks the
@@ -532,7 +535,8 @@ void Kubelet::report_heartbeat() {
     const uint32_t lease_s = std::max<uint32_t>(15, (3 * config_.heartbeat_interval_ms + 999) / 1000);
     char renew_time[32];
     const size_t renew_len = models::now_micro_time(renew_time, sizeof(renew_time));
-    api_client_->renew_node_lease(config_.node_name, lease_s, std::string_view(renew_time, renew_len));
+    if (api_client_->renew_node_lease(config_.node_name, lease_s, std::string_view(renew_time, renew_len)))
+        last_contact_ms_.store(std::max<uint64_t>(1, osal::System::get_uptime_ms()));
 
     NodeTelemetry t = status_reporter_->collect_telemetry();
     fill_ready_condition(t);
@@ -545,30 +549,25 @@ void Kubelet::report_heartbeat() {
     // the FirmwareUpdate condition, all with their times, needs about 1.2 KB.
     char patch_buf[NodeStatusReporter::kHeartbeatBufBytes];
     mem::FixedText patch(patch_buf);
-    const bool patched = status_reporter_->write_heartbeat_patch_json(patch, t, memory_pressure)
-        ? api_client_->patch_node_status(config_.node_name, patch.view())
-        : api_client_->patch_node_status(config_.node_name, status_reporter_->build_heartbeat_patch_json(t, memory_pressure));
-    bool register_again = false;
-    if (!patched) {
-        // Two rejected heartbeats in a row: the control plane restarted or
-        // lost this node (a control plane without storage keeps its state in
-        // RAM), so register again; a Node that survived answers 409 and is
-        // updated. Local pods keep running; the next pod sync compares them
-        // with the pods the API server has bound to this node.
-        heartbeat_failures_++;
-        if (heartbeat_failures_ >= 2) {
-            std::cout << "[KUBELET] heartbeat rejected, re-registering node " << config_.node_name << std::endl;
-            register_again = true;
-            heartbeat_failures_ = 0;
-        }
-    } else {
-        heartbeat_failures_ = 0;
+    const auto result = status_reporter_->write_heartbeat_patch_json(patch, t, memory_pressure)
+        ? api_client_->patch_node_heartbeat(config_.node_name, patch.view())
+        : api_client_->patch_node_heartbeat(config_.node_name, status_reporter_->build_heartbeat_patch_json(t, memory_pressure));
+    const bool patched = result == NodeHeartbeat::Accepted;
+    if (patched) {
+        last_contact_ms_.store(std::max<uint64_t>(1, osal::System::get_uptime_ms()));
         status_reporter_->set_node_resources(NodeStatusReporter::resource_bits(t));
         push_metrics_sample();
     }
     if (firmware_) firmware_->on_heartbeat(patched, t.ready, now_ms);
     last_heartbeat_ms_ = now_ms;
-    if (register_again) registered_.store(false);
+    // Keep the Pod loop running over a partition. Throwing away registration
+    // would replace small heartbeats with repeated full Node submissions
+    // and block Pod monitoring until all the registration exchanges finish.
+    if (result == NodeHeartbeat::Missing) {
+        std::cout << "[KUBELET] node missing, re-registering " << config_.node_name << std::endl;
+        registered_.store(false);
+    }
+    return result;
 }
 
 // A change is noted on the uptime clock, so its time is known in wall-clock

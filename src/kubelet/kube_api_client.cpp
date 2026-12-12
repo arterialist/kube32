@@ -514,6 +514,10 @@ bool HttpKubeClient::register_node(std::string_view node_json, bool& out_conflic
 }
 
 bool HttpKubeClient::patch_node_status(const std::string& node_name, std::string_view patch_json) {
+    return patch_node_heartbeat(node_name, patch_json) == NodeHeartbeat::Accepted;
+}
+
+NodeHeartbeat HttpKubeClient::patch_node_heartbeat(const std::string& node_name, std::string_view patch_json) {
     PathBuf path;
     path.add("/api/v1/nodes/").add(node_name);
     BodyStart answer;
@@ -525,7 +529,8 @@ bool HttpKubeClient::patch_node_status(const std::string& node_name, std::string
         std::cout << "[KUBELET] node status patch failed: http " << status
                   << (answer.len ? " " : "") << std::string_view(answer.text, std::min<size_t>(answer.len, 120)) << std::endl;
     }
-    return status == 200;
+    if (status == 404) return NodeHeartbeat::Missing;
+    return status == 200 ? NodeHeartbeat::Accepted : NodeHeartbeat::Unavailable;
 }
 
 bool HttpKubeClient::renew_node_lease(const std::string& node_name, uint32_t duration_sec, std::string_view renew_time_iso8601) {

@@ -2884,7 +2884,7 @@ void cluster_task(void* pv) {
                 static const uint64_t kubelet_since = kube32::osal::System::get_uptime_ms();
                 const uint64_t now = kube32::osal::System::get_uptime_ms();
                 const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-                const uint64_t last_ok = kubelet->last_sync_ok_ms();
+                const uint64_t last_ok = kubelet->last_api_ok_ms();
                 if (kube32::kubelet::stalled_on_heap(now, last_ok, kubelet_since, largest)) {
                     log_memory("before reboot");
                     printf("[NET] no answer from the API server for %u s and the largest free block is %u B: restarting\n",
@@ -2898,7 +2898,7 @@ void cluster_task(void* pv) {
                 // longer knows it: a control plane that restarts its AP within
                 // the beacon timeout drops the worker's frames while its beacons
                 // keep the link up. Join again when the API server has not
-                // answered a pod sync for a minute on a link that looks up.
+                // answered the kubelet for a minute on a link that looks up.
                 // When that does not help within another minute (an AP that
                 // restarted answers a station still holding its 802.11w keys
                 // with SA queries and handshakes the station never finishes,
@@ -2914,14 +2914,17 @@ void cluster_task(void* pv) {
                 // The control plane's HELLOs still arrive over the access
                 // point: the link carries traffic, and joining again cannot
                 // make an API server that is busy or restarting answer
-                const uint64_t hello = kube32::ipc::ChannelManager::instance().last_ip_hello_ms(api_host);
+                // Both callbacks can advance between taking 'now' and
+                // sampling the timestamps. Avoid unsigned time underflow.
+                const uint64_t contact = std::min(now, kubelet->last_api_ok_ms());
+                const uint64_t hello = std::min(now, kube32::ipc::ChannelManager::instance().last_ip_hello_ms(api_host));
                 const bool link_carries = hello && now - hello < 15000;
                 if (link_carries) quiet_since = std::max(quiet_since, hello);
-                if (kubelet->last_sync_ok_ms() > quiet_since || link_carries) {   // answered since
+                if (contact > quiet_since || link_carries) {
                     rejoined = false;
                     restarts = 0;
                 }
-                const uint64_t heard = std::max(kubelet->last_sync_ok_ms(), quiet_since);
+                const uint64_t heard = std::max(contact, quiet_since);
                 // Silent for 30 s: the home address, or the address the control
                 // plane announces (it joined another network, or its DHCP lease
                 // changed), once a kube32 API server answers there. The worker
@@ -2929,7 +2932,7 @@ void cluster_task(void* pv) {
                 // starts again with it.
                 static kube32::net::ApiFollower follower(api_home, api_host, read_nvs_str("apicp"));
                 const std::string known = follower.control_plane();
-                const std::string next = follower.poll(now, kubelet->last_sync_ok_ms(), quiet_since,
+                const std::string next = follower.poll(now, contact, quiet_since,
                     kube32::ipc::ChannelManager::instance().api_announcements(), [&](const std::string& host) {
                         kube32::osal::System::feed_watchdog();
                         return net_mgr->station_has_ip() && kube32::net::api_server_answers(host, 6443);
