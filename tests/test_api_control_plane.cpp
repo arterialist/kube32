@@ -478,6 +478,16 @@ static void test_generation_and_deployment_conditions() {
     assert(stored.find("\"reason\":\"NewReplicaSetAvailable\"") != std::string::npos);
     assert(stored.find("\"observedGeneration\":1") != std::string::npos);
 
+    // Changing clients can reorder fields at every depth. Neither the
+    // generation nor the hash input for existing replicas may change.
+    auto ordered = call(h, HttpMethod::Put, "/apis/apps/v1/namespaces/default/deployments/web",
+        R"({"metadata":{"name":"web"},"spec":{"template":{"spec":{"containers":[{"image":"wasm://embedded/echo:v1","name":"c"}]},
+        "metadata":{"labels":{"app":"web"}}},"selector":{"matchLabels":{"app":"web"}},"replicas":2}})");
+    assert(ordered.status_code == 200);
+    auto same = parse(ordered.body);
+    assert(same.get("metadata")->get_int("generation") == 1);
+    assert(same.get("spec")->get("template")->to_string() == d.get("spec")->get("template")->to_string());
+
     // Spec changes move generation; metadata-only changes and status do not
     HttpResponse p1 = call(h, HttpMethod::Patch, "/apis/apps/v1/namespaces/default/deployments/web", R"({"spec":{"replicas":3}})");
     assert(parse(p1.body).get("metadata")->get_int("generation", 0) == 2);

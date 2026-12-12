@@ -6,26 +6,6 @@ namespace {
 
 constexpr char kRetries[] = "kube32.io/job-index-retries";
 
-// Changing the order of fields in a manifest does not change its template.
-bool same(const JsonValue& a, const JsonValue& b) {
-    if (a.type != b.type) return false;
-    if (a.is_object()) {
-        if (a.obj_val.size() != b.obj_val.size()) return false;
-        for (const auto& field : a.obj_val) {
-            const auto* value = b.get(field.first);
-            if (!value || !same(field.second, *value)) return false;
-        }
-        return true;
-    }
-    if (a.is_array()) {
-        if (a.arr_val.size() != b.arr_val.size()) return false;
-        for (size_t i = 0; i < a.arr_val.size(); ++i)
-            if (!same(a.arr_val[i], b.arr_val[i])) return false;
-        return true;
-    }
-    return a.str_val == b.str_val && a.num_val == b.num_val && a.bool_val == b.bool_val;
-}
-
 JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
 JsonValue object() { JsonValue o; o.type = JsonType::Object; return o; }
 
@@ -35,7 +15,7 @@ std::string set_identity(JsonValue& spec, const std::string& name, const std::st
     JsonValue labels = object(), selector = object();
     labels.set("batch.kubernetes.io/controller-uid", text(uid));
     selector.set("matchLabels", std::move(labels));
-    if (const auto* given = spec.get("selector"); given && !same(*given, selector))
+    if (const auto* given = spec.get("selector"); given && !json_equal(*given, selector))
         return "spec.selector is generated from the Job UID";
     spec.set("selector", std::move(selector));
     auto* tmpl = spec.get_mut("template");
@@ -177,11 +157,11 @@ std::string prepare_job(JsonValue& doc, const JsonValue* old) {
     if (was != policy.completions && (!policy.indexed || was != before->get_int("parallelism", 1) || policy.completions != policy.parallelism))
         return "spec.completions is immutable except when scaling an Indexed Job together with spec.parallelism";
     if (before->get("selector")) {
-        if (!same(*before->get("template"), *spec->get("template"))) return "spec.template is immutable";
+        if (!json_equal(*before->get("template"), *spec->get("template"))) return "spec.template is immutable";
     } else {
         // Jobs stored by older releases lack the generated labels.
         auto prior = *before;
-        if (!set_identity(prior, name, uid).empty() || !same(*prior.get("template"), *spec->get("template")))
+        if (!set_identity(prior, name, uid).empty() || !json_equal(*prior.get("template"), *spec->get("template")))
             return "spec.template is immutable";
     }
     return {};

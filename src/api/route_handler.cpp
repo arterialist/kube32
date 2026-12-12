@@ -116,11 +116,16 @@ void carry_server_fields(const models::JsonValue& old_doc, models::JsonValue& do
             nm->set("creationTimestamp", jstr(om->get_string("creationTimestamp", "")));
     }
     const models::JsonValue* os = old_doc.get("spec");
-    const models::JsonValue* ns = doc.get("spec");
+    auto* ns = doc.get_mut("spec");
     if (os || ns) {
         int64_t gen = om ? om->get_int("generation", 1) : 1;
         if (gen < 1) gen = 1;
-        if ((os ? os->to_string() : std::string()) != (ns ? ns->to_string() : std::string())) ++gen;
+        // Keep the deployed template's wire order when a client rewrites
+        // its keys. The revision label is a hash of the serialized template.
+        const auto* prior = os ? os->get("template") : nullptr;
+        auto* next = ns ? ns->get_mut("template") : nullptr;
+        if (prior && next && models::json_equal(*prior, *next)) *next = *prior;
+        if (!os || !ns || !models::json_equal(*os, *ns)) ++gen;
         nm->set("generation", jnum(static_cast<double>(gen)));
     }
     if (keep_status && !doc.get("status")) {

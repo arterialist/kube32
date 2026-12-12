@@ -87,9 +87,9 @@ JsonValue* walk(JsonValue& root, const Tokens& tokens, size_t count) {
 
 std::string quote_path(const std::string& path) { return "\"" + path + "\""; }
 
-// Deep equality, comparing numbers by value and objects without regard to
-// member order
-bool same_value(const JsonValue& a, const JsonValue& b) {
+} // namespace
+
+bool json_equal(const JsonValue& a, const JsonValue& b) {
     std::vector<std::pair<const JsonValue*, const JsonValue*>> work;
     work.emplace_back(&a, &b);
     while (!work.empty()) {
@@ -123,6 +123,8 @@ bool same_value(const JsonValue& a, const JsonValue& b) {
     }
     return true;
 }
+
+namespace {
 
 class Patcher {
 public:
@@ -303,7 +305,7 @@ private:
         Tokens t;
         if (!split_pointer(path, t, error_)) return false;
         const JsonValue* at = walk(root_, t, t.size());
-        if (!at || !same_value(*at, want)) {
+        if (!at || !json_equal(*at, want)) {
             error_ = "testing value " + path + " failed: test failed";
             return false;
         }

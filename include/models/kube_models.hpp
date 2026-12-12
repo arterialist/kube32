@@ -52,6 +52,8 @@ struct JsonValue {
 
 // JSON Parser & Serializer Functions
 bool parse_json(std::string_view input, JsonValue& out_value, std::string& out_error);
+// Object field order is insignificant. Array element order is significant.
+bool json_equal(const JsonValue& a, const JsonValue& b);
 // JSON merge patch (RFC 7386): objects merge, null removes a member, any
 // other value (lists included) replaces.
 void merge_json(JsonValue& target, const JsonValue& patch);
