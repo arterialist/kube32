@@ -207,7 +207,8 @@ securityContext:
 ### Hosts outside the cluster
 
 - The node looks names up with its own resolver: lwIP and the name server from DHCP on the boards (`.local` names over mDNS), the operating system on the simulator. Name lookups are not subject to NetworkPolicy.
-- Each call opens a connection of its own with `Connection: close`. The node reads the response as it arrives and closes the connection when the response is complete, or as soon as the body exceeds `resp_cap` (`K32_ERR_TOOBIG` with the first `resp_cap` bytes copied; `k32_http_status()` then returns the response's status).
+- After a pooled connection closes before a response arrives, kube32 can retry a GET, HEAD or OPTIONS request once. For writes, a lost reply leaves the outcome uncertain. Check the destination state before repeating an operation.
+- HTTP and HTTPS calls reuse connections to the same scheme, host and port. Each call checks the current egress policy for the calling pod against the actual peer address. The node reads the response as it arrives and closes the connection as soon as the body exceeds `resp_cap` (`K32_ERR_TOOBIG` with the first `resp_cap` bytes copied; `k32_http_status()` then returns the response's status).
 - The host receives the `Host` header from the URL and every caller header except `X-Kube32-*` and the headers the connection owns (`Host`, `Content-Length`, `Connection`, `Proxy-Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`). Interim `1xx` responses are skipped.
 - Redirects return to the caller as they are.
 - The response head (status line and headers) may take up to 8 KiB on the control plane, which makes every `https://` connection, and up to 1 KiB on workers. A larger head fails the call with `K32_ERR_IO`.

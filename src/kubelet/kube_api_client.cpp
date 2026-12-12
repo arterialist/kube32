@@ -1,4 +1,5 @@
 #include "kubelet/kube_api_client.hpp"
+#include "net/http_retry.hpp"
 #include "osal/sha256.hpp"
 #include "osal/socket.hpp"
 #include "osal/system.hpp"
@@ -330,7 +331,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
         if (!sock.send_all(req_buf, static_cast<size_t>(head_len)) ||
             (!body.empty() && !sock.send_all(body.data(), body.size()))) {
             sock.close();
-            if (reused) continue;   // pooled keep-alive socket was closed by server; reconnect once
+            if (reused && net::can_replay_http(method)) continue;
             return 0;
         }
 
@@ -414,7 +415,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
             if (have == sizeof(buf)) { sock.close(); return 0; }   // head larger than the buffer
             int n = recv_retry(buf + have, sizeof(buf) - have);
             if (n <= 0) {
-                if (have == 0 && reused) { stale = true; break; }
+                if (have == 0 && reused && net::can_replay_http(method)) { stale = true; break; }
                 sock.close();
                 return 0;
             }
@@ -451,6 +452,9 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
         while (!done && !stop) {
             int n = recv_retry(buf, sizeof(buf));
             if (n <= 0) {
+                // Only an unframed body ends at EOF. A declared length or
+                // a chunk stream must finish before a write counts as accepted.
+                if (n < 0 || chunked || content_length >= 0) return 0;
                 server_close = true;
                 break;
             }

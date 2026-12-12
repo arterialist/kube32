@@ -193,6 +193,17 @@ int main() {
     assert(kube32_pool_general_allocations() == 0);
     assert(!client.get_pod_image("default", "missing", got, why) && !why.empty());
 
+    // A status line alone cannot confirm a write. Both framed responses
+    // below close before their declared body is complete.
+    for (const char* partial : {"Content-Length: 5\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n"}) {
+        osal::Socket l;
+        std::thread srv = serve_once(l, 18695, std::string("HTTP/1.1 200 OK\r\n") + partial);
+        kubelet::HttpKubeClient cut("127.0.0.1", 18695);
+        assert(cut.request("POST", "/write", "", [](int, std::string_view) { return true; },
+                           [](const char*, size_t) { return true; }) == 0);
+        srv.join();
+    }
+
     // A list cut short is refused, not taken as fewer pods: a server that
     // closes after part of the body
     {

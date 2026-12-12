@@ -29,9 +29,9 @@
 // on this node's shared interpreter stack does not wait for a driver that
 // starts on this node: that driver loads once the call returns.
 //
-// A host outside the cluster is looked up with the node's resolver and gets
-// a connection of its own (Connection: close), read as the answer arrives
-// and closed once it is complete or no longer fits the caller's buffer. The
+// A host outside the cluster uses a pooled connection keyed by scheme,
+// host and port. Each request checks the caller's current NetworkPolicy
+// against the connected peer, including when the socket is reused. The
 // lookup, the connect and every read end at the call's deadline and when
 // the calling pod is being stopped.
 //
@@ -215,8 +215,8 @@ private:
     bool egress_scope(const runtime::ServiceCallRequest& req, EgressScope& out, const std::string& target);
     void log_denied(std::string_view caller, const std::string& target, const std::string& why);
     void log_tls(std::string_view caller, const std::string& target, const std::string& what);
-    osal::Socket take_idle(const std::string& ip, uint16_t port, bool& reused);
-    void put_idle(osal::Socket sock, const std::string& ip, uint16_t port);
+    osal::Socket take_idle(const std::string& key, uint16_t port, bool& reused, uint32_t* peer = nullptr);
+    void put_idle(osal::Socket sock, const std::string& key, uint16_t port, uint32_t peer = 0);
 
     std::unique_ptr<ServiceResolver> resolver_;
     ServiceClientOptions opts_;
@@ -233,8 +233,9 @@ private:
 
     struct Idle {
         osal::Socket sock;
-        std::string ip;
+        std::string key;
         uint16_t port{0};
+        uint32_t peer{0};   // connected IPv4 address of an external host
     };
     osal::Mutex pool_mutex_;
     std::vector<Idle> idle_;

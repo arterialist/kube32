@@ -53,6 +53,8 @@ struct FakeNode {
     std::atomic<bool> running{true};
     std::atomic<int> connections{0};
     std::atomic<int> warm{0};
+    std::atomic<int> lost_writes{0};
+    std::atomic<int> lost_reads{0};
     std::mutex mu;
     std::vector<std::string> heads;   // request heads seen
     std::thread th;
@@ -106,7 +108,10 @@ struct FakeNode {
             std::string path = head.substr(head.find(' ') + 1);
             path = path.substr(0, path.find(' '));
             std::string out;
-            if (path == "/cl") out = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+            // The peer acts on the request but closes before replying.
+            if (path == "/lost-write") { ++lost_writes; return; }
+            if (path == "/lost-read" && lost_reads++ == 0) return;
+            if (path == "/cl" || path == "/lost-read") out = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
             else if (path == "/large") out = "HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n" + std::string(20000, 'x');
             else if (path == "/chunked") out = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n";
             else if (path == "/echo") out = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
@@ -163,7 +168,14 @@ static void test_egress(storage::Store& store, FakeNode& node) {
     assert(json_int(c.body, "rc") == 200 && c.body.find("\"body\":\"hello\"") != std::string::npos);
     std::string head = node.last_head();
     assert(head.find("GET /cl HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n") == 0);
-    assert(head.find("Connection: close") != std::string::npos && head.find("X-Kube32") == std::string::npos);
+    assert(head.find("Connection: keep-alive") != std::string::npos && head.find("X-Kube32") == std::string::npos);
+    const int connections = node.connections.load();
+    c = call_pod("default/a-0", "/call?u=" + out + "/cl");
+    assert(json_int(c.body, "rc") == 200 && node.connections == connections && client.stats().reused == 1);
+    c = call_pod("default/a-0", "/call?u=" + out + "/lost-read");
+    assert(json_int(c.body, "rc") == 200 && node.lost_reads == 2);
+    c = call_pod("default/a-0", "/call?u=" + out + "/lost-write&m=POST", "POST", "increment");
+    assert(json_int(c.body, "rc") == K32_ERR_IO && node.lost_writes == 2);
     c = call_pod("default/a-0", "/call?u=http://fake.example:" + port + "/cl");
     assert(json_int(c.body, "rc") == 200 && node.last_head().find("Host: fake.example:" + port + "\r\n") != std::string::npos);
     c = call_pod("default/a-0", "/call?u=http://fake.lan:" + port + "/cl");
@@ -188,6 +200,11 @@ static void test_egress(storage::Store& store, FakeNode& node) {
     c = call_pod("default/a-0", "/call?u=" + out + "/slow&t=300");
     assert(json_int(c.body, "rc") == K32_ERR_TIMEOUT);
     assert(client.stats().external.load() >= 9);
+
+    // Warm a connection as b. The next request must check a's policy,
+    // even when both pods share a connection to the same external peer.
+    c = call_pod("default/b-0", "/call?u=" + out + "/cl");
+    assert(json_int(c.body, "rc") == 200);
 
     // A policy selecting a with no egress rule: nothing, in the cluster or out of it
     assert(policy_request(api, api::HttpMethod::Post, "lockdown", R"({"podSelector":{"matchLabels":{"app":"a"}},"policyTypes":["Egress"]})") == 201);
@@ -516,6 +533,8 @@ int main() {
     assert(node.last_head().find("Content-Type: application/octet-stream") != std::string::npos);
     std::cout << "[remote] " << node.connections.load() << " connection(s) for 3 calls, " << client.stats().reused.load() << " reused" << std::endl;
     assert(node.connections.load() == 1 && client.stats().reused.load() == 2);
+    c = call_pod("default/a-0", "/call?u=http://r:8080/lost-write&m=POST", "POST", "increment");
+    assert(json_int(c.body, "rc") == K32_ERR_IO && node.lost_writes == 1);
     c = call_pod("default/a-0", "/call?u=http://r:8080/close");
     assert(json_int(c.body, "rc") == 200 && c.body.find("until-close") != std::string::npos);
     c = call_pod("default/a-0", "/call?u=http://r:8080/missing");

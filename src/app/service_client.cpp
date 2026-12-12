@@ -1,3 +1,4 @@
+#include "net/http_retry.hpp"
 #include "app/service_client.hpp"
 #include "runtime/k32_app_abi.h"
 #include "runtime/container_lifecycle.hpp"
@@ -468,7 +469,7 @@ int32_t read_response(osal::Socket& sock, const runtime::ServiceCallRequest& req
         ssize_t r = sock.recv(dst, room);
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
         if (r <= 0) {
-            if (head_end == std::string::npos && have == 0 && reused) return kStale;
+            if (head_end == std::string::npos && have == 0 && reused && net::can_replay_http(req.method)) return kStale;
             // Without a length the body ends with the connection: closed,
             // not reset
             if (r == 0 && head_end != std::string::npos && !chunked && content_length < 0) { server_close = true; break; }
@@ -730,7 +731,7 @@ int32_t ServiceClient::call(const runtime::ServiceCallRequest& req, runtime::Buf
                 rest.timeout_ms = waited < req.timeout_ms ? static_cast<uint32_t>(req.timeout_ms - waited) : 1;
                 ResponseBody attempt{sink, sink.capacity()};
                 rc = call_service(rest, t, ns, target.endpoints, attempt);
-                if (rc != 503 || waited + 100 >= limit || call_stopped(req)) return rc;
+                if (rc != 503 || !net::can_replay_http(req.method) || waited + 100 >= limit || call_stopped(req)) return rc;
                 osal::Thread::sleep_ms(100);
                 sink.reset();
             }
@@ -998,31 +999,31 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool reused = false;
-        osal::Socket sock = (attempt == 0) ? take_idle(pool_key, port, reused) : osal::Socket();
-        if (!reused) {
-            uint32_t ip = t.ip;
-            if (ip == 0) {
-                const int rc = opts_.resolve_host ? opts_.resolve_host(t.host, left_ms(), ip)
-                                                  : osal::Socket::resolve_ipv4(t.host.c_str(), left_ms(), stop, ip);
-                if (rc == ETIMEDOUT) return fail(K32_ERR_TIMEOUT);
-                if (rc == ECANCELED) return fail(K32_ERR_IO);
-                if (rc != 0 || ip == 0) return fail(K32_ERR_NOENT);
+        uint32_t ip = t.ip;
+        osal::Socket sock = (attempt == 0) ? take_idle(pool_key, port, reused, &ip) : osal::Socket();
+        if (!reused && ip == 0) {
+            const int rc = opts_.resolve_host ? opts_.resolve_host(t.host, left_ms(), ip)
+                                              : osal::Socket::resolve_ipv4(t.host.c_str(), left_ms(), stop, ip);
+            if (rc == ETIMEDOUT) return fail(K32_ERR_TIMEOUT);
+            if (rc == ECANCELED) return fail(K32_ERR_IO);
+            if (rc != 0 || ip == 0) return fail(K32_ERR_NOENT);
+        }
+        std::string where = t.host + ":" + std::to_string(port);
+        if (t.ip == 0) where += " (" + net::format_ipv4(ip) + ")";
+        if (egress_) {
+            EgressScope scope;
+            if (!egress_scope(req, scope, where)) return K32_ERR_PERM;
+            net::EgressTarget target;
+            target.ip = ip;
+            target.port = port;
+            if (!net::egress_allowed(scope.selecting, namespace_of(req.caller_pod), target, []() -> const net::PeerPod* { return nullptr; })) {
+                log_denied(req.caller_pod, where, "no NetworkPolicy egress rule allows it");
+                stats_.denied.fetch_add(1, std::memory_order_relaxed);
+                return fail(K32_ERR_PERM);
             }
-            std::string where = t.host + ":" + std::to_string(port);
-            if (t.ip == 0) where += " (" + net::format_ipv4(ip) + ")";
-            if (egress_) {
-                EgressScope scope;
-                if (!egress_scope(req, scope, where)) return K32_ERR_PERM;
-                net::EgressTarget target;
-                target.ip = ip;
-                target.port = port;
-                if (!net::egress_allowed(scope.selecting, namespace_of(req.caller_pod), target, []() -> const net::PeerPod* { return nullptr; })) {
-                    log_denied(req.caller_pod, where, "no NetworkPolicy egress rule allows it");
-                    stats_.denied.fetch_add(1, std::memory_order_relaxed);
-                    return fail(K32_ERR_PERM);
-                }
-            }
+        }
 
+        if (!reused) {
             if (!sock.create(osal::SocketType::Tcp)) return fail(K32_ERR_IO);
             const uint32_t ct = left_ms();
             if (ct == 0) return fail(K32_ERR_TIMEOUT);
@@ -1064,14 +1065,14 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
         sock.set_timeout(250, left_ms() ? left_ms() : 1);
         if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
             sock.close();
-            if (reused) continue;   // pooled keep-alive connection was closed by server; reconnect once
+            if (reused && net::can_replay_http(req.method)) continue;
             return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
         }
         bool reusable = false;
         const int32_t rc = read_response(sock, req, out, deadline, reused, true, buf.get(), buf_size, reusable);
         if (rc == kStale) { sock.close(); continue; }
         if (rc < 0) { sock.close(); return fail(rc); }
-        if (reusable) put_idle(std::move(sock), pool_key, port);
+        if (reusable) put_idle(std::move(sock), pool_key, port, ip);
         else sock.close();
         return rc;
     }
@@ -1141,10 +1142,11 @@ int32_t ServiceClient::call_gateway(const runtime::ServiceCallRequest& req, cons
     return rc < 0 ? fail(rc) : rc;
 }
 
-osal::Socket ServiceClient::take_idle(const std::string& ip, uint16_t port, bool& reused) {
+osal::Socket ServiceClient::take_idle(const std::string& key, uint16_t port, bool& reused, uint32_t* peer) {
     osal::LockGuard guard(pool_mutex_);
     for (size_t i = 0; i < idle_.size(); ++i) {
-        if (idle_[i].ip == ip && idle_[i].port == port) {
+        if (idle_[i].key == key && idle_[i].port == port) {
+            if (peer) *peer = idle_[i].peer;
             osal::Socket s = std::move(idle_[i].sock);
             idle_.erase(idle_.begin() + static_cast<long>(i));
             reused = true;
@@ -1155,14 +1157,14 @@ osal::Socket ServiceClient::take_idle(const std::string& ip, uint16_t port, bool
     return osal::Socket();
 }
 
-void ServiceClient::put_idle(osal::Socket sock, const std::string& ip, uint16_t port) {
+void ServiceClient::put_idle(osal::Socket sock, const std::string& key, uint16_t port, uint32_t peer) {
     osal::LockGuard guard(pool_mutex_);
     if (idle_.size() >= opts_.pool_size && !idle_.empty()) {
         idle_.front().sock.close();
         idle_.erase(idle_.begin());
     }
     if (opts_.pool_size == 0) { sock.close(); return; }
-    idle_.push_back(Idle{std::move(sock), ip, port});
+    idle_.push_back(Idle{std::move(sock), key, port, peer});
 }
 
 int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const IngressEndpoint& ep, const std::string& host,
@@ -1189,7 +1191,7 @@ int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool reused = false;
-        osal::Socket sock = take_idle(ep.ip, ep.port, reused);
+        osal::Socket sock = attempt == 0 ? take_idle(ep.ip, ep.port, reused) : osal::Socket();
         if (!reused) {
             uint32_t ct = left_ms();
             if (ct == 0) return K32_ERR_TIMEOUT;
@@ -1203,7 +1205,7 @@ int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const
         sock.set_timeout(250, left_ms() ? left_ms() : 1);
         if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
             sock.close();
-            if (reused) continue;   // the pooled connection had been closed by the node
+            if (reused && net::can_replay_http(req.method)) continue;
             return K32_ERR_IO;
         }
         bool reusable = false;
