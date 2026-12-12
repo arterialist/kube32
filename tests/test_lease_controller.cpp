@@ -855,6 +855,41 @@ void test_no_eviction_at_32s() {
     std::cout << "[PASS] test_no_eviction_at_32s" << std::endl;
 }
 
+void test_withdraw_ready_until_kubelet_returns() {
+    LostNode n;
+    for (const auto* name : {"web", "pinned", "offline"}) {
+        n.pod(name, std::string(name) == "web" ? "" : unreachable_toleration(-1));
+        set_pod_ready(*n.store, stored_pod(*n.store, name));
+    }
+    // An existing application failure must retain its own reason.
+    const std::string path = "/api/v1/namespaces/default/pods/offline/status";
+    assert(api_call(*n.api, HttpMethod::Patch, path,
+        R"({"status":{"conditions":[{"type":"Ready","status":"False","reason":"ContainersNotReady"}]}})").status_code == 200);
+    const auto uid = stored_pod(*n.store, "web").get("metadata")->get_string("uid");
+    n.at(14999);
+    assert(stored_pod(*n.store, "web").to_string().find("NodeNotReady") == std::string::npos);
+    n.at(15000);
+    auto web = stored_pod(*n.store, "web");
+    assert(web.get("status")->get_string("phase") == "Running");
+    const auto& cond = web.get("status")->get("conditions")->arr_val.at(0);
+    assert(cond.get_string("type") == "Ready" && cond.get_string("status") == "False");
+    assert(cond.get_string("reason") == "NodeNotReady");
+    assert(cond.get_string("lastTransitionTime") == format_rfc3339(LostNode::kWallAtRenewal + 15000));
+    assert(stored_pod(*n.store, "offline").to_string().find("ContainersNotReady") != std::string::npos);
+    assert(stored_pod(*n.store, "pinned").to_string().find("NodeNotReady") != std::string::npos);
+    n.at(22000);
+    n.at(30000);
+    assert(stored_pod(*n.store, "web").to_string() == web.to_string()); // no status churn on every pass
+    put_lease(*n.store, "edge", "2026-09-21T00:00:31.000000Z");
+    n.at(31000);
+    assert(stored_pod(*n.store, "web").to_string() == web.to_string()); // the lease alone is insufficient
+    set_pod_ready(*n.store, web);
+    n.at(31500);
+    auto recovered = stored_pod(*n.store, "web");
+    assert(n.bound("web") && recovered.get("metadata")->get_string("uid") == uid);
+    assert(recovered.get("status")->get("conditions")->arr_val.at(0).get_string("status") == "True");
+}
+
 void test_eviction_after_toleration_seconds() {
     std::cout << "[RUN] test_eviction_after_toleration_seconds" << std::endl;
     LostNode n;
@@ -1104,6 +1139,7 @@ int main() {
     test_pod_create_four_key_manifest();
     test_default_tolerations_on_create();
     test_no_eviction_at_32s();
+    test_withdraw_ready_until_kubelet_returns();
     test_eviction_after_toleration_seconds();
     test_zero_toleration_seconds_evicts_at_once();
     test_toleration_without_seconds_never_evicts();

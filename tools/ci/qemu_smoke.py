@@ -67,7 +67,7 @@ def process(name, command, work):
         except BaseException:
             if serial.exists():
                 uart = serial.read_text(errors="replace")
-                print("\n".join(uart.splitlines()[-50:]), file=sys.stderr)
+                print("\n".join(uart.splitlines()[-80:]), file=sys.stderr)
             print(f"Last lines from {name}", file=sys.stderr)
             print("\n".join(log.read_text(errors="replace").splitlines()[-65:]), file=sys.stderr)
             raise
@@ -134,7 +134,25 @@ def control_ready():
         return node
 
 
-def exercise(control, worker, cp):
+def worker_link(monitor, up):
+    """Switch the C3's emulated Ethernet link without pausing its CPU or timers."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(str(monitor))
+        with sock.makefile("rb") as stream:
+            if "QMP" not in json.loads(stream.readline()):
+                raise RuntimeError("C3 monitor did not send a QMP greeting")
+            for cmd in ({"execute": "qmp_capabilities"},
+                        {"execute": "set_link", "arguments": {"name": "open_eth.0", "up": up}}):
+                sock.sendall(json.dumps(cmd).encode() + b"\n")
+                reply = json.loads(stream.readline())
+                while "event" in reply:
+                    reply = json.loads(stream.readline())
+                if "return" not in reply:
+                    raise RuntimeError(f"C3 monitor failed {cmd}: {reply}")
+
+
+def exercise(control, worker, cp, monitor):
     node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
@@ -284,6 +302,36 @@ def exercise(control, worker, cp):
     request(path + "?dryRun=All", "POST", eviction, expected=201)
     if not distributed() or not allowance(1):
         raise RuntimeError("A drain preview consumed the budget")
+
+    # Cut the C3 link long enough to miss its Lease, but well within the
+    # Pod's 300 s toleration. No delete, termination or reboot is involved.
+    uid = target["metadata"]["uid"]
+    workload = PODS + "/" + target["metadata"]["name"]
+
+    def partitioned():
+        pod = request(workload)
+        if pod["metadata"]["uid"] != uid or pod["spec"].get("nodeName") != node:
+            raise RuntimeError("Lost the original binding during the toleration")
+        status = request(budget + "/status").get("status", {})
+        return (status.get("currentHealthy") == 1 and status.get("disruptionsAllowed") == 0 and
+                any(c.get("type") == "Ready" and c.get("status") == "False" and c.get("reason") == "NodeNotReady"
+                    for c in pod.get("status", {}).get("conditions", [])))
+
+    name = target["metadata"]["name"]
+    if request("/before-link-loss", pod=name).get("requests") != 1:
+        raise RuntimeError("Expected a fresh echo instance on the C3")
+    worker_link(monitor, False)
+    try:
+        wait_for("C3 lease expiry to withdraw one ready replica", partitioned, control, worker, timeout=125)
+        other = next(p for p in request(PODS)["items"] if p["spec"]["nodeName"] == cp)
+        request(PODS + "/" + other["metadata"]["name"] + "/eviction", "POST", eviction, expected=429)
+    finally:
+        worker_link(monitor, True)
+    wait_for("C3 reconnect and fresh Pod readiness", lambda: distributed() and allowance(1) and firmware_node("esp32c3"),
+             control, worker, timeout=120)
+    if request(workload)["metadata"]["uid"] != uid or request("/after-link-loss", pod=name).get("requests") != 2:
+        raise RuntimeError("A brief partition replaced the C3 Pod or lost its state")
+    print(name, "retained its binding and echo counter after reconnect", flush=True)
     request(budget, "DELETE")
     request(DEPLOYMENTS + "/distributed", "DELETE")
     wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
@@ -396,6 +444,7 @@ def emulator(chip, flash, work, qemu):
         nic = f"hostfwd=tcp:127.0.0.1:{API_PORT}-:6443,hostfwd=tcp:127.0.0.1:{INGRESS_PORT}-:80"
     else:
         # The C3's default AP gateway maps to the S3's forwarded API port.
+        cmd += ["-qmp", "unix:network.qmp,server=on,wait=off"]
         nic = f"net=192.168.4.0/24,host=192.168.4.1,hostfwd=tcp:127.0.0.1:{POD_PORT}-:7000"
     return cmd + ["-nic", "user,model=open_eth," + nic]
 
@@ -420,8 +469,12 @@ def main():
         with process("esp32s3", control_cmd, work) as control:
             cp = wait_for("the FreeRTOS/xtensa control plane", control_ready, control, timeout=150)
             with process("esp32c3", worker_cmd, work) as worker:
-                exercise(control, worker, cp)
+                exercise(control, worker, cp, work / "network.qmp")
                 pod_uid = serve_local(control, cp)
+            budget = request(BUDGETS, "POST", {
+                "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "local"},
+                "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "echo"}}},
+            })
             # Stop the VM immediately after the acknowledgement. No graceful
             # shutdown or final flush. Keep the same emulated flash and eFuses.
             saved = request(maps, "POST", {"kind": "ConfigMap", "apiVersion": "v1",
@@ -436,6 +489,9 @@ def main():
             if request(PODS + "/local")["metadata"]["uid"] != pod_uid:
                 raise RuntimeError("The recovered Pod identity changed")
             ingress(control, "/echo/after")
+            if request(BUDGETS + "/local")["metadata"]["uid"] != budget["metadata"]["uid"]:
+                raise RuntimeError("The recovered disruption budget identity changed")
+            request(PODS + "/local/eviction", "POST", {"kind": "Eviction", "apiVersion": "policy/v1"}, expected=429)
     print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 

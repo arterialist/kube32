@@ -139,7 +139,7 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
         return true;
     }).ok()) return;
     std::vector<std::string> seen;
-    std::map<std::string, uint64_t> tainted;
+    std::map<std::string, Unreachable> lost;
     Taints custom;
     bool complete = true;
     for (const auto& key : keys) {
@@ -251,15 +251,16 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
         if (renewed || (!not_ready && has_lease && (unreachable_schedule || stored_taint))) mark_recovered(name);
         if (become_not_ready || (not_ready && !no_execute && !unreachable_schedule))
             mark_not_ready(name, not_ready_since);
+        if (not_ready) lost[name] = {false, 0};
         if (no_execute) {
             // Written when added, when removed from the node by hand, and when
             // timeAdded is missing (no wall clock then) and can be set now
             if ((add_no_execute || !stored_taint || !unreachable_schedule || (taint_added.empty() && wall > 0)) &&
                 !update_node(name, true, true, no_execute_for) && !stored_taint) continue;
-            tainted[name] = no_execute_for;
+            lost[name] = {true, no_execute_for};
         }
     }
-    if (!tainted.empty() || !custom.empty()) evict_pods(tainted, custom, now);
+    if (!lost.empty() || !custom.empty()) reconcile_pods(lost, custom, now);
     else tolerated_since_.clear();
 
     // Forget nodes that were deleted
@@ -377,11 +378,30 @@ void NodeLifecycleController::mark_recovered(const std::string& node_name) {
     record_node_event(node_name, "NodeReady", "Node " + node_name + " status is now: NodeReady", false);
 }
 
+// Losing contact withdraws traffic immediately, even if the Pod tolerates
+// the outage indefinitely. Keep the binding and the last container state.
+// Only a fresh kubelet report may restore readiness after a lease renewal.
+static bool withdraw_ready(models::JsonValue& pod, uint64_t wall) {
+    auto* st = pod.get_mut("status");
+    auto* conditions = st ? st->get_mut("conditions") : nullptr;
+    if (!conditions || st->get_string("phase") != "Running") return false;
+    for (auto& c : conditions->arr_val) {
+        if (c.get_string("type") != "Ready" || c.get_string("status") != "True") continue;
+        c.set("status", jstr("False"));
+        c.set("reason", jstr("NodeNotReady"));
+        c.set("message", jstr("The kubelet stopped renewing its node lease"));
+        if (wall) c.set("lastTransitionTime", jstr(models::format_rfc3339(wall)));
+        else c.remove("lastTransitionTime");
+        return true;
+    }
+    return false;
+}
+
 // The taint manager's pass over the pods of tainted nodes. A pod leaves the
 // node when no toleration of it matches the unreachable NoExecute taint, or
 // when the node has had the taint for the matching toleration's
 // tolerationSeconds; a toleration without tolerationSeconds keeps it there.
-void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& tainted, const Taints& custom, uint64_t now) {
+void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreachable>& lost, const Taints& custom, uint64_t now) {
     std::map<Timer, uint64_t> timers;
     models::JsonValue taint;
     taint.type = models::JsonType::Object;
@@ -391,7 +411,7 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
     // The pods that name a tainted node, found in place; each is read and
     // parsed on its own below
     std::vector<std::string> needles;
-    for (const auto& kv : tainted) needles.push_back("\"" + kv.first + "\"");
+    for (const auto& kv : lost) needles.push_back("\"" + kv.first + "\"");
     for (const auto& kv : custom) needles.push_back("\"" + kv.first + "\"");
     std::vector<std::string> pod_keys;
     store_.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
@@ -466,16 +486,18 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
                 continue;
             }
         }
-        auto node = tainted.find(node_name);
-        if (node == tainted.end()) continue;
+        auto node = lost.find(node_name);
+        if (node == lost.end()) continue;
         // DaemonSet pods tolerate a lost lease indefinitely.
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
-        if (models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset", "") == "true")) {
+        const bool daemon = models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset") == "true");
+        const int64_t tolerated_s = models::no_execute_toleration_seconds(spec->get("tolerations"), taint);
+        if (daemon || !node->second.no_execute || tolerated_s == models::kTolerateForever ||
+            node->second.no_execute_ms / 1000 < static_cast<uint64_t>(tolerated_s)) {
+            if (!deleting && withdraw_ready(doc, wall_clock_ms()))
+                store_.put_extended(pod_keys[i], doc.to_string(), true, true, version);
             continue;
         }
-        const int64_t tolerated_s = models::no_execute_toleration_seconds(spec->get("tolerations"), taint);
-        if (tolerated_s == models::kTolerateForever) continue;
-        if (node->second / 1000 < static_cast<uint64_t>(tolerated_s)) continue;
 
         // A pod already being deleted has no kubelet left to finalize it
         if (deleting) {

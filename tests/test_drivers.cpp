@@ -684,7 +684,7 @@ void test_event_size(runtime::WasmRuntime& rt) {
 std::string pod_json(const std::string& name, const std::string& labels) {
     return "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"" + name + "\",\"namespace\":\"default\",\"labels\":{" + labels + "}},"
            "\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"driver\",\"image\":\"wasm://x\",\"ports\":[{\"containerPort\":7000}]}]},"
-           "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\"}}";
+           "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}";
 }
 
 std::string service_json(const std::string& name, const std::string& selector) {

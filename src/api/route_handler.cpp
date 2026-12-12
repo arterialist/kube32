@@ -3632,13 +3632,7 @@ bool parse_endpoint_pod(const std::string& json, EndpointPod& out) {
             }
         }
     }
-    if (st->get_string("phase", "") == "Running") {
-        if (const models::JsonValue* conds = st->get("conditions"); conds && conds->is_array()) {
-            for (const auto& c : conds->arr_val) {
-                if (c.get_string("type", "") == "Ready") out.ready = c.get_string("status", "") == "True";
-            }
-        }
-    }
+    out.ready = models::pod_ready_condition(doc) != nullptr;
     return true;
 }
 

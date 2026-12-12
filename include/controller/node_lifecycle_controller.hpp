@@ -9,7 +9,8 @@
 // so the boards' wall clocks need not agree) and marks the node NotReady
 // (Ready=Unknown, reason NodeStatusUnknown, taint
 // node.kubernetes.io/unreachable:NoSchedule) once no renewal has been seen
-// for spec.leaseDurationSeconds. After a further delay it adds
+// for spec.leaseDurationSeconds. A Ready Pod on that node goes unready
+// immediately. Only the kubelet can confirm it Ready again. After a further delay it adds
 // node.kubernetes.io/unreachable:NoExecute with timeAdded. A pod on the node
 // is evicted for rescheduling at once when no toleration of the pod matches
 // that taint, once the matching toleration's tolerationSeconds have passed
@@ -91,11 +92,11 @@ private:
 
     void mark_not_ready(const std::string& node_name, uint64_t since_ms);
     void mark_recovered(const std::string& node_name);
-    // `tainted`: nodes with the NoExecute taint, and how long they have had it
+    struct Unreachable { bool no_execute; uint64_t no_execute_ms; };
     using Taints = std::map<std::string, std::vector<models::JsonValue>>;
     using Timer = std::tuple<std::string, std::string, std::string, std::string>; // Pod UID, node, taint key, value
     std::map<Timer, uint64_t> tolerated_since_;
-    void evict_pods(const std::map<std::string, uint64_t>& tainted, const Taints& custom, uint64_t now);
+    void reconcile_pods(const std::map<std::string, Unreachable>& lost, const Taints& custom, uint64_t now);
     bool update_node(const std::string& node_name, bool not_ready, bool no_execute, uint64_t no_execute_for_ms = 0);
     uint64_t wall_clock_ms() const;
     void record_node_event(const std::string& node_name, const char* reason, const std::string& message, bool warning);

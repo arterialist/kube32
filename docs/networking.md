@@ -13,7 +13,7 @@ flowchart LR
 
 ## Services and Endpoints
 
-`core/v1` `Service` objects support `get`, `list`, `watch`, `create`, `update`, `patch`, and `delete`. A Service selects `Running`, non-terminating pods in the same namespace whose labels match `spec.selector`.
+`core/v1` `Service` objects support `get`, `list`, `watch`, `create`, `update`, `patch`, and `delete`. A Service selects pods in the same namespace whose labels match `spec.selector`. Ingress and `k32_http_call` send requests only to non-terminating pods with phase `Running` and condition `Ready=True`. A frozen container or an expired Node lease withdraws that endpoint even while the Pod remains bound.
 
 Each entry in `spec.ports` maps `port` to `targetPort`, which is either a port number or a `containerPort` name from the pod spec. Omitting `targetPort` defaults it to `port`. A pod's `status.podIP` is the IP address of the node running it.
 
@@ -68,9 +68,9 @@ The longest matching path wins, and `Exact` wins ties over `Prefix`. When two In
 
 A `service` backend references a Service in the same namespace by `port.number` or `port.name`:
 
-- When a selected `Running` pod runs on the control plane, the worker calls its `k32_handle` export in-process without a network hop.
+- When a selected Ready pod runs on the control plane, the worker calls its `k32_handle` export in-process without a network hop.
 - When the selected pods run on worker nodes, the controller sends requests to them in round-robin order. It proxies each request over HTTP/1.1 keep-alive to the pod's node IP and the node's pod port. The request has the header `X-Kube32-Pod: <namespace>/<name>`.
-- When the Service selects no running pod, the controller returns `503` with `Retry-After: 2`.
+- When the Service has no Ready backend, the controller returns `503` with `Retry-After: 2`.
 
 ### StaticBundle resource backends
 

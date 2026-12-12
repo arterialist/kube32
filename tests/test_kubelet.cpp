@@ -587,6 +587,38 @@ static std::string pod_manifest_with_policy(const std::string& name, const std::
            "\"containers\":[{\"name\":\"main\",\"image\":\"wasm://app\"}]}}";
 }
 
+void test_kubelet_rechecks_readiness() {
+    using kube32::runtime::ContainerPhase;
+    KubeletConfig cfg;
+    cfg.node_name = "test-node-01";
+    MockControlledRuntime rt;
+    auto client = std::make_unique<MockKubeClient>();
+    MockKubeClient* c = client.get();
+    std::string manifest = pod_manifest_with_policy("recheck", "Always");
+    c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+    Kubelet k(cfg, rt, std::move(client));
+    k.sync_assigned_pods();
+    k.monitor_and_report_pod_statuses();
+    c->last_pod_status_patch.clear();
+
+    manifest.pop_back();
+    manifest += R"(,"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False","reason":"NodeNotReady"}]}})";
+    c->mock_pods.front() = {parse_pod_manifest(manifest), manifest};
+    k.sync_assigned_pods();
+    rt.mock_status.phase = ContainerPhase::Paused;
+    k.monitor_and_report_pod_statuses();
+    assert(c->last_pod_status_patch.empty());
+    rt.mock_status.phase = ContainerPhase::Terminated;
+    rt.mock_status.exit_message = "Pod not found";
+    k.monitor_and_report_pod_statuses();
+    assert(c->last_pod_status_patch.empty());
+    rt.mock_status.phase = ContainerPhase::Running;
+    rt.mock_status.exit_message.clear();
+    k.monitor_and_report_pod_statuses();
+    assert(c->last_pod_status_patch.find(R"("type":"Ready","status":"True")") != std::string::npos);
+    assert(rt.deploy_count == 1);
+}
+
 void test_kubelet_restart_policy() {
     std::cout << "[RUN] test_kubelet_restart_policy" << std::endl;
     using kube32::runtime::ContainerPhase;
@@ -792,6 +824,7 @@ int main() {
     test_kubelet_thread_lifecycle();
     test_kubelet_capability_admission_rejection();
     test_kubelet_dynamic_trap_status_reporting();
+    test_kubelet_rechecks_readiness();
     test_kubelet_restart_policy();
     test_http_chunked_response_decoding();
 

@@ -762,9 +762,9 @@ void Kubelet::sync_assigned_pods() {
                 LocalPodRecord& rec = it->second;
                 rec.listed_pass = pass;
                 const PodExecutionPhase phase = rec.execution_phase;
-                if (phase == PodExecutionPhase::Running && e.phase != "Running") {
-                    // Reconcile status drift if the initial Running PATCH dropped
-                    // or the API server still shows Pending.
+                if (phase == PodExecutionPhase::Running && (e.phase != "Running" || e.readiness_withdrawn)) {
+                    // After a partition, recheck the local container before
+                    // restoring a Ready condition the control plane withdrew.
                     rec.running_status_synced = false;
                 }
                 if (!rec.uid.empty() && !e.uid.empty() && rec.uid != e.uid) {
@@ -1739,7 +1739,7 @@ void Kubelet::monitor_and_report_pod_statuses() {
                 handle_container_exit(pod_key, rec, cs.exit_code,
                                       cs.exit_code == 0 ? "Completed" : (cs.termination_reason.empty() ? "Error" : cs.termination_reason),
                                       cs.exit_message);
-            } else if (!rec.running_status_synced) {
+            } else if (cs.phase == runtime::ContainerPhase::Running && !rec.running_status_synced) {
                 // Retry/reconcile Running status until the API server reflects it
                 const std::string started = !rec.started_at.empty() ? rec.started_at : models::now_rfc3339();
                 const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key);
@@ -1770,7 +1770,8 @@ void Kubelet::monitor_and_report_pod_statuses() {
                     rec.running_status_synced = true;
                     rec.frozen = frozen;
                 }
-            } else if (const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key); frozen != rec.frozen) {
+            } else if (const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key);
+                       cs.phase == runtime::ContainerPhase::Running && frozen != rec.frozen) {
                 // Frozen for a checkpoint (or a move): not Ready, so Services
                 // stop sending it requests; Ready again once thawed
                 const char* st = frozen ? "False\",\"reason\":\"ContainersNotReady\",\"message\":\"container frozen for a checkpoint" : "True";

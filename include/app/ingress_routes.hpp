@@ -18,7 +18,7 @@
 //
 // Backends:
 //   * service {name, port.number | port.name}: the Service in the Ingress's
-//     namespace, its selector, the Running pods it selects and the target port
+//     namespace, its selector, the Ready pods it selects and the target port
 //     (a number, or a containerPort name looked up in each pod).
 //   * resource {apiGroup: kube32.io, kind: StaticBundle, name}: files of a
 //     bundle compiled into the firmware (images/web/<name>/).
@@ -134,7 +134,7 @@ std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& in
                                               const std::vector<std::string>& device_jsons = {});
 
 // Endpoints of Service `ns/name` for its port `port` (0: the Service's first
-// port): the Running pods it selects, the target port resolved per pod and
+// port): the Ready pods it selects, the target port resolved per pod and
 // replaced by the node's pod port where `node_jsons` has one. False with
 // `why` when the Service, the port or a selected pod is missing.
 bool resolve_service_endpoints(const std::string& ns, const std::string& name, uint16_t port,

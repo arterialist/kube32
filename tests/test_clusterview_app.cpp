@@ -141,7 +141,8 @@ std::string pod_json(const std::string& name, const std::string& node, const std
     return R"({"apiVersion":"v1","kind":"Pod","metadata":{"name":")" + name + R"(","namespace":"default","labels":{)" + labels + "}" + extra_meta +
            R"(,"creationTimestamp":"2026-11-18T13:54:00Z"},"spec":{)" + (node.empty() ? std::string() : "\"nodeName\":\"" + node + "\",") +
            R"("containers":[{"name":"c","image":"wasm://x","ports":[{"containerPort":7000}]}]},"status":{"phase":")" +
-           (node.empty() ? "Pending" : "Running") + R"(","podIP":"127.0.0.1"}})";
+           (node.empty() ? "Pending" : "Running") + R"(","podIP":"127.0.0.1","conditions":[{"type":"Ready","status":")" +
+           (node.empty() ? "False" : "True") + R"("}]}})";
 }
 
 std::string service_json(const std::string& name, const std::string& selector) {

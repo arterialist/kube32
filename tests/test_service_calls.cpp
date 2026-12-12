@@ -35,7 +35,7 @@ static std::string service_json(const std::string& name, const std::string& app,
 static std::string pod_json(const std::string& name, const std::string& app, const std::string& ip) {
     return "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"" + name + "\",\"namespace\":\"default\",\"labels\":{\"app\":\"" + app + "\"}},"
            "\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"wasm://x\",\"ports\":[{\"name\":\"http\",\"containerPort\":7000}]}]},"
-           "\"status\":{\"phase\":\"Running\",\"podIP\":\"" + ip + "\"}}";
+           "\"status\":{\"phase\":\"Running\",\"podIP\":\"" + ip + "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}";
 }
 
 static int json_int(const std::string& body, const std::string& key) {

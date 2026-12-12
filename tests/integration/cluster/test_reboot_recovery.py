@@ -4,10 +4,10 @@ Verifies ephemeral lease re-establishment, state recovery, and cluster rejoin
 after an abrupt node reboot or power outage.
 """
 
-import time
 import json
+import signal
 import urllib.request
-from tests.integration.framework import BaseTestCase
+from tests.integration.framework import BaseTestCase, HTTPClient, skip_missing
 from tests.integration.cluster_harness import ClusterHarness, node_ready_condition
 
 
@@ -19,6 +19,66 @@ class TestRebootRecovery(BaseTestCase):
     def tearDown(self):
         self.harness.teardown()
         super().tearDown()
+
+    def test_worker_partition_withdraws_readiness(self):
+        """A suspended worker stops receiving traffic before the Pod is evicted."""
+        if not hasattr(signal, "SIGSTOP"):
+            skip_missing("requires process suspension")
+            return
+        cp = self.harness.start_control_plane(name="cp-link", lease_interval_ms=500, not_ready_timeout_ms=2000, ingress_port=16943,
+                                              eviction_timeout_ms=60000, reconcile_interval_ms=200)
+        worker = self.harness.start_worker("link-worker", 1, cp, lease_interval_ms=500, pod_port=17943)
+        api = HTTPClient(cp.api_url, default_timeout=3.0)
+        ns = "/api/v1/namespaces/default/"
+        labels = {"app": "link"}
+        dep = "/apis/apps/v1/namespaces/default/deployments"
+        template = {"metadata": {"labels": labels}, "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo"}]}}
+        self.assertEqual(api.post(dep, body={"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "link"},
+                          "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": template}}).status_code, 201)
+        self.assertEqual(api.post(ns + "services", body={"apiVersion": "v1", "kind": "Service", "metadata": {"name": "link"},
+                          "spec": {"selector": labels, "ports": [{"port": 80}]}}).status_code, 201)
+        route = {"service": {"name": "link", "port": {"number": 80}}}
+        self.assertEqual(api.post("/apis/networking.k8s.io/v1/namespaces/default/ingresses", body={
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "link"},
+            "spec": {"defaultBackend": route}}).status_code, 201)
+        ingress = HTTPClient("http://127.0.0.1:16943", default_timeout=3)
+        ep = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/link"
+
+        def observed(available):
+            pods = api.get(ns + "pods").json()["items"]
+            if len(pods) != 1 or pods[0]["spec"].get("nodeName") != worker.name:
+                return None
+            pod = pods[0]
+            conditions = pod.get("status", {}).get("conditions", [])
+            ready = next((c for c in conditions if c.get("type") == "Ready"), {})
+            if ready.get("status") != ("True" if available else "False"):
+                return None
+            if not available and ready.get("reason") != "NodeNotReady":
+                return None
+            if available and ready.get("reason") == "NodeNotReady":
+                return None
+            status = api.get(dep + "/link").json().get("status", {})
+            if status.get("readyReplicas", 0) != int(available):
+                return None
+            endpoints = api.get(ep).json().get("endpoints", [])
+            if len(endpoints) != 1 or endpoints[0]["conditions"].get("ready") != available:
+                return None
+            return pod["metadata"]["uid"], pod["status"]["containerStatuses"][0]["restartCount"]
+
+        original = self.wait_for_condition(lambda: observed(True), timeout=15, description="ready Service endpoint")
+        self.assertEqual(ingress.get("/before").json()["requests"], 1)
+        worker.process.send_signal(signal.SIGSTOP)
+        try:
+            lost = self.wait_for_condition(lambda: observed(False), timeout=25, description="unready endpoint during lease loss")
+            self.assertEqual(lost, original)
+            unavailable = ingress.get("/offline")
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertIn("no ready pod", str(unavailable.json()))
+        finally:
+            worker.process.send_signal(signal.SIGCONT)
+        back = self.wait_for_condition(lambda: observed(True), timeout=20, description="ready endpoint after reconnect")
+        self.assertEqual(back, original)
+        self.assertEqual(ingress.get("/after").json()["requests"], 2)
 
     def test_worker_node_reboot_and_rejoin(self):
         """Node abruptly rebooted re-registers, renews lease, and restores Ready=True condition."""

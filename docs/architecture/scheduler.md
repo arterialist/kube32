@@ -143,7 +143,9 @@ Each kubelet renews a Lease in `kube-node-lease` with `leaseDurationSeconds: 15`
 | +15 s, or 30 s total | Adds a `node.kubernetes.io/unreachable:NoExecute` taint with `timeAdded` |
 | +300 s, or 330 s total (default) | Evicts pods whose `node.kubernetes.io/unreachable:NoExecute` toleration has expired |
 
-Simulator timeouts are configurable with `--not-ready-timeout` and `--eviction-timeout`. A lease renewal before toleration expiry clears both taints and emits `NodeReady`; bound pods stay on the node and keep running. After a control-plane restart, a previously `Ready` node gets a full lease duration before timing out, and existing `NoExecute` tolerations continue counting from the taint's `timeAdded`.
+Simulator timeouts are configurable with `--not-ready-timeout` and `--eviction-timeout`. At lease expiry the controller changes each Ready Pod on the node to `Ready=False` with reason `NodeNotReady`. This includes DaemonSet Pods and Pods that tolerate the taint indefinitely. Their binding, phase and last reported container state remain intact. Services withdraw the endpoint and Deployments and PodDisruptionBudgets stop counting the replica as healthy.
+
+A lease renewal before toleration expiry clears both taints and emits `NodeReady`. The kubelet checks its local container and reports readiness again. A lease renewal alone cannot restore traffic. After a control-plane restart, a previously `Ready` node gets a full lease duration before timing out, and existing `NoExecute` tolerations continue counting from the taint's `timeAdded`.
 
 ### Node condition times
 

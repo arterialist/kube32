@@ -700,12 +700,40 @@ public:
                 });
             }
             if (key == "spec") return object([&](std::string_view k) { return k == "nodeName" ? string(e.node_name) : skip(); });
-            if (key == "status") return object([&](std::string_view k) { return k == "phase" ? string(e.phase) : skip(); });
+            if (key == "status") return object([&](std::string_view k) {
+                if (k == "phase") return string(e.phase);
+                if (k == "conditions") return conditions(e.readiness_withdrawn);
+                return skip();
+            });
             return skip();
         });
     }
 
 private:
+    // Read the condition in place. A message or a different condition
+    // mentioning NodeNotReady must not trigger repeated status writes.
+    bool conditions(bool& withdrawn) {
+        ws();
+        if (p_ >= end_ || *p_ != '[') return skip();
+        ++p_;
+        ws();
+        if (p_ < end_ && *p_ == ']') { ++p_; return true; }
+        while (p_ < end_) {
+            std::string_view type, status, reason;
+            if (!object([&](std::string_view k) {
+                if (k == "type") return string(type);
+                if (k == "status") return string(status);
+                if (k == "reason") return string(reason);
+                return skip();
+            })) return false;
+            if (type == "Ready" && status == "False" && reason == "NodeNotReady") withdrawn = true;
+            ws();
+            if (p_ == end_) return false;
+            if (*p_ == ']') { ++p_; return true; }
+            if (*p_++ != ',') return false;
+        }
+        return false;
+    }
     void ws() {
         while (p_ < end_ && (*p_ == ' ' || *p_ == '\n' || *p_ == '\r' || *p_ == '\t')) ++p_;
     }
@@ -866,6 +894,10 @@ bool KubeApiClient::for_each_node_pod(mem::FunctionRef<void(const PodListEntry&)
         e.phase = pod.phase;
         e.deleting = !pod.deletion_timestamp.empty();
         e.manifest = item.second;
+        if (e.manifest.find("NodeNotReady") != std::string_view::npos) {
+            PodListEntry scanned;
+            if (PodFieldScanner(e.manifest).scan(scanned)) e.readiness_withdrawn = scanned.readiness_withdrawn;
+        }
         e.pod = &pod;
         visit(e);
     }

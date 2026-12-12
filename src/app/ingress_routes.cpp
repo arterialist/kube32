@@ -1,6 +1,6 @@
 #include "app/ingress_routes.hpp"
 #include "ipc/channel.hpp"
-#include "models/kube_models.hpp"
+#include "models/availability.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -154,8 +154,9 @@ bool parse_service(const std::string& json, ServiceInfo& out) {
     return !out.name.empty();
 }
 
-// Running pods only: a pod that is not Running (or is terminating) gets no traffic.
-bool parse_running_pod(const std::string& json, PodInfo& out) {
+// A frozen or unreachable Pod can still be Running. Route according to
+// the same condition that Endpoints and EndpointSlice publish.
+bool parse_ready_pod(const std::string& json, PodInfo& out) {
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
@@ -163,7 +164,7 @@ bool parse_running_pod(const std::string& json, PodInfo& out) {
     const models::JsonValue* status = doc.get("status");
     if (!meta || !status) return false;
     if (!meta->get_string("deletionTimestamp", "").empty()) return false;
-    if (status->get_string("phase", "") != "Running") return false;
+    if (!models::pod_ready_condition(doc)) return false;
     out.ns = meta->get_string("namespace", "default");
     out.name = meta->get_string("name", "");
     out.ip = status->get_string("podIP", "");
@@ -265,7 +266,7 @@ void resolve_service(IngressRoute& route, const std::string& ns, const BackendRe
         ep.port = np != node_ports.end() ? np->second : ep.target_port;
         route.endpoints.push_back(std::move(ep));
     }
-    if (route.endpoints.empty()) route.unavailable = "no running pod selected by service " + route.service;
+    if (route.endpoints.empty()) route.unavailable = "no ready pod selected by service " + route.service;
 }
 
 // "path=topic,topic;path2=topic" (';' or newlines between streams)
@@ -320,7 +321,7 @@ bool resolve_service_endpoints(const std::string& ns, const std::string& name, u
     std::vector<PodInfo> pods;
     for (const auto& j : pod_jsons) {
         PodInfo p;
-        if (parse_running_pod(j, p) && p.ns == ns) pods.push_back(std::move(p));
+        if (parse_ready_pod(j, p) && p.ns == ns) pods.push_back(std::move(p));
     }
     std::sort(pods.begin(), pods.end(), [](const PodInfo& a, const PodInfo& b) { return a.name < b.name; });
     IngressRoute route;
@@ -350,7 +351,7 @@ std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& in
     pods.reserve(pod_jsons.size());
     for (const auto& j : pod_jsons) {
         PodInfo p;
-        if (parse_running_pod(j, p)) pods.push_back(std::move(p));
+        if (parse_ready_pod(j, p)) pods.push_back(std::move(p));
     }
     // Endpoint order does not depend on the store's iteration order
     std::sort(pods.begin(), pods.end(), [](const PodInfo& a, const PodInfo& b) {

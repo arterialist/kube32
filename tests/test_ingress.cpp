@@ -1,6 +1,6 @@
 // Ingress controller: networking.k8s.io/v1 Ingress routing (hosts, Exact and
 // Prefix paths, longest match, defaultBackend, 404), Service resolution
-// (selector, Running pods, numeric and named target ports), static bundles
+// (selector, Ready pods, numeric and named target ports), static bundles
 // (gzip, single-page fallback, sub-path mounts), event streams fed by channel
 // topics, proxying to a pod server on another address, and channel topics
 // delivered to a pod's k32_event. The controller, the echo pod and the
@@ -53,7 +53,7 @@ static std::string pod_json(const std::string& name, const std::string& labels, 
     return "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"" + name + "\",\"namespace\":\"default\",\"labels\":{" + labels + "}" +
            (terminating ? ",\"deletionTimestamp\":\"2026-10-28T10:00:00Z\"" : "") + "},"
            "\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"wasm://embedded/echo\",\"ports\":" + ports + "}]},"
-           "\"status\":{\"phase\":\"" + phase + "\",\"podIP\":\"" + ip + "\"}}";
+           "\"status\":{\"phase\":\"" + phase + "\",\"podIP\":\"" + ip + "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}";
 }
 
 static std::string backend_service(const std::string& name, const std::string& port) {
@@ -134,7 +134,7 @@ static void test_route_table() {
 
     const app::IngressRoute* r = t->match("192.0.2.10", "/api/issues");
     assert(r && r->kind == app::BackendKind::Service && r->service == "default/core");
-    // Named targetPort resolved through the pod's containerPort; only the Running, not terminating pod
+    // Named targetPort resolved through the pod's containerPort; only the Ready, non-terminating pod
     assert(r->endpoints.size() == 1);
     assert(r->endpoints[0].pod == "default/core-0" && r->endpoints[0].ip == "10.0.0.1" && r->endpoints[0].port == 7001);
 
@@ -193,6 +193,10 @@ static void test_routes_at_node_pod_ports() {
     const std::vector<std::string> services = {service_json("room", "\"app\":\"room\"", "[{\"name\":\"http\",\"port\":80,\"targetPort\":\"http\"}]")};
     const std::vector<std::string> pods = {
         on(pod_json("room-board", "\"app\":\"room\"", "Running", "10.0.0.5", "[{\"name\":\"http\",\"containerPort\":7000}]"), "board"),
+        R"({"metadata":{"name":"lost","labels":{"app":"room"}},"spec":{"nodeName":"board","containers":[{"ports":[{"name":"http","containerPort":7000}]}]},
+            "status":{"phase":"Running","podIP":"10.0.0.6","conditions":[{"type":"Ready","status":"False","reason":"NodeNotReady"}]}})",
+        R"({"metadata":{"name":"booting","labels":{"app":"room"}},"spec":{"nodeName":"board","containers":[{"ports":[{"name":"http","containerPort":7000}]}]},
+            "status":{"phase":"Running","podIP":"10.0.0.8"}})",
         on(pod_json("room-laptop", "\"app\":\"room\"", "Running", "10.0.0.9", "[{\"name\":\"http\",\"containerPort\":7000}]"), "laptop"),
         on(pod_json("room-old", "\"app\":\"room\"", "Running", "10.0.0.7", "[{\"name\":\"http\",\"containerPort\":7001}]"), "old"),
     };
@@ -237,7 +241,7 @@ static void test_default_backend_and_errors() {
     r = t->match("x", "/port");
     assert(r && r->endpoints.empty() && r->unavailable.find("no matching port") != std::string::npos);
     r = t->match("x", "/nopods");
-    assert(r && r->endpoints.empty() && r->unavailable.find("no running pod") != std::string::npos);
+    assert(r && r->endpoints.empty() && r->unavailable.find("no ready pod") != std::string::npos);
     assert(t->match("x", "/other") == nullptr);   // unsupported resource backends are skipped
 
     ingresses.push_back(ingress_json("fallback", "", "{\"defaultBackend\":" + backend_bundle("tessera-web") + "}"));

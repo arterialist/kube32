@@ -246,10 +246,11 @@ int main() {
         const std::string body =
             "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["
             "{\"metadata\":{\"labels\":{\"x\":\"[}{\"},\"name\":\"a\",\"namespace\":\"ns1\",\"uid\":\"u1\",\"deletionTimestamp\":\"2026-10-29T00:00:00Z\"},"
-            "\"spec\":{\"containers\":[{\"name\":\"c\",\"args\":[\"}\",\"\\\"]\"]}],\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\"}},"
+            "\"spec\":{\"containers\":[{\"name\":\"c\",\"args\":[\"}\",\"\\\"]\"]}],\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\","
+            "\"conditions\":[{\"type\":\"Initialized\"},{\"reason\":\"NodeNotReady\",\"status\":\"False\",\"type\":\"Ready\"}]}},"
             " { \"metadata\" : { \"name\" : \"b\", \"namespace\":\"ns1\", \"uid\":\"u2\", \"deletionTimestamp\":null,"
             "\"annotations\":{\"k\":\"v\\\"q\"}}, \"spec\":{\"priority\":-1.5e3,\"hostNetwork\":true,\"nodeName\":\"n2\"},"
-            "\"status\":{\"conditions\":[{\"a\":[[1],[2,{\"b\":\"}\"}]]}],\"phase\":\"Succeeded\"}},"
+            "\"status\":{\"conditions\":[{\"a\":[[1],[2,{\"b\":\"}\"}]],\"reason\":\"NodeNotReady\",\"type\":\"Other\",\"status\":\"False\"}],\"phase\":\"Succeeded\"}},"
             // larger than the stack buffer: carried on in the heap
             "{\"metadata\":{\"annotations\":{\"big\":\"" + std::string(5000, 'x') + "\"},\"name\":\"c\",\"namespace\":\"ns1\",\"uid\":\"u3\"},"
             "\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Pending\"}}]}";
@@ -260,6 +261,7 @@ int main() {
         kubelet::HttpKubeClient lister("127.0.0.1", 18697);
         std::vector<std::string> seen, labels;
         assert(lister.for_each_node_pod([&](const kubelet::PodListEntry& e) {
+            assert(e.readiness_withdrawn == (e.name == "a"));
             seen.push_back(std::string(e.namespace_name) + "/" + std::string(e.name) + " " + std::string(e.uid) + " " +
                            std::string(e.node_name) + " " + std::string(e.phase) + (e.deleting ? " deleting" : ""));
             labels.push_back(std::string(e.labels));

@@ -370,7 +370,7 @@ void IngressController::rebuild_locked() {
     try {
         std::vector<std::string> ingresses, services, pods, nodes, devices;
         opts_.store->list("/registry/ingresses/", ingresses);
-        // Backends exist only for Ingresses, and only Running pods are endpoints
+        // Backends exist only for Ingresses, and only Running pods can be Ready
         if (!ingresses.empty()) {
             opts_.store->list("/registry/services/", services);
             opts_.store->visit("/registry/pods/", [&pods](const std::string&, const std::string& json) {
