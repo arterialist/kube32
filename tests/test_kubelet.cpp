@@ -81,7 +81,11 @@ public:
     }
 
     std::string shipped_logs;
+    int log_attempts{0};
+    bool accept_logs{true};
     bool push_pod_logs(const std::string&, const std::string&, const std::string& ndjson) override {
+        ++log_attempts;
+        if (!accept_logs) return false;
         shipped_logs += ndjson;
         return true;
     }
@@ -508,6 +512,7 @@ class MockControlledRuntime : public kube32::runtime::Runtime {
 public:
     kube32::runtime::ContainerStatus mock_status;
     std::string deployed_pod_id;
+    std::string init_line;
     bool was_started{false};
     int deploy_count{0};
     int terminate_count{0};
@@ -521,7 +526,7 @@ public:
         return true;
     }
     bool start(const std::string& pod_id) override {
-        (void)pod_id;
+        if (!init_line.empty()) kube32::runtime::PodLogStore::runtime().append(pod_id, init_line);
         was_started = true;
         return true;
     }
@@ -661,6 +666,31 @@ static std::string pod_manifest_with_policy(const std::string& name, const std::
     return "{\"metadata\":{\"name\":\"" + name + "\",\"namespace\":\"default\",\"uid\":\"u-" + name + "\"},"
            "\"spec\":{\"nodeName\":\"test-node-01\",\"restartPolicy\":\"" + policy + "\","
            "\"containers\":[{\"name\":\"main\",\"image\":\"wasm://app\"}]}}";
+}
+
+void test_kubelet_init_logs() {
+    for (bool online : {true, false}) {
+        KubeletConfig cfg;
+        cfg.node_name = "test-node-01";
+        MockControlledRuntime rt;
+        rt.init_line = "sensor initialized";
+        auto client = std::make_unique<MockKubeClient>();
+        auto* c = client.get();
+        c->accept_logs = online;
+        const auto manifest = pod_manifest_with_policy(online ? "sensor" : "queued", "Always");
+        c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+        Kubelet k(cfg, rt, std::move(client));
+        k.sync_assigned_pods();
+        assert(c->log_attempts == 1);
+        assert(c->last_pod_status_patch.find(R"("type":"Ready","status":"True")") != std::string::npos);
+        assert(c->shipped_logs.empty() == !online);
+        c->accept_logs = true;
+        k.monitor_and_report_pod_statuses();
+        k.ship_pod_logs();
+        assert(c->log_attempts == (online ? 1 : 2));
+        assert(c->shipped_logs.find(rt.init_line) != std::string::npos);
+        assert(rt.deploy_count == 1);
+    }
 }
 
 void test_kubelet_rechecks_readiness() {
@@ -965,6 +995,7 @@ int main() {
     test_kubelet_thread_lifecycle();
     test_kubelet_capability_admission_rejection();
     test_kubelet_dynamic_trap_status_reporting();
+    test_kubelet_init_logs();
     test_kubelet_rechecks_readiness();
     test_kubelet_restart_policy();
     test_kubelet_retries_terminal_status();

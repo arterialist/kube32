@@ -159,7 +159,15 @@ class ServiceAccountAccess(Simulator):
         self.assertIn("board-observer", self.kubectl("auth", "whoami"))
         self.assertIn("echo", self.kubectl("get", "deployments,replicasets,pods"))
         self.assertIn("REVISION", self.kubectl("rollout", "history", "deployment/echo", "-n", "plant"))
-        self.assertIn("echo", self.kubectl("logs", "-n", "plant", "deployment/echo"))
+        # Readiness and the log mirror use separate writes. A rollout
+        # completes when its Pods are available, independent of log delivery.
+        deadline = time.monotonic() + 10
+        while True:
+            logs = self.kubectl("logs", "-n", "plant", "deployment/echo")
+            if logs or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        self.assertIn("echo pod init", logs)
         self.assertIn("Forbidden", self.kubectl("get", "secrets", "-n", "plant", success=False))
         self.assertIn("Forbidden", self.kubectl("get", "pods", "-n", "default", success=False))
         self.assertIn("Forbidden", self.kubectl("scale", "deployment/echo", "-n", "plant", "--replicas=2", success=False))

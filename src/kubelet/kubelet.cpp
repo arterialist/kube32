@@ -1593,6 +1593,10 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     }
     auto& stored = (active_pods_[pod_key] = std::move(rec));
     publish_running(stored);
+    // k32_init may be the only time a request Pod writes a line. Send it
+    // during this sync, after readiness, instead of waiting for the next
+    // status pass. An unacknowledged batch stays queued for that pass.
+    ship_pod_logs_locked(pod_key, stored);
     return true;
 }
 
