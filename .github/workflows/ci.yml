@@ -79,6 +79,8 @@ jobs:
       # The serial gateway tests drive it over a pseudo-terminal
       - name: Install pyserial
         run: python3 -m pip install pyserial==3.5
+      - name: Check the CLI against the compiled Wasm ABI
+        run: python3 tools/generate_abi.py --check
       - name: unittest
         run: python3 -m unittest discover -s tools/tests -v
 

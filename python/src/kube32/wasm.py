@@ -7,6 +7,7 @@ flags in CMakeLists.txt and platformio.ini.
 """
 import os
 
+from ._abi import KNOWN_IMPORTS
 from .common import fmt_bytes, format_quantity
 
 PAGE = 65536
@@ -18,98 +19,6 @@ SD_IMAGE_LIMIT_PSRAM = 2 * 1024 * 1024
 # ---------------------------------------------------------------------------
 # ABI tables (signatures in wasm3 notation: result then params, i=i32 I=i64)
 # ---------------------------------------------------------------------------
-# src/runtime/app_pod.cpp link_app_host_functions
-APP_IMPORTS = {
-    "k32_resp_begin": "v(iii)",
-    "k32_resp_header": "v(iiii)",
-    "k32_resp_write": "i(ii)",
-    "k32_resp_end": "v()",
-    "k32_event_emit": "i(iiii)",
-    "k32_publish": "i(iiii)",
-    "k32_time_ms": "I()",
-    "k32_unix_time_ms": "I()",
-    "k32_log": "v(ii)",
-    "k32_random": "i()",
-    "k32_env_get": "i(iiii)",
-    "k32_mem_stats": "i(ii)",
-    "k32_resp_asset": "i(iii)",
-    "k32_http_call": "i(iiiiiiiiiiii)",
-    "k32_http_status": "i()",
-    "k32_display_text": "i(iiiiii)",
-    "k32_display_rect": "i(iiiii)",
-    "k32_display_bar": "i(iiiiiii)",
-    "k32_display_blit": "i(iiiii)",
-    "k32_display_blit_pal": "i(iiiiii)",
-    "k32_key_read": "i()",
-    "k32_tone": "i(iii)",
-    "k32_audio_play": "i(iiii)",
-    "k32_mic_read": "i(iii)",
-    "k32_display_info": "i(iii)",
-    "k32_touch_read": "i(ii)",
-    "k32_led_set": "i(ii)",
-    "k32_need": "i(ii)",
-    "k32_fs_open": "i(iii)",
-    "k32_fs_read": "i(iii)",
-    "k32_fs_write": "i(iii)",
-    "k32_fs_close": "i(i)",
-    "k32_fs_size": "i(i)",
-    "k32_fs_list": "i(iiii)",
-    "k32_fs_remove": "i(ii)",
-    "k32_matvec_i8": "i(iiiifiii)",
-    "k32_matvec_i4": "i(iiiifiii)",
-    "k32_matmul_i8": "i(iiiiiiiii)",
-    "k32_matmul_i4": "i(iiiiiiiii)",
-    "k32_matvec_f32_i8": "i(iiiifiiii)",
-    "k32_vecmat_f32_i8": "i(iiiiiiii)",
-    "k32_softmax_f32": "i(ii)",
-    "k32_rmsnorm_f32": "i(iiiiif)",
-    "k32_quantize_i8": "i(iiiii)",
-    "k32_rope_f32": "i(iiiii)",
-    "k32_swiglu_f32": "i(iii)",
-    "k32_add_f32": "i(iii)",
-    "k32_argmax_f32": "i(ii)",
-    "k32_fft_q15": "i(iiiii)",
-    "k32_add_f32_i8": "i(iifi)",
-    "k32_quantize_i8_static": "i(iifi)",
-    "k32_conv3x3_i8": "i(iiiiifiiiiiiiii)",
-    "k32_attention_f32_i8": "i(iiiiiifiiiiiii)",
-    "k32_attention_full_f32_i8": "i(iiiiiifiiiiiii)",
-    "k32_raster_columns": "i(iiiiiiiii)",
-    "k32_raster_spans": "i(iiiiiii)",
-    "k32_blob_open": "i(ii)",
-    "k32_blob_size": "i(i)",
-    "k32_blob_read": "i(iiii)",
-    "k32_blob_mapped": "i(i)",
-    "k32_blob_close": "i(i)",
-}
-# src/runtime/host_functions.cpp link_host_functions
-LOW_LEVEL_IMPORTS = {
-    "esp32_gpio_set_mode": "i(ii)",
-    "esp32_gpio_write": "i(ii)",
-    "esp32_gpio_read": "i(i)",
-    "esp32_adc_read": "i(i)",
-    "esp32_chip_temp_read": "i(i)",
-    "esp32_i2c_write": "i(iiii)",
-    "esp32_i2c_read": "i(iiii)",
-    "esp32_uart_write": "i(iii)",
-    "esp32_uart_read": "i(iii)",
-    "esp32_rmt_send": "i(ii)",
-    "esp32_rmt_receive": "i(ii)",
-    "esp32_get_time_us": "I()",
-    "esp32_delay_ms": "v(i)",
-    "kube32_channel_open": "i(ii)",
-    "kube32_channel_send": "i(iii)",
-    "kube32_channel_recv": "i(iiii)",
-    "kube32_channel_close": "i(i)",
-    "k32_interact_read": "i(i)",
-    "k32_interact_led_set": "i(ii)",
-    "k32_interact_ir_send_nec": "i(ii)",
-    "k32_camera_info": "i(i)",
-    "k32_camera_capture_jpeg": "i(iii)",
-    "k32_camera_preview": "i()",
-}
-KNOWN_IMPORTS = dict(APP_IMPORTS)
-KNOWN_IMPORTS.update(LOW_LEVEL_IMPORTS)
 # GPIO/ADC/I2C/UART/RMT: granted by esp32.io/* resources, not by --hardware
 PERIPHERAL_IMPORTS = ("esp32_gpio_set_mode", "esp32_gpio_write", "esp32_gpio_read", "esp32_adc_read",
                       "esp32_i2c_write", "esp32_i2c_read", "esp32_uart_write", "esp32_uart_read",
@@ -161,9 +70,12 @@ HARDWARE_FOR_IMPORT = {
     "k32_camera_info": "camera",
     "k32_camera_capture_jpeg": "camera",
     "k32_camera_preview": "camera",
+    "k32_camera_capture_tensor": "camera",
+    "k32_qr_scan": "qr-scanner",
 }
 HARDWARE = {
     # name: (resource key, securityContext capability) as src/hal/capability_firewall.cpp reads them
+    "ipc": ("hardware.kube32.io/ipc", "CHANNEL_IPC"),
     "display": ("hardware.kube32.io/tft-display", "DISPLAY"),
     "keyboard": ("hardware.kube32.io/keyboard", "KEYBOARD"),
     "speaker": ("hardware.kube32.io/speaker", "SPEAKER"),
@@ -171,15 +83,15 @@ HARDWARE = {
     "touch": ("hardware.kube32.io/touch", "TOUCH"),
     "led": ("hardware.kube32.io/led", "LED"),
     "camera": ("hardware.kube32.io/camera", "CAMERA"),
+    "qr-scanner": ("hardware.kube32.io/qr-scanner", "QR_SCANNER"),
     "interact": ("hardware.kube32.io/interact", "INTERACT"),
     "imu": ("hardware.kube32.io/imu", "IMU"),
     "motor": ("hardware.kube32.io/motor", "MOTOR"),
-    "ipc": ("hardware.kube32.io/ipc", "CHANNEL_IPC"),
     "sd": ("hardware.kube32.io/sd", "SD"),
     "service-call": (None, "SERVICE_CALL"),   # k32_http_call: a capability only, no resource
     "chip-temp": ("hardware.kube32.io/chip-temp", "CHIP_TEMP"),
 }
-HARDWARE_ORDER = ("ipc", "display", "keyboard", "speaker", "microphone", "touch", "led", "camera", "interact", "imu", "motor", "sd", "service-call", "chip-temp")
+HARDWARE_ORDER = tuple(HARDWARE)
 HARDWARE_ALIASES = {"tft-display": "display", "tft": "display", "channel_ipc": "ipc", "channels": "ipc", "sd-card": "sd", "mic": "microphone",
                     "service_call": "service-call", "http": "service-call"}
 
@@ -801,7 +713,7 @@ def hardware_for_name(text):
     name = text.strip().lower()
     name = HARDWARE_ALIASES.get(name, name)
     if name not in HARDWARE:
-        raise ValueError("unknown hardware '%s' (expected display, keyboard, speaker, microphone, touch, led, camera, interact, imu, motor, ipc, sd, service-call, chip-temp or none)" % text.strip())
+        raise ValueError("unknown hardware '%s' (expected %s or none)" % (text.strip(), ", ".join(HARDWARE_ORDER)))
     return name
 
 

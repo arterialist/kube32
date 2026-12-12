@@ -79,6 +79,8 @@ uv tool install --force ./python
 
 The wheel carries `include/runtime/k32_app_abi.h` and the counter example's `src/lib.rs`, which `python/hatch_build.py` copies at build time.
 
+When changing a Wasm import, update the C declaration in `include/runtime/k32_app_abi.h` and its runtime binding. Run `python3 tools/generate_abi.py` with a wasm32-capable clang and commit `python/src/kube32/_abi.py`. The generator compiles the header to read the actual Wasm signatures. For hardware imports, check the permission mapping in `python/src/kube32/wasm.py` too. CI compares the generated signatures to the runtime registrations.
+
 ### Documentation
 
 Build the documentation site with strict link checking:

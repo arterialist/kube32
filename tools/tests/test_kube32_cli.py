@@ -163,8 +163,9 @@ class TestUnits(unittest.TestCase):
             header = f.read()
         declared = set(re.findall(r'K32_IMPORT\("([a-z0-9_]+)"\)', header))
         tabled = set(wasm.KNOWN_IMPORTS)
-        self.assertEqual(declared - tabled, set())
-        self.assertEqual(tabled - declared - set(wasm.PERIPHERAL_IMPORTS) - {"esp32_get_time_us"}, set())
+        self.assertEqual(declared, tabled)
+        self.assertTrue(set(wasm.HARDWARE_FOR_IMPORT) <= tabled)
+        self.assertTrue(set(wasm.HARDWARE_FOR_IMPORT.values()) <= set(wasm.HARDWARE))
 
     def test_abi_signatures_match_the_host(self):
         # The signatures are the ones the host links with m3_LinkRawFunction,
@@ -504,7 +505,7 @@ class TestDeploy(TempDirCase):
             (("--name", "Bad_Name"), "error: invalid pod name 'Bad_Name' (lowercase letters, digits and '-', at most 63 characters; pass --name)\n"),
             (("--name", "x", "--env", "NOEQUALS"), "error: --env expects KEY=VALUE, got 'NOEQUALS'\n"),
             (("--name", "x", "--env", "1BAD=v"), "error: invalid environment variable name '1BAD'\n"),
-            (("--name", "x", "--hardware", "lasers"), "error: unknown hardware 'lasers' (expected display, keyboard, speaker, microphone, touch, led, ipc, sd, service-call, chip-temp or none)\n"),
+            (("--name", "x", "--hardware", "lasers"), "error: unknown hardware 'lasers' (expected %s or none)\n" % ", ".join(wasm.HARDWARE_ORDER)),
             (("--name", "x", "--memory", "lots"), "error: invalid quantity 'lots' (expected e.g. 64Ki, 1280Ki, 2Mi, 65536)\n"),
             (("--name", "x", "--image", "docker.io/nginx"), "error: --image must be a wasm:// reference such as wasm://sd/x, wasm://blob/x or wasm://embedded/x:v1\n"),
             (("--name", "x", "--sd-claim", "data"), "error: --sd-claim needs the sd hardware (--hardware ...,sd, or a module that imports k32_fs_*)\n"),
@@ -524,6 +525,16 @@ class TestDeploy(TempDirCase):
         self.assertIn("warning: the module imports ipc functions but --hardware does not grant 'ipc': those calls will return K32_ERR_PERM", err)
         self.assertNotIn("hardware.kube32.io", out)
         self.assertNotIn("securityContext", out)
+
+    def test_camera_and_qr_imports(self):
+        for name, arity, resource, cap in (("k32_qr_scan", 3, "qr-scanner", "QR_SCANNER"),
+                                           ("k32_camera_capture_tensor", 4, "camera", "CAMERA")):
+            module = request_pod(imports=[("env", name, ([I32] * arity, [I32]))])
+            path = self.write("scan.wasm", module)
+            rc, out, err = run_cli("deploy", path, "--dry-run")
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn('hardware.kube32.io/%s: "1"' % resource, out)
+            self.assertIn('add: ["%s"]' % cap, out)
 
     def test_explicit_hardware_list(self):
         rc, out, _ = run_cli("deploy", ECHO, "--name", "x", "--hardware", "speaker,ipc,tft-display", "--dry-run")

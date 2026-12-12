@@ -746,9 +746,9 @@ K32_IMPORT("k32_camera_capture_jpeg")   int32_t k32_camera_capture_jpeg(void* bu
 K32_IMPORT("k32_camera_capture_tensor") int32_t k32_camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, uint32_t flags);
 K32_IMPORT("k32_camera_preview")        int32_t k32_camera_preview(void);
 
-/* Existing low-level imports (see host_functions.cpp) remain available:
- * esp32_adc_read, esp32_uart_write, esp32_uart_read, esp32_get_time_us,
- * esp32_delay_ms, kube32_channel_open/send/recv/close. */
+/* Other low-level imports (see host_functions.cpp). */
+K32_IMPORT("esp32_adc_read")      int32_t esp32_adc_read(uint32_t channel);
+K32_IMPORT("esp32_get_time_us")   int64_t esp32_get_time_us(void);
 K32_IMPORT("esp32_delay_ms")      void    esp32_delay_ms(uint32_t ms);
 K32_IMPORT("kube32_channel_open") int32_t kube32_channel_open(const char* name, uint32_t flags);
 K32_IMPORT("kube32_channel_send") int32_t kube32_channel_send(int32_t handle, const void* data, uint32_t len);
