@@ -616,33 +616,40 @@ static void test_mic() {
 // The speaker comes first: a read waits for playback to end, and playback
 // stops a recording; full duplex records while the speaker plays
 static void test_turns() {
-    std::vector<int16_t> sound(4800, 1000), buf(1600);
-    {
+    std::vector<int16_t> sound(480, 1000), buf(1600);
+    for (bool duplex : {false, true}) {
         auto owned = std::make_unique<SimCard>();
         SimCard& card = *owned;
-        LinuxAudio audio(sim_config(), std::move(owned));
+        // Hold the only period between leaving the FIFO and the PCM
+        // write returning. The speaker still owns the samples here.
+        std::promise<void> writing, release;
+        auto wait = release.get_future();
+        card.on_write = [&](uint64_t) {
+            if (!wait.valid()) return;
+            writing.set_value();
+            wait.get();
+        };
+        LinuxAudio audio(sim_config(duplex), std::move(owned));
         std::string why;
         assert(audio.open(why));
         assert(audio.mic_read(buf.data(), 160, 1000) == 160);
-        assert(audio.play(sound.data(), 4800, 16000, 10) == 4800);
+        assert(audio.play(sound.data(), 480, 48000, 10) == 480);
+        assert(writing.get_future().wait_for(milliseconds(3000)) == std::future_status::ready);
+        if (duplex) {
+            assert(audio.mic_read(buf.data(), 160, 1000) == 160);
+            assert(card.in_opens == 1 && card.in_closes == 0);
+            release.set_value();
+            continue;
+        }
         wait_for([&] { return card.in_closes == 1; }, 500);
         assert(card.in_closes == 1);
         assert(audio.mic_read(buf.data(), 160, 20) == HAL_ERR_BUSY);
-        const auto t0 = Clock::now();
-        assert(audio.mic_read(buf.data(), 160, 1000) == 160);
-        std::cout << "a read after playback waited " << since_ms(t0) << " ms" << std::endl;
+        assert(card.in_opens == 1);
+        auto read = std::async(std::launch::async, [&] { return audio.mic_read(buf.data(), 160, 1000); });
+        assert(read.wait_for(milliseconds(30)) == std::future_status::timeout);
+        release.set_value();
+        assert(read.get() == 160);
         assert(card.in_opens == 2);
-    }
-    {
-        auto owned = std::make_unique<SimCard>();
-        SimCard& card = *owned;
-        LinuxAudio audio(sim_config(true), std::move(owned));
-        std::string why;
-        assert(audio.open(why));
-        assert(audio.mic_read(buf.data(), 160, 1000) == 160);
-        assert(audio.play(sound.data(), 4800, 16000, 10) == 4800);
-        assert(audio.mic_read(buf.data(), 160, 200) == 160);
-        assert(card.in_opens == 1 && card.in_closes == 0);
     }
 }
 

@@ -406,6 +406,7 @@ struct LinuxAudio::Impl {
     std::deque<float> fifo;
     size_t fifo_cap = 0;
     bool s_calling = false, s_failed = false;
+    bool s_writing_sound = false;      // dequeued, still in the PCM write
     bool s_running = false;             // the stream has had frames since it opened
     Clock::time_point written_until{}, sound_until{};   // when the stream has played what it holds, and its last sound
     Resampler s_rs;                     // under speaker_call
@@ -453,12 +454,16 @@ void LinuxAudio::Impl::speaker_loop() {
     };
     auto write = [&](size_t n, bool sound) -> bool {
         const bool last = sound && fifo.empty() && !s_calling;
+        // The final period has left the FIFO but is not accounted for
+        // in sound_until until the device accepts it.
+        s_writing_sound = sound;
         lk.unlock();
         frames.resize(n * s_fmt.channels * sample_bytes(s_fmt.format));
         mono_to_frames(chunk.data(), n, kSpeakerCeiling, s_fmt.format, s_fmt.channels, frames.data());
         const int32_t rc = out->write(frames.data(), static_cast<uint32_t>(n), kIoTimeoutMs);
         if (rc >= 0 && last) out->start();
         lk.lock();
+        s_writing_sound = false;
         const auto now = Clock::now();
         if (rc < 0) {
             std::cout << "[AUDIO] speaker: write failed (" << std::strerror(-rc) << ")" << std::endl;
@@ -606,7 +611,7 @@ int32_t LinuxAudio::Impl::speaker_play(const int16_t* samples, uint32_t count, u
 bool LinuxAudio::Impl::speaker_playing() {
     std::lock_guard<std::mutex> lk(smu);
     return s_state == Stream::Opening ||
-           (s_state == Stream::Open && (!fifo.empty() || s_calling || Clock::now() < sound_until));
+           (s_state == Stream::Open && (!fifo.empty() || s_calling || s_writing_sound || Clock::now() < sound_until));
 }
 
 void LinuxAudio::Impl::mic_loop() {
@@ -803,8 +808,8 @@ int32_t LinuxAudio::mic_read(int16_t* out, uint32_t max_samples, uint32_t timeou
         while (impl_->speaker_playing()) {
             if (Clock::now() >= deadline) return HAL_ERR_BUSY;
             call.unlock();
-            std::this_thread::sleep_for(milliseconds(10));
-            if (!call.try_lock_for(milliseconds(timeout_ms))) return HAL_ERR_BUSY;
+            std::this_thread::sleep_until(std::min(deadline, Clock::now() + milliseconds(10)));
+            if (!call.try_lock_until(deadline)) return HAL_ERR_BUSY;
         }
     }
     return impl_->mic_take(out, max_samples, deadline);
