@@ -75,6 +75,7 @@ struct IngressEndpoint {
     uint16_t port{0};         // where it answers: its node's pod port, else the resolved target port
     uint16_t target_port{0};  // the pod's own port (resolved targetPort), as NetworkPolicy ports name it; 0: see target_name
     std::string target_name;  // targetPort as a containerPort name, when only the name is known (a worker's Endpoints)
+    std::string hostname{};   // only when published by the Pod's headless Service
 };
 
 struct IngressRoute {

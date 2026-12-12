@@ -334,28 +334,29 @@ def temperature_daemonset(board, node):
 
 
 def record_boot(board, node, earlier=None):
-    # Use the production FAT partition and the normal Wasm filesystem ABI.
-    # Only the claim and its file remain while the OTA tests reboot the board.
-    example = Path(__file__).resolve().parents[2] / "examples" / "local-volume"
-    if not earlier:
-        manifest = json.loads((example / "claim.json").read_text(encoding="utf-8"))
-        manifest["metadata"]["finalizers"] = ["sampling.example.org/archive"]
-        board.request(CLAIMS, "POST", manifest, expected=201)
-    board.request(PODS, "POST", json.loads((example / "writer.json").read_text(encoding="utf-8")), expected=201)
-    claim = board.wait("a bound local flash volume", CLAIMS + "/notes",
-                       lambda obj: obj["status"]["phase"] == "Bound")
+    # Recreate the StatefulSet on each firmware. Only the retained PVC
+    # and its file on the production FAT partition span the three boots.
+    example = Path(__file__).resolve().parents[2] / "examples" / "stateful"
+    sets = "/apis/apps/v1/namespaces/default/statefulsets"
+    board.request(sets, "POST", json.loads((example / "recorder.json").read_text(encoding="utf-8")), expected=201)
+    board.wait("one available recorder", sets + "/recorder",
+               lambda obj: obj.get("status", {}).get("availableReplicas") == 1)
+    path = CLAIMS + "/data-recorder-0"
+    claim = board.request(path)
     meta = claim["metadata"]
-    pod = board.wait("the flash writer", PODS + "/writer", ready)
-    if (pod["metadata"]["annotations"]["kube32.io/volume-uid"] != meta["uid"] or
+    pod = board.request(PODS + "/recorder-0")
+    if (claim["status"]["phase"] != "Bound" or pod["metadata"]["annotations"]["kube32.io/volume-uid"] != meta["uid"] or
             meta["annotations"]["volume.kubernetes.io/selected-node"] != node or
             meta["annotations"]["kube32.io/volume-medium"] != "flash"):
         raise RuntimeError("Unexpected local volume binding")
-    lines = board.request("/log", pod="writer", text=True).splitlines()
+    if not earlier:
+        board.request(path, "PATCH", {"metadata": {"uid": meta["uid"], "finalizers": ["sampling.example.org/archive"]}})
+    lines = board.request("/log", pod="recorder-0", text=True).splitlines()
     if not lines or not lines[-1].startswith("boot at uptime_ms=") or lines[:-1] != (earlier or []):
         raise RuntimeError(f"Local volume contents changed across firmware restart: {lines}")
-    board.request(PODS + "/writer", "DELETE")
-    board.wait("the writer to exit", PODS, lambda obj: all(p["metadata"]["name"] != "writer" for p in obj["items"]))
-    print(f"ESP32-S3 local volume contains {len(lines)} boot records", flush=True)
+    board.request(sets + "/recorder", "DELETE")
+    board.wait("the recorder to exit", PODS, lambda obj: all(p["metadata"]["name"] != "recorder-0" for p in obj["items"]))
+    print(f"ESP32-S3 StatefulSet volume contains {len(lines)} boot records", flush=True)
     return lines
 
 
@@ -466,7 +467,7 @@ def exercise(board, initial, upgrade):
         raise RuntimeError("The bootloader did not restore the confirmed firmware")
     check_pod()
     record_boot(board, node["name"], boots)
-    path = CLAIMS + "/notes"
+    path = CLAIMS + "/data-recorder-0"
     board.request(path, "DELETE", expected=202)
     meta = board.request(path)["metadata"]
     if meta.get("finalizers") != ["sampling.example.org/archive"]:

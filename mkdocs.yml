@@ -61,6 +61,7 @@ nav:
   - Building apps:
       - Writing pods: app-development.md
       - Deployments: deployments.md
+      - StatefulSets: statefulsets.md
       - Services, Ingress, calls and NetworkPolicy: networking.md
       - Storage and volumes: storage.md
       - Peripherals: peripherals.md

@@ -20,6 +20,7 @@ struct EndpointPod {
     bool ready{false};
     bool terminating{false};
     std::vector<std::pair<std::string, uint16_t>> named_ports;
+    std::string hostname, subdomain;
 };
 
 struct ServicePort {
@@ -37,6 +38,10 @@ struct ServiceInfo {
     std::vector<std::pair<std::string, std::string>> selector;
     std::vector<ServicePort> ports;
     std::vector<const EndpointPod*> pods;
+    bool headless{false};
+    bool publishes_hostname(const EndpointPod& pod) const {
+        return headless && !pod.hostname.empty() && pod.subdomain == name && pod.ns == ns;
+    }
 };
 
 enum class ServiceView { Traffic, Endpoints, EndpointSlices };

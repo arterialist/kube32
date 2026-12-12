@@ -55,6 +55,7 @@ constexpr Table kGeneric[] = {
     {"PodDisruptionBudget", {"NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"}},
     {"Job", {"NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"ReplicaSet", {"NAME", "DESIRED", "CURRENT", "READY", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
+    {"StatefulSet", {"NAME", "READY", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"ControllerRevision", {"NAME", "CONTROLLER", "REVISION", "AGE"}},
     {"DaemonSet", {"NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "NODE SELECTOR", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"PersistentVolumeClaim", {"NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "AGE", {"NODE", true}}},
@@ -393,6 +394,8 @@ static void workload_cells(std::vector<std::string>& cells, std::string_view kin
         const auto total = spec && spec->get("completions") ? std::to_string(spec->get_int("completions")) :
                            spec && spec->get("parallelism") ? "1 of " + std::to_string(spec->get_int("parallelism")) : "1";
         cells = {name, phase, count("succeeded") + "/" + total, duration, age};
+    } else if (kind == "StatefulSet") {
+        cells = {name, count("readyReplicas") + "/" + std::to_string(spec ? spec->get_int("replicas", 1) : 1), age};
     } else if (kind == "ReplicaSet") {
         cells = {name, std::to_string(spec ? spec->get_int("replicas", 1) : 1), count("replicas"), count("readyReplicas"), age};
     } else {
@@ -596,7 +599,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
                 }
             }
             cells = {name, controller, std::to_string(doc.get_int("revision")), age};
-        } else if (kind == "Job" || kind == "DaemonSet" || kind == "ReplicaSet" || kind == "CronJob") {
+        } else if (kind == "Job" || kind == "DaemonSet" || kind == "ReplicaSet" || kind == "CronJob" || kind == "StatefulSet") {
             workload_cells(cells, kind, doc, name, age);
         } else if (kind == "PodDisruptionBudget") {
             const auto* spec = doc.get("spec");

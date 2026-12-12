@@ -21,6 +21,7 @@
 #include "models/device.hpp"
 #include "models/deployment.hpp"
 #include "models/daemonset.hpp"
+#include "models/statefulset.hpp"
 #include "models/job.hpp"
 #include "models/probe.hpp"
 #include "models/volume.hpp"
@@ -346,6 +347,8 @@ bool carries_pod_template(RouteCategory c) {
         case RouteCategory::DeploymentItem:
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
+        case RouteCategory::StatefulSetsNsCollection:
+        case RouteCategory::StatefulSetItem:
         case RouteCategory::JobsNsCollection:
         case RouteCategory::JobItem:
         case RouteCategory::CronJobsNsCollection:
@@ -885,6 +888,22 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             if (rest == "deployments") {
                 match.category = RouteCategory::DeploymentsNsCollection;
                 return match;
+            } else if (rest == "statefulsets" || rest.rfind("statefulsets/", 0) == 0) {
+                if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                if (rest == "statefulsets") {
+                    match.category = RouteCategory::StatefulSetsNsCollection;
+                    return match;
+                }
+                const auto item = rest.substr(sizeof("statefulsets/") - 1);
+                const auto slash = item.find('/');
+                if (!valid_resource_segment(item.substr(0, slash), 63)) return match;
+                if (slash == std::string_view::npos) match.category = RouteCategory::StatefulSetItem;
+                else if (item.substr(slash) == "/status") match.category = RouteCategory::StatefulSetStatus;
+                else if (item.substr(slash) == "/scale") match.category = RouteCategory::StatefulSetScale;
+                else return match;
+                if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
+                match.resource_name = item.substr(0, slash);
+                return match;
             } else if (rest == "replicasets" || rest.rfind("replicasets/", 0) == 0) {
                 if (!valid_resource_segment(match.namespace_name, 63)) return match;
                 if (rest == "replicasets") {
@@ -1007,6 +1026,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     // Root collections across namespaces
     if (path == "/api/v1/services") {
         match.category = RouteCategory::ServicesNsCollection;
+        return match;
+    }
+    if (path == "/apis/apps/v1/statefulsets") {
+        match.category = RouteCategory::StatefulSetsNsCollection;
         return match;
     }
     if (path == "/apis/apps/v1/controllerrevisions") {
@@ -1204,12 +1227,14 @@ static std::string escape_json(std::string_view input) {
     return out;
 }
 
-// The Scale object of a Deployment's scale subresource
-static std::string scale_json(const std::string& name, const std::string& ns, const std::string& uid, int64_t replicas, int64_t observed) {
+// Scale carries the desired and observed counts and the Pod selector.
+static std::string scale_json(const std::string& name, const std::string& ns, const std::string& uid, int64_t replicas, int64_t observed,
+                              const std::string& selector) {
     return "{\"kind\":\"Scale\",\"apiVersion\":\"autoscaling/v1\","
            "\"metadata\":{\"name\":\"" + escape_json(name) + "\",\"namespace\":\"" + escape_json(ns) + "\",\"uid\":\"" + escape_json(uid) + "\"},"
            "\"spec\":{\"replicas\":" + std::to_string(replicas) + "},"
-           "\"status\":{\"replicas\":" + std::to_string(observed) + "}}";
+           "\"status\":{\"replicas\":" + std::to_string(observed) +
+           ",\"selector\":\"" + escape_json(selector) + "\"}}";
 }
 
 // On both transports stream one chunk at a time. Only an in-process
@@ -1579,6 +1604,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
         case RouteCategory::DaemonSetStatus:
+        case RouteCategory::StatefulSetsNsCollection:
+        case RouteCategory::StatefulSetItem:
+        case RouteCategory::StatefulSetStatus:
         case RouteCategory::JobsNsCollection:
         case RouteCategory::JobStatus:
         case RouteCategory::CronJobsNsCollection:
@@ -1594,6 +1622,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "ControllerRevisions are managed by their controller");
             if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus ||
+                 match.category == RouteCategory::StatefulSetStatus ||
                  match.category == RouteCategory::CronJobStatus) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "The workload controller owns status");
@@ -1618,8 +1647,10 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DeploymentsNsCollection:
         case RouteCategory::DeploymentItem:
         case RouteCategory::DeploymentStatus:
-        case RouteCategory::DeploymentScale:
             return handle_deployments(req, match, arena, client_sock);
+        case RouteCategory::DeploymentScale:
+        case RouteCategory::StatefulSetScale:
+            return handle_scale(req, match);
 
         case RouteCategory::EndpointsCollection:
         case RouteCategory::EndpointsItem:
@@ -1655,7 +1686,7 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
 
 static std::string pod_spec_error(const models::JsonValue& object, bool is_template = false,
                                   const std::shared_ptr<const models::ProbePlan>* previous = nullptr,
-                                  const models::PodVolume* old_volume = nullptr) {
+                                  const models::PodVolume* old_volume = nullptr, std::string_view claim_template = {}) {
     const auto* spec = object.get("spec");
     if (spec && is_template) {
         const auto* tmpl = spec->get("template");
@@ -1679,7 +1710,7 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
             why = "terminationGracePeriodSeconds must be a non-negative integer in range";
     }
     models::PodVolume volume;
-    if (why.empty()) why = models::parse_volume(*spec, volume);
+    if (why.empty()) why = models::parse_volume(*spec, volume, claim_template);
     if (why.empty() && !old_volume && volume.managed() && !spec->get_string("nodeName").empty())
         why = "nodeName bypasses local volume binding. Use nodeSelector instead";
     const auto* pod = is_template ? object.get("spec")->get("template") : &object;
@@ -2207,6 +2238,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             const models::FinalizerGuard guard(meta, true);
             std::shared_ptr<const models::ProbePlan> before_probes;
             models::PodVolume before_volume;
+            const auto ordinal = status_only ? std::vector<std::string>{} : models::stateful_identity(target);
             models::VolumeBinding binding;
             std::string volume_node;
             if (!status_only && target.get("spec")) {
@@ -2253,6 +2285,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 else target.remove("status");
                 if (auto why = pod_spec_error(target, false, &before_probes, &before_volume); !why.empty())
                     return make_status(422, "Invalid", why);
+                if (ordinal != models::stateful_identity(target))
+                    return make_status(422, "Invalid", "The StatefulSet Pod identity and binding are immutable");
                 if (binding != models::volume_binding(target) ||
                     (before_volume.managed() && volume_node != target.get("spec")->get_string("nodeName")))
                     return make_status(422, "Invalid", "The scheduler owns local volume binding");
@@ -2334,7 +2368,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 // The grace field alone carries the intent if the board has no wall clock.
 HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string& key, std::string existing_json,
                                       uint64_t existing_version, uint64_t requested_grace, const models::JsonValue* preconditions,
-                                      std::string_view stopping_node) {
+                                      std::string_view stopping_node, bool eviction) {
     const std::string now = models::now_rfc3339();
     WriteTurn turn;
     std::string original_uid;
@@ -2363,7 +2397,11 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         const bool tracking = finished && models::job_tracking(*meta);
         const bool held = models::has_finalizers(meta, models::kJobTracking);
         const bool stopped = models::pod_stopped(pdoc);
-        const bool remove = !tracking && !held && (stopped || !grace);
+        // Zero terminationGracePeriodSeconds means stop immediately.
+        // Only an explicit zero-grace DELETE (or kubelet acknowledgement)
+        // may release a bound ordinal without a terminal status.
+        const bool force = !grace && ((!eviction && requested_grace == 0) || !models::has_owner(pdoc, "StatefulSet"));
+        const bool remove = !tracking && !held && (stopped || force);
         const bool acknowledge = !stopping_node.empty() && held && !stopped;
         uint64_t written = 0;
         std::string updated;
@@ -2422,6 +2460,93 @@ static void preserve_revision(models::JsonValue& meta, const models::JsonValue* 
         annotations = meta.get_mut("annotations");
     }
     annotations->set(models::kDeploymentRevision, *value);
+}
+
+HttpResponse RouteHandler::handle_scale(const HttpRequest& req, const RouteMatch& match) {
+    ResourceInfo info;
+    if (!resource_info(match.category, info) || match.resource_name.empty())
+        return make_status(404, "NotFound", "No such scale subresource");
+    if (req.method != HttpMethod::Get && req.method != HttpMethod::Head &&
+        req.method != HttpMethod::Patch && req.method != HttpMethod::Put)
+        return make_status(405, "MethodNotAllowed", "Unsupported scale method");
+    const std::string name(match.resource_name);
+    const std::string ns(match.namespace_name);
+    const std::string key = info.root + ns + "/" + name;
+    const std::string plural = std::string(info.plural) + ".apps";
+    ObjectWrite write;
+    // Only mutate spec.replicas, without copying the whole Pod template.
+    for (;;) {
+        models::JsonValue doc;
+        HttpResponse failure;
+        if (!write.read(store_, key, plural, name, doc, failure)) return failure;
+        int64_t replicas = 1;
+        const models::JsonValue* spec = doc.get("spec");
+        if (spec && spec->is_object()) replicas = spec->get_int("replicas", 1);
+        auto selector = models::format_label_selector(spec ? spec->get("selector") : nullptr);
+        if (selector == "<none>") selector.clear();
+        const models::JsonValue* dstatus = doc.get("status");
+        int64_t observed = (dstatus && dstatus->is_object()) ? dstatus->get_int("replicas", 0) : 0;
+
+        if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
+            // kubectl scale: the desired count lands in spec.replicas; the
+            // workload controller does the rest
+            models::JsonValue in;
+            std::string perr;
+            const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
+            if (req.body.empty() || !models::parse_json(req.body, in, perr) || !(in.is_object() || json_patch)) {
+                return make_status(400, "BadRequest", "Failed to parse request body: " + perr);
+            }
+            if (json_patch) {
+                // A JSON patch addresses the Scale object the client reads
+                models::JsonValue scale;
+                auto json = scale_json(name, ns, write.uid, replicas, observed, selector);
+                if (!models::parse_json(storage::inject_resource_version(json, write.version), scale, perr)) {
+                    return make_status(500, "InternalError", "Failed to build the Scale object");
+                }
+                if (int code = models::apply_patch(scale, in, req.content_type, &perr)) return patch_failure(code, perr);
+                in = std::move(scale);
+            }
+            const models::JsonValue* in_spec = in.get("spec");
+            if (!in_spec || !in_spec->get("replicas")) {
+                return make_status(422, "Invalid", "Scale.spec.replicas: Required value");
+            }
+            if (!models::valid_replica_count(*in_spec->get("replicas")))
+                return make_status(422, "Invalid", "Scale.spec.replicas: expected a non-negative integer");
+            if (!identity_matches(in.get("metadata"), write.uid, write.version))
+                return store_failure(storage::Status::VersionConflict(), plural, name);
+            replicas = in_spec->get_int("replicas", replicas);
+            models::JsonValue* dspec = doc.get_mut("spec");
+            if (!dspec || !dspec->is_object()) {
+                models::JsonValue ns_spec;
+                ns_spec.type = models::JsonType::Object;
+                doc.set("spec", std::move(ns_spec));
+                dspec = doc.get_mut("spec");
+            }
+            if (!dspec->get("replicas") || dspec->get_int("replicas") != replicas) {
+                auto* meta = doc.get_mut("metadata");
+                meta->set("generation", jnum(static_cast<double>(meta->get_int("generation", 1)) + 1));
+            }
+            dspec->set("replicas", jnum(static_cast<double>(replicas)));
+            if (match.category == RouteCategory::StatefulSetScale) {
+                models::StatefulSetPolicy policy;
+                if (auto why = models::statefulset_policy(doc, policy); !why.empty())
+                    return make_status(422, "Invalid", why);
+            }
+            auto ps = store_.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
+            if (write.retry(ps)) continue;
+            if (!ps.ok()) return store_failure(ps, plural, name);
+        }
+
+        HttpResponse resp;
+        resp.status_code = 200;
+        resp.content_type = "application/json";
+        if (req.method == HttpMethod::Head) {
+            resp.body = "";
+        } else {
+            resp.body = storage::inject_resource_version(scale_json(name, ns, write.uid, replicas, observed, selector), write.version);
+        }
+        return resp;
+    }
 }
 
 HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
@@ -2532,7 +2657,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             return make_status(405, "MethodNotAllowed", "DELETE not allowed on " + req.path);
         return delete_object(store_, req, key, "deployments.apps", name);
     }
-    if (match.category != RouteCategory::DeploymentScale && (req.method == HttpMethod::Head || req.method == HttpMethod::Get)) {
+    if (req.method == HttpMethod::Head || req.method == HttpMethod::Get) {
         std::string existing_json;
         auto lookup = store_.get(key, existing_json);
         if (lookup.code == storage::StatusCode::NotFound)
@@ -2553,74 +2678,6 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
     }
 
     ObjectWrite write;
-    if (match.category == RouteCategory::DeploymentScale) {
-        // Only mutate spec.replicas, without copying the whole Pod template.
-        for (;;) {
-            models::JsonValue doc;
-            HttpResponse failure;
-            if (!write.read(store_, key, "deployments.apps", name, doc, failure)) return failure;
-            int64_t replicas = 1;
-            const models::JsonValue* spec = doc.get("spec");
-            if (spec && spec->is_object()) replicas = spec->get_int("replicas", 1);
-            const models::JsonValue* dstatus = doc.get("status");
-            int64_t observed = (dstatus && dstatus->is_object()) ? dstatus->get_int("replicas", 0) : 0;
-
-            if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
-                // kubectl scale: the desired count lands in spec.replicas; the
-                // deployment controller does the rest
-                models::JsonValue in;
-                std::string perr;
-                const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
-                if (req.body.empty() || !models::parse_json(req.body, in, perr) || !(in.is_object() || json_patch)) {
-                    return make_status(400, "BadRequest", "Failed to parse request body: " + perr);
-                }
-                if (json_patch) {
-                    // A JSON patch addresses the Scale object the client reads
-                    models::JsonValue scale;
-                    auto json = scale_json(name, ns, write.uid, replicas, observed);
-                    if (!models::parse_json(storage::inject_resource_version(json, write.version), scale, perr)) {
-                        return make_status(500, "InternalError", "Failed to build the Scale object");
-                    }
-                    if (int code = models::apply_patch(scale, in, req.content_type, &perr)) return patch_failure(code, perr);
-                    in = std::move(scale);
-                }
-                const models::JsonValue* in_spec = in.get("spec");
-                if (!in_spec || !in_spec->get("replicas")) {
-                    return make_status(422, "Invalid", "Scale.spec.replicas: Required value");
-                }
-                if (!models::valid_replica_count(*in_spec->get("replicas")))
-                    return make_status(422, "Invalid", "Scale.spec.replicas: expected a non-negative integer");
-                if (!identity_matches(in.get("metadata"), write.uid, write.version))
-                    return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
-                replicas = in_spec->get_int("replicas", replicas);
-                models::JsonValue* dspec = doc.get_mut("spec");
-                if (!dspec || !dspec->is_object()) {
-                    models::JsonValue ns_spec;
-                    ns_spec.type = models::JsonType::Object;
-                    doc.set("spec", std::move(ns_spec));
-                    dspec = doc.get_mut("spec");
-                }
-                if (!dspec->get("replicas") || dspec->get_int("replicas") != replicas) {
-                    auto* meta = doc.get_mut("metadata");
-                    meta->set("generation", jnum(static_cast<double>(meta->get_int("generation", 1)) + 1));
-                }
-                dspec->set("replicas", jnum(static_cast<double>(replicas)));
-                auto ps = store_.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
-                if (write.retry(ps)) continue;
-                if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
-            }
-
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            if (req.method == HttpMethod::Head) {
-                resp.body = "";
-            } else {
-                resp.body = storage::inject_resource_version(scale_json(name, ns, write.uid, replicas, observed), write.version);
-            }
-            return resp;
-        }
-    }
 
     if (req.method != HttpMethod::Put && req.method != HttpMethod::Patch)
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -2703,6 +2760,9 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Service", "v1", "ServiceList", "services", "/registry/services/", true}; return true;
         case RouteCategory::DaemonSetsNsCollection: case RouteCategory::DaemonSetItem: case RouteCategory::DaemonSetStatus:
             out = {"DaemonSet", "apps/v1", "DaemonSetList", "daemonsets", "/registry/daemonsets/", true}; return true;
+        case RouteCategory::StatefulSetsNsCollection: case RouteCategory::StatefulSetItem:
+        case RouteCategory::StatefulSetStatus: case RouteCategory::StatefulSetScale:
+            out = {"StatefulSet", "apps/v1", "StatefulSetList", "statefulsets", models::kStatefulSets, true}; return true;
         case RouteCategory::ReplicaSetsNsCollection: case RouteCategory::ReplicaSetItem: case RouteCategory::ReplicaSetStatus:
             out = {"ReplicaSet", "apps/v1", "ReplicaSetList", "replicasets", models::kReplicaSets, true}; return true;
         case RouteCategory::ControllerRevisionsNsCollection: case RouteCategory::ControllerRevisionItem:
@@ -2769,6 +2829,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"apis/rbac.authorization.k8s.io/v1", models::kRbacGroup, "v1", "RoleBinding", "rolebindings", true},
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
+        {"apis/apps/v1", "apps", "v1", "StatefulSet", "statefulsets", true},
         {"apis/apps/v1", "apps", "v1", "ReplicaSet", "replicasets", true},
         {"apis/apps/v1", "apps", "v1", "ControllerRevision", "controllerrevisions", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
@@ -3109,6 +3170,11 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
 // =============================================================================
 // Validate the full result of a patch, including changes to restartPolicy.
 static std::string workload_error(models::JsonValue& doc, std::string_view kind, const models::JsonValue* old = nullptr) {
+    if (kind == "StatefulSet") {
+        models::StatefulSetPolicy policy;
+        if (auto why = models::statefulset_policy(doc, policy, old); !why.empty()) return why;
+        return pod_spec_error(doc, true, nullptr, nullptr, policy.claim);
+    }
     if (kind == "CronJob") {
         if (auto why = models::prepare_cronjob(doc); !why.empty()) return why;
         const auto& tmpl = *doc.get("spec")->get("jobTemplate");
@@ -3179,6 +3245,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::ControllerRevisionItem ||
                           match.category == RouteCategory::DaemonSetItem ||
                           match.category == RouteCategory::DaemonSetStatus ||
+                          match.category == RouteCategory::StatefulSetItem ||
+                          match.category == RouteCategory::StatefulSetStatus ||
                           match.category == RouteCategory::JobItem ||
                           match.category == RouteCategory::JobStatus ||
                           match.category == RouteCategory::CronJobItem ||
@@ -3232,7 +3300,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 match.category == RouteCategory::PodDisruptionBudgetsCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
                 match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::CronJobsNsCollection ||
-                match.category == RouteCategory::DaemonSetsNsCollection) {
+                match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::StatefulSetsNsCollection) {
                 if (match.category == RouteCategory::FirmwareRolloutsCollection) {
                     if (auto why = models::validate_firmware_rollout(doc); !why.empty()) return make_status(422, "Invalid", why);
                     std::string active;
@@ -3274,8 +3342,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection) models::default_daemonset(doc);
+            if (match.category == RouteCategory::StatefulSetsNsCollection) models::default_statefulset(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection ||
-                match.category == RouteCategory::CronJobsNsCollection) {
+                match.category == RouteCategory::CronJobsNsCollection || match.category == RouteCategory::StatefulSetsNsCollection) {
                 if (auto why = workload_error(doc, info.kind); !why.empty())
                     return make_status(422, "Invalid", why);
             }
@@ -3373,6 +3442,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             target = std::move(in);
         }
         if (match.category == RouteCategory::DaemonSetItem) models::default_daemonset(target);
+        if (match.category == RouteCategory::StatefulSetItem) models::default_statefulset(target);
         carry_server_fields(old_doc, target, req.method != HttpMethod::Patch);
         auto* meta = target.get_mut("metadata");
         if (!meta || !identity_matches(meta, write.uid, write.version))
@@ -3417,7 +3487,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (match.category == RouteCategory::ClaimItem || match.category == RouteCategory::PodDisruptionBudgetItem ||
             match.category == RouteCategory::FirmwareRolloutItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem ||
-            match.category == RouteCategory::CronJobItem) {
+            match.category == RouteCategory::CronJobItem || match.category == RouteCategory::StatefulSetItem) {
             if (match.category == RouteCategory::FirmwareRolloutItem) {
                 if (auto why = models::validate_firmware_rollout(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
             } else if (match.category == RouteCategory::PodDisruptionBudgetItem) {
@@ -3431,7 +3501,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (auto why = models::admit_claim(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
         }
         if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem ||
-            match.category == RouteCategory::CronJobItem) {
+            match.category == RouteCategory::CronJobItem || match.category == RouteCategory::StatefulSetItem) {
             if (auto why = workload_error(target, info.kind, &old_doc); !why.empty())
                 return make_status(422, "Invalid", why);
         }
@@ -3877,6 +3947,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
                 if (p->terminating) continue;
                 models::JsonValue a = jobject();
                 a.set("ip", jstr(p->ip));
+                if (svc.publishes_hostname(*p)) a.set("hostname", jstr(p->hostname));
                 if (!p->node.empty()) a.set("nodeName", jstr(p->node));
                 a.set("targetRef", target_ref(p));
                 (p->ready ? ready : not_ready).arr_val.push_back(std::move(a));
@@ -3925,6 +3996,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
             models::JsonValue addrs = jarray();
             addrs.arr_val.push_back(jstr(p->ip));
             e.set("addresses", std::move(addrs));
+            if (svc.publishes_hostname(*p)) e.set("hostname", jstr(p->hostname));
             models::JsonValue c = jobject();
             c.set("ready", jboolean(p->ready && !p->terminating));
             c.set("serving", jboolean(p->ready));
@@ -4043,7 +4115,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     // A status or selector change requires admission to be run again.
     models::JsonValue observed = jobject();
     observed.set("resourceVersion", jstr(std::to_string(version)));
-    HttpResponse resp = delete_pod(name, key, std::move(json), version, grace, &observed);
+    HttpResponse resp = delete_pod(name, key, std::move(json), version, grace, &observed, {}, true);
     return resp.status_code == 200 || resp.status_code == 202 ?
         make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }

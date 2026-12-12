@@ -1,5 +1,6 @@
 #include "models/service.hpp"
 #include "models/availability.hpp"
+#include "models/label_selector.hpp"
 #include "storage/store.hpp"
 
 #include <algorithm>
@@ -45,6 +46,7 @@ void ServiceIndex::add_service(const std::string& json) {
         if (const auto* labels = meta->get("labels"); labels && labels->is_object()) svc.labels = *labels;
     }
     if (!spec) return;
+    svc.headless = spec->get_string("clusterIP") == "None";
     if (const auto* selector = spec->get("selector")) {
         for (const auto& kv : selector->obj_val) {
             // An invalid term must never widen a selector.
@@ -119,6 +121,10 @@ void ServiceIndex::add_pod(const std::string& json) {
     const auto* spec = doc.get("spec");
     if (!spec) return;
     pod->node = spec->get_string("nodeName");
+    if (const auto* host = spec->get("hostname"); host && valid_namespace_name(host->str_val)) {
+        pod->hostname = host->str_val;
+        pod->subdomain = spec->get_string("subdomain");
+    }
     const auto it = node_ports_.find(pod->node);
     if (it != node_ports_.end()) pod->node_port = it->second;
     const auto* containers = spec->get("containers");

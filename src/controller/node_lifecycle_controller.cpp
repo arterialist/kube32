@@ -1,6 +1,7 @@
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/finalization.hpp"
 #include "controller/checkpoint_controller.hpp"
+#include "models/availability.hpp"
 #include "models/job.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
@@ -380,25 +381,6 @@ void NodeLifecycleController::mark_recovered(const std::string& node_name) {
     record_node_event(node_name, "NodeReady", "Node " + node_name + " status is now: NodeReady", false);
 }
 
-// Losing contact withdraws traffic immediately, even if the Pod tolerates
-// the outage indefinitely. Keep the binding and the last container state.
-// Only a fresh kubelet report may restore readiness after a lease renewal.
-static bool withdraw_ready(models::JsonValue& pod, uint64_t wall) {
-    auto* st = pod.get_mut("status");
-    auto* conditions = st ? st->get_mut("conditions") : nullptr;
-    if (!conditions || st->get_string("phase") != "Running") return false;
-    for (auto& c : conditions->arr_val) {
-        if (c.get_string("type") != "Ready" || c.get_string("status") != "True") continue;
-        c.set("status", jstr("False"));
-        c.set("reason", jstr("NodeNotReady"));
-        c.set("message", jstr("The kubelet stopped renewing its node lease"));
-        if (wall) c.set("lastTransitionTime", jstr(models::format_rfc3339(wall)));
-        else c.remove("lastTransitionTime");
-        return true;
-    }
-    return false;
-}
-
 // The taint manager's pass over the pods of tainted nodes. A pod leaves the
 // node when no toleration of it matches the unreachable NoExecute taint, or
 // when the node has had the taint for the matching toleration's
@@ -484,13 +466,15 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         }
         auto node = lost.find(node_name);
         if (node == lost.end()) continue;
-        // DaemonSet pods tolerate a lost lease indefinitely.
+        // A disconnected StatefulSet Pod might still be writing to
+        // its volume. A lease timeout is not a stop acknowledgement,
+        // even for an ordinal that is already terminating.
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         const bool daemon = models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset") == "true");
         const int64_t tolerated_s = models::no_execute_toleration_seconds(spec->get("tolerations"), taint);
-        if (daemon || !node->second.no_execute || tolerated_s == models::kTolerateForever ||
+        if (daemon || models::has_owner(doc, "StatefulSet") || !node->second.no_execute || tolerated_s == models::kTolerateForever ||
             node->second.no_execute_ms / 1000 < static_cast<uint64_t>(tolerated_s)) {
-            if (!deleting && withdraw_ready(doc, wall_clock_ms()))
+            if (!deleting && models::withdraw_pod_readiness(doc, wall_clock_ms(), "The kubelet stopped renewing its node lease"))
                 store_.put_extended(pod_keys[i], doc.to_string(), true, true, version);
             continue;
         }

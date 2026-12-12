@@ -1,6 +1,10 @@
 #pragma once
 
-// DaemonSet, Job, CronJob and PodDisruptionBudget reconciliation.
+// StatefulSet, DaemonSet, Job, CronJob and PodDisruptionBudget reconciliation.
+//
+// StatefulSets reserve a stable Pod name per ordinal. A retiring Pod
+// keeps that name until stop acknowledgement and finalization. Claims
+// belong to the ordinal and survive changes in Pod or controller UID.
 //
 // DaemonSet: one pod per node eligible by selector, node affinity and taints.
 // Each pod carries a nodeSelector on kubernetes.io/hostname, so the scheduler
@@ -16,7 +20,7 @@
 // CronJobs reconcile first so they can record completion even for Jobs
 // with a zero TTL. Pods whose owner is gone are deleted.
 //
-// start() runs a pass after a DaemonSet, a CronJob, a Job, an owned Pod or a
+// start() runs a pass after a workload, a claim, an owned Pod or a
 // Node's labels or taints change, at most every reconcile_interval_ms, and every
 // resync_interval_ms without a change.
 
@@ -25,6 +29,7 @@
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/pod_availability.hpp"
+#include "models/statefulset.hpp"
 #include "osal/thread.hpp"
 
 #include <atomic>
@@ -52,7 +57,7 @@ public:
     void stop();
     bool is_running() const { return running_.load(); }
 
-    // One pass over every DaemonSet and Job (public for tests).
+    // One pass over every workload (public for tests).
     void reconcile();
     void reconcile_at(uint64_t now_ms, uint64_t unix_ms);   // explicit clocks for deterministic tests
     // Passes run so far
@@ -67,8 +72,8 @@ private:
         std::string node;
         std::string target_node;
         std::string phase;
-        std::string revision;   // DaemonSet controller-revision-hash
-        std::string tracked_uid; // only while a Job result needs accounting
+        std::string revision;   // controller-revision-hash
+        std::string tracked_uid; // Job accounting or a failed StatefulSet incarnation
         int32_t index{-1};      // Job completion index
         int32_t index_failures{0};
         int64_t restarts{0};
@@ -77,7 +82,7 @@ private:
         bool ready{false};
         bool available{false};
     };
-    struct DaemonRetry {
+    struct PodRetry {
         uint64_t failed_pod{0};
         uint64_t due_ms{0};
         uint32_t delay_ms{5000};
@@ -101,12 +106,15 @@ private:
     void run_loop();
     void reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
                              std::vector<PodView>& pods, uint64_t now_ms);
+    void reconcile_statefulset(const std::string& key, models::JsonValue& set, uint64_t version,
+                               std::vector<PodView>& pods, uint64_t now_ms);
     void reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version, const std::vector<PodView>& pods,
                        uint64_t now_ms, uint64_t unix_ms);
     bool release_job_result(const PodView& pod);
     std::string create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
                            const std::string& owner_uid, const std::string& ns, const models::JsonValue& tmpl,
-                           const std::string& pin_node, const std::string& revision, int32_t index = -1, int32_t failures = -1);
+                           const std::string& pin_node, const std::string& revision, int32_t index = -1, int32_t failures = -1,
+                           const models::StatefulSetPolicy* stateful = nullptr, const std::string& claim_uid = {});
     bool delete_pod(const PodView& pod);
     bool remove_pod(const PodView& pod);
     void record(const std::string& kind, const std::string& api, const std::string& name, const std::string& ns,
@@ -118,7 +126,7 @@ private:
     api::EventRecorder events_;
     std::map<std::string, JobClock> job_clocks_;
     PodAvailability availability_;
-    std::map<uint64_t, DaemonRetry> daemon_retries_;
+    std::map<uint64_t, PodRetry> pod_retries_;
     std::atomic<bool> budgets_{false};
     ReconcileTrigger trigger_;
     std::unique_ptr<osal::Thread> thread_;

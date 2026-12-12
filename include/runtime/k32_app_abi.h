@@ -302,9 +302,12 @@ K32_IMPORT("k32_resp_asset")  int32_t k32_resp_asset(const char* path, uint32_t 
  *   <service>.<namespace>                    that Service; a host on the network
  *                                            when there is no such Service
  *   <service>.<namespace>.svc[.cluster.local] a Service
+ *   <hostname>.<service>.<namespace>.svc[.cluster.local]
+ *                                            a named headless Service endpoint
  *   anything else                            a host outside the cluster: an IPv4
  *                                            address or a DNS name (port 80)
- * An https:// host is always outside the cluster (port 443). Its certificate
+ * Explicit cluster suffixes never go to external DNS. Pods serve HTTP.
+ * An https:// host is outside the cluster (port 443). Its certificate
  * must chain to a trusted root (the common public CAs) and name the host.
  * The control plane makes the TLS connection: for its own pods, and for pods
  * on workers, whose node forwards the call to the control plane's egress

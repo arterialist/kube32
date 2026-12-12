@@ -1,5 +1,6 @@
 """Worker lifecycle against a separate TLS control plane, using disposable credentials."""
 
+import base64
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from kube32_under_test import cli_command, find_sim, free_port
+from kube32_under_test import REPO, cli_command, find_sim, free_port
 from test_kube32_operations_sim import Simulator
 
 
@@ -174,6 +175,48 @@ class WorkerTrust(Simulator):
         self.assertEqual(status["phase"], "Completed", status)
         self.assertEqual(self.request(pods + "/meter")["spec"]["nodeName"], "destination")
         self.assertEqual(count(target), 2)
+
+    def test_worker_resolves_only_the_named_headless_endpoint(self):
+        self.tls = ssl.create_default_context(cafile=str(self.anchor))
+        self.launch("--api-ca", str(self.anchor))
+        self.launch("--api-ca", str(self.anchor), name="destination", node_id=8)
+
+        def ready(path):
+            return any(c["type"] == "Ready" and c["status"] == "True"
+                       for c in self.request(path).get("status", {}).get("conditions", []))
+
+        self.until(lambda: ready(self.node) and ready("/api/v1/nodes/destination"))
+        port = self.request(self.node)["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"]
+        base = "/api/v1/namespaces/default"
+        labels = {"app": "pair"}
+        module = (Path(REPO) / "images/sd/svcprobe.wasm").read_bytes()
+        annotations = {"kube32.io/wasm-base64": base64.b64encode(module).decode()}
+        probe = {"name": "probe", "image": "wasm://inline/svcprobe", "resources": {"limits": {"memory": "16Ki"}}}
+        for service, ip in (("peers", "None"), ("group", "")):
+            self.request(base + "/services", {"metadata": {"name": service}, "spec": {
+                "clusterIP": ip, "selector": labels, "ports": [{"port": 80, "targetPort": 8080}]}}, "POST")
+        sets = "/apis/apps/v1/namespaces/default/statefulsets"
+        self.request(sets, {"metadata": {"name": "pair"}, "spec": {
+            "replicas": 2, "serviceName": "peers", "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels, "annotations": annotations}, "spec": {
+                "nodeSelector": {"kubernetes.io/hostname": "destination"}, "containers": [probe]}}}}, "POST")
+        self.request(base + "/pods", {"metadata": {"name": "caller", "annotations": annotations}, "spec": {
+            "nodeName": "tls-worker", "containers": [
+                dict(probe, securityContext={"capabilities": {"add": ["SERVICE_CALL"]}})]}}, "POST")
+        self.until(lambda: ready(base + "/pods/caller") and ready(base + "/pods/pair-1"))
+
+        def call(host):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/call?u=http://{host}.default.svc/hello",
+                                         headers={"X-Kube32-Pod": "default/caller"})
+            with urllib.request.urlopen(req, timeout=8) as response:
+                return json.load(response)
+
+        for ordinal in (1, 0, 1):
+            answer = call(f"pair-{ordinal}.peers")
+            self.assertEqual(answer["rc"], 200, answer)
+            self.assertEqual(answer["body"].strip(), f"hello from pair-{ordinal}")
+        self.assertEqual(call("pair-1.group")["rc"], -2)
+        self.assertEqual(call("pair-2.peers")["rc"], -2)
 
     def test_replaced_certificate_cannot_register_even_when_system_trusted(self):
         self.stop()

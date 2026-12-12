@@ -13,6 +13,7 @@
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
+#include "models/volume.hpp"
 #include "controller/limit_range.hpp"
 #include "osal/system.hpp"
 
@@ -72,6 +73,8 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
     trigger_.watch("/registry/daemonsets/");
+    trigger_.watch(models::kStatefulSets);
+    trigger_.watch(models::kClaimPrefix);
     trigger_.watch(kNamespaceRoot);
     trigger_.watch(kQuotaRoot);
     trigger_.watch("/registry/jobs/");
@@ -81,7 +84,8 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     trigger_.watch("/registry/deployments/", has_budget);
     trigger_.watch(models::kCheckpointPrefix, has_budget);
     trigger_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
-        return budgets_.load() || ev.json.find("\"DaemonSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
+        return budgets_.load() || ev.json.find("\"DaemonSet\"") != std::string::npos ||
+               ev.json.find("\"StatefulSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
     });
     // DaemonSet eligibility and disruption reservations, excluding routine
     // heartbeats and changing firmware download progress.
@@ -153,7 +157,7 @@ void WorkloadController::record(const std::string& kind, const std::string& api,
     ev.reason = reason;
     ev.message = message;
     ev.warning = warning;
-    ev.component = (kind == "Job") ? "job-controller" : "daemonset-controller";
+    ev.component = kind == "Job" ? "job-controller" : kind == "StatefulSet" ? "statefulset-controller" : "daemonset-controller";
     events_.record(ev);
 }
 
@@ -182,7 +186,8 @@ bool WorkloadController::delete_pod(const PodView& pod) {
 std::string WorkloadController::create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
                                            const std::string& owner_uid, const std::string& ns, const models::JsonValue& tmpl,
                                            const std::string& pin_node, const std::string& revision,
-                                           int32_t index, int32_t failures) {
+                                           int32_t index, int32_t failures, const models::StatefulSetPolicy* stateful,
+                                           const std::string& claim_uid) {
     if (!tmpl.is_object()) return "";
     models::JsonValue pod = jobj();
     pod.set("kind", jstr("Pod"));
@@ -191,9 +196,10 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     const models::JsonValue* tmeta = tmpl.get("metadata");
     if (tmeta && tmeta->is_object()) pmeta = *tmeta;
     const std::string hostname = index < 0 ? owner_name : owner_name + "-" + std::to_string(index);
-    const std::string pod_name = hostname + "-" + models::generate_uid().substr(0, 5);
+    const std::string pod_name = stateful ? hostname : hostname + "-" + models::generate_uid().substr(0, 5);
     pmeta.set("name", jstr(pod_name));
-    pmeta.set("generateName", jstr(hostname + "-"));
+    if (stateful) pmeta.remove("generateName");
+    else pmeta.set("generateName", jstr(hostname + "-"));
     pmeta.set("namespace", jstr(ns));
     pmeta.set("uid", jstr(models::generate_uid()));
     std::string now = models::now_rfc3339();
@@ -202,6 +208,10 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
         models::JsonValue* labels = pmeta.get_mut("labels");
         if (!labels || !labels->is_object()) { pmeta.set("labels", jobj()); labels = pmeta.get_mut("labels"); }
         labels->set(kRevisionLabel, jstr(revision));
+        if (stateful) {
+            labels->set(models::kStatefulPodName, jstr(pod_name));
+            labels->set(models::kPodIndex, jstr(std::to_string(index)));
+        }
     }
     if (owner_kind == "Job") {
         auto* finalizers = pmeta.get_mut("finalizers");
@@ -247,7 +257,23 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     pspec.remove("nodeName");
     if (index >= 0) {
         pspec.set("hostname", jstr(hostname));
-        expose_index(pspec);
+        if (!stateful) expose_index(pspec);
+    }
+    if (stateful) {
+        pspec.set("subdomain", jstr(stateful->service));
+        if (!stateful->claim.empty()) {
+            models::set_volume_annotation(pod, models::kClaimUid, claim_uid);
+            auto source = jobj(), volume = jobj();
+            source.set("claimName", jstr(stateful->claim + "-" + pod_name));
+            volume.set("name", jstr(stateful->claim));
+            volume.set("persistentVolumeClaim", std::move(source));
+            if (!pspec.get("volumes") || !pspec.get("volumes")->is_array()) {
+                models::JsonValue volumes;
+                volumes.type = models::JsonType::Array;
+                pspec.set("volumes", std::move(volumes));
+            }
+            pspec.get_mut("volumes")->arr_val.push_back(std::move(volume));
+        }
     }
     if (!pin_node.empty()) {
         // The scheduler binds a DaemonSet pod to its node, and only when the
@@ -289,11 +315,12 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     budgets_.store(reconcile_disruption_budgets(store_));
     CronJobPass cron(store_, events_, trigger_);
     cron.reconcile(now_ms, unix_ms);
-    // Pods a DaemonSet or a Job owns, read in place: only they are parsed and copied
+    // Only parse the Pods managed by this loop.
     std::vector<PodView> pods;
     bool complete = true;
     auto read = store_.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
-        if (json.find("\"DaemonSet\"") == std::string::npos && json.find("\"Job\"") == std::string::npos) return true;
+        if (json.find("\"DaemonSet\"") == std::string::npos && json.find("\"Job\"") == std::string::npos &&
+            json.find("\"StatefulSet\"") == std::string::npos) return true;
         models::JsonValue p;
         std::string err;
         if (!models::parse_json(json, p, err) || !p.is_object()) { complete = false; return false; }
@@ -304,7 +331,11 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         for (const auto& r : refs->arr_val) {
             if (!r.get_bool("controller", true)) continue;
             std::string kind = r.get_string("kind", "");
-            if (kind == "DaemonSet" || kind == "Job") { v.owner_kind = kind; v.owner_uid = r.get_string("uid", ""); break; }
+            if (kind == "DaemonSet" || kind == "Job" || kind == "StatefulSet") {
+                v.owner_kind = kind;
+                v.owner_uid = r.get_string("uid");
+                break;
+            }
         }
         if (v.owner_kind.empty()) return true;
         v.key = key;
@@ -317,7 +348,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         if (v.target_node.empty()) v.target_node = v.node;
         const models::JsonValue* st = p.get("status");
         v.phase = st ? st->get_string("phase", "") : "";
-        if (v.terminating && models::pod_stopped(p)) {
+        if (v.terminating && v.owner_kind != "StatefulSet" && models::pod_stopped(p)) {
             // Retain only real Job results for accounting. A held record
             // cannot drain a board or occupy an unfinished Job index.
             if (v.owner_kind != "Job" || (v.phase != "Succeeded" && v.phase != "Failed")) return true;
@@ -328,8 +359,10 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         }
         if (const auto* ready = models::pod_ready_condition(p)) {
             v.ready = true;
-            if (v.owner_kind == "DaemonSet") v.ready_id = PodAvailability::identity(key, *meta, *ready, v.version);
+            if (v.owner_kind != "Job") v.ready_id = PodAvailability::identity(key, *meta, *ready, v.version);
         }
+        if (v.owner_kind == "StatefulSet" && (v.phase == "Failed" || v.phase == "Succeeded"))
+            v.tracked_uid = meta->get_string("uid");
         if (v.owner_kind == "Job") {
             if ((v.phase == "Succeeded" || v.phase == "Failed") && models::job_tracking(*meta)) {
                 v.tracked_uid = meta->get_string("uid");
@@ -355,9 +388,9 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     // Keep only keys between visits. Read one workload at a time, outside
     // the store lock, and skip garbage collection after an incomplete pass.
     std::set<std::string> live;
-    for (bool daemon : {true, false}) {
+    for (const char* root : {"/registry/daemonsets/", models::kStatefulSets, "/registry/jobs/"}) {
         std::vector<std::string> keys;
-        if (!store_.visit(daemon ? "/registry/daemonsets/" : "/registry/jobs/", [&](const std::string& key, const std::string&) {
+        if (!store_.visit(root, [&](const std::string& key, const std::string&) {
             keys.push_back(key);
             return true;
         }).ok()) return;
@@ -370,15 +403,16 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
                 !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
             live.insert(obj.get("metadata")->get_string("uid"));
             if (models::deleting(obj.get("metadata"))) continue;
-            if (daemon) reconcile_daemonset(key, obj, version, pods, now_ms);
+            if (std::string_view(root) == "/registry/daemonsets/") reconcile_daemonset(key, obj, version, pods, now_ms);
+            else if (std::string_view(root) == models::kStatefulSets) reconcile_statefulset(key, obj, version, pods, now_ms);
             else if (cron.runnable(key, obj, version)) reconcile_job(key, obj, version, pods, now_ms, unix_ms);
         }
     }
 
-    collect_controller_revisions(store_, "DaemonSet", live);
+    collect_controller_revisions(store_, live);
     availability_.finish_pass();
-    for (auto it = daemon_retries_.begin(); it != daemon_retries_.end();) {
-        if (!it->second.seen) it = daemon_retries_.erase(it);
+    for (auto it = pod_retries_.begin(); it != pod_retries_.end();) {
+        if (!it->second.seen) it = pod_retries_.erase(it);
         else {
             it->second.seen = false;
             ++it;
@@ -390,7 +424,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     }
     for (const auto& p : pods) {
         if (p.owner_uid.empty() || live.count(p.owner_uid)) continue;
-        if (p.terminating && !p.tracked_uid.empty()) {
+        if (p.owner_kind == "Job" && p.terminating && !p.tracked_uid.empty()) {
             release_job_result(p);
             continue;
         }
@@ -488,7 +522,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
             // A terminal Pod cannot recover in place. Keep the failure and
             // its logs visible through backoff instead of churning flash.
             if (current && p.phase == "Failed") {
-                auto& retry = daemon_retries_[ReconcileTrigger::hash({uid, p.target_node, revision})];
+                auto& retry = pod_retries_[ReconcileTrigger::hash({uid, p.target_node, revision})];
                 const auto token = ReconcileTrigger::hash({p.key});
                 if (retry.failed_pod != token) {
                     retry.failed_pod = token;
@@ -529,9 +563,9 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
         if ((fresh && fresh->ready && fresh->node == node) || (old && old->ready && old->node == node)) ++ready;
         if ((fresh && fresh->available) || (old && old->available)) ++available;
         if (fresh && fresh->node == node && !old && !board.draining) ++updated;
-        if (!daemon_retries_.empty() && !(fresh && fresh->available)) {
-            auto retry = daemon_retries_.find(ReconcileTrigger::hash({uid, node, revision}));
-            if (retry != daemon_retries_.end()) retry->second.seen = true;
+        if (!pod_retries_.empty() && !(fresh && fresh->available)) {
+            auto retry = pod_retries_.find(ReconcileTrigger::hash({uid, node, revision}));
+            if (retry != pod_retries_.end()) retry->second.seen = true;
         }
         if (!fresh && !old) {
             if (!board.draining && !board.retrying) launch(node);

@@ -5,6 +5,7 @@
 #include "models/deployment.hpp"
 #include "models/migration.hpp"
 #include "models/rbac.hpp"
+#include "models/statefulset.hpp"
 #include "models/volume.hpp"
 
 #include <string_view>
@@ -27,6 +28,7 @@ inline constexpr NamespacedResource kNamespacedResources[] = {
     {models::kCronPrefix, "cronjobs.batch", SweepStage::Owners},
     {"/registry/jobs/", "jobs.batch", SweepStage::Owners},
     {"/registry/daemonsets/", "daemonsets.apps", SweepStage::Owners},
+    {models::kStatefulSets, "statefulsets.apps", SweepStage::Owners},
     {"/registry/deployments/", "deployments.apps", SweepStage::Owners},
     {models::kReplicaSets, "replicasets.apps", SweepStage::Owners},
     {models::kControllerRevisions, "controllerrevisions.apps", SweepStage::Owners},

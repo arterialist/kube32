@@ -37,6 +37,23 @@ const JsonValue* pod_ready_condition(const JsonValue& pod) {
     return nullptr;
 }
 
+bool withdraw_pod_readiness(JsonValue& pod, uint64_t wall_ms, const char* message) {
+    auto* st = pod.get_mut("status");
+    auto* conditions = st ? st->get_mut("conditions") : nullptr;
+    if (!conditions || st->get_string("phase") != "Running") return false;
+    auto text = [](const std::string& s) { return JsonValue{JsonType::String, false, 0, s, {}, {}}; };
+    for (auto& c : conditions->arr_val) {
+        if (c.get_string("type") != "Ready" || c.get_string("status") != "True") continue;
+        c.set("status", text("False"));
+        c.set("reason", text("NodeNotReady"));
+        c.set("message", text(message));
+        if (wall_ms) c.set("lastTransitionTime", text(format_rfc3339(wall_ms)));
+        else c.remove("lastTransitionTime");
+        return true;
+    }
+    return false;
+}
+
 std::string DisruptionBudget::parse(const JsonValue& doc) {
     const auto* spec = doc.get("spec");
     if (!spec || !spec->is_object()) return "spec: expected an object";

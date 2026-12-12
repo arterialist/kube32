@@ -125,12 +125,15 @@ Status record_controller_revision(storage::Store& store, const JsonValue& owner,
 
     if (!matching) {
         const auto first = template_revision(tmpl.to_string());
-        auto base = meta.get_string("name").substr(0, 253 - 1 - first.size());
+        // A StatefulSet Pod uses the full revision name as a label.
+        const size_t max_name = kind == "StatefulSet" ? 63 : 253;
+        auto base = meta.get_string("name").substr(0, max_name - 1 - first.size());
         while (!base.empty() && (base.back() == '.' || base.back() == '-')) base.pop_back();
         Status result = Status::AlreadyExists();
         for (unsigned trial = 0; trial < 8; ++trial) {
-            hash = trial ? template_revision(first + uid + std::to_string(trial)) : first;
-            const auto name = base + "-" + hash;
+            const auto suffix = trial ? template_revision(first + uid + std::to_string(trial)) : first;
+            const auto name = base + "-" + suffix;
+            hash = kind == "StatefulSet" ? name : suffix;
             auto doc = make_revision(meta, kind, tmpl, name, hash, latest + 1);
             result = store.put_extended(prefix + name, doc.to_string(), false, true);
             if (result.code != storage::StatusCode::AlreadyExists) break;
@@ -166,8 +169,7 @@ Status record_controller_revision(storage::Store& store, const JsonValue& owner,
     return Status::Ok();
 }
 
-void collect_controller_revisions(storage::Store& store, const std::string& kind,
-                                  const std::set<std::string>& live_uids) {
+void collect_controller_revisions(storage::Store& store, const std::set<std::string>& live_uids) {
     std::vector<std::pair<std::string, uint64_t>> remove;
     auto read = store.visit_versioned(models::kControllerRevisions, [&](const std::string& key, const std::string& raw, uint64_t version) {
         JsonValue refs;
@@ -175,7 +177,9 @@ void collect_controller_revisions(storage::Store& store, const std::string& kind
         auto owners = models::member_view(models::member_view(raw, "metadata"), "ownerReferences");
         if (!version || owners.empty() || !models::parse_json(owners, refs, why)) return true;
         for (const auto& ref : refs.arr_val) {
-            if (ref.get_bool("controller") && ref.get_string("kind") == kind && !live_uids.count(ref.get_string("uid")))
+            const auto kind = ref.get_string("kind");
+            if (ref.get_bool("controller") && (kind == "DaemonSet" || kind == "StatefulSet") &&
+                !live_uids.count(ref.get_string("uid")))
                 remove.emplace_back(key, version);
         }
         return true;

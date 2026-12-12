@@ -5,6 +5,7 @@
 #include "models/firmware.hpp"
 #include "models/label_selector.hpp"
 #include "models/migration.hpp"
+#include "models/statefulset.hpp"
 
 #include <algorithm>
 #include <map>
@@ -78,14 +79,14 @@ bool read_moves(storage::Store& store, const std::string& ns, Reservations& move
 
 // Never use the number of currently running replicas as the denominator
 // for a percentage. In particular that would shrink the budget as boards
-// go offline. Read each distinct Deployment once, outside the Pod visit.
+// go offline. Read each scaling controller once, outside the Pod visit.
 bool count(storage::Store& store, const std::string& ns, const JsonValue* selector,
            const models::DisruptionBudget& budget, Counts& out, const Maintenance& maintenance,
            const std::string& target_uid = {}, const std::string& target_node = {}) {
     Reservations moves;
     if (!read_moves(store, ns, moves)) return false;
     out.already_moving = !target_uid.empty() && moves.count(target_uid);
-    std::map<std::string, std::string> owners; // UID -> name
+    std::map<std::string, std::string> owners; // UID -> store key
     bool complete = true;
     auto result = store.visit(str_cat({"/registry/pods/", ns, "/"}), [&](const std::string&, const std::string& raw) {
         JsonValue pod;
@@ -96,8 +97,20 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
         if (!budget.needs_scale()) ++out.expected;
         else {
             const auto* owner = models::deployment_owner(meta);
+            const char* prefix = "/registry/deployments/";
+            if (!owner) {
+                const auto* refs = meta.get("ownerReferences");
+                if (refs) for (const auto& ref : refs->arr_val) {
+                    if (ref.get_bool("controller") && ref.get_string("apiVersion") == "apps/v1" &&
+                        ref.get_string("kind") == "StatefulSet") {
+                        prefix = models::kStatefulSets;
+                        owner = &ref;
+                        break;
+                    }
+                }
+            }
             if (!owner || owner->get_string("uid").empty() || owner->get_string("name").empty()) out.scale_known = false;
-            else owners.emplace(owner->get_string("uid"), owner->get_string("name"));
+            else owners.emplace(owner->get_string("uid"), str_cat({prefix, ns, "/", owner->get_string("name")}));
         }
         if (models::deleting(&meta)) return true;
         const auto* spec = pod.get("spec");
@@ -122,14 +135,14 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
         return true;
     });
     if (!result.ok() || !complete) return false;
-    for (const auto& [uid, name] : owners) {
+    for (const auto& [uid, key] : owners) {
         std::string raw, err;
-        JsonValue deployment;
-        auto status = store.get(str_cat({"/registry/deployments/", ns, "/", name}), raw);
+        JsonValue workload;
+        auto status = store.get(key, raw);
         if (status.code == storage::StatusCode::NotFound) { out.scale_known = false; break; }
-        if (!status.ok() || !models::parse_json(raw, deployment, err)) return false;
-        const auto* meta = deployment.get("metadata");
-        const auto* spec = deployment.get("spec");
+        if (!status.ok() || !models::parse_json(raw, workload, err)) return false;
+        const auto* meta = workload.get("metadata");
+        const auto* spec = workload.get("spec");
         if (!meta || !spec || meta->get_string("uid") != uid) { out.scale_known = false; break; }
         const auto* replicas = spec->get("replicas");
         if (replicas && !replicas->is_null() && !models::valid_replica_count(*replicas)) return false;
@@ -171,7 +184,7 @@ JsonValue budget_status(const JsonValue& budget, Counts& counts) {
     condition.set("status", text(allowed));
     condition.set("observedGeneration", number(gen));
     condition.set("reason", text(!counts.scale_known ? "SyncFailed" : counts.allowed ? "SufficientPods" : "InsufficientPods"));
-    condition.set("message", text(counts.scale_known ? "" : "Cannot determine Deployment scale. Use an integer minAvailable for unmanaged Pods."));
+    condition.set("message", text(counts.scale_known ? "" : "Cannot determine workload scale. Use an integer minAvailable for unmanaged Pods."));
     if (!transition.empty()) condition.set("lastTransitionTime", text(transition));
     list.type = JsonType::Array;
     list.arr_val.push_back(std::move(condition));

@@ -407,6 +407,79 @@ def check_driver_history(control, worker, node):
     print("S3 rolled back a DaemonSet driver and C3 served the restored Pod", flush=True)
 
 
+def check_stateful_identity(control, worker, node, monitor):
+    sets = "/apis/apps/v1/namespaces/default/statefulsets"
+    path = sets + "/peer"
+    name = "peer-4"
+    pod_path = PODS + "/" + name
+    labels = {"app": "peer"}
+    services = "/api/v1/namespaces/default/services"
+    request(services, "POST", {"metadata": {"name": "peers"}, "spec": {"clusterIP": "None", "selector": labels,
+            "ports": [{"name": "http", "port": 80, "targetPort": 8080}]}}, expected=201)
+
+    def addresses():
+        endpoints = request("/api/v1/namespaces/default/endpoints/peers")
+        return [(a.get("hostname"), a["targetRef"].get("uid"))
+                for subset in endpoints.get("subsets", []) for a in subset.get("addresses", [])]
+
+    request(sets, "POST", {
+        "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "peer"},
+        "spec": {"serviceName": "peers", "ordinals": {"start": 4}, "selector": {"matchLabels": labels},
+                 "template": {"metadata": {"labels": labels}, "spec": {
+                     "nodeSelector": {"kubernetes.io/arch": "riscv32"}, "terminationGracePeriodSeconds": 0,
+                     "tolerations": [{"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+                                      "effect": "NoExecute", "tolerationSeconds": 0}],
+                     "containers": [{"name": "peer", "image": "embedded/echo", "resources": {"limits": {"memory": "32Ki"}}}]}}},
+    }, expected=201)
+
+    def serving(previous=None):
+        status = request(path).get("status", {})
+        pod = request(pod_path, starting=True)
+        if not pod or not ready(pod) or status.get("availableReplicas") != 1:
+            return None
+        meta, spec = pod["metadata"], pod["spec"]
+        if meta["uid"] == previous or meta.get("deletionGracePeriodSeconds") is not None:
+            return None
+        if (spec["nodeName"] != node or spec["hostname"] != name or spec["subdomain"] != "peers" or
+                meta["labels"]["apps.kubernetes.io/pod-index"] != "4" or
+                meta["labels"]["controller-revision-hash"] != status["updateRevision"]):
+            raise RuntimeError("The C3 Pod lost its stable identity")
+        if addresses() != [(name, meta["uid"])]:
+            raise RuntimeError("Headless Service did not publish the correct Pod identity")
+        return meta["uid"]
+
+    uid = wait_for("a stable StatefulSet ordinal on the C3", serving, control, worker)
+    if request("/before", pod=name).get("requests") != 1:
+        raise RuntimeError("Unexpected initial Pod state")
+
+    def held():
+        board = request("/api/v1/nodes/" + node)
+        pod = request(pod_path)
+        if pod["metadata"]["uid"] != uid or pod["spec"].get("nodeName") != node:
+            raise RuntimeError("The S3 released an ordinal before its board acknowledged termination")
+        return (any(t["effect"] == "NoExecute" for t in board.get("spec", {}).get("taints", [])) and
+                not ready(pod) and request(path)["status"]["readyReplicas"] == 0)
+
+    worker_link(monitor, False)
+    try:
+        wait_for("the S3 to reserve the ordinal beyond zero toleration", held, control, worker, timeout=135)
+        if addresses():
+            raise RuntimeError("Headless Service kept routing to a disconnected Pod")
+        request(pod_path, "DELETE")
+        stopping = request(pod_path)
+        if stopping["metadata"].get("deletionGracePeriodSeconds") != 0 or not held():
+            raise RuntimeError("A zero-grace Pod spec bypassed the offline board")
+    finally:
+        worker_link(monitor, True)
+    wait_for("a new Pod UID at the same ordinal", lambda: serving(uid), control, worker, timeout=120)
+    if request("/after", pod=name).get("requests") != 1:
+        raise RuntimeError("The old Wasm instance is still serving the ordinal")
+    request(path, "DELETE")
+    wait_for("the C3 to release its StatefulSet Pod", lambda: not request(PODS)["items"], control, worker)
+    request(services + "/peers", "DELETE")
+    print("S3 reserved the disconnected C3 ordinal until stop acknowledgement", flush=True)
+
+
 def exercise(control, worker, cp, monitor, partitions):
     node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
@@ -726,6 +799,7 @@ def exercise(control, worker, cp, monitor, partitions):
     request(PODS + "/pin-next", "DELETE")
     wait_for("the C3 to release its pin owner", lambda: not request(PODS)["items"], control, worker)
     check_driver_history(control, worker, node)
+    check_stateful_identity(control, worker, node, monitor)
 
 
 def serve_local(control, node):

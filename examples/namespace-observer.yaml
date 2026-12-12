@@ -16,7 +16,7 @@ rules:
     resources: [pods/log]
     verbs: [get]
   - apiGroups: [apps]
-    resources: [deployments, replicasets, daemonsets, controllerrevisions]
+    resources: [deployments, replicasets, daemonsets, statefulsets, controllerrevisions]
     verbs: [get, list, watch]
   - apiGroups: [batch]
     resources: [jobs, cronjobs]

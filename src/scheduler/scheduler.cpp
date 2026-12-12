@@ -7,6 +7,7 @@
 #include "controller/local_volume.hpp"
 #include "controller/limit_range.hpp"
 #include "models/kube_models.hpp"
+#include "models/availability.hpp"
 #include "models/image.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
@@ -696,10 +697,10 @@ private:
         // 1. Nodes in the cluster registry
         static const size_t kNodePrefix = std::string("/registry/nodes/").size();
         std::set<std::string> existing_nodes;
-        store_.visit("/registry/nodes/", [&existing_nodes](const std::string& key, const std::string&) {
+        if (!store_.visit("/registry/nodes/", [&existing_nodes](const std::string& key, const std::string&) {
             existing_nodes.insert(key.substr(kNodePrefix));
             return true;
-        });
+        }).ok()) return;
 
         // 2. The pods that need a node, found in place: their keys and versions
         std::vector<std::pair<std::string, uint64_t>> unplaced;
@@ -789,6 +790,21 @@ private:
             return {false, "", "Invalid pod manifest"};
         }
         if (models::deleting(pod_doc.get("metadata"))) return {false, "", "Pod is terminating"};
+
+        // Deleting a Node object does not fence the board. Keep its
+        // ordinal reserved until the old kubelet acknowledges a stop.
+        if (!exclude_pod_key.empty() && models::has_owner(pod_doc, "StatefulSet")) {
+            const auto* spec = pod_doc.get("spec");
+            const auto board = spec ? spec->get_string("nodeName") : "";
+            if (!board.empty() && board != "<none>") {
+                std::string raw;
+                if (models::pod_ready_condition(pod_doc) &&
+                    store_.get("/registry/nodes/" + board, raw).code == storage::StatusCode::NotFound &&
+                    models::withdraw_pod_readiness(pod_doc, osal::System::get_unix_time_ms(), "The assigned Node was removed"))
+                    in_out_pod_json = pod_doc.to_string();
+                return {false, "", "StatefulSet Pod is still bound to " + board};
+            }
+        }
 
         // A Pod can precede the first board that reports its image.
         // Re-evaluate overhead on subsequent scheduling attempts.

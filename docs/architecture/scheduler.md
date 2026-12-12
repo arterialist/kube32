@@ -10,13 +10,13 @@ Seven control loops run on the control plane next to the API server:
 - `src/controller/checkpoint_controller.cpp`
 - `src/controller/firmware_rollout_controller.cpp` (ticked every 3 s from the housekeeping loop)
 
-The Deployment, DaemonSet, Job, CronJob, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
+The Deployment, DaemonSet, StatefulSet, Job, CronJob, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
 
 The workload loop also advances [Namespace deletion](../api-reference.md#namespace-lifecycle) and publishes [ResourceQuota usage](../api-reference.md#resource-quotas). Admission checks a growth in usage against live objects under the same lock that inserts the object. Concurrent requests for the last GPIO allocation cannot both succeed.
 
 ## Scheduler
 
-The API server and the Deployment, Job, DaemonSet and Device controllers share one Pod creation path. It applies [LimitRange defaults](../api-reference.md#limit-ranges), computes Wasm memory overhead, and then calls the scheduler. Before a write becomes visible, the registry checks the current resource bounds and [namespace budgets](../api-reference.md#resource-quotas) under its write lock.
+The API server and the Deployment, Job, DaemonSet, StatefulSet and Device controllers share one Pod creation path. It applies [LimitRange defaults](../api-reference.md#limit-ranges), computes Wasm memory overhead, and then calls the scheduler. Before a write becomes visible, the registry checks the current resource bounds and [namespace budgets](../api-reference.md#resource-quotas) under its write lock.
 
 The scheduler binds pods created without `spec.nodeName` during the create request. It holds the same lock across selection and insertion for API requests, Deployments, Jobs, DaemonSets and Devices. Each decision sees the reservations made by earlier creates. A successful insert publishes the corresponding scheduling event. A board with an active [firmware update](../firmware-updates.md#availability-during-maintenance) is excluded until it confirms the image or reports failure. A Pod submitted with `nodeName` set bypasses selection and capacity checks. Use a node selector to keep those checks.
 
@@ -202,6 +202,8 @@ Pod admission and the Deployment and Job controllers add default `node.kubernete
 
 Eviction after lease loss clears `spec.nodeName`, sets phase to `Pending` with reason `Evicted`, adds a `DisruptionTarget` condition, and records an `Evicted` event so the scheduler can rebind the pod. The controller removes terminating pods from the store when their toleration expires, and leaves `Succeeded`, `Failed`, and DaemonSet pods on the node.
 
+A [StatefulSet](../statefulsets.md) Pod keeps its binding through a lost lease, even after its unreachable toleration expires. The node controller withdraws readiness. A replacement can only take the same name once the old Pod has stopped and released it, or after an operator forces deletion.
+
 ## Deployment controller
 
 The controller records each Pod template as a [ReplicaSet](../deployments.md#inspect-and-undo-a-rollout) owned by the Deployment UID. The ReplicaSet controls new Pods. Each Pod also references the Deployment for direct lookup and compatibility with older workers. Pods from earlier firmware that refer only to the Deployment keep running. The controller compares templates before reusing a `pod-template-hash` and keeps the revision counter in `deployment.kubernetes.io/revision`.
@@ -218,7 +220,7 @@ See [Deployments](../deployments.md) for an example, pausing, and recovery.
 
 ## DaemonSet, Job and CronJob controller
 
-One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets, CronJobs and Jobs when they or their Pods change, when a schedule is due or when the labels or taints of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
+One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets, StatefulSets, CronJobs and Jobs when they or their Pods change, when a schedule is due or when the labels or taints of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
 
 ### DaemonSet
 

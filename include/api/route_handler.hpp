@@ -67,6 +67,10 @@ enum class RouteCategory {
     DaemonSetsNsCollection,
     DaemonSetItem,
     DaemonSetStatus,
+    StatefulSetsNsCollection,
+    StatefulSetItem,
+    StatefulSetStatus,
+    StatefulSetScale,
     JobsNsCollection,
     JobItem,
     JobStatus,
@@ -231,7 +235,7 @@ private:
     HttpResponse handle_device_activate(const HttpRequest& req, const RouteMatch& match);
     HttpResponse delete_pod(const std::string& name, const std::string& key, std::string existing_json,
                             uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions,
-                            std::string_view stopping_node = {});
+                            std::string_view stopping_node = {}, bool eviction = false);
     HttpResponse handle_metrics(const HttpRequest& req, const RouteMatch& match);
     HttpResponse handle_image(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
 
@@ -240,6 +244,7 @@ private:
     HttpResponse handle_nodes(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_pods(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
     HttpResponse handle_deployments(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock = nullptr);
+    HttpResponse handle_scale(const HttpRequest& req, const RouteMatch& match);
 };
 
 } // namespace kube32::api

@@ -155,6 +155,7 @@ void resolve_service(IngressRoute& route, const std::string& ns, const BackendRe
         if (!target || !pod->ready || pod->terminating) continue;
         IngressEndpoint ep;
         ep.pod = pod->ns + "/" + pod->name;
+        if (svc->publishes_hostname(*pod)) ep.hostname = pod->hostname;
         ep.ip = pod->ip;
         ep.target_port = target;
         ep.port = pod->node_port ? pod->node_port : target;

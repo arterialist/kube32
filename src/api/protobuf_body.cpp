@@ -395,6 +395,18 @@ constexpr Field daemonset_spec[] = {
     {1, "selector", F::Message, selector}, {2, "template", F::Message, pod_template},
     {3, "updateStrategy", F::Message, strategy}, {4, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int}, {}
 };
+constexpr Field claim_template[] = {{1, "metadata", F::Message, metadata}, {2, "spec", F::Message, claim_spec}, {}};
+constexpr Field stateful_update[] = {{1, "partition", F::Int}, {2, "maxUnavailable", F::IntOrString}, {}};
+constexpr Field stateful_strategy[] = {{1, "type", F::Text}, {2, "rollingUpdate", F::Message, stateful_update}, {}};
+constexpr Field claim_retention[] = {{1, "whenDeleted", F::Text}, {2, "whenScaled", F::Text}, {}};
+constexpr Field ordinals[] = {{1, "start", F::Int}, {}};
+constexpr Field statefulset_spec[] = {
+    {1, "replicas", F::Int}, {2, "selector", F::Message, selector}, {3, "template", F::Message, pod_template},
+    {4, "volumeClaimTemplates", F::Repeated, claim_template}, {5, "serviceName", F::Text}, {6, "podManagementPolicy", F::Text},
+    {7, "updateStrategy", F::Message, stateful_strategy}, {8, "revisionHistoryLimit", F::Int}, {9, "minReadySeconds", F::Nonzero},
+    {10, "persistentVolumeClaimRetentionPolicy", F::Message, claim_retention}, {11, "ordinals", F::Message, ordinals}, {}
+};
+constexpr Field scale_spec[] = {{1, "replicas", F::Int}, {}};
 // Preserve the presence of policies the controller cannot honor. Job
 // admission rejects them just as it does on the JSON path.
 constexpr Field job_spec[] = {
@@ -477,6 +489,8 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "v1" && kind == "Pod") return pod_spec;
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
     if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
+    if (version == "apps/v1" && kind == "StatefulSet") return statefulset_spec;
+    if (version == "autoscaling/v1" && kind == "Scale") return scale_spec;
     if (version == "batch/v1" && kind == "Job") return job_spec;
     if (version == "batch/v1" && kind == "CronJob") return cronjob_spec;
     if (version == "v1" && kind == "Service") return service_spec;

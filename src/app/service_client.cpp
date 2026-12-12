@@ -12,6 +12,7 @@
 #include "osal/thread.hpp"
 #include "osal/tls.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -242,11 +243,13 @@ private:
         std::string port_name, target_name;
         int64_t target_number = 0;
         bool found = false;
+        bool headless = false;
         size_t nports = 0;
         {
             models::JsonValue doc;
             if (!models::parse_json(body, doc, err)) { why = "service " + svc_key + ": " + err; return false; }
             const models::JsonValue* spec = doc.get("spec");
+            headless = spec && spec->get_string("clusterIP") == "None";
             const models::JsonValue* ports = spec ? spec->get("ports") : nullptr;
             if (ports && ports->is_array()) {
                 nports = ports->arr_val.size();
@@ -295,6 +298,7 @@ private:
                 for (const auto& a : addrs->arr_val) {
                     IngressEndpoint ep;
                     ep.ip = a.get_string("ip", "");
+                    if (headless) ep.hostname = a.get_string("hostname");
                     if (const models::JsonValue* ref = a.get("targetRef")) {
                         ep.pod = ref->get_string("namespace", ns) + "/" + ref->get_string("name", "");
                     }
@@ -651,21 +655,25 @@ bool ServiceClient::parse_target(std::string_view url, Target& out) {
         out.external = true;
         return true;
     }
-    // Pods serve plain HTTP: an https:// host is outside the cluster
-    if (out.https) {
-        out.external = true;
-        return true;
-    }
-    // <service>[.<namespace>[.svc[.cluster.local]]]
-    std::string_view name = authority;
+    // An explicit cluster suffix stays inside the cluster even when a
+    // requested endpoint is missing, the name is malformed or TLS is used.
+    std::string_view name = out.host;
+    if (name.back() == '.') name.remove_suffix(1);
     bool cluster_suffix = false;
     for (std::string_view suffix : {std::string_view(".svc.cluster.local"), std::string_view(".svc")}) {
-        if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        if (name.size() > suffix.size() && !strncasecmp(name.data() + name.size() - suffix.size(), suffix.data(), suffix.size())) {
+            if (out.https) return false;
+            for (char& c : out.host) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
             name.remove_suffix(suffix.size());
             cluster_suffix = true;
             break;
         }
     }
+    if (out.https) {
+        out.external = true;
+        return true;
+    }
+    if (!cluster_suffix) name = authority;
     const size_t dot = name.find('.');
     const std::string_view first = name.substr(0, dot);
     const std::string_view second = (dot == std::string_view::npos) ? std::string_view() : name.substr(dot + 1);
@@ -677,6 +685,15 @@ bool ServiceClient::parse_target(std::string_view url, Target& out) {
         out.service = std::string(first);
         out.ns = std::string(second);
         out.or_external = !cluster_suffix;
+        return true;
+    }
+    if (cluster_suffix) {
+        const auto split = second.find('.');
+        if (split == std::string_view::npos || !is_label(first) || !is_label(second.substr(0, split)) ||
+            !is_label(second.substr(split + 1))) return false;
+        out.hostname = first;
+        out.service = second.substr(0, split);
+        out.ns = second.substr(split + 1);
         return true;
     }
     out.external = true;
@@ -698,7 +715,13 @@ int32_t ServiceClient::call(const runtime::ServiceCallRequest& req, runtime::Buf
     if (chain_length(req.call_chain) >= kMaxChain) return K32_ERR_LOOP;
     ServiceTarget target;
     bool ready = resolver_->resolve(ns, t.service, t.port, target);
-    if (!target.devices.empty() && demand_.enabled()) {
+    if (!t.hostname.empty()) {
+        // Never fall through to a sibling, driver activation, or egress.
+        auto& endpoints = target.endpoints;
+        endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(),
+            [&](const auto& e) { return e.hostname != t.hostname; }), endpoints.end());
+        ready = ready && !endpoints.empty();
+    } else if (!target.devices.empty() && demand_.enabled()) {
         demand_.use(ns, target.devices, ready);
         if (!ready) {
             const uint64_t start = osal::System::get_uptime_ms();

@@ -89,6 +89,9 @@ constexpr Resource kAppsResources[] = {
     {"controllerrevisions", "controllerrevision", "ControllerRevision", kReadOnly, Namespaced | All},
     {"daemonsets", "daemonset", "DaemonSet", kReadWrite, Namespaced | All, "ds"},
     {"daemonsets/status", "", "DaemonSet", kGet},
+    {"statefulsets", "statefulset", "StatefulSet", kReadWrite, Namespaced | All, "sts"},
+    {"statefulsets/status", "", "StatefulSet", kGet},
+    {"statefulsets/scale", "statefulset", "Scale", kStatus, Namespaced, "", "autoscaling"},
     {"deployments/status", "deployment", "Deployment", kStatus},
     {"deployments/scale", "deployment", "Scale", kStatus, Namespaced, "", "autoscaling"},
 };

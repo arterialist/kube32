@@ -5,11 +5,13 @@
 // outside it.
 //
 // The URL's host resolves as a Kubernetes DNS name does in a pod: <service>
-// and <service>.<namespace>.svc[.cluster.local] name a Service;
+// and <service>.<namespace>.svc[.cluster.local] name a Service.
+// <hostname>.<service>.<namespace>.svc[.cluster.local] selects only
+// the named endpoint of a headless Service.
 // <service>.<namespace> names that Service when it exists and a host on the
 // network otherwise (the search path ends with the name itself); an IPv4
 // address and any other name are hosts outside the cluster. An https:// URL
-// always names a host outside the cluster: pods serve plain HTTP.
+// cannot address a cluster suffix. Pods serve plain HTTP.
 //
 // The Service is resolved to its ready pods as the ingress resolves its
 // backends (the Service's selector, the target port by number or container
@@ -195,6 +197,7 @@ public:
         uint16_t port{0};             // 0: not given
         std::string path;             // "/...", with the query
         std::string service, ns;      // a Service the host may name (ns empty: the caller's)
+        std::string hostname;         // a named endpoint of a headless Service
         bool external{false};         // a host outside the cluster
         bool or_external{false};      // <service>.<namespace>: outside the cluster when there is no such Service
         uint32_t ip{0};               // the host as an IPv4 address (host byte order), else 0

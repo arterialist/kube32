@@ -19,6 +19,10 @@ struct AvailabilityTarget {
 bool valid_replica_count(const JsonValue& value);
 const JsonValue* pod_ready_condition(const JsonValue& pod);
 
+// Losing contact withdraws traffic while retaining the binding. Only a
+// fresh report from the kubelet may restore readiness.
+bool withdraw_pod_readiness(JsonValue& pod, uint64_t wall_ms, const char* message);
+
 struct DisruptionBudget {
     AvailabilityTarget target;
     bool maximum_unavailable{false};

@@ -188,9 +188,10 @@ securityContext:
 | `<service>` | The Service in the caller's namespace |
 | `<service>.<namespace>` | That Service. When no such Service exists, the name is looked up as a host outside the cluster |
 | `<service>.<namespace>.svc`, `<service>.<namespace>.svc.cluster.local` | The Service |
+| `<hostname>.<service>.<namespace>.svc`, `<hostname>.<service>.<namespace>.svc.cluster.local` | Only the matching Ready endpoint of a [headless Service](statefulsets.md#call-a-specific-replica) |
 | An IPv4 address or any other DNS name | A host outside the cluster |
 
-- An `https://` URL always names a host outside the cluster, because pods serve plain HTTP. See [HTTPS](#https).
+- The host keeps names ending in `.svc` or `.svc.cluster.local` inside the cluster. It rejects malformed cluster names and HTTPS URLs with those suffixes. Pods serve HTTP. See [HTTPS](#https) for calls to external services.
 - A Service's port defaults to its first port, a host's port to `80` (`443` for `https://`).
 - `headers` takes optional `Name: value\r\n` lines.
 - `timeout_ms` defaults to `5000` when `0`, up to a maximum of `60000`. It bounds the whole call: the name lookup, the connection and the response.

@@ -133,6 +133,11 @@ void test_url_resolution() {
     assert(app::ServiceClient::parse_target("http://echo.shop.svc:8080/p?q=1", t) && t.service == "echo" && t.ns == "shop" && !t.or_external);
     assert(t.port == 8080 && t.path == "/p?q=1");
     assert(app::ServiceClient::parse_target("http://echo.shop.svc.cluster.local/", t) && t.ns == "shop" && !t.external && !t.or_external);
+    assert(app::ServiceClient::parse_target("http://PEER-7.Peers.SHOP.SVC.cluster.LOCAL.:80/test", t));
+    assert(!t.external && !t.or_external && t.hostname == "peer-7" && t.service == "peers" && t.ns == "shop" && t.port == 80);
+    assert(!app::ServiceClient::parse_target("http://a.b.c.d.svc.cluster.local/", t));
+    assert(!app::ServiceClient::parse_target("http://peer-7..shop.svc/", t));
+    assert(!app::ServiceClient::parse_target("https://peer-7.peers.shop.svc.cluster.local/", t));
     // Hosts outside the cluster: addresses, names of three labels or more, names no Service can have
     assert(app::ServiceClient::parse_target("http://10.1.2.3:8123/api/states", t) && t.external && t.ip == ip("10.1.2.3") && t.port == 8123);
     assert(t.host == "10.1.2.3" && t.path == "/api/states");

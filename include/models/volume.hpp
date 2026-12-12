@@ -40,7 +40,9 @@ struct PodVolume {
 };
 
 bool valid_volume_claim(std::string_view name);
-std::string parse_volume(const JsonValue& spec, PodVolume& out);
+// A StatefulSet may supply the filesystem through a claim template. The
+// actual Pod always declares the concrete per-ordinal volume.
+std::string parse_volume(const JsonValue& spec, PodVolume& out, std::string_view claim_template = {});
 
 struct ClaimSpec {
     uint64_t bytes{0};

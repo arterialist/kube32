@@ -215,8 +215,8 @@ int main() {
         assert(!api::protobuf_body_to_json(envelope("v1", "DeleteOptions", bad), out, why));
     for (const auto& bad : {pbv(1, 253402300800ULL), pbv(2, 1000000000), pb(1, "1"), std::string("\x08\x80", 2)})
         assert(!api::protobuf_body_to_json(envelope("v1", "Pod", pb(3, pb(7, bad))), out, why));
-    assert(!api::protobuf_body_to_json(envelope("apps/v1", "StatefulSet", ""), out, why));
-    assert(why.find("apps/v1 StatefulSet in protobuf is not supported") != std::string::npos);
+    assert(!api::protobuf_body_to_json(envelope("apps/v1", "ControllerRevision", ""), out, why));
+    assert(why.find("apps/v1 ControllerRevision in protobuf is not supported") != std::string::npos);
     std::string full(kDeployment, sizeof kDeployment - 1);
     for (size_t cut = 0; cut < full.size(); cut++) api::protobuf_body_to_json(full.substr(0, cut), out, why);
     for (size_t i = 4; i < full.size(); i++) {

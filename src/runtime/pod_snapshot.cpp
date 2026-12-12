@@ -501,6 +501,7 @@ std::vector<std::string> static_migration_blockers(std::string_view pod_json) {
     const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
     const models::JsonValue* spec = doc.get("spec");
     const models::JsonValue* containers = spec ? spec->get("containers") : nullptr;
+    if (models::has_owner(doc, "StatefulSet")) add("StatefulSet ordinal requires a confirmed stop before replacement");
     // A hardware-following pod's device grants go with it: the node it moves
     // to grants them again (docs/migration.md#hardware-following-pods)
     const bool follows = models::follows_hardware(doc);

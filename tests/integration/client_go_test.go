@@ -83,6 +83,8 @@ func TestAggregatedDiscovery(t *testing.T) {
 		{"v1/pods/eviction", "policy", "v1", "Eviction", true},
 		{"v1/serviceaccounts/token", "authentication.k8s.io", "v1", "TokenRequest", true},
 		{"apps/v1/deployments/scale", "autoscaling", "v1", "Scale", true},
+		{"apps/v1/statefulsets", "apps", "v1", "StatefulSet", true},
+		{"apps/v1/statefulsets/scale", "autoscaling", "v1", "Scale", true},
 		{"apps/v1/controllerrevisions", "apps", "v1", "ControllerRevision", true},
 		{"batch/v1/cronjobs", "batch", "v1", "CronJob", true},
 		{"metrics.k8s.io/v1beta1/pods", "metrics.k8s.io", "v1beta1", "PodMetrics", true},
@@ -274,6 +276,86 @@ func TestDaemonSetRevisionWatch(t *testing.T) {
 		if err := json.Unmarshal(record.Data.Raw, &patch); err != nil || patch.Spec.Template["$patch"] != "replace" {
 			t.Fatalf("expected a template replacement patch, got %s", record.Data.Raw)
 		}
+	}
+}
+
+func TestStatefulSetOverProtobuf(t *testing.T) {
+	client := typedClient(t)
+	sets := client.AppsV1().StatefulSets("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const name = "typed-recorder"
+	desired, partition, limit := int32(0), int32(1), int32(2)
+	labels := map[string]string{"app": name}
+	budget := intstr.FromString("50%")
+	cls := "kube32-local"
+	spec := appsv1.StatefulSetSpec{
+		Replicas: &desired, Selector: &metav1.LabelSelector{MatchLabels: labels}, ServiceName: "recorders",
+		Ordinals: &appsv1.StatefulSetOrdinals{Start: 7}, PodManagementPolicy: appsv1.ParallelPodManagement,
+		RevisionHistoryLimit: &limit, MinReadySeconds: 1,
+		PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		},
+		UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition, MaxUnavailable: &budget}},
+		VolumeClaimTemplates: []v1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"},
+			Spec: v1.PersistentVolumeClaimSpec{StorageClassName: &cls, AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOncePod},
+				Resources: v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("8Ki")}}}}},
+		Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"kubernetes.io/hostname": "unattached-board"},
+			Containers:   []v1.Container{{Name: "sample", Image: "embedded/echo", VolumeMounts: []v1.VolumeMount{{Name: "data", MountPath: "/data"}}}},
+		}},
+	}
+	s, err := sets.Create(ctx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := client.CoreV1().PersistentVolumeClaims("default")
+	defer claims.Delete(context.Background(), "data-"+name+"-7", metav1.DeleteOptions{})
+	defer sets.Delete(context.Background(), name, metav1.DeleteOptions{})
+	if !equality.Semantic.DeepEqual(spec, s.Spec) {
+		t.Fatal("StatefulSet fields changed on the wire", diff.Diff(spec, s.Spec))
+	}
+	for {
+		scale, err := sets.GetScale(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scale.UID != s.UID || scale.Spec.Replicas != 0 || scale.Status.Selector != "app="+name {
+			t.Fatalf("unexpected Scale: %+v", scale)
+		}
+		scale.Spec.Replicas = 1
+		if _, err = sets.UpdateScale(ctx, name, scale, metav1.UpdateOptions{}); apierrors.IsConflict(err) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = sets.UpdateScale(ctx, name, scale, metav1.UpdateOptions{}); !apierrors.IsConflict(err) {
+			t.Fatal("stale Scale accepted", err)
+		}
+		break
+	}
+	for {
+		pod, err := client.CoreV1().Pods("default").Get(ctx, name+"-7", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := claims.Get(ctx, "data-"+pod.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !metav1.IsControlledBy(pod, s) || pod.Spec.Hostname != pod.Name || pod.Spec.Subdomain != spec.ServiceName ||
+			pod.Labels[appsv1.PodIndexLabel] != "7" || pod.Labels[appsv1.StatefulSetPodNameLabel] != pod.Name ||
+			len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != claim.Name ||
+			string(claim.UID) != pod.Annotations["kube32.io/volume-uid"] || len(claim.OwnerReferences) != 0 {
+			t.Fatalf("incorrect ordinal, owner or claim: %+v %+v", pod, claim)
+		}
+		break
 	}
 }
 

@@ -12,12 +12,18 @@ bool valid_volume_claim(std::string_view name) {
            name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
 }
 
-std::string parse_volume(const JsonValue& spec, PodVolume& out) {
+std::string parse_volume(const JsonValue& spec, PodVolume& out, std::string_view claim_template) {
     out = {};
+    if (!claim_template.empty()) {
+        out.name = claim_template;
+        out.claim = claim_template;
+    }
     const auto* volumes = spec.get("volumes");
     if (volumes && !volumes->is_null()) {
         if (!volumes->is_array()) return "volumes must be an array";
         for (const auto& v : volumes->arr_val) {
+            if (!claim_template.empty() && v.get_string("name") == claim_template)
+                return "volumes[].name conflicts with a claim template";
             const auto* card = v.get("kube32.io/sd");
             const auto* pvc = v.get("persistentVolumeClaim");
             if (!card && !pvc) continue;

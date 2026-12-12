@@ -54,6 +54,7 @@ set(KUBE32_APP_SRCS
     controller/deployment_controller.cpp
     controller/deployment_history.cpp
     controller/controller_revision.cpp
+    controller/statefulset_controller.cpp
     controller/workload_controller.cpp
     controller/namespace_controller.cpp
     controller/finalization.cpp
@@ -102,6 +103,7 @@ set(KUBE32_APP_SRCS
     models/service.cpp
     models/deployment.cpp
     models/daemonset.cpp
+    models/statefulset.cpp
     models/job.cpp
     models/finalizers.cpp
     models/image.cpp

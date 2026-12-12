@@ -1,6 +1,7 @@
 #include "api/inline_images.hpp"
 #include "models/deployment.hpp"
 #include "models/daemonset.hpp"
+#include "models/statefulset.hpp"
 #include "models/cronjob.hpp"
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
@@ -25,7 +26,7 @@ constexpr char kNotBase64[] = "metadata.annotations[kube32.io/wasm-base64]: Inva
 constexpr const char* kImagePrefix = "/images/";
 constexpr const char* kTemplateKinds[] = {
     "/registry/pods/", "/registry/deployments/", models::kReplicaSets, "/registry/daemonsets/",
-    models::kControllerRevisions, "/registry/jobs/", models::kCronPrefix
+    models::kControllerRevisions, models::kStatefulSets, "/registry/jobs/", models::kCronPrefix
 };
 
 std::string image_key(const std::string& digest) { return kImagePrefix + digest; }
