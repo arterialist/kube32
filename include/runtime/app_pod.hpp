@@ -51,6 +51,26 @@ struct AppRequest {
     std::string_view call_chain;
 };
 
+// One outstanding local GET per probe. The kubelet owns its deadline.
+// A worker that returns after timeout cannot change the observed result.
+struct ProbeRequest {
+    static constexpr int kPending = 0;
+    static constexpr int kNoHandler = -2;
+    static constexpr int kTimeout = -3;
+    static constexpr int kCancelled = -4;
+    std::string path;
+    uint64_t deadline_ms;
+    bool readiness;
+    std::atomic<int> status{kPending};
+
+    ProbeRequest(const std::string& path, uint64_t deadline_ms, bool readiness)
+        : path(path), deadline_ms(deadline_ms), readiness(readiness) {}
+    void finish(int code) {
+        int expected = kPending;
+        status.compare_exchange_strong(expected, code ? code : -1);
+    }
+};
+
 class AppResponseSink {
 public:
     virtual ~AppResponseSink() = default;
@@ -248,6 +268,8 @@ public:
     // negative error (-2 = no such pod, -1 = guest produced no response/trapped).
     // A pod named in req.call_chain is not entered again: 508 Loop Detected.
     int32_t handle(const std::string& pod_id, const AppRequest& req, AppResponseSink& sink);
+    // Commands a GET on the Pod's k32_handle through its interpreter worker.
+    void queue_probe(const std::string& pod_id, const std::shared_ptr<ProbeRequest>& request);
     // Calls a pod of this node from inside another pod's host call (service
     // calls), on the caller's thread and stack. Returns the guest's status or
     // K32_ERR_NOENT (no such pod), K32_ERR_LOOP (the pod is in
@@ -357,6 +379,8 @@ private:
     };
     struct Entry {
         std::shared_ptr<CallTarget> target;
+        std::shared_ptr<ProbeRequest> probes[2]; // startup/liveness and readiness
+        bool probe_due() const { return probes[0] || probes[1]; }
         bool has_handle{false};
         bool has_event{false};
         bool has_tick{false};
@@ -469,7 +493,8 @@ private:
     uint64_t balance_at_ms_{0};
     void worker_main(Worker& w);
     bool deliver_worker_event(Worker& w);
-    uint32_t tick_worker(Worker& w, uint64_t now_ms, uint32_t max_wait_ms);
+    void run_probe(const std::string& id, const std::shared_ptr<CallTarget>& target);
+    uint32_t tick_worker(size_t index, std::vector<std::string>& due, uint64_t now_ms, uint32_t max_wait_ms);
     void balance(uint64_t now_ms);
     size_t place_locked(int core_request) const;
     // Puts every pod of `group` on worker `to`, its queued events with it

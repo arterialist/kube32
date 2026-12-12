@@ -109,6 +109,8 @@ struct KubeNode {
     std::map<std::string, std::string> labels;
 };
 
+struct ProbePlan;
+
 struct KubePod {
     std::string name;
     std::string namespace_name{"default"};
@@ -135,6 +137,8 @@ struct KubePod {
 
     // Workload image and runtime configuration (first container)
     std::string container_name;              // first container's name (events, metrics)
+    std::shared_ptr<const ProbePlan> probes; // allocated only for a probed Pod
+    bool invalid_probes{false};              // an older API stored an unsupported check
     std::string image;                       // e.g. "wasm://embedded/my-app:v1"
     uint64_t memory_limit_bytes{0};          // resources.limits.memory, 0 when absent
     std::vector<std::pair<std::string, std::string>> env; // container env name/value pairs

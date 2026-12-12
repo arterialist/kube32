@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/diff"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -56,6 +57,19 @@ func placement() v1.PodTemplateSpec {
 		Spec: v1.PodSpec{
 			Containers: []v1.Container{{
 				Name: "echo", Image: "wasm://embedded/echo:v1",
+				Ports: []v1.ContainerPort{{Name: "http", ContainerPort: 8080}},
+				StartupProbe: &v1.Probe{
+					ProbeHandler:        v1.ProbeHandler{HTTPGet: &v1.HTTPGetAction{Path: "/boot", Port: intstr.FromInt32(8080)}},
+					InitialDelaySeconds: 1, PeriodSeconds: 2, FailureThreshold: 10,
+				},
+				ReadinessProbe: &v1.Probe{
+					ProbeHandler:     v1.ProbeHandler{HTTPGet: &v1.HTTPGetAction{Path: "/ready", Port: intstr.FromString("http")}},
+					SuccessThreshold: 2, TimeoutSeconds: 3,
+				},
+				LivenessProbe: &v1.Probe{
+					ProbeHandler:     v1.ProbeHandler{HTTPGet: &v1.HTTPGetAction{Path: "/live", Port: intstr.FromString("http"), Scheme: v1.URISchemeHTTP}},
+					FailureThreshold: 5,
+				},
 				Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("16Ki")}},
 				EnvFrom: []v1.EnvFromSource{{Prefix: "CFG_", ConfigMapRef: &v1.ConfigMapEnvSource{
 					LocalObjectReference: v1.LocalObjectReference{Name: "settings"}, Optional: &optional,

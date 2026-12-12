@@ -1,4 +1,5 @@
 #include "kubelet/kubelet.hpp"
+#include "kubelet/probes.hpp"
 #include "models/resources.hpp"
 #include "kubelet/pod_env.hpp"
 #include <cstdlib>
@@ -276,9 +277,10 @@ void Kubelet::run_loop() {
                     sync_assigned_pods();
                 }
 
-                if (now - last_status_report_ms_ >= config_.pod_status_frequency_ms) {
+                const bool report = now - last_status_report_ms_ >= config_.pod_status_frequency_ms;
+                if (report || now >= next_probe_ms_) {
                     step = "pod status";
-                    monitor_and_report_pod_statuses();
+                    monitor_and_report_pod_statuses(!report);
                 }
 
                 if (now >= need_retry_ms_) {
@@ -422,15 +424,15 @@ bool Kubelet::patch_status(const std::string& ns, const std::string& name, const
 // The container and its exit time are gone after this call. Move the
 // already built PATCH into its UID's record before attempting I/O. Retries
 // must neither execute the job again nor generate another completion Event.
-void Kubelet::publish_terminal(LocalPodRecord& rec, std::string patch) {
+void Kubelet::publish_exit(LocalPodRecord& rec, std::string patch) {
     add_status_uid(patch, rec.uid);
-    rec.terminal_patch = std::move(patch);
-    retry_terminal(rec);
+    rec.exit_patch = std::move(patch);
+    retry_exit(rec);
 }
 
-void Kubelet::retry_terminal(LocalPodRecord& rec) {
-    if (api_client_->patch_pod_status(rec.namespace_name, rec.name, rec.terminal_patch))
-        std::string().swap(rec.terminal_patch);
+void Kubelet::retry_exit(LocalPodRecord& rec) {
+    if (api_client_->patch_pod_status(rec.namespace_name, rec.name, rec.exit_patch))
+        std::string().swap(rec.exit_patch);
 }
 
 void Kubelet::record_pod_needs() {
@@ -782,8 +784,8 @@ void Kubelet::sync_assigned_pods() {
                 const PodExecutionPhase phase = rec.execution_phase;
                 // The server may have stored a final status even though its
                 // reply was lost. A terminal phase on this UID is conclusive.
-                if (!rec.terminal_patch.empty() && (e.phase == "Succeeded" || e.phase == "Failed"))
-                    std::string().swap(rec.terminal_patch);
+                if (!rec.exit_patch.empty() && (e.phase == "Succeeded" || e.phase == "Failed"))
+                    std::string().swap(rec.exit_patch);
                 if (phase == PodExecutionPhase::Running && (e.phase != "Running" || e.readiness_withdrawn)) {
                     // After a partition, recheck the local container before
                     // restoring a Ready condition the control plane withdrew.
@@ -898,7 +900,7 @@ void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
                              std::to_string(admitted_pods()) + ", capacity: " + std::to_string(config_.max_pods);
     auto& stored = (active_pods_[pod.namespace_name + "/" + pod.name] = rec);
     std::cout << "[KUBELET] " << rec.namespace_name << "/" << rec.name << ": " << rec.last_error_message << std::endl;
-    publish_terminal(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
+    publish_exit(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
                              "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
     record_pod_event(rec, "OutOfpods", rec.last_error_message, true);
 }
@@ -1023,6 +1025,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         pod.annotations = parsed.annotations;
         pod.labels = parsed.labels;
         pod.restart_policy = parsed.restart_policy;
+        pod.probes = parsed.probes;
+        pod.invalid_probes = parsed.invalid_probes;
         if (pod.uid.empty()) pod.uid = parsed.uid;
         if (pod.container_name.empty()) pod.container_name = parsed.container_name;
         if (pod.memory_limit_bytes == 0) pod.memory_limit_bytes = parsed.memory_limit_bytes;
@@ -1147,7 +1151,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             active_pods_[pod_key] = rec;
             std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfmemory\",\"message\":\"" + json_escape(why) + "\"," +
                                        "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}";
-            publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
+            publish_exit(active_pods_.at(pod_key), std::move(status_patch));
             record_pod_event(rec, "OutOfmemory", why, true);
             return false;
         }
@@ -1195,7 +1199,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "}]";
         status_patch += "}}";
 
-        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
+        publish_exit(active_pods_.at(pod_key), std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: capability admission rejected: " + firewall_err, true);
         return false;
     }
@@ -1216,7 +1220,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"CapabilityAdmissionFailed\",\"message\":\"" + json_escape(why) +
                                    "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                    "\"state\":{\"terminated\":{\"exitCode\":1,\"reason\":\"CapabilityAdmissionFailed\"}}}]}}";
-        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
+        publish_exit(active_pods_.at(pod_key), std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: " + why, true);
         return false;
     }
@@ -1315,7 +1319,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) +
                                            "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"image\":\"" + pod.image + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                            "\"state\":{\"waiting\":{\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) + "\"}}}]}}";
-                publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
+                publish_exit(active_pods_.at(pod_key), std::move(status_patch));
                 return false;
             }();
         }
@@ -1400,10 +1404,11 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(message) + "\"}}";
         status_patch += "}]";
         status_patch += "}}";
-        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
+        publish_exit(active_pods_.at(pod_key), std::move(status_patch));
         (void)exit_code;
         return false;
     };
+    if (pod.invalid_probes) return fail_pod("InvalidProbe", "Unsupported health check in stored Pod spec", 128);
 
     if (!image_bytes || image_len == 0) {
         std::cout << "[KUBELET] " << pod_key << ": image '" << pod.image << "' (key '" << image_key
@@ -1543,46 +1548,78 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     record_pod_event(rec, "Started", "Started container " + rec.container_name +
                                      (rec.restored_from.empty() ? std::string() : " from checkpoint " + rec.restored_from), false);
 
-    // Report status to API server. Times come from the wall clock and are
-    // omitted while it is unset.
-    const std::string now = models::now_rfc3339();
-    // startTime: when the pod first started, kept over restarts and node restarts
-    const bool send_start_time = !rec.start_time_set && !now.empty();
     rec.execution_phase = PodExecutionPhase::Running;
     rec.started_at_ms = osal::System::get_uptime_ms();
-    rec.started_at = now;
-    rec.start_time_set = rec.start_time_set || send_start_time;
-    rec.running_status_synced = false;
-    active_pods_[pod_key] = rec;
-
-    std::string status_patch;
-    status_patch.reserve(512);
-    status_patch += "{\"status\":{";
-    status_patch += "\"phase\":\"Running\",";
-    status_patch += "\"podIP\":\"" + rec.pod_ip + "\",";
-    status_patch += "\"hostIP\":\"" + config_.node_ip + "\",";
-    if (send_start_time) status_patch += "\"startTime\":\"" + now + "\",";
-    status_patch += "\"conditions\":[";
-    status_patch += "{\"type\":\"PodScheduled\",\"status\":\"True\"},";
-    status_patch += "{\"type\":\"Initialized\",\"status\":\"True\"},";
-    status_patch += "{\"type\":\"ContainersReady\",\"status\":\"True\"},";
-    status_patch += "{\"type\":\"Ready\",\"status\":\"True\"}],";
-    status_patch += "\"containerStatuses\":[{";
-    status_patch += "\"name\":\"" + rec.container_name + "\",";
-    status_patch += "\"image\":\"" + pod.image + "\",";
-    status_patch += "\"ready\":true,";
-    status_patch += "\"started\":true,";
-    status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
-    status_patch += "\"state\":{\"running\":{" + (now.empty() ? std::string() : "\"startedAt\":\"" + now + "\"") + "}}";
-    status_patch += last_state_json(rec);
-    status_patch += "}]";
-    status_patch += "}}";
-
-    const bool patched = patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
-    if (auto it = active_pods_.find(pod_key); it != active_pods_.end()) {
-        it->second.running_status_synced = patched;
+    rec.started_at = models::now_rfc3339();
+    if (pod.probes) {
+        rec.probes = std::make_shared<ContainerProbes>(pod.probes, rec.started_at_ms);
+        next_probe_ms_ = std::min(next_probe_ms_, rec.probes->next_check(rec.started_at_ms));
     }
+    auto& stored = (active_pods_[pod_key] = std::move(rec));
+    publish_running(stored);
     return true;
+}
+
+// Initial start, probe results, checkpoint transitions and partition
+// recovery must all report the same view of this container.
+void Kubelet::publish_running(LocalPodRecord& rec) {
+    const bool started = !rec.probes || rec.probes->started();
+    const bool ready = !rec.frozen && (!rec.probes || rec.probes->ready());
+    const std::string since = rec.started_at.empty() ? models::now_rfc3339() : rec.started_at;
+    const bool send_start_time = !rec.start_time_set && !since.empty();
+    std::string patch;
+    patch.reserve(640);
+    patch += "{\"status\":{\"phase\":\"Running\",\"podIP\":\"" + rec.pod_ip + "\",\"hostIP\":\"" + config_.node_ip + "\",";
+    if (send_start_time) patch += "\"startTime\":\"" + since + "\",";
+    patch += "\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Initialized\",\"status\":\"True\"}";
+    for (const auto* type : {"ContainersReady", "Ready"}) {
+        patch += ",{\"type\":\"";
+        patch += type;
+        patch += "\",\"status\":\"";
+        if (ready) patch += "True\"}";
+        else {
+            patch += "False\",\"reason\":\"";
+            patch += rec.frozen ? "ContainersNotReady\",\"message\":\"container frozen for a checkpoint" : rec.probes->waiting_reason();
+            patch += "\"}";
+        }
+    }
+    patch += "],\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
+    patch += "\"image\":\"" + json_escape(rec.image) + "\",";
+    patch += ready ? "\"ready\":true," : "\"ready\":false,";
+    patch += started ? "\"started\":true," : "\"started\":false,";
+    patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
+    patch += "\"state\":{\"running\":{" + (since.empty() ? std::string() : "\"startedAt\":\"" + since + "\"") + "}}";
+    patch += last_state_json(rec);
+    patch += "}]}}";
+    rec.running_status_synced = patch_status(rec.namespace_name, rec.name, rec.uid, std::move(patch));
+    if (rec.running_status_synced && send_start_time) rec.start_time_set = true;
+}
+
+void Kubelet::check_running(const std::string& key, LocalPodRecord& rec, bool probes_only) {
+    auto& host = runtime::AppPodHost::instance();
+    const bool frozen = host.is_frozen(key);
+    bool changed = rec.frozen != frozen;
+    rec.frozen = frozen;
+    if (rec.probes) {
+        const uint64_t now = osal::System::get_uptime_ms();
+        const auto update = rec.probes->observe(now, frozen);
+        changed = changed || update.changed;
+        if (update.stop) {
+            const auto reason = update.kind == models::ProbeKind::Startup ? "StartupProbeFailed" : "LivenessProbeFailed";
+            const auto message = update.message();
+            handle_container_exit(key, rec, 137, reason, message);
+            if (update.warning) record_pod_event(rec, "Unhealthy", message, true);
+            return;
+        }
+        while (auto request = rec.probes->start_due(now)) host.queue_probe(key, request);
+        next_probe_ms_ = std::min(next_probe_ms_, rec.probes->next_check(now));
+        if (changed) rec.running_status_synced = false;
+        if (update.warning) record_pod_event(rec, "Unhealthy", update.message(), true);
+    }
+    if (changed || (!probes_only && !rec.running_status_synced)) {
+        rec.running_status_synced = false;
+        publish_running(rec);
+    }
 }
 
 bool Kubelet::terminate_pod(const std::string& pod_key) {
@@ -1632,7 +1669,7 @@ void Kubelet::handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerSt
     status_patch += "}]";
     status_patch += "}}";
 
-    publish_terminal(rec, std::move(status_patch));
+    publish_exit(rec, std::move(status_patch));
     record_pod_event(rec, "Failed", "Container " + (rec.container_name.empty() ? rec.name : rec.container_name) +
                                     " terminated: " + reason + " (exit code " + std::to_string(exit_code) + "): " + rec.last_error_message, true);
 }
@@ -1661,7 +1698,7 @@ void Kubelet::handle_pod_completion(LocalPodRecord& rec, const runtime::Containe
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
     status_patch += "\"state\":{\"terminated\":{\"exitCode\":0,\"reason\":\"Completed\"" +
                     (now.empty() ? std::string() : ",\"finishedAt\":\"" + now + "\"") + "}}}]}}";
-    publish_terminal(rec, std::move(status_patch));
+    publish_exit(rec, std::move(status_patch));
     (void)cs;
     record_pod_event(rec, "Completed", "Container " + cname + " exited with code 0", false);
 }
@@ -1675,6 +1712,7 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
     const std::string cname = rec.container_name.empty() ? rec.name : rec.container_name;
 
     // The container is gone either way: free its memory, thread and claims.
+    rec.probes.reset();
     runtime_.terminate(pod_key);
     hal::CapabilityFirewall::instance().unregister_pod(pod_key);
 
@@ -1722,22 +1760,25 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
     status_patch += "\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"" + json_escape(backoff) + "\"}}";
     status_patch += last_state_json(rec);
     status_patch += "}]}}";
-    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
+    publish_exit(rec, std::move(status_patch));
     std::cout << "[KUBELET] " << pod_key << ": container " << cname << " exited (" << reason << ", exit code " << exit_code
               << "), restartPolicy " << rec.restart_policy << ": restarting in " << delay / 1000 << " s" << std::endl;
     record_pod_event(rec, "BackOff", "Back-off restarting failed container " + cname + " in pod " + rec.name + "_" +
                                      rec.namespace_name + "(" + rec.uid + ")", true);
 }
 
-void Kubelet::monitor_and_report_pod_statuses() {
-    last_status_report_ms_ = osal::System::get_uptime_ms();
-    // Containers whose stop outlasted a host call give their memory back once it returns
-    runtime_.reap_stopped();
-
+void Kubelet::monitor_and_report_pod_statuses(bool probes_only) {
+    if (!probes_only) {
+        last_status_report_ms_ = osal::System::get_uptime_ms();
+        runtime_.reap_stopped();
+    }
+    next_probe_ms_ = UINT64_MAX;
     osal::LockGuard guard(state_mutex_);
     for (auto& kv : active_pods_) {
         const std::string& pod_key = kv.first;
         LocalPodRecord& rec = kv.second;
+
+        if (probes_only && (!rec.probes || rec.execution_phase != PodExecutionPhase::Running)) continue;
 
         // Only a running container can end; pods waiting out a back-off or in a
         // final phase no longer have one.
@@ -1753,52 +1794,13 @@ void Kubelet::monitor_and_report_pod_statuses() {
                 handle_container_exit(pod_key, rec, cs.exit_code,
                                       cs.exit_code == 0 ? "Completed" : (cs.termination_reason.empty() ? "Error" : cs.termination_reason),
                                       cs.exit_message);
-            } else if (cs.phase == runtime::ContainerPhase::Running && !rec.running_status_synced) {
-                // Retry/reconcile Running status until the API server reflects it
-                const std::string started = !rec.started_at.empty() ? rec.started_at : models::now_rfc3339();
-                const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key);
-                const char* ready_st = frozen ? "False" : "True";
-                std::string patch;
-                patch.reserve(512);
-                patch += "{\"status\":{";
-                patch += "\"phase\":\"Running\",";
-                patch += "\"podIP\":\"" + rec.pod_ip + "\",";
-                patch += "\"hostIP\":\"" + config_.node_ip + "\",";
-                if (!started.empty()) patch += "\"startTime\":\"" + started + "\",";
-                patch += "\"conditions\":[";
-                patch += "{\"type\":\"PodScheduled\",\"status\":\"True\"},";
-                patch += "{\"type\":\"Initialized\",\"status\":\"True\"},";
-                patch += std::string("{\"type\":\"ContainersReady\",\"status\":\"") + ready_st + "\"},";
-                patch += std::string("{\"type\":\"Ready\",\"status\":\"") + ready_st + "\"}],";
-                patch += "\"containerStatuses\":[{";
-                patch += "\"name\":\"" + (rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
-                patch += "\"image\":\"" + rec.image + "\",";
-                patch += std::string("\"ready\":") + (frozen ? "false" : "true") + ",";
-                patch += "\"started\":true,";
-                patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
-                patch += "\"state\":{\"running\":{" + (started.empty() ? std::string() : "\"startedAt\":\"" + started + "\"") + "}}";
-                patch += last_state_json(rec);
-                patch += "}]";
-                patch += "}}";
-                if (patch_status(rec.namespace_name, rec.name, rec.uid, std::move(patch))) {
-                    rec.running_status_synced = true;
-                    rec.frozen = frozen;
-                }
-            } else if (const bool frozen = runtime::AppPodHost::instance().is_frozen(pod_key);
-                       cs.phase == runtime::ContainerPhase::Running && frozen != rec.frozen) {
-                // Frozen for a checkpoint (or a move): not Ready, so Services
-                // stop sending it requests; Ready again once thawed
-                const char* st = frozen ? "False\",\"reason\":\"ContainersNotReady\",\"message\":\"container frozen for a checkpoint" : "True";
-                char patch[400];
-                snprintf(patch, sizeof(patch), "{\"status\":{\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},"
-                         "{\"type\":\"Initialized\",\"status\":\"True\"},{\"type\":\"ContainersReady\",\"status\":\"%s\"},"
-                         "{\"type\":\"Ready\",\"status\":\"%s\"}]}}", st, st);
-                if (patch_status(rec.namespace_name, rec.name, rec.uid, patch)) rec.frozen = frozen;
+            } else if (cs.phase == runtime::ContainerPhase::Running) {
+                check_running(pod_key, rec, probes_only);
             }
-        } else if (!rec.terminal_patch.empty()) {
-            retry_terminal(rec);
+        } else if (!rec.exit_patch.empty()) {
+            retry_exit(rec);
         }
-        ship_pod_logs_locked(pod_key, rec);
+        if (!probes_only || rec.execution_phase != PodExecutionPhase::Running) ship_pod_logs_locked(pod_key, rec);
     }
 }
 

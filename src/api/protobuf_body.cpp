@@ -301,16 +301,34 @@ constexpr Field port[] = {
     {1, "name", F::Text}, {2, "hostPort", F::Nonzero}, {3, "containerPort", F::Int},
     {4, "protocol", F::Text}, {5, "hostIP", F::Text}, {}
 };
+// Retain unsupported handler types so admission can reject them instead
+// of silently dropping the user's checks.
+constexpr Field presence_only[] = {{}};
+constexpr Field http_get[] = {
+    {1, "path", F::Text}, {2, "port", F::IntOrString}, {3, "host", F::Text}, {4, "scheme", F::Text},
+    {5, "httpHeaders", F::Repeated, presence_only}, {6, "protocol", F::Text}, {}
+};
+constexpr Field probe_handler[] = {
+    {1, "exec", F::Message, presence_only}, {2, "httpGet", F::Message, http_get},
+    {3, "tcpSocket", F::Message, presence_only}, {4, "grpc", F::Message, presence_only}, {}
+};
+constexpr Field probe[] = {
+    {1, "", F::Inline, probe_handler}, {2, "initialDelaySeconds", F::Nonzero}, {3, "timeoutSeconds", F::Nonzero},
+    {4, "periodSeconds", F::Nonzero}, {5, "successThreshold", F::Nonzero}, {6, "failureThreshold", F::Nonzero},
+    {7, "terminationGracePeriodSeconds", F::Int}, {}
+};
 constexpr Field container[] = {
     {1, "name", F::Text}, {2, "image", F::Text}, {3, "command", F::Strings}, {4, "args", F::Strings},
     {6, "ports", F::Repeated, port}, {7, "env", F::Repeated, env}, {8, "resources", F::Message, resources},
+    {10, "livenessProbe", F::Message, probe}, {11, "readinessProbe", F::Message, probe},
     {14, "imagePullPolicy", F::Text}, {15, "securityContext", F::Message, security_context},
-    {19, "envFrom", F::Repeated, env_from}, {}
+    {19, "envFrom", F::Repeated, env_from}, {22, "startupProbe", F::Message, probe}, {}
 };
 constexpr Field pod_spec[] = {
     {2, "containers", F::Repeated, container}, {3, "restartPolicy", F::Text},
     {4, "terminationGracePeriodSeconds", F::Int}, {5, "activeDeadlineSeconds", F::Int},
     {7, "nodeSelector", F::Labels}, {8, "serviceAccountName", F::Text}, {10, "nodeName", F::Text},
+    {16, "hostname", F::Text}, {17, "subdomain", F::Text},
     {18, "affinity", F::Message, affinity}, {19, "schedulerName", F::Text}, {22, "tolerations", F::Repeated, toleration},
     {30, "enableServiceLinks", F::Bool}, {32, "overhead", F::Quantities}, {33, "topologySpreadConstraints", F::Repeated, spread}, {}
 };
@@ -324,7 +342,6 @@ constexpr Field deployment_spec[] = {
 };
 // Preserve the presence of policies the controller cannot honor. Job
 // admission rejects them just as it does on the JSON path.
-constexpr Field presence_only[] = {{}};
 constexpr Field job_spec[] = {
     {1, "parallelism", F::Int}, {2, "completions", F::Int}, {3, "activeDeadlineSeconds", F::Int},
     {4, "selector", F::Message, selector}, {5, "manualSelector", F::Bool}, {6, "template", F::Message, pod_template},

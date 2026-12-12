@@ -1,5 +1,6 @@
 #include "models/kube_models.hpp"
 #include "models/resources.hpp"
+#include "models/probe.hpp"
 #include "osal/system.hpp"
 #include <random>
 #include <cstdio>
@@ -990,6 +991,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
     if (spec && spec->is_object()) {
         pod.node_name = spec->get_string("nodeName", "<none>");
         pod.restart_policy = spec->get_string("restartPolicy", "Always");
+        pod.invalid_probes = !parse_probes(*spec, pod.probes).empty();
         const JsonValue* sel = spec->get("nodeSelector");
         if (sel && sel->is_object()) {
             for (const auto& kv : sel->obj_val) {

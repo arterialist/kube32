@@ -149,6 +149,7 @@ else()
         src/models/service.cpp
         src/models/deployment.cpp
         src/models/job.cpp
+        src/models/probe.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp
         src/models/label_selector.cpp
@@ -236,6 +237,7 @@ else()
         src/kubelet/metrics_provider.cpp
         src/kubelet/kube_api_client.cpp
         src/kubelet/kubelet.cpp
+        src/kubelet/probes.cpp
         src/kubelet/pod_env.cpp
         src/kubelet/firmware_agent.cpp
         ${CMAKE_BINARY_DIR}/generated/embedded_blobs.cpp
@@ -420,6 +422,10 @@ else()
     add_executable(test_job tests/test_job.cpp)
     target_link_libraries(test_job PRIVATE kube32_core)
     add_test(NAME test_job COMMAND test_job)
+
+    add_executable(test_probes tests/test_probes.cpp)
+    target_link_libraries(test_probes PRIVATE kube32_core)
+    add_test(NAME test_probes COMMAND test_probes)
 
     # 8. Scheduler quantity parsing, capacity boundaries and OCC binding
     add_executable(test_scheduler_edge_cases

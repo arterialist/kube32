@@ -20,6 +20,8 @@
 
 namespace kube32::kubelet {
 
+class ContainerProbes;
+
 enum class PodExecutionPhase {
     Pending,
     ContainerCreating,
@@ -76,7 +78,8 @@ struct LocalPodRecord {
     uint64_t last_cpu_wall_us{0};
     bool frozen{false};                      // reported not Ready while frozen for a checkpoint
     bool running_status_synced{false};       // API server acknowledged phase=Running for this container
-    std::string terminal_patch;              // retained only until the final status is acknowledged
+    std::shared_ptr<ContainerProbes> probes;
+    std::string exit_patch;                  // retained until acknowledged or restarted
     std::string restored_from;               // the Checkpoint the container started from
 };
 
@@ -180,7 +183,7 @@ public:
     void drop_stale_node_labels();
     NodeHeartbeat report_heartbeat();
     void sync_assigned_pods();
-    void monitor_and_report_pod_statuses();
+    void monitor_and_report_pod_statuses(bool probes_only = false);
     // Writes each change of a hardware-following pod's need (k32_need) to
     // its Pod's annotation kube32.io/needs; one that fails is tried again
     // a second later
@@ -240,8 +243,10 @@ private:
     void handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerStatus& cs);
     void handle_pod_failure(LocalPodRecord& rec, const std::string& exit_msg, int32_t exit_code = 137, const std::string& reason = "ContainerFailed");
     void record_pod_event(const LocalPodRecord& rec, const char* reason, const std::string& message, bool warning);
-    void publish_terminal(LocalPodRecord& rec, std::string patch);
-    void retry_terminal(LocalPodRecord& rec);
+    void publish_running(LocalPodRecord& rec);
+    void check_running(const std::string& key, LocalPodRecord& rec, bool probes_only);
+    void publish_exit(LocalPodRecord& rec, std::string patch);
+    void retry_exit(LocalPodRecord& rec);
     // The pod cannot start for lack of memory now: it stays Pending with the
     // reason in its container status and is admitted again after
     // memory_retry_ms. Status and Event go out when it starts waiting.
@@ -285,6 +290,7 @@ private:
     uint64_t last_heartbeat_ms_{0};
     uint64_t last_sync_ms_{0};
     uint64_t last_status_report_ms_{0};
+    uint64_t next_probe_ms_{UINT64_MAX};
     uint64_t last_label_refresh_ms_{0};
     uint64_t need_retry_ms_{0};   // a need that could not be recorded is tried again from then
     std::map<std::string, std::string> found_labels_;   // from node_label_source, as on the Node

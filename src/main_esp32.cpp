@@ -2813,7 +2813,9 @@ void cluster_task(void* pv) {
             while (true) {
                 uint32_t wait = 1000;   // out of memory: the next pass is a second away
                 try {
-                    wait = kube32::runtime::AppPodHost::instance().tick_due(kube32::osal::System::get_uptime_ms());
+                    // Boards sharing the interpreter have no worker wakeup.
+                    // Leave time for a probe with the default 1 s timeout.
+                    wait = kube32::runtime::AppPodHost::instance().tick_due(kube32::osal::System::get_uptime_ms(), 250);
                 } catch (const std::exception& e) {
                     printf("[POD] tick pass skipped: %s\n", e.what());
                 }

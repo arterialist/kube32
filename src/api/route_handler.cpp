@@ -12,6 +12,7 @@
 #include "models/device.hpp"
 #include "models/deployment.hpp"
 #include "models/job.hpp"
+#include "models/probe.hpp"
 #include "models/kube_lease.hpp"
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
@@ -1547,14 +1548,19 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
     return resp;
 }
 
-static std::string placement_error(const models::JsonValue& object, bool is_template = false) {
+static std::string pod_spec_error(const models::JsonValue& object, bool is_template = false,
+                                  const std::shared_ptr<const models::ProbePlan>* previous = nullptr) {
     const auto* spec = object.get("spec");
     if (spec && is_template) {
         const auto* tmpl = spec->get("template");
         spec = tmpl ? tmpl->get("spec") : nullptr;
     }
-    if (!spec) return {};
+    if (!spec) return previous && *previous ? "spec with health probes cannot be removed" : "";
     auto why = models::validate_pod_placement(*spec);
+    std::shared_ptr<const models::ProbePlan> probes;
+    if (why.empty()) why = models::parse_probes(*spec, probes);
+    if (why.empty() && previous && !models::same_probes(previous->get(), probes.get()))
+        why = "containers[0] probes are immutable. Replace the Pod to change its checks";
     if (why.empty()) return {};
     return (is_template ? "spec.template.spec." : "spec.") + why;
 }
@@ -1950,7 +1956,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return make_status(400, "BadRequest", "Pod is invalid: spec.containers: Required value");
             }
 
-            if (auto why = placement_error(doc); !why.empty()) return make_status(422, "Invalid", why);
+            if (auto why = pod_spec_error(doc); !why.empty()) return make_status(422, "Invalid", why);
             if (!valid_resource_segment(pod_name) ||
                 (!meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
                 return make_status(422, "Invalid", "Pod metadata must match the request path");
@@ -2040,6 +2046,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             }
             const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
+            std::shared_ptr<const models::ProbePlan> before_probes;
+            if (!status_only && target.get("spec")) models::parse_probes(*target.get("spec"), before_probes);
             if (patch) {
                 // A status patch also carries the kubelet's hardware-need
                 // annotation. It cannot reassign the Pod or rewrite its spec.
@@ -2069,7 +2077,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             if (updated_meta->get_string("uid") != uid || !identity_matches(updated_meta, uid, version))
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             if (!status_only) {
-                if (auto why = placement_error(target); !why.empty()) return make_status(422, "Invalid", why);
+                if (auto why = pod_spec_error(target, false, &before_probes); !why.empty()) return make_status(422, "Invalid", why);
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 runtime::set_pod_overhead(target);
             }
@@ -2266,7 +2274,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
                 (meta->get("namespace") && !meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
                 return make_status(422, "Invalid", "Deployment metadata must match the request path");
 
-            if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
+            if (auto why = pod_spec_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
             const std::string key = "/registry/deployments/" + ns + "/" + dep_name;
@@ -2419,7 +2427,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             if (const auto* status = doc.get("status")) old_doc.set("status", *status);
             doc = std::move(old_doc);
         } else {
-            if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
+            if (auto why = pod_spec_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
             carry_server_fields(old_doc, doc, true);
@@ -3010,7 +3018,7 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
 // =============================================================================
 // Validate the full result of a patch, including changes to restartPolicy.
 static std::string workload_error(models::JsonValue& doc, bool job, const models::JsonValue* old = nullptr) {
-    if (auto why = placement_error(doc, true); !why.empty()) return why;
+    if (auto why = pod_spec_error(doc, true); !why.empty()) return why;
     if (job) return models::prepare_job(doc, old);
     const auto* spec = doc.get("spec");
     const auto* tmpl = spec ? spec->get("template") : nullptr;

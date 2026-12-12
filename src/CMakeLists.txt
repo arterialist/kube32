@@ -82,6 +82,7 @@ set(KUBE32_APP_SRCS
     ipc/channel.cpp
     kubelet/kube_api_client.cpp
     kubelet/kubelet.cpp
+    kubelet/probes.cpp
     kubelet/pod_env.cpp
     kubelet/metrics_provider.cpp
     kubelet/node_status_reporter.cpp
@@ -95,6 +96,7 @@ set(KUBE32_APP_SRCS
     models/service.cpp
     models/deployment.cpp
     models/job.cpp
+    models/probe.cpp
     models/json_patch.cpp
     models/label_selector.cpp
     models/peripherals.cpp

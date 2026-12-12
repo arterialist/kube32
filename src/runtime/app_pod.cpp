@@ -1187,6 +1187,7 @@ void AppPodHost::unregister_pod(const std::string& pod_id) {
         osal::LockGuard guard(mutex_);
         auto it = pods_.find(pod_id);
         if (it != pods_.end()) {
+            for (auto& probe : it->second.probes) if (probe) probe->finish(ProbeRequest::kCancelled);
             hold = std::move(it->second.target);
             pods_.erase(it);
         }
@@ -1555,35 +1556,51 @@ void AppPodHost::set_tick_interval(const std::string& pod_id, uint32_t ms) {
     if (e) e->tick_interval_ms = tick_intervals_[pod_id];
 }
 
-uint32_t AppPodHost::tick_due(uint64_t now_ms, uint32_t max_wait_ms) {
-    // Called from one thread; strings keep their buffers, so a round allocates nothing
-    std::vector<std::string>& due = tick_scratch_;
-    size_t n = 0;
+void AppPodHost::queue_probe(const std::string& pod_id, const std::shared_ptr<ProbeRequest>& request) {
     {
         osal::LockGuard guard(mutex_);
-        for (const auto& kv : pods_) {
-            if (!kv.second.has_tick || !kv.second.ticking || kv.second.frozen || kv.second.next_tick_ms > now_ms) continue;
-            if (n < due.size()) due[n].assign(kv.first);
-            else due.push_back(kv.first);
-            ++n;
-        }
+        auto* e = find_locked(pod_id);
+        if (!e || !e->has_handle) return request->finish(ProbeRequest::kNoHandler);
+        if (e->frozen) return request->finish(ProbeRequest::kCancelled);
+        auto& slot = e->probes[request->readiness ? 1 : 0];
+        if (slot) slot->finish(ProbeRequest::kCancelled);
+        slot = request;
     }
-    for (size_t i = 0; i < n; ++i) {
-        const std::string& id = due[i];
-        const int32_t rc = tick(id, static_cast<uint32_t>(now_ms));
+    wake_workers();
+}
+
+void AppPodHost::run_probe(const std::string& id, const std::shared_ptr<CallTarget>& target) {
+    // A busy handler should not stall the other Pods on this worker. Leave
+    // the request queued and retry on another pass until its deadline.
+    if (!target->mutex.try_lock()) return;
+    std::lock_guard<osal::Mutex> call_guard(target->mutex, std::adopt_lock);
+    std::shared_ptr<ProbeRequest> request;
+    {
         osal::LockGuard guard(mutex_);
-        Entry* e = find_locked(id);
-        if (e) e->next_tick_ms = now_ms + (rc > 0 ? 10 : e->tick_interval_ms);
+        auto* e = find_locked(id, target);
+        if (!e || !e->probe_due() || e->frozen) return;
+        auto& priority = e->probes[0];
+        auto& ready = e->probes[1];
+        request = std::move(!priority || (ready && ready->deadline_ms < priority->deadline_ms) ? ready : priority);
     }
-    const uint64_t done_ms = osal::System::get_uptime_ms();
-    uint64_t wait = max_wait_ms;
-    osal::LockGuard guard(mutex_);
-    for (const auto& kv : pods_) {
-        if (!kv.second.has_tick || !kv.second.ticking || kv.second.frozen) continue;
-        const uint64_t next = kv.second.next_tick_ms;
-        wait = std::min<uint64_t>(wait, next > done_ms ? next - done_ms : 0);
-    }
-    return static_cast<uint32_t>(wait);
+    if (request->status.load() != ProbeRequest::kPending) return;
+    if (osal::System::get_uptime_ms() >= request->deadline_ms) return request->finish(ProbeRequest::kTimeout);
+
+    // Probe the application, including its normal Wasm call budget. Going
+    // via PodServer would hit the node's own /healthz handler.
+    AppRequest req;
+    req.method = "GET";
+    req.path_and_query = request->path;
+    req.request_id = "kube-probe";
+    BufferResponseSink sink(nullptr, 0);
+    const auto block = encode_app_request(req);
+    const int rc = call_with_block(*target, id, K32_EXPORT_HANDLE, {}, reinterpret_cast<const uint8_t*>(block.data()),
+                                   block.size(), &sink, &req);
+    request->finish(osal::System::get_uptime_ms() >= request->deadline_ms ? ProbeRequest::kTimeout : (rc > 0 ? rc : -1));
+}
+
+uint32_t AppPodHost::tick_due(uint64_t now_ms, uint32_t max_wait_ms) {
+    return tick_worker(0, tick_scratch_, now_ms, max_wait_ms);
 }
 
 int32_t AppPodHost::event(const std::string& pod_id, std::string_view topic, const uint8_t* data, size_t len) {
@@ -1856,14 +1873,14 @@ void AppPodHost::balance(uint64_t now_ms) {
     move_group_locked(pick->id, idle, now_ms, why);
 }
 
-uint32_t AppPodHost::tick_worker(Worker& w, uint64_t now_ms, uint32_t max_wait_ms) {
-    std::vector<std::string>& due = w.due;
+uint32_t AppPodHost::tick_worker(size_t index, std::vector<std::string>& due, uint64_t now_ms, uint32_t max_wait_ms) {
     size_t n = 0;
     {
         osal::LockGuard guard(mutex_);
         for (const auto& kv : pods_) {
             const Entry& e = kv.second;
-            if (e.worker != w.index || !e.has_tick || !e.ticking || e.frozen || e.in_worker || e.next_tick_ms > now_ms) continue;
+            if (e.worker != index || e.frozen || e.in_worker) continue;
+            if (!e.probe_due() && !(e.has_tick && e.ticking && e.next_tick_ms <= now_ms)) continue;
             if (n < due.size()) due[n].assign(kv.first);
             else due.push_back(kv.first);
             ++n;
@@ -1871,25 +1888,30 @@ uint32_t AppPodHost::tick_worker(Worker& w, uint64_t now_ms, uint32_t max_wait_m
     }
     for (size_t i = 0; i < n; ++i) {
         const std::string& id = due[i];
+        std::shared_ptr<CallTarget> target;
+        bool probe, ticking;
         {
-            // Moved to another worker since, or ticked there now
             osal::LockGuard guard(mutex_);
             Entry* e = find_locked(id);
-            if (!e || e->worker != w.index || e->in_worker) continue;
+            if (!e || e->worker != index || e->frozen || e->in_worker) continue;
+            target = e->target;
+            probe = e->probe_due();
+            ticking = e->has_tick && e->ticking && e->next_tick_ms <= now_ms;
             e->in_worker = true;
         }
         int32_t rc = 0;
         try {
-            rc = tick(id, static_cast<uint32_t>(now_ms));
+            if (probe) run_probe(id, target);
+            if (ticking) rc = tick(id, static_cast<uint32_t>(now_ms));
         } catch (...) {
             osal::LockGuard guard(mutex_);
-            if (Entry* e = find_locked(id)) e->in_worker = false;
+            if (Entry* e = find_locked(id, target)) e->in_worker = false;
             throw;
         }
         osal::LockGuard guard(mutex_);
-        if (Entry* e = find_locked(id)) {
+        if (Entry* e = find_locked(id, target)) {
             e->in_worker = false;
-            e->next_tick_ms = now_ms + (rc > 0 ? 10 : e->tick_interval_ms);
+            if (ticking) e->next_tick_ms = now_ms + (rc > 0 ? 10 : e->tick_interval_ms);
         }
     }
     const uint64_t done_ms = osal::System::get_uptime_ms();
@@ -1897,8 +1919,10 @@ uint32_t AppPodHost::tick_worker(Worker& w, uint64_t now_ms, uint32_t max_wait_m
     osal::LockGuard guard(mutex_);
     for (const auto& kv : pods_) {
         const Entry& e = kv.second;
-        if (e.worker != w.index || !e.has_tick || !e.ticking || e.frozen) continue;
-        wait = std::min<uint64_t>(wait, e.next_tick_ms > done_ms ? e.next_tick_ms - done_ms : 0);
+        if (e.worker != index || e.frozen) continue;
+        if (e.probe_due()) wait = std::min<uint64_t>(wait, 25);
+        if (e.has_tick && e.ticking)
+            wait = std::min<uint64_t>(wait, e.next_tick_ms > done_ms ? e.next_tick_ms - done_ms : 0);
     }
     return static_cast<uint32_t>(wait);
 }
@@ -1948,7 +1972,7 @@ void AppPodHost::worker_main(Worker& w) {
             // A few events, then the ticks that are due
             for (int i = 0; i < 8 && deliver_worker_event(w); ++i) {
             }
-            wait = tick_worker(w, osal::System::get_uptime_ms(), 1000);
+            wait = tick_worker(w.index, w.due, osal::System::get_uptime_ms(), 1000);
             balance(osal::System::get_uptime_ms());
         } catch (const std::exception& e) {
             printf("[POD] core %d: pass skipped: %s\n", w.opts.core, e.what());   // out of memory: the next pass is a second away
