@@ -81,6 +81,14 @@ private:
 
 class PodLogDisk;
 
+struct PodLogDiskStats {
+    size_t queued_bytes{0};
+    size_t queued_operations{0};
+    uint64_t dropped_bytes{0};
+    uint64_t errors{0};
+    bool running{false};
+};
+
 // ESP32 logs only go to a microSD card. The simulator can use its data dir.
 std::string pod_log_storage_root();
 
@@ -133,6 +141,7 @@ public:
     // stack is in internal RAM, as flash access requires on the ESP32-S3.
     void enable_persistence(std::function<std::string()> root, size_t file_limit_bytes = 32 * 1024);
     bool persistence_enabled() const;
+    PodLogDiskStats persistence_stats() const;
     // Lines of a container's log file: the running instance's, or with
     // `previous` the one before it. False when there is no such file.
     bool read_persisted(const std::string& pod_key, const std::string& container, bool previous, size_t tail,

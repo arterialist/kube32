@@ -2,6 +2,7 @@
 #include "api/http_server.hpp"
 #include "api/selectors.hpp"
 #include "osal/system.hpp"
+#include "runtime/pod_log.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -124,6 +125,11 @@ HttpResponse Diagnostics::metrics(const HttpRequest& req, const storage::Store& 
     metric("heap_free_bytes", osal::System::get_free_heap_bytes());
     metric("psram_free_bytes", osal::System::get_free_psram_bytes());
     metric("watch_streams", streams);
+    const auto logs = runtime::PodLogStore::apiserver().persistence_stats();
+    metric("log_queue_bytes", logs.queued_bytes);
+    metric("log_queue_operations", logs.queued_operations);
+    metric("log_dropped_bytes_total", logs.dropped_bytes, true);
+    metric("log_storage_errors_total", logs.errors, true);
     if (http_) {
         metric("api_requests_total", http_->requests.load(), true);
         metric("api_transport_errors_total", http_->errors.load(), true);

@@ -80,6 +80,8 @@ The response uses Prometheus text format 0.0.4. Labels are fixed check names, co
 | `uptime_seconds`, `heap_free_bytes`, `psram_free_bytes` | Time since startup and free memory. On a host, heap reports available system memory. |
 | `api_requests_total`, `api_transport_errors_total` | HTTP requests and server connection, parsing or I/O errors. A normal HTTP error response can still complete successfully at the transport layer. |
 | `api_connections_total`, `api_active_connections`, `watch_streams` | Cumulative accepted connections, active connections and streams in the watch hub. |
+| `log_queue_bytes`, `log_queue_operations` | Log data and operations waiting for the storage writer. The queue holds up to 32 KiB and 24 operations. |
+| `log_dropped_bytes_total`, `log_storage_errors_total` | Log bytes discarded before persistence and storage errors, including timeouts. Check the card and free space if either increases. |
 | `api_request_duration_seconds` | Median and p99 over the latest 128 requests. The summary's sum and count accumulate since startup. |
 | `controller_passes_total{controller}` | Reconciliation passes sampled by the housekeeping loop for deployments, workloads, devices and checkpoints. |
 | `store_revision`, `journal_enabled` | Store revision and whether the flash log is in use. The following series appear only with a journal. |

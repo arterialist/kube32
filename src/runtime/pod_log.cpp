@@ -5,9 +5,9 @@
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -86,17 +86,34 @@ public:
     // Starts the writer when it is not running (it collects buffered lines)
     void kick() { push_locked_start(); }
     // The node has a storage root right now
-    bool available() const { return root_ && !root_().empty(); }
+    bool available() {
+        try {
+            return root_ && !root_().empty();
+        } catch (const std::exception&) {
+            osal::LockGuard guard(mutex_);
+            ++stats_.errors;
+            return false;
+        }
+    }
+
+    PodLogDiskStats stats() {
+        osal::LockGuard guard(mutex_);
+        auto result = stats_;
+        result.queued_operations = ops_.size();
+        result.running = running_;
+        return result;
+    }
 
     // Reads `dir/file` on the writer thread. False when it does not exist.
-    bool read(const std::string& dir, const std::string& file, std::string& out) {
+    bool read(const std::string& dir, const std::string& file, size_t tail, std::string& out) {
         // The writer holds the slot too: a read that gives up returns while
         // the operation may still be queued or running
         auto slot = std::make_shared<ReadSlot>();
-        push(Op{Op::Read, dir, file, {}, slot});
+        slot->tail = tail;
+        if (!push(Op{Op::Read, dir, file, {}, slot})) return false;
         osal::UniqueLock<osal::Mutex> lock(mutex_);
         cv_.wait_for(lock, 5000, [&slot]() { return slot->done; });
-        if (!slot->done) { slot->abandoned = true; return false; }
+        if (!slot->done) { slot->abandoned = true; ++stats_.errors; return false; }
         out = std::move(slot->data);
         return slot->ok;
     }
@@ -112,6 +129,7 @@ private:
         bool done{false};
         bool ok{false};
         bool abandoned{false};
+        size_t tail{0};
         std::string data;
     };
     struct Op {
@@ -122,19 +140,60 @@ private:
         std::shared_ptr<ReadSlot> slot;
     };
 
-    void push(Op op) {
+    // A slow card must not turn a stream of log lines into an unbounded
+    // allocation. Keep the newest batches, preserve reads and rotations in
+    // order, and never evict data just to satisfy another log reader.
+    static constexpr size_t kQueueBytes = 32 * 1024;
+    static constexpr size_t kQueueOps = 24;
+
+    static bool valid_component(const std::string& s) {
+        return !s.empty() && s.size() <= 255 && s != "." && s != ".." &&
+               s.find_first_of("/\\:\0", 0, 4) == std::string::npos;
+    }
+
+    bool push(Op op) {
         {
             osal::LockGuard guard(mutex_);
-            ops_.push_back(std::move(op));
+            const size_t bytes = op.text.size();
+            if (!valid_component(op.dir) || (op.kind != Op::RemoveDir && !valid_component(op.file))) {
+                stats_.dropped_bytes += bytes;
+                ++stats_.errors;
+                return false;
+            }
+            if (stopping_ || bytes > kQueueBytes) {
+                stats_.dropped_bytes += bytes;
+                return false;
+            }
+            while (ops_.size() >= kQueueOps || stats_.queued_bytes + bytes > kQueueBytes) {
+                auto oldest = std::find_if(ops_.begin(), ops_.end(), [](const Op& next) { return next.kind == Op::Append; });
+                if (op.kind == Op::Read || oldest == ops_.end()) {
+                    stats_.dropped_bytes += bytes;
+                    if (!bytes) ++stats_.errors;
+                    return false;
+                }
+                stats_.dropped_bytes += oldest->text.size();
+                stats_.queued_bytes -= oldest->text.size();
+                ops_.erase(oldest);
+            }
+            try {
+                ops_.push_back(std::move(op));
+                stats_.queued_bytes += bytes;
+            } catch (const std::bad_alloc&) {
+                stats_.dropped_bytes += bytes;
+                ++stats_.errors;
+                return false;
+            }
         }
         push_locked_start();
         cv_.notify_all();
+        return true;
     }
 
     void push_locked_start() {
         bool start = false;
         {
             osal::LockGuard guard(mutex_);
+            last_kick_ = osal::System::get_uptime_ms();
             if (!running_ && !stopping_) { running_ = true; start = true; }
         }
         if (!start) return;
@@ -150,23 +209,24 @@ private:
         if (!osal::Thread::create([](void* self) { static_cast<PodLogDisk*>(self)->run(); }, this, cfg)) {
             osal::LockGuard guard(mutex_);
             running_ = false;
+            for (auto& op : ops_) if (op.slot) op.slot->done = true;
+            ++stats_.errors;
+            stats_.dropped_bytes += stats_.queued_bytes;
+            stats_.queued_bytes = 0;
             ops_.clear();
+            cv_.notify_all();
         }
     }
 
     void run() {
-        uint64_t idle_since = osal::System::get_uptime_ms();
+        uint64_t collected = osal::System::get_uptime_ms();
         for (;;) {
             Op op;
             {
                 osal::UniqueLock<osal::Mutex> lock(mutex_);
                 cv_.wait_for(lock, 2000, [this]() { return !ops_.empty() || stopping_; });
-                if (ops_.empty() && stopping_) {
-                    running_ = false;
-                    cv_.notify_all();
-                    return;
-                }
-                if (ops_.empty()) {
+                if (!stopping_ && osal::System::get_uptime_ms() - collected >= 2000) {
+                    collected = osal::System::get_uptime_ms();
                     lock.unlock();
                     // Lines of quiet pods reach the disk after 10 s
                     try {
@@ -175,41 +235,51 @@ private:
                         // out of memory: the lines stay buffered for the next pass
                     }
                     lock.lock();
-                    if (ops_.empty()) {
-                        if (osal::System::get_uptime_ms() - idle_since > 30000) {
-                            running_ = false;
-                            cv_.notify_all();
-                            return;
-                        }
-                        continue;
+                }
+                if (ops_.empty()) {
+                    if (stopping_ || osal::System::get_uptime_ms() - last_kick_ > 30000) {
+                        running_ = false;
+                        cv_.notify_all();
+                        return;
                     }
+                    continue;
                 }
                 op = std::move(ops_.front());
                 ops_.pop_front();
+                stats_.queued_bytes -= op.text.size();
                 if (op.kind == Op::Append) {
                     while (!ops_.empty() && ops_.front().kind == Op::Append &&
                            ops_.front().dir == op.dir && ops_.front().file == op.file &&
                            op.text.size() + ops_.front().text.size() <= limit_) {
-                        op.text += ops_.front().text;
+                        try {
+                            op.text += ops_.front().text;
+                        } catch (const std::bad_alloc&) {
+                            break;  // leave this batch for the next write
+                        }
+                        stats_.queued_bytes -= ops_.front().text.size();
                         ops_.pop_front();
                     }
                 }
                 busy_ = true;
             }
-            idle_since = osal::System::get_uptime_ms();
+            Result result = Result::Error;
             hal::node_storage_call([&]() {
                 try {
-                    execute(op);
+                    result = execute(op);
                 } catch (const std::exception&) {
-                    // out of memory: this operation is dropped; a waiting read answers false
-                    if (op.slot) {
-                        osal::LockGuard guard(mutex_);
-                        if (!op.slot->abandoned) op.slot->done = true;
-                    }
+                    // Allocation or storage failure: finish any pending read.
                 }
             });
             {
                 osal::LockGuard guard(mutex_);
+                if (result == Result::Error) {
+                    ++stats_.errors;
+                    stats_.dropped_bytes += op.text.size();
+                }
+                if (op.slot && !op.slot->abandoned) {
+                    op.slot->ok = result == Result::Ok;
+                    op.slot->done = true;
+                }
                 busy_ = false;
             }
             cv_.notify_all();
@@ -228,92 +298,137 @@ private:
         return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     }
 
-    // Keeps the newest half of a file over the limit, from a line start
-    void trim(const std::string& path) {
-        struct stat st;
-        if (::stat(path.c_str(), &st) != 0 || static_cast<size_t>(st.st_size) <= limit_) return;
-        const size_t keep = limit_ / 2;
-        std::string tail(keep, '\0');
-        int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return;
-        ::lseek(fd, static_cast<off_t>(st.st_size - keep), SEEK_SET);
-        ssize_t n = ::read(fd, &tail[0], keep);
-        ::close(fd);
-        if (n <= 0) return;
-        tail.resize(static_cast<size_t>(n));
-        size_t nl = tail.find('\n');
-        if (nl != std::string::npos) tail.erase(0, nl + 1);
-        const std::string tmp = path + ".tmp";
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) return;
-        bool ok = ::write(fd, tail.data(), tail.size()) == static_cast<ssize_t>(tail.size());
-        ::close(fd);
-        if (!ok) { ::unlink(tmp.c_str()); return; }
-        ::unlink(path.c_str());
-        ::rename(tmp.c_str(), path.c_str());
+    enum class Result { Ok, Missing, Error };
+
+    static bool write_all(int fd, std::string_view bytes) {
+        bool ok = true;
+        while (!bytes.empty()) {
+            ssize_t n = ::write(fd, bytes.data(), bytes.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            bytes.remove_prefix(static_cast<size_t>(n));
+        }
+        return ::close(fd) == 0 && ok;
     }
 
-    void execute(Op& op) {
+    static bool read_at(int fd, off_t offset, char* dest, size_t length) {
+        if (::lseek(fd, offset, SEEK_SET) != offset) return false;
+        while (length) {
+            ssize_t n = ::read(fd, dest, length);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            dest += n;
+            length -= static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    // Seek backwards in sectors for --tail. A one-line request on a full
+    // card log should need only the last sector and one record in RAM.
+    Result read_log(const std::string& path, ReadSlot& slot) const {
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0) return errno == ENOENT ? Result::Missing : Result::Error;
+        if (st.st_size < 0 || !S_ISREG(st.st_mode)) return Result::Error;
+        struct Reader {
+            int fd;
+            ~Reader() { if (fd >= 0) ::close(fd); }
+        } reader{::open(path.c_str(), O_RDONLY)};
+        if (reader.fd < 0) return Result::Error;
+        // The last append might have been interrupted before trimming.
+        auto length = static_cast<size_t>(std::min<uint64_t>(st.st_size, 2 * limit_));
+        if (slot.tail && slot.tail < length) {
+            char buf[512];
+            size_t remaining = slot.tail;
+            bool text = false;
+            for (size_t scanned = 0; remaining && scanned < length;) {
+                size_t n = std::min(length - scanned, sizeof(buf));
+                if (!read_at(reader.fd, st.st_size - static_cast<off_t>(scanned + n), buf, n)) return Result::Error;
+                for (size_t i = n; i > 0; --i) {
+                    if (buf[i - 1] != '\n') text = true;
+                    else {
+                        if (text && !--remaining) {
+                            length = scanned + n - i;
+                            break;
+                        }
+                        text = false;
+                    }
+                }
+                scanned += n;
+            }
+        }
+        slot.data.resize(length);
+        return read_at(reader.fd, st.st_size - static_cast<off_t>(length), slot.data.data(), length) ? Result::Ok : Result::Error;
+    }
+
+    static bool remove_file(const std::string& path) {
+        return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+    }
+
+    // Keep the newest half of a file over the limit, from a line start.
+    bool trim(const std::string& path) {
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0 || st.st_size < 0) return false;
+        if (static_cast<uint64_t>(st.st_size) <= limit_) return true;
+        const size_t keep = limit_ / 2;
+        std::string tail(keep + 1, '\0');
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        bool ok = read_at(fd, st.st_size - static_cast<off_t>(tail.size()), tail.data(), tail.size());
+        ::close(fd);
+        if (!ok) return false;
+        size_t nl = tail.find('\n');
+        // For an oversized final line keep its suffix rather than an empty file.
+        tail.erase(0, nl < tail.size() - 1 ? nl + 1 : 1);
+        const std::string tmp = path + ".tmp";
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        if (write_all(fd, tail)) {
+            if (::rename(tmp.c_str(), path.c_str()) == 0) return true;
+            // FAT does not always support replacing an existing file.
+            if (errno == EEXIST && remove_file(path) && ::rename(tmp.c_str(), path.c_str()) == 0) return true;
+        }
+        ::unlink(tmp.c_str());
+        return false;
+    }
+
+    static bool remove_directory(const std::string& dir) {
+        std::unique_ptr<DIR, decltype(&::closedir)> d(::opendir(dir.c_str()), ::closedir);
+        if (!d) return errno == ENOENT;
+        while (struct dirent* de = ::readdir(d.get())) {
+            std::string_view name = de->d_name;
+            if (name != "." && name != ".." && !remove_file(dir + "/" + de->d_name)) return false;
+        }
+        d.reset();
+        return ::rmdir(dir.c_str()) == 0 || errno == ENOENT;
+    }
+
+    Result execute(Op& op) {
         const std::string root = root_ ? root_() : std::string();
-        const std::string dir = root.empty() ? std::string() : root + "/kube32/logs/" + op.dir;
+        if (root.empty()) return op.kind == Op::Read ? Result::Missing : Result::Error;
+        const std::string dir = root + "/kube32/logs/" + op.dir;
         const std::string path = dir + "/" + op.file;
         switch (op.kind) {
             case Op::Append: {
-                if (root.empty()) return;
                 int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
                 if (fd < 0 && errno == ENOENT) {
-                    if (!make_dirs(root, op.dir)) return;
+                    if (!make_dirs(root, op.dir)) return Result::Error;
                     fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
                 }
-                if (fd < 0) return;
-                ssize_t w = ::write(fd, op.text.data(), op.text.size());
-                ::close(fd);
-                if (w > 0) trim(path);
-                return;
+                if (fd < 0 || !write_all(fd, op.text)) return Result::Error;
+                op.text.clear();  // a failed trim did not drop the append
+                return trim(path) ? Result::Ok : Result::Error;
             }
             case Op::Rotate: {
-                if (root.empty()) return;
                 const std::string prev = path + ".1";
-                ::unlink(prev.c_str());
-                ::rename(path.c_str(), prev.c_str());
-                return;
+                if (!remove_file(prev)) return Result::Error;
+                return ::rename(path.c_str(), prev.c_str()) == 0 || errno == ENOENT ? Result::Ok : Result::Error;
             }
-            case Op::RemoveDir: {
-                if (root.empty()) return;
-                if (DIR* d = ::opendir(dir.c_str())) {
-                    std::vector<std::string> names;
-                    while (struct dirent* de = ::readdir(d)) {
-                        std::string name = de->d_name;
-                        if (name != "." && name != "..") names.push_back(name);
-                    }
-                    ::closedir(d);
-                    for (const auto& n : names) ::unlink((dir + "/" + n).c_str());
-                }
-                ::rmdir(dir.c_str());
-                return;
-            }
-            case Op::Read: {
-                std::string data;
-                bool ok = false;
-                if (!root.empty()) {
-                    int fd = ::open(path.c_str(), O_RDONLY);
-                    if (fd >= 0) {
-                        ok = true;
-                        char buf[512];
-                        ssize_t n;
-                        while ((n = ::read(fd, buf, sizeof(buf))) > 0 && data.size() < 2 * limit_) data.append(buf, static_cast<size_t>(n));
-                        ::close(fd);
-                    }
-                }
-                osal::LockGuard guard(mutex_);
-                if (!op.slot->abandoned) {
-                    op.slot->data = std::move(data);
-                    op.slot->ok = ok;
-                    op.slot->done = true;
-                }
-                return;
-            }
+            case Op::RemoveDir:
+                return remove_directory(dir) ? Result::Ok : Result::Error;
+            case Op::Read:
+                return read_log(path, *op.slot);
         }
+        return Result::Error;
     }
 
     std::function<std::string()> root_;
@@ -322,6 +437,8 @@ private:
     osal::Mutex mutex_;
     osal::ConditionVariable cv_;
     std::deque<Op> ops_;
+    PodLogDiskStats stats_;
+    uint64_t last_kick_{0};
     bool running_{false};
     bool busy_{false};
     bool stopping_{false};
@@ -378,6 +495,11 @@ bool PodLogStore::persistence_enabled() const {
     return disk && disk->available();
 }
 
+PodLogDiskStats PodLogStore::persistence_stats() const {
+    osal::LockGuard guard(mutex_);
+    return disk_ ? disk_->stats() : PodLogDiskStats{};
+}
+
 void PodLogStore::hand_to_disk_locked(const std::string& pod_key, Entry& e) {
     if (!disk_ || e.disk_pending.empty()) return;
     disk_->append(log_dir_name(pod_key), log_file_name(pod_key, e.container), std::move(e.disk_pending));
@@ -410,6 +532,21 @@ void PodLogStore::remove_persisted(const std::string& pod_key) {
     if (disk_->available()) disk_->remove_dir(log_dir_name(pod_key));
 }
 
+// Parse the exact +seconds.mmms uptime format emitted below.
+// A damaged line from a removable card is left as plain text.
+static bool parse_uptime(std::string_view stamp, uint64_t& ms) {
+    if (stamp.size() < 7 || stamp.front() != '+' || stamp.back() != 's' || stamp[stamp.size() - 5] != '.') return false;
+    uint64_t n = 0;
+    for (size_t i = 1; i < stamp.size() - 1; ++i) {
+        if (i == stamp.size() - 5) continue;
+        unsigned digit = static_cast<unsigned>(stamp[i] - '0');
+        if (digit > 9 || n > (UINT64_MAX - digit) / 10) return false;
+        n = n * 10 + digit;
+    }
+    ms = n;
+    return true;
+}
+
 bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& container, bool previous, size_t tail,
                                  std::vector<PodLogRecord>& out) {
     std::shared_ptr<PodLogDisk> disk;
@@ -421,9 +558,9 @@ bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& 
     }
     if (!disk || !disk->available()) return false;
     std::string data;
-    if (!disk->read(log_dir_name(pod_key), log_file_name(pod_key, container) + (previous ? ".1" : ""), data)) return false;
+    if (!disk->read(log_dir_name(pod_key), log_file_name(pod_key, container) + (previous ? ".1" : ""), tail, data)) return false;
     // Lines as format_log_line(rec, true) wrote them: "<RFC 3339 or +uptime> text"
-    std::vector<PodLogRecord> recs;
+    uint64_t seq = 0;
     size_t pos = 0;
     while (pos < data.size()) {
         size_t nl = data.find('\n', pos);
@@ -432,22 +569,13 @@ bool PodLogStore::read_persisted(const std::string& pod_key, const std::string& 
         pos = nl + 1;
         if (line.empty()) continue;
         PodLogRecord r;
-        r.seq = recs.size() + 1;
+        r.seq = ++seq;
         size_t sp = line.find(' ');
         std::string_view stamp = line.substr(0, sp == std::string_view::npos ? line.size() : sp);
-        bool stamped = false;
-        if (!stamp.empty() && stamp[0] == '+' && stamp.back() == 's') {
-            double secs = std::strtod(std::string(stamp.substr(1, stamp.size() - 2)).c_str(), nullptr);
-            r.uptime_ms = static_cast<uint64_t>(secs * 1000.0 + 0.5);
-            stamped = true;
-        } else {
-            stamped = models::parse_rfc3339(stamp, r.unix_ms);
-        }
+        const bool stamped = parse_uptime(stamp, r.uptime_ms) || models::parse_rfc3339(stamp, r.unix_ms);
         r.text = std::string(stamped && sp != std::string_view::npos ? line.substr(sp + 1) : (stamped ? std::string_view() : line));
-        recs.push_back(std::move(r));
+        out.push_back(std::move(r));
     }
-    size_t start = (tail == 0 || tail >= recs.size()) ? 0 : recs.size() - tail;
-    for (size_t i = start; i < recs.size(); ++i) out.push_back(std::move(recs[i]));
     return true;
 }
 

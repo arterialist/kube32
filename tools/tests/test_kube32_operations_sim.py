@@ -469,6 +469,8 @@ class Operations(Simulator):
             self.assertEqual(values["kube32_ready"], 1)
             self.assertEqual(values['kube32_ready_check{check="storage"}'], 1)
             self.assertGreater(values["kube32_api_request_duration_seconds_count"], 0)
+            for key in ("queue_bytes", "queue_operations", "dropped_bytes_total", "storage_errors_total"):
+                self.assertEqual(values["kube32_log_" + key], 0)
             self.assertNotIn("private-value", text)
             return values
 
