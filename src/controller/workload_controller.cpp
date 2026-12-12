@@ -1,6 +1,7 @@
 #include "controller/workload_controller.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
+#include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
@@ -60,13 +61,15 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     trigger_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
         return budgets_.load() || ev.json.find("\"DaemonSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
     });
-    // Which nodes a DaemonSet runs on: their names, labels and taints
+    // DaemonSet eligibility and disruption reservations, excluding routine
+    // heartbeats and changing firmware download progress.
     trigger_.watch_fields("/registry/nodes/", [](const models::JsonValue& node) {
         const models::JsonValue* meta = node.get("metadata");
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         const auto* spec = node.get("spec");
         const auto* taints = spec ? spec->get("taints") : nullptr;
-        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), taints ? taints->to_string() : std::string()});
+        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), taints ? taints->to_string() : std::string(),
+                                       models::firmware_update_pending(node) ? "updating" : ""});
     });
 }
 

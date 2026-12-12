@@ -1,6 +1,7 @@
 #include "controller/disruption_budget.hpp"
 
 #include "models/availability.hpp"
+#include "models/firmware.hpp"
 #include "models/label_selector.hpp"
 #include "models/migration.hpp"
 
@@ -25,8 +26,29 @@ struct Counts {
     int64_t allowed{0};
     bool scale_known{true};
     bool already_moving{false};
+    bool updating{false};
+    int64_t healthy_on_node{0};
+    bool unhealthy_on_node{false};
+    bool moving_on_node{false};
     JsonValue disrupted;
 };
+
+// Do not charge a second voluntary disruption against availability a
+// firmware assignment has already reserved. A Node may still be Ready
+// while its worker downloads the image.
+using Maintenance = std::vector<std::string>;
+bool read_maintenance(storage::Store& store, Maintenance& nodes) {
+    bool valid = true;
+    auto read = store.visit("/registry/nodes/", [&](const std::string&, const std::string& raw) {
+        if (raw.find("\"kube32.io/firmware\"") == std::string::npos && raw.find("\"Verifying\"") == std::string::npos) return true;
+        JsonValue node;
+        std::string err;
+        if (!models::parse_json(raw, node, err) || !node.get("metadata")) return valid = false;
+        if (models::firmware_update_pending(node)) nodes.push_back(node.get("metadata")->get_string("name"));
+        return true;
+    });
+    return read.ok() && valid;
+}
 
 // Moves accepted by the eviction subresource stay Ready on the source
 // board during a snapshot. Reserve that availability until rebind changes
@@ -67,7 +89,8 @@ const JsonValue* deployment_owner(const JsonValue& meta) {
 // for a percentage. In particular that would shrink the budget as boards
 // go offline. Read each distinct Deployment once, outside the Pod visit.
 bool count(storage::Store& store, const std::string& ns, const JsonValue* selector,
-           const models::DisruptionBudget& budget, Counts& out, const std::string& target_uid = {}) {
+           const models::DisruptionBudget& budget, Counts& out, const Maintenance& maintenance,
+           const std::string& target_uid = {}, const std::string& target_node = {}) {
     Reservations moves;
     if (!read_moves(store, ns, moves)) return false;
     out.already_moving = !target_uid.empty() && moves.count(target_uid);
@@ -86,13 +109,25 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
             else owners.emplace(owner->get_string("uid"), owner->get_string("name"));
         }
         if (!meta.get_string("deletionTimestamp").empty()) return true;
+        const auto* spec = pod.get("spec");
+        const auto* board = spec ? spec->get("nodeName") : nullptr;
+        const bool on_node = board && !target_node.empty() && board->str_val == target_node;
         auto move = moves.find(meta.get_string("uid"));
         if (move != moves.end()) {
+            if (on_node) out.moving_on_node = true;
             if (!move->second.empty()) {
                 out.disrupted.type = JsonType::Object;
                 out.disrupted.set(meta.get_string("name"), text(move->second));
             }
-        } else if (models::pod_ready_condition(pod)) ++out.healthy;
+        } else if (board && std::find(maintenance.begin(), maintenance.end(), board->str_val) != maintenance.end()) {
+            if (!target_uid.empty() && target_uid == meta.get_string("uid")) out.updating = true;
+        } else if (models::pod_ready_condition(pod)) {
+            ++out.healthy;
+            if (on_node) ++out.healthy_on_node;
+        } else if (on_node) {
+            const auto* st = pod.get("status");
+            if (st && st->get_string("phase") == "Running") out.unhealthy_on_node = true;
+        }
         return true;
     });
     if (!result.ok() || !complete) return false;
@@ -155,6 +190,11 @@ JsonValue budget_status(const JsonValue& budget, Counts& counts) {
 
 } // namespace
 
+osal::Mutex& disruption_mutex() {
+    static osal::Mutex mutex;
+    return mutex;
+}
+
 EvictionCheck check_eviction(storage::Store& store, const std::string& ns, const JsonValue& pod) {
     const auto& meta = *pod.get("metadata");
     const auto* st = pod.get("status");
@@ -179,10 +219,12 @@ EvictionCheck check_eviction(storage::Store& store, const std::string& ns, const
 
     models::DisruptionBudget budget;
     Counts counts;
-    if (!budget.parse(matched).empty() ||
-        !count(store, ns, matched.get("spec")->get("selector"), budget, counts, meta.get_string("uid")))
+    Maintenance maintenance;
+    if (!budget.parse(matched).empty() || !read_maintenance(store, maintenance) ||
+        !count(store, ns, matched.get("spec")->get("selector"), budget, counts, maintenance, meta.get_string("uid")))
         return {EvictionCheck::Unavailable, "Cannot determine the number of healthy Pods"};
     if (counts.already_moving) return {EvictionCheck::InProgress, {}};
+    if (counts.updating) return {EvictionCheck::Exhausted, "The Pod's node is updating firmware"};
     if (phase == "Running" && !models::pod_ready_condition(pod)) {
         if (budget.always_allow_unhealthy || (counts.scale_known && counts.healthy >= counts.desired)) return {};
     } else if (counts.allowed > 0) return {};
@@ -194,12 +236,46 @@ EvictionCheck check_eviction(storage::Store& store, const std::string& ns, const
     return {EvictionCheck::Exhausted, str_cat({"Cannot evict pod as it would violate the pod's disruption budget \"", name, "\" (", why, ")"})};
 }
 
-bool reconcile_disruption_budgets(storage::Store& store) {
-    std::vector<std::string> keys;
-    if (!store.visit(kBudgetPrefix, [&](const std::string& key, const std::string&) {
+static bool budget_keys(storage::Store& store, std::vector<std::string>& keys) {
+    return store.visit(kBudgetPrefix, [&](const std::string& key, const std::string&) {
         keys.push_back(key);
         return true;
-    }).ok()) return true;
+    }).ok();
+}
+
+EvictionCheck check_node_disruption(storage::Store& store, const std::string& node) {
+    std::vector<std::string> keys;
+    Maintenance maintenance;
+    if (!budget_keys(store, keys) || (!keys.empty() && !read_maintenance(store, maintenance)))
+        return {EvictionCheck::Unavailable, "Cannot read PodDisruptionBudgets or Nodes"};
+    for (const auto& key : keys) {
+        JsonValue doc;
+        std::string raw, err;
+        models::DisruptionBudget budget;
+        if (!store.get(key, raw).ok() || !models::parse_json(raw, doc, err) || !doc.get("metadata") || !budget.parse(doc).empty())
+            return {EvictionCheck::Unavailable, "Cannot read PodDisruptionBudget " + key};
+        const auto ns = doc.get("metadata")->get_string("namespace", "default");
+        const auto name = ns + "/" + doc.get("metadata")->get_string("name");
+        Counts counts;
+        if (!count(store, ns, doc.get("spec")->get("selector"), budget, counts, maintenance, {}, node))
+            return {EvictionCheck::Unavailable, "Cannot determine availability for PodDisruptionBudget " + name};
+        if (counts.moving_on_node)
+            return {EvictionCheck::InProgress, "PodDisruptionBudget " + name + " has a Pod moving from " + node};
+        if (!counts.healthy_on_node && (!counts.unhealthy_on_node || budget.always_allow_unhealthy)) continue;
+        if (!counts.scale_known)
+            return {EvictionCheck::Exhausted, "Cannot determine Deployment scale for PodDisruptionBudget " + name};
+        if (counts.healthy_on_node > counts.allowed || counts.healthy - counts.healthy_on_node < counts.desired)
+            return {EvictionCheck::Exhausted, str_cat({"PodDisruptionBudget ", name, " would have ",
+                    std::to_string(counts.healthy - counts.healthy_on_node), " healthy Pods, ", std::to_string(counts.desired),
+                    " required during the reboot of ", node})};
+    }
+    return {};
+}
+
+bool reconcile_disruption_budgets(storage::Store& store) {
+    std::vector<std::string> keys;
+    Maintenance maintenance;
+    if (!budget_keys(store, keys) || (!keys.empty() && !read_maintenance(store, maintenance))) return true;
     for (const auto& key : keys) {
         JsonValue doc;
         std::string raw, err;
@@ -208,7 +284,7 @@ bool reconcile_disruption_budgets(storage::Store& store) {
         if (!store.get_extended(key, raw, &revision).ok() || !models::parse_json(raw, doc, err) || !doc.get("metadata") ||
             !budget.parse(doc).empty()) continue;
         Counts counts;
-        if (!count(store, doc.get("metadata")->get_string("namespace", "default"), doc.get("spec")->get("selector"), budget, counts)) continue;
+        if (!count(store, doc.get("metadata")->get_string("namespace", "default"), doc.get("spec")->get("selector"), budget, counts, maintenance)) continue;
         auto st = budget_status(doc, counts);
         if (const auto* prev = doc.get("status"); prev && prev->to_string() == st.to_string()) continue;
         doc.set("status", std::move(st));

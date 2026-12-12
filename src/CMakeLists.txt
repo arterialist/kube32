@@ -97,6 +97,7 @@ set(KUBE32_APP_SRCS
     models/label_selector.cpp
     models/peripherals.cpp
     models/placement.cpp
+    models/firmware.cpp
     models/resources.cpp
     models/tolerations.cpp
     models/device.cpp

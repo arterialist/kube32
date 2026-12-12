@@ -1,4 +1,6 @@
 #include "api/route_handler.hpp"
+#include "api/firmware_api.hpp"
+#include "models/firmware.hpp"
 #include "osal/sha256.hpp"
 #include <iostream>
 #include "api/table_serializer.hpp"
@@ -147,9 +149,6 @@ bool retry_update(const storage::Status& s, int attempt) {
 constexpr int kTurnAfter = 8;
 std::atomic<bool> g_turn_held{false};
 osal::Mutex g_turn;
-// Separate HTTP and serial handlers may serve the same store. An eviction
-// must publish its reservation before another drain checks availability.
-osal::Mutex g_eviction;
 
 class WriteTurn {
 public:
@@ -1183,7 +1182,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) return handle_generic(req, match, info, client_sock);
             if (match.category == RouteCategory::PodDisruptionBudgetStatus)
                 return make_status(405, "MethodNotAllowed", "The disruption controller owns PodDisruptionBudget status");
-            osal::LockGuard<osal::Mutex> guard(g_eviction);
+            osal::LockGuard<osal::Mutex> guard(controller::disruption_mutex());
             return handle_generic(req, match, info, client_sock);
         }
 
@@ -1210,15 +1209,8 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::FirmwareRolloutItem: {
             ResourceInfo info;
             resource_info(match.category, info);
-            if ((req.method == HttpMethod::Post || req.method == HttpMethod::Put) && !req.body.empty()) {
-                models::JsonValue doc;
-                std::string err;
-                const models::JsonValue* spec = models::parse_json(req.body, doc, err) ? doc.get("spec") : nullptr;
-                if (!osal::Sha256::valid_hex(spec ? spec->get_string("sha256", "") : "")) {
-                    return make_status(422, "Invalid", "FirmwareRollout.kube32.io is invalid: spec.sha256: "
-                                                       "the SHA-256 of the staged firmware image (64 hex digits) is required");
-                }
-            }
+            if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) return handle_generic(req, match, info, client_sock);
+            osal::LockGuard<osal::Mutex> guard(controller::disruption_mutex());
             return handle_generic(req, match, info, client_sock);
         }
 
@@ -1243,7 +1235,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             return handle_pod_log(req, match, client_sock);
 
         case RouteCategory::PodEviction: {
-            osal::LockGuard<osal::Mutex> guard(g_eviction);
+            osal::LockGuard<osal::Mutex> guard(controller::disruption_mutex());
             return handle_pod_eviction(req, match);
         }
 
@@ -3110,11 +3102,21 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
             if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
                 return make_status(422, "Invalid", "Invalid Namespace name");
-            if (match.category == RouteCategory::PodDisruptionBudgetsCollection) {
+            if (match.category == RouteCategory::PodDisruptionBudgetsCollection || match.category == RouteCategory::FirmwareRolloutsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
-                    return make_status(422, "Invalid", "Invalid PodDisruptionBudget name or namespace");
-                models::DisruptionBudget budget;
-                if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
+                    return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
+                if (match.category == RouteCategory::FirmwareRolloutsCollection) {
+                    if (auto why = models::validate_firmware_rollout(doc); !why.empty()) return make_status(422, "Invalid", why);
+                    std::string active;
+                    if (!active_firmware_rollout(store_, active)) return make_status(500, "InternalError", "Cannot read FirmwareRollouts");
+                    if (!active.empty() && active != name)
+                        return make_status(409, "Conflict", "FirmwareRollout " + active + " is already in progress");
+                } else {
+                    models::DisruptionBudget budget;
+                    if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
+                }
+                doc.set("kind", jstr(info.kind));
+                doc.set("apiVersion", jstr(info.api_version));
                 doc.remove("status");
                 auto* m = doc.get_mut("metadata");
                 for (const char* field : {"uid", "generation", "resourceVersion", "creationTimestamp", "deletionTimestamp"}) m->remove(field);
@@ -3265,15 +3267,19 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             net::default_network_policy(target);
         }
-        if (match.category == RouteCategory::PodDisruptionBudgetItem) {
+        if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem) {
             const auto* old_meta = old_doc.get("metadata");
             auto* meta = target.get_mut("metadata");
             if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
                 return store_failure(storage::Status::VersionConflict(), plural, name);
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
-                return make_status(422, "Invalid", "PodDisruptionBudget name and namespace are immutable");
-            models::DisruptionBudget budget;
-            if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
+                return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
+            if (match.category == RouteCategory::FirmwareRolloutItem) {
+                if (auto why = models::validate_firmware_rollout(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
+            } else {
+                models::DisruptionBudget budget;
+                if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
+            }
             for (const char* field : {"name", "namespace", "uid", "creationTimestamp", "deletionTimestamp"}) {
                 if (const auto* value = old_meta->get(field)) meta->set(field, *value);
                 else meta->remove(field);

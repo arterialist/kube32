@@ -5,6 +5,7 @@
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "models/kube_models.hpp"
+#include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/placement.hpp"
 #include "osal/system.hpp"
@@ -227,6 +228,10 @@ ResourceSpec calculate_node_allocated_resources(storage::Store& store, const std
 // =============================================================================
 
 static bool schedulable(const models::JsonValue& doc, const models::JsonValue* pod_spec, std::string& failure_reason) {
+    if (models::firmware_update_pending(doc)) {
+        failure_reason = "node(s) were updating firmware";
+        return false;
+    }
     const models::JsonValue* spec = doc.get("spec");
     if (spec && spec->get_bool("unschedulable", false) && (!pod_spec || !models::tolerates_cordon(*pod_spec))) {
         failure_reason = "node(s) were unschedulable";
@@ -492,6 +497,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
         }
     }
     return controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
+                                               models::firmware_update_pending(node) ? "updating" : "",
                                                allocatable ? allocatable->to_string() : std::string(),
                                                ann ? ann->get_string(models::kFreePeripherals) : std::string()});
 }

@@ -1,7 +1,8 @@
 #include "controller/firmware_rollout_controller.hpp"
+#include "controller/disruption_budget.hpp"
 #include "models/firmware.hpp"
+#include "models/placement.hpp"
 #include "models/kube_models.hpp"
-#include "osal/sha256.hpp"
 #include "osal/system.hpp"
 
 #include <algorithm>
@@ -11,7 +12,6 @@ namespace kube32::controller {
 
 namespace {
 
-constexpr const char* kRolloutPrefix = "/registry/firmwarerollouts/";
 constexpr const char* kNodePrefix = "/registry/nodes/";
 
 models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
@@ -30,15 +30,19 @@ FirmwareRolloutController::FirmwareRolloutController(storage::Store& store, std:
                                                      FirmwareRolloutConfig config)
     : store_(store), staged_(std::move(staged)), config_(config), events_(store, 64) {}
 
-bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes) {
+bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes, const models::JsonValue* spec) {
     bool complete = true;
-    auto read = store_.visit(kNodePrefix, [&](const std::string&, const std::string& json) {
+    auto read = store_.visit_versioned(kNodePrefix, [&](const std::string&, const std::string& json, uint64_t revision) {
+        // With no rollout, only orphan targets require any work.
+        if (!spec && json.find("\"kube32.io/firmware\"") == std::string::npos) return true;
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(json, doc, err) || !doc.is_object()) return complete = false;
         const models::JsonValue* meta = doc.get("metadata");
         if (!meta) return complete = false;
         NodeView n;
+        n.revision = revision;
+        n.matches = spec && models::matches_node_selector(*spec, doc);
         n.name = meta->get_string("name", "");
         n.uid = meta->get_string("uid", "");
         if (const models::JsonValue* labels = meta->get("labels")) n.control_plane = labels->get("node-role.kubernetes.io/control-plane") != nullptr;
@@ -58,10 +62,12 @@ bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes) {
             n.state = a->get_string(models::kAnnotationFirmwareState, "");
             n.failed = a->get_string(models::kAnnotationFirmwareFailed, "");
         }
+        if (!n.matches && (n.target.empty() || n.target == n.running)) return true;
         const models::JsonValue* st = doc.get("status");
         const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
         if (conds && conds->is_array()) {
             for (const auto& c : conds->arr_val) {
+                if (c.get_string("type") == "Ready") n.ready = c.get_string("status") == "True";
                 if (c.get_string("type", "") == models::kConditionFirmwareUpdate) n.condition = c.get_string("message", "");
             }
         }
@@ -77,16 +83,16 @@ bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes) {
     return true;
 }
 
-bool FirmwareRolloutController::set_node_target(const std::string& node, const std::string& sha256) {
-    const std::string key = kNodePrefix + node;
+bool FirmwareRolloutController::set_node_target(const NodeView& node, const std::string& sha256) {
+    const std::string key = kNodePrefix + node.name;
     std::string json;
     uint64_t version = 0;
-    if (!store_.get_extended(key, json, &version).ok()) return false;
+    if (!store_.get_extended(key, json, &version).ok() || (node.revision && node.revision != version)) return false;
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
     models::JsonValue* meta = doc.get_mut("metadata");
-    if (!meta) return false;
+    if (!meta || meta->get_string("uid") != node.uid) return false;
     models::JsonValue* ann = meta->get_mut("annotations");
     if (!ann) {
         if (sha256.empty()) return true;
@@ -99,27 +105,6 @@ bool FirmwareRolloutController::set_node_target(const std::string& node, const s
     else ann->set(models::kAnnotationFirmwareTarget, jstr(sha256));
     // Only over the version read: a heartbeat written in between is kept,
     // and the next pass tries again
-    return store_.put_extended(key, doc.to_string(), true, true, version, nullptr).ok();
-}
-
-bool FirmwareRolloutController::write_status(const std::string& key, const RolloutStatus& st) {
-    std::string json;
-    uint64_t version = 0;
-    if (!store_.get_extended(key, json, &version).ok()) return false;
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    models::JsonValue status;
-    status.type = models::JsonType::Object;
-    status.set("phase", jstr(st.phase));
-    if (!st.version.empty()) status.set("version", jstr(st.version));
-    if (!st.node.empty()) status.set("node", jstr(st.node));
-    status.set("updatedNodes", jnum(st.updated));
-    status.set("totalNodes", jnum(st.total));
-    status.set("message", jstr(st.message));
-    const models::JsonValue* old = doc.get("status");
-    if (old && old->to_string() == status.to_string()) return true;
-    doc.set("status", std::move(status));
     return store_.put_extended(key, doc.to_string(), true, true, version, nullptr).ok();
 }
 
@@ -151,175 +136,227 @@ void FirmwareRolloutController::rollout_event(const std::string& name, const std
 }
 
 void FirmwareRolloutController::reconcile(uint64_t now) {
-    if (now == 0) now = osal::System::get_uptime_ms();
-    std::vector<std::string> jsons, keys;
-    if (!store_.list_extended(kRolloutPrefix, jsons, &keys).ok()) return;
+    if (!now) now = osal::System::get_uptime_ms();
+    // Keep pause, deletion and eviction ordered with installing a target.
+    // The worker downloads and reboots independently, outside this guard.
+    osal::LockGuard<osal::Mutex> guard(disruption_mutex());
+    std::string name;
+    if (!api::active_firmware_rollout(store_, name)) return;
     std::vector<NodeView> nodes;
-
-    if (jsons.empty()) {
-        // No rollout: a node that has not switched to a target stops waiting
-        // for it, whether the rollout was deleted in this boot or before
+    if (name.empty()) {
+        uid_.clear();
+        updating_.clear();
         if (!load_nodes(nodes)) return;
         for (const auto& n : nodes) {
-            if (!n.target.empty() && n.running != n.target) set_node_target(n.name, std::string());
+            // A reported failure stays visible until that rollout is
+            // deleted. A timeout or deletion must not leave an instruction
+            // to flash a board when it eventually comes back online.
+            if (n.failed == n.target) {
+                bool keep = false;
+                auto read = store_.visit(api::kRolloutPrefix, [&](const std::string&, const std::string& raw) {
+                    models::JsonValue ro;
+                    std::string err;
+                    if (!models::parse_json(raw, ro, err)) { keep = true; return false; }
+                    const auto* st = ro.get("status");
+                    const auto* spec = ro.get("spec");
+                    keep = st && spec && st->get_string("phase") == "Failed" && st->get_string("node") == n.name &&
+                           lower(spec->get_string("sha256")) == n.failed;
+                    return !keep;
+                });
+                if (!read.ok() || keep) continue;
+            }
+            set_node_target(n, {});
         }
-        target_.clear();
-        uid_.clear();
-        started_ms_.clear();
         return;
     }
 
-    // One rollout at a time: the first by name
+    const auto key = api::kRolloutPrefix + name;
+    std::string raw, err;
+    uint64_t revision = 0;
     models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(jsons[0], doc, err) || !doc.is_object()) return;
-    const models::JsonValue* meta = doc.get("metadata");
-    const models::JsonValue* spec = doc.get("spec");
-    const models::JsonValue* old = doc.get("status");
-    const std::string name = meta ? meta->get_string("name", "") : "";
-    const std::string uid = meta ? meta->get_string("uid", "") : "";
-    const std::string sha = lower(spec ? spec->get_string("sha256", "") : "");
-    const int64_t timeout_s = spec ? spec->get_int("nodeTimeoutSeconds", 0) : 0;
-    const uint64_t timeout_ms = timeout_s > 0 ? static_cast<uint64_t>(timeout_s) * 1000 : config_.node_timeout_ms;
-    RolloutStatus st;
-    st.phase = old ? old->get_string("phase", "") : "";
-    st.version = old ? old->get_string("version", "") : "";
-    st.node = old ? old->get_string("node", "") : "";
-    for (size_t i = 1; i < jsons.size(); ++i) {
-        RolloutStatus other;
-        other.phase = "Failed";
-        other.message = "FirmwareRollout " + name + " is being acted on: one rollout runs at a time";
-        write_status(keys[i], other);
+    if (!store_.get_extended(key, raw, &revision).ok() || !models::parse_json(raw, doc, err) || !doc.get("metadata")) return;
+    if (!doc.get("status") || !doc.get("status")->is_object()) {
+        models::JsonValue status;
+        status.type = models::JsonType::Object;
+        doc.set("status", std::move(status));
     }
-    if (st.phase == "Complete" || st.phase == "Failed") return;
-
-    auto fail = [&](const std::string& message) {
-        st.phase = "Failed";
-        st.message = message;
-        write_status(keys[0], st);
-        rollout_event(name, uid, "FirmwareRolloutFailed", message, true);
-    };
-    if (!osal::Sha256::valid_hex(sha)) {
-        fail("spec.sha256 is not a SHA-256");
-        return;
-    }
-
-    if (!load_nodes(nodes) || nodes.empty()) return;
-    if (uid != uid_) {
-        // A new rollout: nodes still pointed at another image by an earlier
-        // one are released
-        for (const auto& n : nodes) {
-            if (!n.target.empty() && n.target != sha && n.target != n.running) set_node_target(n.name, std::string());
-        }
+    auto& status = *doc.get_mut("status");
+    const auto* meta = doc.get("metadata");
+    const auto* spec = doc.get("spec");
+    const auto uid = meta->get_string("uid");
+    const auto generation = meta->get_int("generation", 1);
+    const auto phase = status.get_string("phase");
+    if (phase == "Complete" || phase == "Failed") return;
+    if (uid_ != uid) {
         uid_ = uid;
-        target_ = sha;
-        started_ms_.clear();
-        if (st.phase.empty()) {
-            rollout_event(name, uid, "FirmwareRolloutStarted", "rolling out image " + short_sha(sha) + " to " +
-                                                                std::to_string(nodes.size()) + " node(s)", false);
-        }
+        updating_.clear();
     }
-    const api::StagedFirmware staged = staged_ ? staged_() : api::StagedFirmware{};
-    if (staged.phase == "Staged" && staged.sha256 == sha && !staged.version.empty()) st.version = staged.version;
-
-    st.total = static_cast<int64_t>(nodes.size());
-    st.updated = 0;
-    for (const auto& n : nodes) {
-        if (n.running == sha && n.state == "Confirmed") {
-            st.updated++;
-            if (st.version.empty()) st.version = n.version;
-        }
-    }
-
-    // Check every reported slot before targeting even the first worker.
-    // Older nodes have no capacity annotation and still check on download.
-    if (staged.phase == "Staged" && staged.sha256 == sha) {
+    const auto sha = lower(spec ? spec->get_string("sha256") : "");
+    const auto previous = phase == "Progressing" ? status.get_string("node") : "";
+    std::string version = status.get_string("version");
+    int64_t total = status.get_int("totalNodes"), updated = 0;
+    const bool selecting = !status.get("targets");
+    auto publish = [&](const std::string& next, const std::string& node, const std::string& message) {
+        if (!selecting && phase == next && status.get_string("message") == message && status.get_string("node") == node &&
+            status.get_int("updatedNodes") == updated && status.get_int("totalNodes") == total &&
+            status.get_int("observedGeneration") == generation && status.get_string("version") == version) return true;
+        status.set("phase", jstr(next));
+        if (node.empty()) status.remove("node");
+        else status.set("node", jstr(node));
+        if (!version.empty()) status.set("version", jstr(version));
+        status.set("observedGeneration", jnum(generation));
+        status.set("updatedNodes", jnum(updated));
+        status.set("totalNodes", jnum(total));
+        status.set("message", jstr(message));
+        // Publish only over the exact rollout used for this decision.
+        if (!store_.put_extended(key, doc.to_string(), true, true, revision).ok()) return false;
+        if (phase.empty() && next != "Failed")
+            rollout_event(name, uid, "FirmwareRolloutStarted", "selected " + std::to_string(total) +
+                          " node(s) for image " + short_sha(sha), false);
+        return true;
+    };
+    auto fail = [&](const std::string& node, const std::string& message) {
+        if (!publish("Failed", node, message)) return;
+        rollout_event(name, uid, "FirmwareRolloutFailed", message, true);
         for (const auto& n : nodes) {
-            if (n.running == sha) continue;
-            std::string why;
-            if (n.slot_bytes == 0) why = "no second app slot for firmware updates";
-            else if (n.slot_bytes > 0 && staged.size > static_cast<uint64_t>(n.slot_bytes))
-                why = "image of " + std::to_string(staged.size) + " bytes exceeds the " + std::to_string(n.slot_bytes) + "-byte app slot";
-            else if (!config_.chip.empty() && !n.chip.empty() && n.chip != config_.chip)
-                why = "image for " + config_.chip + " cannot run on " + n.chip;
-            if (!why.empty()) {
-                st.node = n.name;
-                fail("node " + n.name + ": " + why);
-                return;
-            }
+            if (n.target == sha && n.running != sha && n.failed != sha) set_node_target(n, {});
         }
-    }
-
-    for (const auto& n : nodes) {
-        if (n.running == sha && n.state == "Confirmed") continue;
-        st.phase = "Progressing";
-        auto timed_out = [&]() {
-            auto it = started_ms_.find(n.name);
-            if (it == started_ms_.end()) {
-                started_ms_[n.name] = now;   // after a control plane restart: from now
-                return false;
-            }
-            return now - it->second > timeout_ms;
-        };
-        if (n.failed == sha) {
-            if (st.node == n.name) {
-                const std::string why = "node " + n.name + ": " + (n.condition.empty() ? "image " + short_sha(sha) + " failed" : n.condition);
-                node_event(n, "FirmwareUpdateFailed", why, true);
-                st.node = n.name;
-                fail(why);
-                return;
-            }
-            // A failure left from an earlier rollout of this image: the node
-            // forgets it once its target is gone, then it is tried again
-            if (!n.target.empty()) set_node_target(n.name, std::string());
-            st.message = "waiting for node " + n.name + " to clear an earlier failure of image " + short_sha(sha);
-            write_status(keys[0], st);
-            return;
-        }
-        if (n.running == sha) {
-            // Booted into the image, not confirmed yet
-            st.node = n.name;
-            if (timed_out()) {
-                fail("node " + n.name + " runs image " + short_sha(sha) + " but did not confirm it within " + std::to_string(timeout_ms / 1000) + " s");
-                return;
-            }
-            st.message = "node " + n.name + " runs " + (n.version.empty() ? short_sha(sha) : n.version) + ", waiting for it to confirm itself";
-            write_status(keys[0], st);
-            return;
-        }
-        if (n.target != sha) {
-            if (staged.phase != "Staged" || staged.sha256 != sha) {
-                fail("image " + short_sha(sha) + " is not staged on the control plane (staged: " +
-                     (staged.sha256.empty() ? std::string("none") : short_sha(staged.sha256)) + ")");
-                return;
-            }
-            // The status names the node before the node is told: a failure
-            // the node reports is then known to belong to this rollout
-            st.node = n.name;
-            st.message = "updating node " + n.name;
-            if (!write_status(keys[0], st)) return;
-            if (!set_node_target(n.name, sha)) return;   // tried again next pass
-            started_ms_[n.name] = now;
-            node_event(n, "FirmwareUpdateStarted", "updating to " + (st.version.empty() ? std::string("image") : st.version) +
-                                                   " (" + short_sha(sha) + ")", false);
-            return;
-        }
-        st.node = n.name;
-        if (timed_out()) {
-            fail("node " + n.name + " did not switch to image " + short_sha(sha) + " within " + std::to_string(timeout_ms / 1000) + " s" +
-                 (n.condition.empty() ? std::string() : " (" + n.condition + ")"));
-            return;
-        }
-        st.message = "updating node " + n.name + (n.condition.empty() ? std::string() : ": " + n.condition);
-        write_status(keys[0], st);
+    };
+    if (auto why = models::validate_firmware_rollout(doc); !why.empty()) {
+        fail({}, why);
         return;
     }
+    if (!load_nodes(nodes, spec)) return;
 
-    st.phase = "Complete";
-    st.node.clear();
-    st.message = std::to_string(st.total) + " node(s) run " + (st.version.empty() ? short_sha(sha) : st.version);
-    write_status(keys[0], st);
-    rollout_event(name, uid, "FirmwareRolloutComplete", st.message, false);
+    // Freeze the selected identities before the first assignment, even
+    // when paused. Newly registered or relabelled boards require a new
+    // rollout. A replacement must never inherit another board's approval.
+    if (selecting) {
+        models::JsonValue selected;
+        selected.type = models::JsonType::Object;
+        for (const auto& n : nodes) {
+            if (n.matches) selected.set(n.name, jstr(n.uid));
+        }
+        status.set("targets", std::move(selected));
+    }
+    const auto& targets = *status.get("targets");
+    total = static_cast<int64_t>(targets.obj_val.size());
+    if (!targets.is_object() || total == 0) {
+        fail({}, "no Nodes match the rollout selection");
+        return;
+    }
+    for (const auto& entry : targets.obj_val) {
+        const auto& node = entry.first;
+        const auto& id = entry.second;
+        const auto it = std::find_if(nodes.begin(), nodes.end(), [&](const NodeView& n) { return n.name == node; });
+        if (it == nodes.end() || !it->matches || id.str_val.empty() || it->uid != id.str_val) {
+            fail(node, "node " + node + " is missing, has been replaced, or no longer matches spec.nodeSelector");
+            return;
+        }
+    }
+    for (const auto& n : nodes) {
+        if (n.target.empty() || n.running == n.target) continue;
+        if (n.name == previous && n.target == sha && targets.get(n.name)) continue;
+        // A deleted attempt can still have a pending target. Clear it
+        // before beginning another operation, even for the same image.
+        set_node_target(n, {});
+        return;
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](const NodeView& n) { return !targets.get(n.name); }), nodes.end());
+
+    const auto staged = staged_ ? staged_() : api::StagedFirmware{};
+    const bool available = staged.phase == "Staged" && staged.sha256 == sha;
+    if (available && !staged.version.empty()) version = staged.version;
+    const NodeView* current = nullptr;
+    const NodeView* next = nullptr;
+    for (const auto& n : nodes) {
+        if (n.running == sha && n.state == "Confirmed" && n.ready) {
+            ++updated;
+            if (version.empty()) version = n.version;
+            continue;
+        }
+        if (n.name == previous && (n.target == sha || n.running == sha || n.failed == sha)) current = &n;
+        if (!next) next = &n;
+    }
+
+    // Track an in-flight board before evaluating pause or any new work.
+    // Rebooting the control plane resets the monotonic timeout, not the
+    // target set or the board that is already updating.
+    if (current) {
+        const auto& n = *current;
+        if (n.failed == sha) {
+            const auto why = "node " + n.name + ": " + (n.condition.empty() ? "image " + short_sha(sha) + " failed" : n.condition);
+            node_event(n, "FirmwareUpdateFailed", why, true);
+            fail(n.name, why);
+            return;
+        }
+        if (updating_ != n.name) {
+            updating_ = n.name;
+            started_ms_ = now;
+        }
+        const auto timeout = spec->get_int("nodeTimeoutSeconds");
+        const uint64_t limit = timeout > 0 ? static_cast<uint64_t>(timeout) * 1000 : config_.node_timeout_ms;
+        if (now - started_ms_ >= limit) {
+            fail(n.name, "node " + n.name + " did not confirm image " + short_sha(sha) + " and report Ready within " +
+                 std::to_string(limit / 1000) + " s" + (n.condition.empty() ? std::string() : " (" + n.condition + ")"));
+            return;
+        }
+        const auto message = n.running == sha ? "waiting for node " + n.name + " to confirm the image and report Ready" :
+                             "updating node " + n.name + (n.condition.empty() ? std::string() : ": " + n.condition);
+        publish("Progressing", n.name, message);
+        return;
+    }
+    updating_.clear();
+
+    // Check the whole selection before assigning even the first board.
+    // Older kubelets without capacity metadata still verify locally.
+    if (next && !available && next->running != sha) {
+        fail({}, "image " + short_sha(sha) + " is not staged on the control plane");
+        return;
+    }
+    for (const auto& n : nodes) {
+        if (n.running == sha) continue;
+        std::string why;
+        if (n.slot_bytes == 0) why = "no second app slot for firmware updates";
+        else if (n.slot_bytes > 0 && staged.size > static_cast<uint64_t>(n.slot_bytes))
+            why = "image of " + std::to_string(staged.size) + " bytes exceeds the " + std::to_string(n.slot_bytes) + "-byte app slot";
+        else if (!config_.chip.empty() && !n.chip.empty() && n.chip != config_.chip)
+            why = "image for " + config_.chip + " cannot run on " + n.chip;
+        if (!why.empty()) {
+            fail(n.name, "node " + n.name + ": " + why);
+            return;
+        }
+    }
+    if (spec->get_bool("paused")) {
+        publish("Paused", {}, "paused before assigning another node");
+        return;
+    }
+    if (!next) {
+        const auto message = std::to_string(total) + " node(s) run " + (version.empty() ? short_sha(sha) : version);
+        if (publish("Complete", {}, message)) rollout_event(name, uid, "FirmwareRolloutComplete", message, false);
+        return;
+    }
+    const auto& n = *next;
+    if (!n.ready || n.running == sha) {
+        publish("Blocked", n.name, "waiting for node " + n.name + " to report Ready with a confirmed image");
+        return;
+    }
+    if (n.failed == sha) {
+        publish("Blocked", n.name, "waiting for node " + n.name + " to clear an earlier failure of image " + short_sha(sha));
+        return;
+    }
+    const auto check = check_node_disruption(store_, n.name);
+    if (check.result != EvictionCheck::Allow) {
+        publish("Blocked", n.name, check.message);
+        return;
+    }
+    // The status names the node before the node is told. If a heartbeat
+    // changed the Node after preflight, retry the decision on a fresh read.
+    if (!publish("Progressing", n.name, "updating node " + n.name) || !set_node_target(n, sha)) return;
+    updating_ = n.name;
+    started_ms_ = now;
+    node_event(n, "FirmwareUpdateStarted", "updating to " + (version.empty() ? std::string("image") : version) +
+               " (" + short_sha(sha) + ")", false);
 }
 
 } // namespace kube32::controller

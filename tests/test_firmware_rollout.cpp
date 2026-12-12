@@ -447,8 +447,8 @@ static void test_fleet_preflight() {
     auto check = [&](const std::string& size, const std::string& chip, const std::string& problem) {
         auto store = storage::create_radix_store(storage::StoreOptions{"/tmp", false});
         // w1 runs old firmware. A later incompatible node must block w1 too.
-        assert(store->put("/registry/nodes/w1", R"({"metadata":{"name":"w1"}})", false).ok());
-        assert(store->put("/registry/nodes/w2", R"({"metadata":{"name":"w2","annotations":{"kube32.io/firmware-slot-bytes":")" +
+        assert(store->put("/registry/nodes/w1", R"({"metadata":{"name":"w1","uid":"old"},"status":{"conditions":[{"type":"Ready","status":"True"}]}})", false).ok());
+        assert(store->put("/registry/nodes/w2", R"({"metadata":{"name":"w2","uid":"second","annotations":{"kube32.io/firmware-slot-bytes":")" +
                           size + R"(","kube32.io/firmware-chip":")" + chip + R"("}}})", false).ok());
         assert(store->put("/registry/firmwarerollouts/firmware",
                           R"({"metadata":{"name":"firmware","uid":"r1"},"spec":{"sha256":")" + staged.sha256 + R"("}})", false).ok());

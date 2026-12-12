@@ -1,9 +1,12 @@
 // policy/v1 admission and status, including a drain racing another drain.
 #include "api/route_handler.hpp"
 #include "controller/disruption_budget.hpp"
+#include "controller/firmware_rollout_controller.hpp"
 #include "controller/workload_controller.hpp"
 #include "mem/monotonic_arena.hpp"
 #include "models/migration.hpp"
+#include "models/firmware.hpp"
+#include "scheduler/scheduler.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -60,14 +63,14 @@ struct Cluster {
         return parse(reply.body);
     }
     void replica(const std::string& name, bool ready = true, const std::string& owner = "", bool moves = false,
-                 const std::string& phase = "Running", const std::string& label = "serve") {
+                 const std::string& phase = "Running", const std::string& label = "serve", const std::string& board = "board") {
         std::string refs;
         if (!owner.empty()) refs = R"(,"ownerReferences":[{"controller":true,"uid":"d-)" + owner +
             R"(","name":")" + owner + R"(","kind":"Deployment","apiVersion":"apps/v1"}])";
         const std::string pod = R"({"apiVersion":"v1","kind":"Pod","metadata":{"name":")" + name +
             R"(","namespace":"default","uid":"id-)" + name + R"(","labels":{"app":")" + label + R"("})" + refs +
             (moves ? "" : R"(,"annotations":{"kube32.io/migration":"Never"})") +
-            R"(},"spec":{"nodeName":"board","containers":[{"name":"app","image":"wasm://embedded/echo"}]},"status":{"phase":")" +
+            R"(},"spec":{"nodeName":")" + board + R"(","containers":[{"name":"app","image":"wasm://embedded/echo"}]},"status":{"phase":")" +
             phase + R"(","conditions":[{"type":"Ready","status":")" + (ready ? "True" : "False") + R"("}]}})";
         assert(store->put("/registry/pods/default/" + name, pod, true).ok());
     }
@@ -243,6 +246,168 @@ void concurrent_drain(bool movable) {
     }
 }
 
+struct MaintenanceCluster : Cluster {
+    const std::string rollouts = "/apis/kube32.io/v1/firmwarerollouts";
+    const std::string rollout = rollouts + "/upgrade";
+    const std::string sha = std::string(64, 'b');
+    const std::string select_s3 = R"(,"nodeSelector":{"kube32.io/chip":"esp32s3"})";
+
+    controller::FirmwareRolloutController firmware() {
+        return {*store, [this] {
+            api::StagedFirmware staged;
+            staged.phase = "Staged";
+            staged.sha256 = sha;
+            staged.size = 3000000;
+            return staged;
+        }, {15000, "esp32s3"}};
+    }
+
+    void node(const std::string& name, const std::string& chip = "esp32s3", bool ready = true, const std::string& uid = "") {
+        const std::string raw = R"({"kind":"Node","metadata":{"name":")" + name +
+            R"(","uid":")" + (uid.empty() ? "id-" + name : uid) + R"(","labels":{"kube32.io/chip":")" + chip +
+            R"("},"annotations":{"kube32.io/firmware-chip":")" + chip + R"(","kube32.io/firmware-slot-bytes":")" +
+            (chip == "esp32s3" ? "3407872" : "0") + R"(","kube32.io/firmware-state":"Confirmed"}},)"
+            R"("status":{"conditions":[{"type":"Ready","status":")" + (ready ? "True" : "False") + R"("}]}})";
+        assert(store->put("/registry/nodes/" + name, raw, true).ok());
+    }
+    std::string target(const std::string& node) {
+        return get("/api/v1/nodes/" + node).get("metadata")->get("annotations")->get_string(models::kAnnotationFirmwareTarget);
+    }
+    int update(const std::string& fields, const std::string& name = "upgrade") {
+        return call(HttpMethod::Post, rollouts, R"({"metadata":{"name":")" + name +
+            R"(","uid":"forged","generation":100},"spec":{"sha256":")" + sha + '"' + fields +
+            R"(},"status":{"phase":"Complete","totalNodes":66}})").status_code;
+    }
+    JsonValue expect_phase(const char* phase) {
+        auto obj = get(rollout);
+        const auto& status = *obj.get("status");
+        if (status.get_string("phase") != phase) std::cerr << obj.to_string() << '\n';
+        assert(status.get_string("phase") == phase);
+        assert(status.get_int("observedGeneration") == obj.get("metadata")->get_int("generation"));
+        return status;
+    }
+};
+
+void firmware_selection() {
+    MaintenanceCluster c;
+    c.node("board");
+    c.node("other");
+    c.node("small", "esp32c3");
+    for (auto spec : {R"(,"nodeSelctor":{"a":"b"})", R"(,"nodeSelector":null)", R"(,"nodeSelector":{})",
+                      R"(,"nodeSelector":{"role":5})", R"(,"paused":"false")", R"(,"nodeTimeoutSeconds":0)",
+                      R"(,"nodeTimeoutSeconds":1.5)", R"(,"nodeTimeoutSeconds":2147483648)"})
+        assert(c.update(spec) == 422);
+    assert(c.update(c.select_s3 + R"(,"paused":true)") == 201);
+    const auto created = c.get(c.rollout);
+    assert(!created.get("status") && created.get("metadata")->get_string("uid") != "forged");
+    assert(created.get("metadata")->get_int("generation") == 1);
+    assert(c.update(c.select_s3, "aaa") == 409);
+    auto mutate = [&](const std::string& patch) { return c.call(HttpMethod::Patch, c.rollout, patch).status_code; };
+    assert(mutate(R"({"spec":{"nodeSelector":null}})") == 422);
+    assert(mutate(R"({"spec":{"nodeSelector":{"extra":"k"}}})") == 422);
+    assert(mutate(R"({"spec":{"sha256":")" + std::string(64, 'd') + R"("}})") == 422);
+    assert(mutate(R"({"spec":{"nodeTimeoutSeconds":-1}})") == 422);
+    assert(mutate(R"({"metadata":{"uid":"different"}})") == 409);
+    c.firmware().reconcile(100);
+    const auto paused = c.expect_phase("Paused");
+    assert(paused.get_int("totalNodes") == 2 && !paused.get("targets")->get("small"));
+    const auto revision = c.store->current_version();
+    c.firmware().reconcile(1000);
+    assert(c.store->current_version() == revision);
+    assert(c.call(HttpMethod::Put, c.rollout, created.to_string()).status_code == 409);
+    assert(mutate(R"({"spec":{"paused":false},"status":{"phase":"Complete","targets":{}}})") == 200);
+    assert(c.get(c.rollout).get("status")->get_string("phase") == "Paused");
+    c.node("aaa");  // would be first if the controller reselected after reboot
+    c.firmware().reconcile(2000);
+    assert(c.expect_phase("Progressing").get_int("totalNodes") == 2);
+    assert(c.target("board") == c.sha && c.target("aaa").empty() && c.target("small").empty());
+    assert(mutate(R"({"spec":{"paused":true}})") == 200);
+    c.firmware().reconcile(2100);
+    assert(c.expect_phase("Progressing").get_string("node") == "board");
+    assert(c.target("board") == c.sha && c.target("other").empty());
+    assert(c.call(HttpMethod::Patch, "/api/v1/nodes/board", R"({"metadata":{"annotations":{"kube32.io/firmware-sha256":")" +
+                  c.sha + R"("}}})").status_code == 200);
+    c.firmware().reconcile(2200);
+    assert(c.expect_phase("Paused").get_int("updatedNodes") == 1);
+    assert(c.target("other").empty());
+    c.node("other", "esp32s3", true, "replacement");
+    assert(mutate(R"({"spec":{"paused":false}})") == 200);
+    c.firmware().reconcile(2400);
+    assert(c.expect_phase("Failed").get_string("node") == "other");
+    assert(c.target("other").empty());
+    // Terminal history does not shadow another rollout. No match fails
+    // explicitly and must never be treated as a cluster-wide request.
+    assert(c.update(R"(,"nodeSelector":{"site":"missing"})", "zz") == 201);
+    c.firmware().reconcile(2600);
+    assert(c.get(c.rollouts + "/zz").get("status")->get_string("phase") == "Failed");
+    assert(c.target("aaa").empty());
+}
+
+void firmware_availability() {
+    MaintenanceCluster c;
+    c.node("board", "esp32s3", false);
+    c.node("small", "esp32c3");
+    c.replica("first");
+    c.replica("second");
+    c.replica("remote", true, "", false, "Running", "serve", "small");
+    assert(c.add(selector + R"(,"minAvailable":2)").status_code == 201);
+    assert(c.update(c.select_s3) == 201);
+    auto fw = c.firmware();
+    fw.reconcile(100);
+    assert(c.expect_phase("Blocked").get_string("message").find("Ready") != std::string::npos);
+    c.node("board");
+    c.expect(3, 3, 2, 1);
+    assert(c.evict("first", true).status_code == 201);
+    fw.reconcile(200);
+    assert(c.expect_phase("Blocked").get_string("message").find("default/serve") != std::string::npos);
+    assert(c.target("board").empty());
+    assert(c.patch(R"({"spec":{"minAvailable":1}})") == 200);
+    fw.reconcile(50000); // time blocked is not charged against the reboot
+    assert(c.expect_phase("Progressing").get_string("node") == "board");
+    assert(c.target("board") == c.sha);
+    c.expect(3, 1, 1, 0);
+    assert(c.evict("remote").status_code == 429);
+    assert(c.evict("first").status_code == 429);
+    scheduler::NodeSchedulablePredicate predicate;
+    std::string reason;
+    auto allows = [&] { return predicate.evaluate("{}", c.get("/api/v1/nodes/board").to_string(), {}, {}, {}, reason); };
+    assert(!allows() && reason.find("firmware") != std::string::npos);
+    assert(c.call(HttpMethod::Patch, c.rollout, R"({"spec":{"paused":true}})").status_code == 200);
+    fw.reconcile(65001); // pause does not hide a failed or timed-out update
+    c.expect_phase("Failed");
+    assert(c.target("board").empty() && allows());
+    c.expect(3, 3, 1, 2);
+}
+
+void firmware_drain_race() {
+    MaintenanceCluster c;
+    c.node("board");
+    c.node("remote", "esp32c3");
+    c.replica("a");
+    c.replica("b", true, "", true, "Running", "serve", "remote");
+    assert(c.add(selector + R"(,"minAvailable":1)").status_code == 201);
+    assert(c.update(c.select_s3) == 201);
+    auto fw = c.firmware();
+    std::atomic<int> waiting{0};
+    int code = 0;
+    auto start = [&] {
+        ++waiting;
+        while (waiting < 2) std::this_thread::yield();
+    };
+    std::thread drain([&] { start(); code = c.evict("b").status_code; });
+    start();
+    fw.reconcile(100);
+    drain.join();
+    if (code == 201) {
+        assert(c.target("board").empty());
+        c.expect_phase("Blocked");
+    } else {
+        assert(code == 429 && c.target("board") == c.sha);
+        c.expect_phase("Progressing");
+    }
+    c.expect(2, 1, 1, 0);
+}
+
 } // namespace
 
 int main() {
@@ -251,5 +416,8 @@ int main() {
     scale_and_rounding();
     concurrent_drain(false);
     concurrent_drain(true);
+    firmware_selection();
+    firmware_availability();
+    firmware_drain_race();
     std::cout << "[PASS] policy/v1 PodDisruptionBudgets, concurrent drains and outstanding moves\n";
 }

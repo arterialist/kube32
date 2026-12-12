@@ -1,6 +1,7 @@
 #include "api/firmware_api.hpp"
 #include "api/route_handler.hpp"
 #include "api/selectors.hpp"
+#include "controller/disruption_budget.hpp"
 #include "models/kube_models.hpp"
 
 #include <algorithm>
@@ -75,6 +76,7 @@ StagedFirmware FirmwareApi::staged() const {
 std::string FirmwareApi::status_json() const {
     const StagedFirmware st = staged();
     return "{\"kind\":\"FirmwareImage\",\"apiVersion\":\"kube32.io/v1\",\"metadata\":{\"name\":\"staged\"},\"status\":{"
+           "\"rolloutFeatures\":[\"nodeSelector\",\"paused\",\"podDisruptionBudget\"],"
            "\"phase\":\"" + st.phase + "\",\"sha256\":\"" + st.sha256 + "\",\"size\":" + std::to_string(st.size) +
            ",\"received\":" + std::to_string(st.received) + ",\"version\":" + json_string(st.version) +
            ",\"slot\":\"" + slots_.passive_slot() + "\",\"slotSize\":" + std::to_string(slots_.slot_size()) +
@@ -115,32 +117,41 @@ bool FirmwareApi::handle(HttpConnection& conn) {
 // upload. The slot's bytes stay as they are.
 bool FirmwareApi::discard(HttpConnection& conn) {
     std::string active;
-    if (rollout_active(active)) return fail(conn, 409, "Conflict", "FirmwareRollout " + active + " is in progress: delete it first");
+    bool busy = false, read = false;
     {
-        osal::LockGuard<osal::Mutex> lock(mu_);
-        if (busy_) return fail(conn, 409, "Conflict", "an upload is being written");
-        st_ = StagedFirmware{};
+        osal::LockGuard<osal::Mutex> guard(controller::disruption_mutex());
+        read = active_firmware_rollout(store_, active);
+        if (read && active.empty()) {
+            osal::LockGuard<osal::Mutex> lock(mu_);
+            busy = busy_;
+            if (!busy) {
+                st_ = StagedFirmware{};
+                store_notes(st_);
+            }
+        }
     }
-    store_notes(StagedFirmware{});
+    if (!read) return fail(conn, 500, "InternalError", "Cannot read FirmwareRollouts");
+    if (!active.empty()) return fail(conn, 409, "Conflict", "FirmwareRollout " + active + " is in progress: delete it first");
+    if (busy) return fail(conn, 409, "Conflict", "an upload is being written");
     std::printf("[FIRMWARE] staged image discarded\n");
     return reply(conn, 200, status_json());
 }
 
-bool FirmwareApi::rollout_active(std::string& name) {
-    std::vector<std::string> rollouts;
-    store_.list("/registry/firmwarerollouts/", rollouts);
-    for (const auto& json : rollouts) {
+bool active_firmware_rollout(storage::Store& store, std::string& name) {
+    name.clear();
+    bool valid = true;
+    auto read = store.visit(kRolloutPrefix, [&](const std::string& key, const std::string& json) {
         models::JsonValue doc;
         std::string err;
-        if (!models::parse_json(json, doc, err)) continue;
+        if (!models::parse_json(json, doc, err) || !doc.get("metadata")) return valid = false;
         const models::JsonValue* st = doc.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
-        if (phase == "Complete" || phase == "Failed") continue;
-        const models::JsonValue* meta = doc.get("metadata");
-        name = meta ? meta->get_string("name", "") : "";
-        return true;
-    }
-    return false;
+        if (phase == "Complete" || phase == "Failed") return true;
+        name = doc.get("metadata")->get_string("name");
+        valid = !name.empty() && key == kRolloutPrefix + name;
+        return false;
+    });
+    return read.ok() && valid;
 }
 
 bool FirmwareApi::upload(HttpConnection& conn) {
@@ -181,22 +192,28 @@ bool FirmwareApi::upload(HttpConnection& conn) {
     };
     if (offset == 0) {
         std::string active, why;
-        if (rollout_active(active)) {
-            settle(std::string());
-            return fail(conn, 409, "Conflict", "FirmwareRollout " + active + " is in progress: delete it before staging another image");
+        bool read, started = false;
+        {
+            // The slot must stop being Staged before another rollout can
+            // observe it. Release the guard before reading the HTTP body.
+            osal::LockGuard<osal::Mutex> guard(controller::disruption_mutex());
+            read = active_firmware_rollout(store_, active);
+            if (read && active.empty() && slots_.begin(why)) {
+                store_notes(StagedFirmware{});
+                osal::LockGuard<osal::Mutex> lock(mu_);
+                st_ = StagedFirmware{};
+                st_.phase = "Receiving";
+                st_.sha256 = sha;
+                st_.size = size;
+                started = true;
+            }
         }
-        // Nothing is erased before the first write: a refusal keeps what is staged
-        if (!slots_.begin(why)) {
+        if (!started) {
             settle(std::string());
+            if (!read) return fail(conn, 500, "InternalError", "Cannot read FirmwareRollouts");
+            if (!active.empty()) return fail(conn, 409, "Conflict", "FirmwareRollout " + active + " is in progress: delete it before staging another image");
             return fail(conn, 409, "Conflict", "the update slot cannot be written: " + why);
         }
-        store_notes(StagedFirmware{});
-        sha_.reset();
-        osal::LockGuard<osal::Mutex> lock(mu_);
-        st_ = StagedFirmware{};
-        st_.phase = "Receiving";
-        st_.sha256 = sha;
-        st_.size = size;
     }
 
     // The body, through the connection's buffer into the slot
@@ -214,7 +231,6 @@ bool FirmwareApi::upload(HttpConnection& conn) {
             break;
         }
         if (!slots_.write(buf, static_cast<size_t>(n), why)) break;
-        sha_.update(buf, static_cast<size_t>(n));
         received += static_cast<size_t>(n);
         osal::LockGuard<osal::Mutex> lock(mu_);
         st_.received = received;
@@ -231,14 +247,16 @@ bool FirmwareApi::upload(HttpConnection& conn) {
         return fail(conn, 400, "BadRequest", "the request body ended early; the upload continues at offset " + std::to_string(received));
     }
     if (received == size) {
-        const std::string digest = osal::Sha256::hex(sha_.finish());
-        if (digest != sha) {
-            slots_.abort();
-            why = "the image's SHA-256 is " + digest + ", not " + sha;
+        if (!slots_.finish(why)) {
             settle(why);
             return fail(conn, 422, "Invalid", why);
         }
-        if (!slots_.finish(why)) {
+        // Check the bytes that will actually boot. The storage task reads
+        // through internal RAM, including when HTTP buffers live in PSRAM
+        // outside the SHA engine's DMA window.
+        std::string digest;
+        if (!slots_.passive_sha256(size, digest) || digest != sha) {
+            why = digest.empty() ? "cannot read back the staged image's SHA-256" : "the image's SHA-256 is " + digest + ", not " + sha;
             settle(why);
             return fail(conn, 422, "Invalid", why);
         }

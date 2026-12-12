@@ -4,13 +4,15 @@
 // (kube32.io/v1 FirmwareRollout, docs/firmware-updates.md).
 //
 // A FirmwareRollout names the image by its SHA-256 (spec.sha256); it must be
-// the image staged on the control plane (api/firmware_api.hpp). Workers go
+// the image staged on the control plane (api/firmware_api.hpp). The first
+// pass records selected Node UIDs. A pause takes effect between nodes,
+// including after a controller restart. Workers go
 // first, in name order, then the control plane. For the first node that does
 // not run the image confirmed, the controller sets the node annotation
 // kube32.io/firmware to the SHA-256; the node's kubelet downloads the image,
 // switches its boot slot, reboots, and reports the image it runs and whether
 // it confirmed itself in its own annotations. The next node starts once the
-// previous one runs the image confirmed. The control plane, last, boots the
+// previous one is Ready and runs the image confirmed. The control plane, last, boots the
 // image straight from the slot it was staged in.
 //
 // The rollout stops (phase Failed) at the first node that reports the image
@@ -30,7 +32,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,9 @@ private:
     struct NodeView {
         std::string name;
         std::string uid;
+        uint64_t revision{0};
+        bool matches{false};
+        bool ready{false};
         bool control_plane{false};
         std::string target;     // kube32.io/firmware
         std::string running;    // kube32.io/firmware-sha256
@@ -65,20 +69,9 @@ private:
         std::string failed;     // kube32.io/firmware-failed
         std::string condition;  // message of the FirmwareUpdate condition
     };
-    struct RolloutStatus {
-        std::string phase;
-        std::string version;
-        std::string node;
-        int64_t updated{0};
-        int64_t total{0};
-        std::string message;
-    };
-
-    bool load_nodes(std::vector<NodeView>& nodes);
+    bool load_nodes(std::vector<NodeView>& nodes, const models::JsonValue* spec = nullptr);
     // Sets (or with an empty `sha256` removes) kube32.io/firmware on a node
-    bool set_node_target(const std::string& node, const std::string& sha256);
-    // Writes the rollout's status when it changed; false when the rollout is gone
-    bool write_status(const std::string& key, const RolloutStatus& st);
+    bool set_node_target(const NodeView& node, const std::string& sha256);
     void node_event(const NodeView& node, const char* reason, const std::string& message, bool warning);
     void rollout_event(const std::string& name, const std::string& uid, const char* reason, const std::string& message, bool warning);
 
@@ -87,8 +80,8 @@ private:
     FirmwareRolloutConfig config_;
     api::EventRecorder events_;
     std::string uid_;                            // the rollout acted on in the last pass
-    std::string target_;                         // its image
-    std::map<std::string, uint64_t> started_ms_; // node -> when this controller saw its update start
+    std::string updating_;
+    uint64_t started_ms_{0};
 };
 
 } // namespace kube32::controller

@@ -292,7 +292,6 @@ void FirmwareAgent::start_update(const std::string& target, uint64_t now) {
         fail(target, "the update slot cannot be written: " + why, "FirmwareUpdateFailed");
         return;
     }
-    sha_.reset();
     offset_ = 0;
     progress_ms_ = now;
     state_ = State::Downloading;
@@ -329,7 +328,6 @@ void FirmwareAgent::download_step(uint64_t now) {
             write_failed = true;
             return false;
         }
-        sha_.update(data, len);
         got += len;
         offset_ += len;
         return got < want;
@@ -357,14 +355,14 @@ void FirmwareAgent::download_step(uint64_t now) {
     }
     if (offset_ < size_) return;
 
-    const std::string digest = osal::Sha256::hex(sha_.finish());
-    if (digest != target_) {
-        slots_.abort();
-        fail(target_, "the downloaded image's SHA-256 is " + short_sha(digest), "FirmwareUpdateFailed");
-        return;
-    }
     if (!slots_.finish(why)) {
         fail(target_, why, "FirmwareUpdateFailed");
+        return;
+    }
+    std::string digest;
+    if (!slots_.passive_sha256(size_, digest) || digest != target_) {
+        fail(target_, digest.empty() ? "cannot read back the downloaded image's SHA-256" :
+             "the downloaded image's SHA-256 is " + short_sha(digest), "FirmwareUpdateFailed");
         return;
     }
     activate(now);

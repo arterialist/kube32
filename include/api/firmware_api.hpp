@@ -37,6 +37,12 @@
 
 namespace kube32::api {
 
+inline constexpr const char* kRolloutPrefix = "/registry/firmwarerollouts/";
+
+// Returns false on a read error. An empty name means the slot is free.
+// Retained terminal rollouts should never hide another running rollout.
+bool active_firmware_rollout(storage::Store& store, std::string& name);
+
 struct StagedFirmware {
     std::string phase{"Empty"};   // Empty, Receiving, Staged, Failed
     std::string sha256;           // of the whole image file
@@ -65,8 +71,6 @@ private:
     bool discard(HttpConnection& conn);
     bool reply(HttpConnection& conn, int code, const std::string& body);
     bool fail(HttpConnection& conn, int code, const char* reason, const std::string& message);
-    // A FirmwareRollout that has not completed or failed
-    bool rollout_active(std::string& name);
     void store_notes(const StagedFirmware& st);
 
     hal::FirmwareSlots& slots_;
@@ -76,7 +80,6 @@ private:
     mutable osal::Mutex mu_;
     StagedFirmware st_;         // guarded by mu_
     bool busy_{false};          // a range is being written (guarded by mu_)
-    osal::Sha256 sha_;          // of the bytes received so far (the writer only)
 };
 
 } // namespace kube32::api

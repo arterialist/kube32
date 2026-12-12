@@ -5,8 +5,8 @@
 // When the node annotation kube32.io/firmware names an image other than the
 // one running, the agent streams that image from the control plane
 // (api/firmware_api.hpp) into the passive slot, a range per kubelet loop
-// pass through a small buffer, hashes it as it arrives, has the slot check
-// it, switches the boot slot and reboots. The control plane takes the image
+// pass through a small buffer, verifies the slot and its SHA-256 on
+// readback, switches the boot slot and reboots. The control plane takes the image
 // from its own passive slot, where it was staged, instead.
 //
 // An image that boots unconfirmed confirms itself once the node has
@@ -109,7 +109,6 @@ private:
     uint64_t progress_ms_{0};
     uint64_t last_check_ms_{0};
     uint64_t reboot_at_ms_{0};
-    osal::Sha256 sha_;
     // The image that failed here (note "fail"), retained until reported.
     std::string failed_;
     std::atomic<bool> annotations_dirty_{true};

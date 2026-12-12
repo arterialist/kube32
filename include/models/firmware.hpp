@@ -3,7 +3,19 @@
 // Names shared by the firmware rollout controller, the kubelet's firmware
 // agent and the API (docs/firmware-updates.md).
 
+#include <string>
+
 namespace kube32::models {
+
+struct JsonValue;
+
+// Validate the final object on create, update and patch. A rollout can be
+// paused or have its timeout adjusted, but cannot change image or scope.
+std::string validate_firmware_rollout(const JsonValue& doc, const JsonValue* previous = nullptr);
+
+// An accepted reboot reserves the Node until the new firmware confirms
+// or the kubelet reports failure and the previous image is running.
+bool firmware_update_pending(const JsonValue& node);
 
 // Node annotation the rollout controller sets: the SHA-256 of the image the
 // node is to run. The kubelet acts on it.

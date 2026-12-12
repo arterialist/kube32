@@ -2287,6 +2287,7 @@ void cluster_task(void* pv) {
     s_api_token_set = valid_token(api_token);
     if (s_api_token_set) kubelet_cfg.api_token = api_token;
     kubelet_cfg.node_labels["kube32.io/board"] = ident.board ? ident.board->name() : "generic";
+    kubelet_cfg.node_labels["kube32.io/chip"] = CONFIG_IDF_TARGET;
     if (board_ready && ident.board) ident.board->extra_labels(kubelet_cfg.node_labels);
     // Devices answering on the board's I2C pins become node labels, and the
     // parts identified among them a node annotation for the Device controller

@@ -153,6 +153,7 @@ else()
         src/models/label_selector.cpp
         src/models/peripherals.cpp
         src/models/placement.cpp
+        src/models/firmware.cpp
         src/models/resources.cpp
         src/models/tolerations.cpp
         src/models/device.cpp
