@@ -1,14 +1,10 @@
 #pragma once
 
-// Objects created before the wall clock is set (SNTP has not answered yet)
-// carry no metadata.creationTimestamp, and Events no firstTimestamp or
-// lastTimestamp: the API server omits times it does not know rather than
-// writing 1970. TimestampBackfill notes, on the uptime clock, when each such
-// object was created (and when an Event was last updated). Once the clock is
-// set it stamps them with that moment in wall-clock time: now minus the
-// uptime that has passed since. Objects it did not see created (they come
-// from an earlier boot) stay without a timestamp; kubectl shows their AGE
-// as <unknown>.
+// Until the board has UTC the API omits unknown timestamps. Remember
+// the uptime at creation and at the last occurrence of an Event or the
+// start of a deletion. After synchronization, subtract the elapsed uptime
+// from wall time. For an object recovered from an earlier boot we can
+// date a new deletion but its creation time remains unknown.
 
 #include "storage/store.hpp"
 

@@ -111,6 +111,7 @@ private:
     };
     struct DeviceView;
     struct PodView {
+        uint64_t version{0};
         std::string key;
         std::string json;
         std::string owner_uid;
@@ -132,8 +133,8 @@ private:
     // The driver pod for `d` on `node`; `out_hash` is what it was made from
     models::JsonValue driver_pod(const DeviceView& d, const NodeView* node, std::string& out_hash, bool create) const;
     void ensure_service(const DeviceView& d, std::string& message);
-    void delete_pod(const std::string& key, const std::string& json);
-    bool update_pod_labels(const std::string& key, const models::JsonValue& labels);
+    void delete_pod(const PodView& pod);
+    bool update_pod_labels(const PodView& pod, const models::JsonValue& labels);
     void write_status(const std::string& key, const models::JsonValue& status);
     void event(const DeviceView& d, const char* reason, const std::string& message, bool warning);
 

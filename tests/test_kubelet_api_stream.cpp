@@ -322,12 +322,14 @@ int main() {
             "{\"metadata\":{\"labels\":{\"x\":\"[}{\"},\"name\":\"a\",\"namespace\":\"ns1\",\"uid\":\"u1\",\"deletionTimestamp\":\"2026-10-29T00:00:00Z\"},"
             "\"spec\":{\"containers\":[{\"name\":\"c\",\"args\":[\"}\",\"\\\"]\"]}],\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\","
             "\"conditions\":[{\"type\":\"Initialized\"},{\"reason\":\"NodeNotReady\",\"status\":\"False\",\"type\":\"Ready\"}]}},"
-            " { \"metadata\" : { \"name\" : \"b\", \"namespace\":\"ns1\", \"uid\":\"u2\", \"deletionTimestamp\":null,"
+            " { \"metadata\" : { \"name\" : \"b\", \"namespace\":\"ns1\", \"uid\":\"u2\", \"deletionTimestamp\":null,\"deletionGracePeriodSeconds\":null,"
             "\"annotations\":{\"k\":\"v\\\"q\"}}, \"spec\":{\"priority\":-1.5e3,\"hostNetwork\":true,\"nodeName\":\"n2\"},"
             "\"status\":{\"conditions\":[{\"a\":[[1],[2,{\"b\":\"}\"}]],\"reason\":\"NodeNotReady\",\"type\":\"Other\",\"status\":\"False\"}],\"phase\":\"Succeeded\"}},"
             // larger than the stack buffer: carried on in the heap
             "{\"metadata\":{\"annotations\":{\"big\":\"" + std::string(5000, 'x') + "\"},\"name\":\"c\",\"namespace\":\"ns1\",\"uid\":\"u3\"},"
-            "\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Pending\"}}]}";
+            "\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Pending\"}},"
+            "{\"metadata\":{\"name\":\"d\",\"namespace\":\"ns1\",\"uid\":\"u4\",\"deletionGracePeriodSeconds\": 0, \"deletionTimestamp\":null},"
+            "\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\"}}]}";
         char size_line[16];
         snprintf(size_line, sizeof size_line, "%zx\r\n", body.size());
         osal::Socket l;
@@ -342,11 +344,12 @@ int main() {
         }));
         srv.join();
         l.close();
-        assert(seen.size() == 3);
+        assert(seen.size() == 4);
         assert(labels[0] == "{\"x\":\"[}{\"}" && labels[1].empty() && labels[2].empty());   // as JSON text, for NetworkPolicy
         assert(seen[0] == "ns1/a u1 n1 Running deleting");
         assert(seen[1] == "ns1/b u2 n2 Succeeded");
         assert(seen[2] == "ns1/c u3 n1 Pending");
+        assert(seen[3] == "ns1/d u4 n1 Running deleting");
     }
 
     // A full list (kubectl) keeps the annotation

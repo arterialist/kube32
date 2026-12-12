@@ -27,7 +27,7 @@ struct TimestampBackfill::State {
         uint64_t hash;
         uint64_t birth;      // creation revision, distinguishes same-name replacements
         uint64_t created_ms;
-        uint64_t updated_ms;
+        uint64_t secondary_ms; // last Event occurrence or first deletion request
     };
 
     size_t limit;
@@ -46,6 +46,10 @@ struct TimestampBackfill::State {
         const bool added = ev.type == storage::WatchEventType::Added;
         const bool synchronized = unix_ms() != 0;
         if (ev.type == storage::WatchEventType::Modified && synchronized) return;
+        const bool event = ev.key.rfind(kEvents, 0) == 0;
+        constexpr auto grace = "\"deletionGracePeriodSeconds\":";
+        const bool stopping = !event && ev.type == storage::WatchEventType::Modified &&
+                              ev.json.find(grace) != std::string::npos && ev.previous.find(grace) == std::string::npos;
         const uint64_t hash = key_hash(ev.key);
         const uint64_t now = uptime_ms();
         osal::LockGuard guard(mutex);
@@ -55,11 +59,17 @@ struct TimestampBackfill::State {
         if (ev.type == storage::WatchEventType::Deleted || (added && synchronized && ev.json.find("\"creationTimestamp\"") != std::string::npos)) {
             if (found) notes.erase(it);
         } else if (added) {
-            Note n{hash, ev.resource_version, now, now};
+            Note n{hash, ev.resource_version, now, event ? now : UINT64_MAX};
             if (found) *it = n;
             else if (notes.size() < limit) notes.insert(it, n);
-        } else if (found) {
-            it->updated_ms = std::max(it->updated_ms, now);
+        } else if (found && event) {
+            it->secondary_ms = std::max(it->secondary_ms, now);
+        } else if (stopping) {
+            // A restored object can begin terminating during this boot.
+            // Its creation time is unknown. A later status change must
+            // not move the start of its grace period.
+            if (found) it->secondary_ms = std::min(it->secondary_ms, now);
+            else if (notes.size() < limit) notes.insert(it, {hash, ev.resource_version, UINT64_MAX, now});
         }
     }
 
@@ -136,11 +146,13 @@ size_t TimestampBackfill::run() {
                 obj.set(field, models::JsonValue{models::JsonType::String, false, 0, wall(at), {}, {}});
                 changed = true;
             };
-            stamp(*meta, "creationTimestamp", note.created_ms);
+            if (note.created_ms != UINT64_MAX) stamp(*meta, "creationTimestamp", note.created_ms);
             const bool event = key.rfind(kEvents, 0) == 0;
             if (event) {
                 stamp(doc, "firstTimestamp", note.created_ms);
-                stamp(doc, "lastTimestamp", note.updated_ms);
+                stamp(doc, "lastTimestamp", note.secondary_ms);
+            } else if (note.secondary_ms != UINT64_MAX && models::deleting(meta)) {
+                stamp(*meta, "deletionTimestamp", note.secondary_ms);
             }
             if (changed) {
                 // A delete or newer update after the read must win. A write

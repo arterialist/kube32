@@ -653,6 +653,36 @@ static void test_timestamp_backfill() {
         assert(json.find("creationTimestamp") == std::string::npos);
     }
     assert(backfill.run() == 0);
+
+    // The board is disconnected again. The old object predates this
+    // observer. Only its deletion, not its creation, has a known uptime.
+    unix_now = 0;
+    up = 145000;
+    const std::string old = "/registry/configmaps/default/old";
+    const std::string fresh = "/registry/pods/default/live";
+    auto dying = parse(R"({"metadata":{"name":"live"},"spec":{"nodeName":"worker"}})");
+    assert(store->put(fresh, dying.to_string(), false).ok());
+    up = 150000;
+    models::mark_deleting(*dying.get_mut("metadata"), 9, "");
+    assert(models::deleting(dying.get("metadata")) && !dying.get("metadata")->get("deletionTimestamp"));
+    assert(store->put(fresh, dying.to_string(), true).ok());
+    assert(store->put(old, R"({"metadata":{"name":"old","deletionGracePeriodSeconds":0}})", true).ok());
+    up = 165000;
+    dying.set("status", parse(R"({"phase":"Running"})"));
+    assert(store->put(fresh, dying.to_string(), true).ok());
+    unix_now = 1793620800000ULL;
+    up = 180000;
+    assert(backfill.run() == 2);
+    assert(store->get(old, json).ok());
+    auto restored = parse(json);
+    assert(!restored.get("metadata")->get("creationTimestamp"));
+    assert(restored.get("metadata")->get_string("deletionTimestamp") == "2026-11-02T11:59:30Z");
+    assert(store->get(fresh, json).ok());
+    auto current = parse(json);
+    assert(current.get("metadata")->get_string("creationTimestamp") == "2026-11-02T11:59:25Z");
+    assert(current.get("metadata")->get_string("deletionTimestamp") == "2026-11-02T11:59:30Z");
+    assert(current.get("metadata")->get_int("deletionGracePeriodSeconds") == 9);
+    assert(backfill.run() == 0 && !backfill.pending());
     std::cout << "[PASS] test_timestamp_backfill" << std::endl;
 }
 
@@ -828,11 +858,21 @@ static void test_pod_identity_and_delete_preconditions() {
     RouteHandler h(*store);
     const std::string collection = "/api/v1/namespaces/default/pods";
     const std::string path = collection + "/worker";
-    const std::string manifest = R"({"metadata":{"name":"worker"},"spec":{"nodeName":"a","containers":[{"name":"web"}]}})";
+    const std::string manifest = R"({"metadata":{"name":"worker"},"spec":{"nodeName":"a","terminationGracePeriodSeconds":7,"containers":[{"name":"web"}]}})";
+    for (auto bad : {"-1", "4294967296", "1.5", "\"7\""}) {
+        const auto body = std::string(R"({"metadata":{"name":"worker"},"spec":{"containers":[],"terminationGracePeriodSeconds":)") + bad + "}}";
+        assert(call(h, HttpMethod::Post, collection, body).status_code == 422);
+    }
     const auto old = call(h, HttpMethod::Post, collection, manifest);
     const auto old_id = parse(old.body).get("metadata")->get_string("uid");
+    for (auto query : {"gracePeriodSeconds=-1", "gracePeriodSeconds=1a", "gracePeriodSeconds=4294967296"})
+        assert(call(h, HttpMethod::Delete, path, "", query).status_code == 422);
+    assert(call(h, HttpMethod::Patch, path, R"({"metadata":{"deletionGracePeriodSeconds":0}})").status_code == 422);
+    assert(call(h, HttpMethod::Get, path).body == old.body);
     const auto deleted = call(h, HttpMethod::Delete, path);
     assert(deleted.status_code == 200 && deleted.body.find("deletionTimestamp") != std::string::npos);
+    assert(parse(deleted.body).get("metadata")->get_int("deletionGracePeriodSeconds") == 7);
+    assert(call(h, HttpMethod::Patch, path, R"({"metadata":{"deletionGracePeriodSeconds":null}})").status_code == 422);
     assert(call(h, HttpMethod::Delete, path).body == deleted.body);
     const std::string finish = R"({"preconditions":{"uid":")" + old_id + R"("}})";
     assert(call(h, HttpMethod::Delete, path, finish, "gracePeriodSeconds=0").status_code == 200);

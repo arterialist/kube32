@@ -451,20 +451,18 @@ void CheckpointController::give_up(Ckpt& ck, const std::string& message, const s
     if (ck.trigger == "eviction") {
         const std::string key = kPodPrefix + ck.ns + "/" + ck.pod;
         const auto grace = ck.doc.get("spec")->get_int("gracePeriodSeconds", 30);
-        const std::string now = models::now_rfc3339();
         for (int attempt = 0; attempt < 3; ++attempt) {
             std::string json, err;
             uint64_t version = 0;
             JsonValue doc;
             if (!store_.get_extended(key, json, &version).ok() || !models::parse_json(json, doc, err) || !ck.matches_source(doc)) break;
             JsonValue& meta = child(doc, "metadata");
-            if (!meta.get_string("deletionTimestamp").empty()) break;
+            if (models::deleting(&meta)) break;
             storage::Status result;
-            if (grace == 0 || field(doc, "spec", "nodeName").empty() || now.empty()) {
+            if (grace == 0 || field(doc, "spec", "nodeName").empty()) {
                 result = store_.remove(key, version);
             } else {
-                set_str(meta, "deletionTimestamp", now);
-                meta.set("deletionGracePeriodSeconds", JsonValue{models::JsonType::Number, false, static_cast<double>(grace), "", {}, {}});
+                models::mark_deleting(meta, grace);
                 result = store_.put_extended(key, doc.to_string(), true, true, version);
             }
             if (result.code != storage::StatusCode::VersionConflict) break;
@@ -483,7 +481,7 @@ void CheckpointController::begin(Ckpt& ck, Pods& pods, const std::vector<Node>& 
     const std::string& source = field(*pod, "spec", "nodeName");
     const std::string& phase = field(*pod, "status", "phase");
     const std::string uid = field(*pod, "metadata", "uid");
-    if (source.empty() || phase != "Running" || !field(*pod, "metadata", "deletionTimestamp").empty()) {
+    if (source.empty() || phase != "Running" || models::deleting(pod->get("metadata"))) {
         return give_up(ck, str_cat({"pod ", ck.pod, " is not running (phase ", phase.empty() ? "unknown" : phase, ")"}));
     }
     const std::string container = container_of(ck, *pod);
@@ -501,7 +499,7 @@ void CheckpointController::begin(Ckpt& ck, Pods& pods, const std::vector<Node>& 
         if (ck.target_pod == ck.pod) return give_up(ck, "spec.target.podName names the pod that is copied");
         const JsonValue* dst = pods.get(dst_key);
         if (!dst) return give_up(ck, str_cat({"pod ", ck.target_pod, " not found"}));
-        if (!field(*dst, "metadata", "deletionTimestamp").empty()) return give_up(ck, str_cat({"pod ", ck.target_pod, " is being deleted"}));
+        if (models::deleting(dst->get("metadata"))) return give_up(ck, str_cat({"pod ", ck.target_pod, " is being deleted"}));
         if (module_of(*dst) != module_of(*pod)) return give_up(ck, str_cat({"pod ", ck.target_pod, " runs another module than pod ", ck.pod}));
         const std::vector<std::string> held = blockers(*pods.json(dst_key), *dst);
         if (!held.empty()) return give_up(ck, str_cat({"pod ", ck.target_pod, " cannot take a copied state"}), held);
@@ -794,7 +792,7 @@ void CheckpointController::policies(Pods& pods, const std::vector<Node>& nodes, 
         const bool periodic = j.find(models::kAnnotationCheckpointInterval) != std::string::npos;
         if (!periodic && j.find("\"Auto\"") == std::string::npos) continue;
         const JsonValue* pod = pods.get(pods.keys[i]);
-        if (!pod || !runs(*pod) || !field(*pod, "metadata", "deletionTimestamp").empty()) continue;
+        if (!pod || !runs(*pod) || models::deleting(pod->get("metadata"))) continue;
         const std::string& ns = field(*pod, "metadata", "namespace");
         const std::string& name = field(*pod, "metadata", "name");
         const std::string& at = field(*pod, "spec", "nodeName");
@@ -986,7 +984,7 @@ bool CheckpointController::rebind(const std::string& key, const std::string& nod
                                   std::string* new_uid) {
     return edit(key, [&](JsonValue& doc) {
         JsonValue& meta = child(doc, "metadata");
-        if (meta.get_string("uid", "") != uid || !meta.get_string("deletionTimestamp", "").empty()) return false;
+        if (meta.get_string("uid", "") != uid || models::deleting(&meta)) return false;
         *new_uid = models::generate_uid();
         set_str(meta, "uid", *new_uid);
         const std::string now = models::now_rfc3339();

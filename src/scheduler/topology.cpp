@@ -146,7 +146,7 @@ void Topology::account(size_t board, const JsonValue& pod) {
     if (!meta) return;
     const auto* labels = meta->get("labels");
     const auto ns = meta->get_string("namespace", "default");
-    if (ns == ns_ && meta->get_string("deletionTimestamp").empty()) {
+    if (ns == ns_ && !models::deleting(meta)) {
         for (auto& rule : rules_) {
             if (matches(*rule.term, labels_, labels)) ++rule.boards[board].local;
         }

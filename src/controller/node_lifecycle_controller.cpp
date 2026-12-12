@@ -441,7 +441,7 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         const auto* st = doc.get("status");
         const auto phase = st ? st->get_string("phase") : "";
         const bool terminal = phase == "Succeeded" || phase == "Failed";
-        const bool deleting = meta && !meta->get_string("deletionTimestamp").empty();
+        const bool deleting = models::deleting(meta);
 
         // A live node must get a chance to stop the old instance. Use
         // ordinary deletion, leaving replacement to the workload owner.
@@ -474,15 +474,9 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
                 ev.message = "Removing Pod from " + node_name + " due to " + expired + ":NoExecute";
                 ev.component = "taint-eviction-controller";
                 ev.warning = true;
-                if (wall) {
-                    meta->set("deletionTimestamp", jstr(models::format_rfc3339(wall)));
-                    models::JsonValue grace;
-                    grace.type = models::JsonType::Number;
-                    grace.num_val = spec->get_int("terminationGracePeriodSeconds", 30);
-                    meta->set("deletionGracePeriodSeconds", std::move(grace));
-                }
-                auto result = wall ? store_.put_extended(pod_keys[i], doc.to_string(), true, true, version)
-                                   : store_.remove(pod_keys[i], version);
+                models::mark_deleting(*meta, models::pod_grace_period(spec),
+                                      wall ? models::format_rfc3339(wall) : "");
+                auto result = store_.put_extended(pod_keys[i], doc.to_string(), true, true, version);
                 if (result.ok()) events_.record(ev);
                 continue;
             }

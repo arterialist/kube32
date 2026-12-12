@@ -172,8 +172,7 @@ bool WorkloadController::remove_pod(const PodView& pod) {
 bool WorkloadController::delete_pod(const PodView& pod) {
     // Never delete a replacement or overwrite a newer status update.
     if (!pod.version || pod.terminating) return false;
-    const std::string now = models::now_rfc3339();
-    if (pod.node.empty() || pod.node == "<none>" || pod.phase == "Succeeded" || pod.phase == "Failed" || now.empty())
+    if (pod.node.empty() || pod.node == "<none>" || pod.phase == "Succeeded" || pod.phase == "Failed")
         return remove_pod(pod);
 
     uint64_t version = 0;
@@ -184,8 +183,7 @@ bool WorkloadController::delete_pod(const PodView& pod) {
     auto* meta = doc.get_mut("metadata");
     const auto* spec = doc.get("spec");
     if (!meta || !spec) return false;
-    meta->set("deletionTimestamp", jstr(now));
-    meta->set("deletionGracePeriodSeconds", jnum(spec->get_int("terminationGracePeriodSeconds", 30)));
+    models::mark_deleting(*meta, models::pod_grace_period(spec));
     return store_.put_extended(pod.key, doc.to_string(), true, true, version).ok();
 }
 
@@ -319,7 +317,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         if (v.owner_kind.empty()) return true;
         v.key = key;
         v.version = version ? version : std::strtoull(meta->get_string("resourceVersion").c_str(), nullptr, 10);
-        v.terminating = !meta->get_string("deletionTimestamp", "").empty();
+        v.terminating = models::deleting(meta);
         const models::JsonValue* spec = p.get("spec");
         v.node = spec ? spec->get_string("nodeName", "") : "";
         const models::JsonValue* sel = spec ? spec->get("nodeSelector") : nullptr;
@@ -334,7 +332,6 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         if (v.owner_kind == "Job") {
             if ((v.phase == "Succeeded" || v.phase == "Failed") && models::job_tracking(*meta)) {
                 v.tracked_uid = meta->get_string("uid");
-                v.terminating = v.terminating || meta->get("deletionGracePeriodSeconds");
             }
             const auto* annotations = meta->get("annotations");
             v.index = index_annotation(annotations, models::kJobIndex, -1);

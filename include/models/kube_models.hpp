@@ -117,7 +117,7 @@ struct KubePod {
     std::string name;
     std::string namespace_name{"default"};
     std::string uid;                       // metadata.uid as assigned by the API server
-    std::string deletion_timestamp;        // set while the pod is Terminating
+    std::string deletion_timestamp;        // absent while the board has no wall clock
     uint32_t ready_containers{1};
     uint32_t total_containers{1};
     std::string status{"Pending"}; // Running, Pending, CrashLoopBackOff
@@ -131,6 +131,8 @@ struct KubePod {
     // Resource requests
     uint64_t memory_request_bytes{16 * 1024};
     bool memory_request_set{false};          // requests.memory was given (memory_request_bytes is not the default)
+    bool deletion_requested{false};
+    bool deleting() const { return deletion_requested || !deletion_timestamp.empty(); }
     uint64_t psram_request_bytes{0};
     uint32_t gpio_request{0};
     uint32_t i2c_request{0};
@@ -192,6 +194,12 @@ std::string format_rfc3339(uint64_t unix_ms);
 size_t format_rfc3339(uint64_t unix_ms, char* out, size_t cap);
 // Current wall-clock time as RFC 3339, or "" while the platform clock is unset.
 std::string now_rfc3339();
+
+// The control plane may boot without UTC. Keep a durable termination
+// marker even then. Only the server can set these metadata fields.
+bool deleting(const JsonValue* metadata);
+uint32_t pod_grace_period(const JsonValue* spec);
+void mark_deleting(JsonValue& metadata, uint64_t grace, const std::string& now = now_rfc3339());
 // Parses "YYYY-MM-DDTHH:MM:SS[.fff]Z" (and +00:00). Returns false on malformed input.
 bool parse_rfc3339(std::string_view text, uint64_t& out_unix_ms);
 // Seconds between a creationTimestamp and now. Returns UINT64_MAX when either

@@ -413,7 +413,7 @@ void WorkloadController::reconcile_job(const std::string& key, JsonValue& job, u
             completed.contains(p->index) || exhausted.contains(p->index) || !busy.insert(p->index).second);
         if (redundant || running >= want) {
             if (delete_pod(*p)) {
-                if (!p->node.empty() && p->node != "<none>" && unix_ms) ++terminating;
+                if (!p->node.empty() && p->node != "<none>") ++terminating;
                 continue;
             }
             trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);

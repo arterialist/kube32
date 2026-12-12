@@ -159,6 +159,14 @@ New Pods start in `Pending`. The main Pod endpoint ignores `status` on create, u
 
 The API server timestamps `Ready` transitions on its own clock when synchronized. Repeated reports of the same state preserve the transition time. Controllers measure `minReadySeconds` with monotonic time, starting when they observe readiness. A control-plane restart starts a new observation. Before time sync, a write to that Pod also restarts the observation because a brief readiness loss could have occurred between controller passes.
 
+## Pod deletion
+
+The default grace period comes from `spec.terminationGracePeriodSeconds` and falls back to 30 seconds. A `DeleteOptions.gracePeriodSeconds` override takes precedence. For a running Pod with positive grace, the control board marks the Pod as terminating. The kubelet stops the task and acknowledges deletion with the Pod UID. Until then the scheduler continues to account for its binding and normal Service traffic no longer goes to it.
+
+Before UTC sync, `metadata.deletionGracePeriodSeconds` records the deletion request even when `metadata.deletionTimestamp` is absent. Both fields belong to the API server. Once the clock synchronizes, kube32 can fill in the time of a deletion observed during the same boot. It leaves unknown creation times from older boots unset.
+
+If the worker is unreachable, an ordinary delete can wait for reconnection or node lifecycle cleanup. A zero-grace delete can remove a binding while the disconnected worker still runs its old task. Confirm the board has stopped that workload before forcing deletion of a Pod that owns hardware.
+
 ## Eviction
 
 `POST /api/v1/namespaces/<ns>/pods/<name>/eviction` takes a `policy/v1` `Eviction` and answers `201` with a `Status`. Discovery lists the subresource, so `kubectl drain` uses it.

@@ -968,6 +968,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
         pod.namespace_name = meta->get_string("namespace", "default");
         pod.uid = meta->get_string("uid", "");
         pod.deletion_timestamp = meta->get_string("deletionTimestamp", "");
+        pod.deletion_requested = deleting(meta);
         pod.age_seconds = age_seconds_since(meta->get_string("creationTimestamp", ""));
     }
 
@@ -1065,7 +1066,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
                 }
             }
         }
-        if (!pod.deletion_timestamp.empty() && pod.status != "Succeeded" && pod.status != "Failed") pod.status = "Terminating";
+        if (pod.deleting() && pod.status != "Succeeded" && pod.status != "Failed") pod.status = "Terminating";
         pod.ip = status->get_string("podIP", "<none>");
         const JsonValue* cstatuses = status->get("containerStatuses");
         if (cstatuses && cstatuses->is_array()) {
@@ -1245,6 +1246,25 @@ std::string format_rfc3339(uint64_t unix_ms) {
 std::string now_rfc3339() {
     uint64_t now = osal::System::get_unix_time_ms();
     return now == 0 ? std::string() : format_rfc3339(now);
+}
+
+bool deleting(const JsonValue* metadata) {
+    if (!metadata) return false;
+    const auto* grace = metadata->get("deletionGracePeriodSeconds");
+    if (grace && grace->is_number()) return true;
+    const auto* time = metadata->get("deletionTimestamp");
+    return time && time->is_string() && !time->str_val.empty();
+}
+
+uint32_t pod_grace_period(const JsonValue* spec) {
+    const auto seconds = spec ? spec->get_int("terminationGracePeriodSeconds", 30) : 30;
+    return static_cast<uint32_t>(std::clamp<int64_t>(seconds, 0, UINT32_MAX));
+}
+
+void mark_deleting(JsonValue& metadata, uint64_t grace, const std::string& now) {
+    if (!now.empty() && metadata.get_string("deletionTimestamp").empty())
+        metadata.set("deletionTimestamp", JsonValue{JsonType::String, false, 0, now, {}, {}});
+    metadata.set("deletionGracePeriodSeconds", JsonValue{JsonType::Number, false, static_cast<double>(grace), {}, {}, {}});
 }
 
 bool parse_rfc3339(std::string_view t, uint64_t& out_unix_ms) {

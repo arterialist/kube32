@@ -71,15 +71,6 @@ std::string validate_finalizers(const JsonValue* list) {
     return {};
 }
 
-void mark_deleting(JsonValue& meta, int64_t grace) {
-    const auto now = models::now_rfc3339();
-    if (!now.empty()) meta.set("deletionTimestamp", text(now));
-    JsonValue n;
-    n.type = JsonType::Number;
-    n.num_val = static_cast<double>(grace);
-    meta.set("deletionGracePeriodSeconds", std::move(n));
-}
-
 Status ensure_one(Store& store, const std::string& name) {
     const auto key = str_cat({kNamespaceRoot, name});
     std::string json;
@@ -110,8 +101,7 @@ bool protected_namespace(std::string_view name) {
 bool terminating_namespace(const JsonValue& doc) {
     const auto* status = doc.get("status");
     const auto* meta = doc.get("metadata");
-    return (status && status->get_string("phase") == "Terminating") ||
-           (meta && (!meta->get_string("deletionTimestamp").empty() || meta->get("deletionGracePeriodSeconds")));
+    return (status && status->get_string("phase") == "Terminating") || models::deleting(meta);
 }
 
 Status check_namespace(Store& store, std::string_view ns) {
@@ -186,7 +176,7 @@ std::string prepare_namespace(JsonValue& doc) {
 }
 
 void mark_namespace_deleting(JsonValue& doc) {
-    mark_deleting(child(doc, "metadata"), 0);
+    models::mark_deleting(child(doc, "metadata"), 0);
     auto& list = child(child(doc, "spec"), "finalizers", JsonType::Array);
     if (!contains(&list, kFinalizer)) list.arr_val.push_back(text(kFinalizer));
     child(doc, "status").set("phase", text("Terminating"));
@@ -275,7 +265,7 @@ struct Sweep {
             const bool held = external_finalizer(c, meta);
             if (held) {
                 finalizers = true;
-                if (meta.get("deletionGracePeriodSeconds") || !meta.get_string("deletionTimestamp").empty()) return;
+                if (models::deleting(&meta)) return;
                 grace = 0;
             }
             if (c.stage == SweepStage::Pods) {
@@ -284,10 +274,10 @@ struct Sweep {
                 const auto* st = doc.get("status");
                 const auto phase = st ? st->get_string("phase") : "";
                 if (!node.empty() && node != "<none>" && phase != "Failed" && phase != "Succeeded") {
-                    if (!meta.get_string("deletionTimestamp").empty()) return;
+                    if (models::deleting(&meta)) return;
                     // As on ordinary Pod DELETE, let the kubelet observe
                     // termination and stop the task before it removes the Pod.
-                    if (!models::now_rfc3339().empty()) grace = std::max<int64_t>(0, spec->get_int("terminationGracePeriodSeconds", 30));
+                    grace = models::pod_grace_period(spec);
                 }
             }
         }
@@ -328,7 +318,7 @@ struct Sweep {
                 failed = true;
                 continue;
             }
-            mark_deleting(*doc.get_mut("metadata"), item.grace);
+            models::mark_deleting(*doc.get_mut("metadata"), item.grace);
             auto result = store.put_extended(item.key, doc.to_string(), true, true, version);
             if (!result.ok() && result.code != StatusCode::VersionConflict) failed = true;
         }

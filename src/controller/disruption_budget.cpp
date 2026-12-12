@@ -108,7 +108,7 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
             if (!owner || owner->get_string("uid").empty() || owner->get_string("name").empty()) out.scale_known = false;
             else owners.emplace(owner->get_string("uid"), owner->get_string("name"));
         }
-        if (!meta.get_string("deletionTimestamp").empty()) return true;
+        if (models::deleting(&meta)) return true;
         const auto* spec = pod.get("spec");
         const auto* board = spec ? spec->get("nodeName") : nullptr;
         const bool on_node = board && !target_node.empty() && board->str_val == target_node;
@@ -199,7 +199,7 @@ EvictionCheck check_eviction(storage::Store& store, const std::string& ns, const
     const auto& meta = *pod.get("metadata");
     const auto* st = pod.get("status");
     const auto phase = st ? st->get_string("phase") : "";
-    if (!meta.get_string("deletionTimestamp").empty() || phase == "Pending" || phase == "Succeeded" || phase == "Failed")
+    if (models::deleting(&meta) || phase == "Pending" || phase == "Succeeded" || phase == "Failed")
         return {};
 
     JsonValue matched;

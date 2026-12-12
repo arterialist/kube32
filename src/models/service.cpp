@@ -94,7 +94,7 @@ void ServiceIndex::add_pod(const std::string& json) {
     const auto* meta = doc.get("metadata");
     const auto* st = doc.get("status");
     if (!meta || !st) return;
-    const bool terminating = !meta->get_string("deletionTimestamp").empty();
+    const bool terminating = deleting(meta);
     const bool ready = pod_ready_condition(doc) != nullptr;
     if (view_ == ServiceView::Traffic && (terminating || !ready)) return;
     const auto ns = meta->get_string("namespace", "default");

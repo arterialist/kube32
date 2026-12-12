@@ -132,7 +132,7 @@ std::string ClaimSpec::parse(const JsonValue& claim) {
 
 bool claim_deleting(const JsonValue& doc) {
     const auto* meta = doc.get("metadata");
-    return meta && (!meta->get_string("deletionTimestamp").empty() || meta->get("deletionGracePeriodSeconds"));
+    return deleting(meta);
 }
 
 std::string admit_claim(JsonValue& doc, const JsonValue* previous) {

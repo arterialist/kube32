@@ -2436,7 +2436,8 @@ void cluster_task(void* pv) {
                     if (to != std::string::npos && to - from <= 63) node = std::string_view(ev.json.data() + from, to - from);
                 }
             }
-            const bool deleting = ev.json.find("\"deletionTimestamp\"") != std::string::npos;
+            const bool deleting = ev.json.find("\"deletionTimestamp\"") != std::string::npos ||
+                                  ev.json.find("\"deletionGracePeriodSeconds\"") != std::string::npos;
             std::string wake;
             {
                 kube32::osal::LockGuard guard(mu);

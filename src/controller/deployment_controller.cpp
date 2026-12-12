@@ -170,11 +170,9 @@ storage::Status DeploymentController::delete_pod(const PodView& pod, bool& termi
     const auto* spec = doc.get("spec");
     const std::string node = spec ? spec->get_string("nodeName", "") : "";
     auto* meta = doc.get_mut("metadata");
-    const std::string now = models::now_rfc3339();
-    terminating = !pod.terminal && !node.empty() && node != "<none>" && meta && !now.empty();
+    terminating = !pod.terminal && !node.empty() && node != "<none>" && meta;
     if (!terminating) return store_.remove(pod.key, version);
-    meta->set("deletionTimestamp", jstr(now));
-    meta->set("deletionGracePeriodSeconds", jnum(spec->get_int("terminationGracePeriodSeconds", 30)));
+    models::mark_deleting(*meta, models::pod_grace_period(spec));
     return store_.put_extended(pod.key, doc.to_string(), true, true, version);
 }
 
@@ -199,7 +197,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         v.key = key;
         v.ns = pm->get_string("namespace", "default");
         v.version = version ? version : std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
-        v.terminating = !pm->get_string("deletionTimestamp", "").empty();
+        v.terminating = models::deleting(pm);
         const auto* st = p.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
         v.terminal = phase == "Failed" || phase == "Succeeded";

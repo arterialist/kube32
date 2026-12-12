@@ -777,8 +777,7 @@ void Kubelet::sync_assigned_pods() {
             const uint32_t hash = labels_hash(e);
             if (!policies->pod_current(key, hash, pass)) policies->set_pod(key, hash, labels_from(e), pass);
         }
-        // Pods carrying a deletionTimestamp are to be stopped and then
-        // finalized by us
+        // Stop before acknowledging deletion, including before time sync.
         if (e.deleting) {
             terminating.push_back({std::string(e.namespace_name), std::string(e.name), std::string(e.uid)});
             return;

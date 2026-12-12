@@ -296,9 +296,7 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
             // scheduler completes it after the last active Pod goes away.
             if (!models::claim_deleting(doc)) {
                 auto* meta = doc.get_mut("metadata");
-                auto now = models::now_rfc3339();
-                if (!now.empty()) meta->set("deletionTimestamp", jstr(now));
-                meta->set("deletionGracePeriodSeconds", jnum(0));
+                models::mark_deleting(*meta, 0);
                 auto ps = store.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
                 if (write.retry(ps)) continue;
                 if (!ps.ok()) return store_failure(ps, plural, name);
@@ -1846,6 +1844,8 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
     const auto* spec = object.get("spec");
     if (spec && is_template) {
         const auto* tmpl = spec->get("template");
+        if (tmpl && models::deleting(tmpl->get("metadata")))
+            return "spec.template.metadata: cannot create a terminating Pod";
         spec = tmpl ? tmpl->get("spec") : nullptr;
     }
     if (!spec) {
@@ -1853,6 +1853,10 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
         return previous && *previous ? "spec with health probes cannot be removed" : "";
     }
     auto why = models::validate_pod_placement(*spec);
+    if (const auto* grace = spec->get("terminationGracePeriodSeconds"); grace && !grace->is_null()) {
+        if (!grace->is_number() || grace->num_val != models::pod_grace_period(spec))
+            why = "terminationGracePeriodSeconds must be a non-negative integer in range";
+    }
     models::PodVolume volume;
     if (why.empty()) why = models::parse_volume(*spec, volume);
     if (why.empty() && !old_volume && volume.managed() && !spec->get_string("nodeName").empty())
@@ -2355,6 +2359,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             }
             const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
+            const auto* prior_grace = meta ? meta->get("deletionGracePeriodSeconds") : nullptr;
+            const double grace_value = prior_grace && prior_grace->is_number() ? prior_grace->num_val : -1;
             std::shared_ptr<const models::ProbePlan> before_probes;
             models::PodVolume before_volume;
             models::VolumeBinding binding;
@@ -2390,9 +2396,12 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 target = std::move(replacement);
             }
             const auto* updated_meta = target.get("metadata");
+            const auto* new_grace = updated_meta ? updated_meta->get("deletionGracePeriodSeconds") : nullptr;
+            const bool grace_changed = new_grace && !new_grace->is_null()
+                ? (!new_grace->is_number() || grace_value < 0 || new_grace->num_val != grace_value) : grace_value >= 0;
             if (!updated_meta || updated_meta->get_string("name") != name || updated_meta->get_string("namespace", ns) != ns ||
-                updated_meta->get_string("deletionTimestamp") != deleting) {
-                return make_status(422, "Invalid", "Pod name, namespace and deletion timestamp are immutable");
+                grace_changed || updated_meta->get_string("deletionTimestamp") != deleting) {
+                return make_status(422, "Invalid", "Pod name, namespace and deletion fields are immutable");
             }
             if (updated_meta->get_string("uid") != uid || !identity_matches(updated_meta, uid, version))
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
@@ -2451,14 +2460,20 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
         return resp;
     } else if (req.method == HttpMethod::Delete) {
         if (match.category == RouteCategory::PodStatus) return make_status(405, "MethodNotAllowed", "Cannot delete Pod status");
-        uint64_t grace = 30;
+        // Values on the wire are uint32_t. Keep an omitted override
+        // distinct from a zero-grace DELETE and use the stored Pod's spec.
+        uint64_t grace = UINT64_MAX;
         models::JsonValue opts;
         std::string error;
         if (!req.body.empty() && (!models::parse_json(req.body, opts, error) || !opts.is_object()))
             return make_status(400, "BadRequest", "Expected a DeleteOptions object");
-        if (!query_uint(req.query_string, "gracePeriodSeconds", grace)) {
+        std::string requested;
+        if (query_param(req.query_string, "gracePeriodSeconds", requested)) {
+            if (!decimal_uint(requested, grace) || grace > UINT32_MAX)
+                return make_status(422, "Invalid", "Expected non-negative integer gracePeriodSeconds in range");
+        } else {
             if (const auto* seconds = opts.get("gracePeriodSeconds"); seconds && !seconds->is_null()) {
-                if (!seconds->is_number() || opts.get_int("gracePeriodSeconds", -1) < 0 ||
+                if (!seconds->is_number() || seconds->num_val < 0 || seconds->num_val > UINT32_MAX ||
                     seconds->num_val != static_cast<double>(opts.get_int("gracePeriodSeconds", -1)))
                     return make_status(422, "Invalid", "Expected non-negative integer gracePeriodSeconds");
                 grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds"));
@@ -2470,11 +2485,10 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
 }
 
-// Graceful deletion, as kube-apiserver does it: a pod bound to a node gets
-// metadata.deletionTimestamp and the kubelet finalizes it once the container
-// has stopped (grace period 0 or an unbound pod: removed now)
+// A bound Pod remains visible until its kubelet has stopped the container.
+// The grace field alone carries the intent if the board has no wall clock.
 HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string& key, std::string existing_json,
-                                      uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions) {
+                                      uint64_t existing_version, uint64_t requested_grace, const models::JsonValue* preconditions) {
     const std::string now = models::now_rfc3339();
     WriteTurn turn;
     std::string original_uid;
@@ -2490,6 +2504,7 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         if (uid != original_uid || !identity_matches(preconditions, uid, existing_version))
             return store_failure(storage::Status::VersionConflict(), "pods", name);
         const auto* spec = pdoc.get("spec");
+        const auto grace = requested_grace == UINT64_MAX ? models::pod_grace_period(spec) : requested_grace;
         const auto node_name = spec ? spec->get_string("nodeName") : "";
         const auto* status = pdoc.get("status");
         const auto phase = status ? status->get_string("phase") : "";
@@ -2498,21 +2513,20 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         // to count. On a board without UTC the zero grace field carries
         // the pending deletion until the controller releases the finalizer.
         const bool tracking = finished && models::job_tracking(*meta);
-        const bool remove = !tracking && (finished || !grace || node_name.empty() || node_name == "<none>" || now.empty());
+        const bool remove = !tracking && (finished || !grace || node_name.empty() || node_name == "<none>");
         uint64_t written = 0;
         std::string updated;
         storage::Status ps;
         if (remove) {
             ps = store_.remove(key, existing_version);
-        } else if (!meta->get_string("deletionTimestamp").empty() || (tracking && meta->get("deletionGracePeriodSeconds"))) {
+        } else if (models::deleting(meta)) {
             // A retried graceful DELETE must not finalize a running Pod.
             HttpResponse resp;
             resp.status_code = 200;
             resp.body = std::move(existing_json);
             return resp;
         } else {
-            if (!now.empty()) meta->set("deletionTimestamp", jstr(now));
-            meta->set("deletionGracePeriodSeconds", jnum(tracking ? 0 : static_cast<double>(grace)));
+            models::mark_deleting(*meta, tracking ? 0 : grace, now);
             updated = pdoc.to_string();
             ps = store_.put_extended(key, updated, true, true, existing_version, &written);
         }
@@ -4053,7 +4067,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
             t_request->dry_run = true;
         }
     }
-    uint32_t grace = 30;
+    uint32_t grace = models::pod_grace_period(pod.get("spec"));
     if (const auto* g = opts ? opts->get("gracePeriodSeconds") : nullptr; g && !g->is_null()) {
         if (!g->is_number() || !(g->num_val >= 0 && g->num_val <= UINT32_MAX) || static_cast<uint32_t>(g->num_val) != g->num_val)
             return make_status(422, "Invalid", "deleteOptions.gracePeriodSeconds must be a non-negative integer in range");
@@ -4073,7 +4087,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     const models::JsonValue* st = pod.get("status");
     const models::JsonValue* spec = pod.get("spec");
     if (!uid.empty() && st && spec && !spec->get_string("nodeName", "").empty() && st->get_string("phase", "") == "Running" &&
-        meta->get_string("deletionTimestamp", "").empty() && runtime::static_migration_blockers(json).empty()) {
+        !models::deleting(meta) && runtime::static_migration_blockers(json).empty()) {
         const std::string id = osal::Sha256::hex(osal::Sha256::of(uid.data(), uid.size())).substr(0, 20);
         const std::string ck = name.substr(0, 42) + "-" + id;
         const std::string ck_key = models::str_cat({models::kCheckpointPrefix, ns, "/", ck});

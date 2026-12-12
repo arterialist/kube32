@@ -511,7 +511,24 @@ def exercise(control, worker, cp, monitor, partitions):
         return not int(inventory.split("/")[1], 16) & 1 and ready(request(PODS + "/pin-owner"))
 
     wait_for("C3 heartbeat to reflect GPIO 0 ownership", holding_pin, control, worker)
-    request(PODS + "/pin-owner", "DELETE")
+    # With the worker disconnected it cannot have stopped its task. Even
+    # a control plane still waiting for UTC must retain the old binding.
+    owner = PODS + "/pin-owner"
+    worker_link(monitor, False)
+    try:
+        request(owner, "DELETE")
+        stopping = request(owner)
+        meta = stopping["metadata"]
+        if (meta["uid"] != first["metadata"]["uid"] or stopping["spec"].get("nodeName") != node
+                or meta.get("deletionGracePeriodSeconds") != 1):
+            raise RuntimeError(f"Lost the terminating C3 owner: {meta}")
+        request(owner, "DELETE")
+        if request(PODS + "/pin-next")["spec"].get("nodeName"):
+            raise RuntimeError("Reassigned GPIO 0 before the C3 stopped the original task")
+        if not meta.get("deletionTimestamp"):
+            print("S3 retained a terminating C3 binding without UTC", flush=True)
+    finally:
+        worker_link(monitor, True)
 
     def transferred():
         current = request(PODS + "/pin-next")

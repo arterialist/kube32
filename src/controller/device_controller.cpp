@@ -140,7 +140,7 @@ void add_subscriptions(const std::string& json, std::set<std::string>& out) {
     const models::JsonValue* meta = pod.get("metadata");
     const models::JsonValue* st = pod.get("status");
     const std::string phase = st ? st->get_string("phase", "") : "";
-    if (!meta || !meta->get_string("deletionTimestamp", "").empty() || phase == "Succeeded" || phase == "Failed") return;
+    if (!meta || models::deleting(meta) || phase == "Succeeded" || phase == "Failed") return;
     const models::JsonValue* ann = meta->get("annotations");
     const std::string topics = ann ? ann->get_string(models::kAnnotationEventTopics, "") : "";
     // Topics are separated by commas or whitespace, as the kubelet reads them
@@ -282,7 +282,7 @@ void DeviceController::reconcile(uint64_t now) {
     // the pods that subscribe to device.<name> topics (Device names in `subscribed`)
     std::map<std::string, PodView> pods;
     std::set<std::string> subscribed;
-    store_.visit(kPodPrefix, [&](const std::string& k, const std::string& json) {
+    store_.visit_versioned(kPodPrefix, [&](const std::string& k, const std::string& json, uint64_t version) {
         if (subscribes_to_devices(json)) add_subscriptions(json, subscribed);
         if (k.size() < 8 || k.compare(k.size() - 7, 7, kPodSuffix) != 0) return true;
         models::JsonValue p;
@@ -292,9 +292,10 @@ void DeviceController::reconcile(uint64_t now) {
         v.owner_uid = device_owner(p);
         if (v.owner_uid.empty()) return true;
         v.key = k;
+        v.version = version;
         v.json = json;
         const models::JsonValue* meta = p.get("metadata");
-        v.terminating = meta && !meta->get_string("deletionTimestamp", "").empty();
+        v.terminating = models::deleting(meta);
         const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
         v.hash = ann ? ann->get_string(kSpecAnnotation, "") : "";
         const models::JsonValue* st = p.get("status");
@@ -328,19 +329,19 @@ void DeviceController::reconcile(uint64_t now) {
 
     // Pods and Services whose Device is gone go with it
     for (const auto& kv : pods) {
-        if (!live.count(kv.second.owner_uid) && !kv.second.terminating) delete_pod(kv.second.key, kv.second.json);
+        if (!live.count(kv.second.owner_uid) && !kv.second.terminating) delete_pod(kv.second);
     }
-    std::vector<std::string> orphans;
-    store_.visit(kServicePrefix, [&](const std::string& key, const std::string& json) {
+    std::vector<std::pair<std::string, uint64_t>> orphans;
+    store_.visit_versioned(kServicePrefix, [&](const std::string& key, const std::string& json, uint64_t version) {
         if (json.find("\"Device\"") == std::string::npos) return true;
         models::JsonValue s;
         std::string err;
         if (!models::parse_json(json, s, err) || !s.is_object()) return true;
         const std::string owner = device_owner(s);
-        if (!owner.empty() && !live.count(owner)) orphans.push_back(key);
+        if (version && !owner.empty() && !live.count(owner)) orphans.emplace_back(key, version);
         return true;
     });
-    for (const auto& key : orphans) store_.remove(key);
+    for (const auto& [key, version] : orphans) store_.remove(key, version);
     for (auto it = retries_.begin(); it != retries_.end();) {
         it = live.count(it->first) ? std::next(it) : retries_.erase(it);
     }
@@ -526,7 +527,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
 
     std::string why;
     if (!models::parse_device_spec(doc.get("spec"), d.spec, why)) {
-        if (pod && !pod->terminating) delete_pod(pod->key, pod->json);
+        if (pod && !pod->terminating) delete_pod(*pod);
         finish("Failed", why);
         return;
     }
@@ -543,7 +544,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     // A discovered part the node no longer finds: no driver until it is back
     const bool gone = part == nullptr || (!part->driver.empty() && part->driver != d.spec.driver->name);
     if (d.discovered && d.spec.has_i2c && node && node->reported && gone) {
-        if (pod && !pod->terminating) delete_pod(pod->key, pod->json);
+        if (pod && !pod->terminating) delete_pod(*pod);
         const std::string message = "node " + d.node + " no longer finds the part at " + models::i2c_location_text(d.spec.i2c);
         if (old_phase != "Absent") event(d, "Absent", message, true);
         finish("Absent", message);
@@ -569,7 +570,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
         uint64_t last = 0;
         if (!in_use(d, pod, has_subscriber, now, last)) {
             if (pod && !pod->terminating) {
-                delete_pod(pod->key, pod->json);
+                delete_pod(*pod);
                 event(d, "Idle", "not used for " + std::to_string(d.spec.idle_seconds) + " s: deleted driver pod " + pod_name, false);
             }
             retries_.erase(d.uid);
@@ -607,7 +608,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
         return;
     }
     if (pod->hash != hash) {
-        delete_pod(pod->key, pod->json);
+        delete_pod(*pod);
         event(d, "Replacing", "Device changed: replacing driver pod " + pod_name, false);
         finish("Pending", "replacing driver pod " + pod_name);
         return;
@@ -621,14 +622,14 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
         models::JsonValue want = d.labels;
         set_str(want, models::kLabelDevice, d.name);
         set_str(want, models::kLabelDriver, d.spec.driver->name);
-        if (!plabels || plabels->to_string() != want.to_string()) update_pod_labels(pod->key, want);
+        if (!plabels || plabels->to_string() != want.to_string()) update_pod_labels(*pod, want);
     }
     if (pod->phase == "Failed" || pod->phase == "Succeeded") {
         Retry& r = retries_[d.uid];
         if (r.delay_ms == 0) r.delay_ms = config_.failed_retry_ms;
         if (r.since == 0) r.since = now;
         if (now - r.since >= r.delay_ms) {
-            delete_pod(pod->key, pod->json);
+            delete_pod(*pod);
             event(d, "Replacing", "replacing failed driver pod " + pod_name, true);
             r.since = 0;
             r.delay_ms = std::min<uint64_t>(r.delay_ms * 2, config_.failed_retry_max_ms);
@@ -813,36 +814,30 @@ void DeviceController::ensure_service(const DeviceView& d, std::string& message)
     }
 }
 
-void DeviceController::delete_pod(const std::string& key, const std::string& json) {
-    // As the API's DELETE: graceful when a kubelet runs it
+void DeviceController::delete_pod(const PodView& pod) {
+    // Never stop or overwrite a different driver that took the same name.
+    if (!pod.version || pod.terminating) return;
     models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) { store_.remove(key); return; }
-    const models::JsonValue* spec = doc.get("spec");
-    const std::string node = spec ? spec->get_string("nodeName", "") : "";
-    models::JsonValue* meta = doc.get_mut("metadata");
-    const std::string now = models::now_rfc3339();
-    if (!node.empty() && meta && meta->get_string("deletionTimestamp", "").empty() && !now.empty()) {
-        set_str(*meta, "deletionTimestamp", now);
-        set_num(*meta, "deletionGracePeriodSeconds", 30);
-        store_.put(key, doc.to_string(), true);
-    } else if (!meta || meta->get_string("deletionTimestamp", "").empty()) {
-        store_.remove(key);
+    std::string error;
+    if (!models::parse_json(pod.json, doc, error)) return;
+    const auto* spec = doc.get("spec");
+    const auto node = spec ? spec->get_string("nodeName") : "";
+    if (node.empty() || node == "<none>") {
+        store_.remove(pod.key, pod.version);
+    } else if (auto* meta = doc.get_mut("metadata")) {
+        models::mark_deleting(*meta, models::pod_grace_period(spec));
+        store_.put_extended(pod.key, doc.to_string(), true, true, pod.version);
     }
 }
 
-bool DeviceController::update_pod_labels(const std::string& key, const models::JsonValue& labels) {
-    std::string json;
-    uint64_t version = 0;
-    if (!store_.get_extended(key, json, &version).ok()) return false;
+bool DeviceController::update_pod_labels(const PodView& pod, const models::JsonValue& labels) {
     models::JsonValue doc;
     std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    models::JsonValue* meta = doc.get_mut("metadata");
+    if (!pod.version || !models::parse_json(pod.json, doc, err)) return false;
+    auto* meta = doc.get_mut("metadata");
     if (!meta) return false;
     meta->set("labels", labels);
-    // Over the version read: a status the kubelet wrote meanwhile is kept, the next pass tries again
-    return store_.put_extended(key, doc.to_string(), true, true, version, nullptr).ok();
+    return store_.put_extended(pod.key, doc.to_string(), true, true, pod.version).ok();
 }
 
 void DeviceController::write_status(const std::string& key, const models::JsonValue& status) {

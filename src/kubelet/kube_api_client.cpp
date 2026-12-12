@@ -701,7 +701,13 @@ public:
                     if (k == "deletionTimestamp") {
                         std::string_view v;
                         if (!string(v)) return false;
-                        e.deleting = !v.empty();
+                        e.deleting |= !v.empty();
+                        return true;
+                    }
+                    if (k == "deletionGracePeriodSeconds") {
+                        std::string_view v;
+                        if (!raw(v)) return false;
+                        e.deleting |= !v.empty() && v.front() >= '0' && v.front() <= '9';
                         return true;
                     }
                     return skip();
@@ -926,7 +932,7 @@ bool KubeApiClient::for_each_node_pod(mem::FunctionRef<void(const PodListEntry&)
         e.uid = pod.uid;
         e.node_name = pod.node_name;
         e.phase = pod.phase;
-        e.deleting = !pod.deletion_timestamp.empty();
+        e.deleting = pod.deleting();
         e.manifest = item.second;
         if (e.manifest.find("NodeNotReady") != std::string_view::npos) {
             PodListEntry scanned;

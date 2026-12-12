@@ -713,7 +713,7 @@ private:
             // removes them when the node goes away
             bool is_daemon = models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset", "") == "true");
             if (is_daemon && !assigned_node.empty() && assigned_node != "<none>") return true;
-            if (meta && !meta->get_string("deletionTimestamp", "").empty()) return true; // being torn down
+            if (models::deleting(meta)) return true;
             const auto* status = doc.get("status");
             const std::string phase = status ? status->get_string("phase", "") : "";
             if (phase == "Succeeded" || phase == "Failed") return true;
@@ -784,6 +784,7 @@ private:
         if (!models::parse_json(in_out_pod_json, pod_doc, err) || !pod_doc.is_object()) {
             return {false, "", "Invalid pod manifest"};
         }
+        if (models::deleting(pod_doc.get("metadata"))) return {false, "", "Pod is terminating"};
 
         const auto* pod_spec = pod_doc.get("spec");
         std::unique_ptr<controller::LocalVolume> volume;
