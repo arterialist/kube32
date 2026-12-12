@@ -42,7 +42,7 @@ Build the ESP32-S3 firmware image:
 pio run -e esp32s3
 ```
 
-The pre-build script `tools/pio_embed.py` generates `src/embedded/embedded_blobs_esp.cpp` from `images/`. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/esp32s3/`. `partitions.csv` uses two 3.25 MiB (`0x340000`) A/B OTA slots (`ota_0`, `ota_1`) on 8 MB ESP32-S3 flash; `partitions-coreboard.csv` uses two 5 MiB slots on 16 MB ESP32-S31 flash, and `partitions-kit.csv` (ESP-Mosaico) preserves the factory first 2 MiB with two 5 MiB slots starting at `0x210000`.
+The pre-build script `tools/pio_embed.py` generates `generated/embedded_blobs.cpp` under each environment’s build directory. [Select modules](docs/firmware-updates.md#choose-the-modules-on-a-board) with `KUBE32_EMBED_IMAGES` to test boards with different firmware. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/esp32s3/`. `partitions.csv` uses two 3.25 MiB (`0x340000`) A/B OTA slots (`ota_0`, `ota_1`) on 8 MB ESP32-S3 flash; `partitions-coreboard.csv` uses two 5 MiB slots on 16 MB ESP32-S31 flash, and `partitions-kit.csv` (ESP-Mosaico) preserves the factory first 2 MiB with two 5 MiB slots starting at `0x210000`.
 
 A plain ESP-IDF build works too, from an environment set up by ESP-IDF's `export.sh`. The build directory holds its own `sdkconfig`, so one checkout can build several targets:
 

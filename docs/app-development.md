@@ -517,7 +517,7 @@ The kubelet resolves `spec.containers[0].image` in this order:
 
 1. `wasm://blob/<name>` parses the module in place from the node's flash [blob store](storage.md#blobs): the module's bytes take no pod memory.
 2. `wasm://sd/<name>[:<tag>]` reads `<card>/kube32/images/<name>[-<tag>].wasm` (up to 256 KiB without PSRAM, 2 MiB with PSRAM).
-3. Any other image reference is looked up in the firmware's embedded registry by its key (the last path component before `:`).
+3. `wasm://embedded/<name>` and `embedded/<name>` look up a module in firmware. A SHA-256 pin must match. Legacy names use the last path component before `:`. `wasm://inline/` and `inline/` skip the registry.
 4. Otherwise, a pod with `kube32.io/wasm-sha256` gets the module the API server keeps under that digest (an inline image, below), from `GET /apis/kube32.io/v1/images/<sha256>`. The kubelet checks the bytes against the digest.
 
 ### Inline image (`kube32 deploy`)
@@ -577,7 +577,7 @@ embedded <repo>/images/counter.wasm (6,400 bytes)
 image: wasm://embedded/counter:v1
 ```
 
-Rebuild the firmware with `pio run -e esp32s3`, or reconfigure and build the host simulator with `cmake -S . -B build && cmake --build build`.
+Rebuild the firmware with `pio run -e esp32s3`, or reconfigure and build the host simulator with `cmake -S . -B build && cmake --build build`. Include `counter` if you [select modules at build time](firmware-updates.md#choose-the-modules-on-a-board). To run the same bytes across boards with different firmware, [pin the module by digest](architecture/scheduler.md#place-pods-by-embedded-image).
 
 ---
 

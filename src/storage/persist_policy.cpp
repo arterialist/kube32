@@ -1,5 +1,6 @@
 #include "storage/persist_policy.hpp"
 #include "models/kube_models.hpp"
+#include "models/image.hpp"
 #include "models/peripherals.hpp"
 #include "models/volume.hpp"
 
@@ -56,6 +57,7 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
     }
     if (const models::JsonValue* spec = doc.get("spec")) h = fnv(h, spec->to_string());
     const models::JsonValue* st = doc.get("status");
+    h = models::hash_images(h, st);
     const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
     if (conds && conds->is_array()) {
         for (const auto& c : conds->arr_val) {

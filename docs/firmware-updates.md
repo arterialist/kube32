@@ -7,6 +7,18 @@ kube32 firmware push .pio/build/esp32s3/firmware.bin
 kube32 firmware rollout
 ```
 
+## Choose the modules on a board
+
+By default each firmware build includes every `images/*.wasm` module and every bundle under `images/web/`. To save flash on a board that only serves echo requests and reports chip temperature, select the two modules by filename without the extension.
+
+```sh
+KUBE32_EMBED_IMAGES=echo,driver-chip-temp pio run -e esp32s3
+```
+
+With ESP-IDF use `idf.py -B build-sensor -DKUBE32_EMBED_IMAGES=echo,driver-chip-temp build` in a build configured for the target. With the host simulator use `cmake -S . -B build-sensor -DKUBE32_EMBED_IMAGES=echo,driver-chip-temp` and `cmake --build build-sensor`. CMake remembers the setting in that build directory. Set it to `all` to reset it.
+
+Each selected module includes its matching `images/web/<name>/` bundle. Check any `StaticBundle` routes before trimming the control plane's build. `none` leaves out all modules and bundles, while inline, SD and blob images still work. A misspelled module name fails the build. After updating a board, [inspect its image list](architecture/scheduler.md#place-pods-by-embedded-image) before retiring the last board with an older module.
+
 ## Fleet compatibility
 
 Each rollout carries one image. Before assigning it to the first worker, the controller checks the reported update capacity of every selected Node that needs the image. On an ESP32 control plane the controller also compares the ESP-IDF chip targets. The rollout fails with the incompatible node in `status.node` and an explanation in `status.message`.

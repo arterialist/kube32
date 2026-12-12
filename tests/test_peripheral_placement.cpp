@@ -1,5 +1,6 @@
 // Board placement contracts shared by the scheduler and the kubelet.
 #include "api/route_handler.hpp"
+#include "embedded/embedded_blobs.hpp"
 #include "hal/capability_firewall.hpp"
 #include "kubelet/node_status_reporter.hpp"
 #include "mem/monotonic_arena.hpp"
@@ -227,6 +228,9 @@ void concurrent_claims() {
 } // namespace
 
 int main() {
+    size_t n = 0;
+    const auto* images = embedded::images(n);
+    runtime::ImageRegistry::instance().add_all(images, n);
     profile_and_pad_map();
     bound_and_reported();
     bus_routes_and_shared_devices();

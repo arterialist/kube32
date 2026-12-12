@@ -180,7 +180,9 @@ size_t estimate_pod_memory(const uint8_t* wasm, size_t len, uint32_t memory_limi
 // store, which the pod holds in its memory. The scheduler adds it to the
 // pod's requests, as Kubernetes does with a RuntimeClass's overhead.
 // Returns the overhead.
-size_t set_pod_overhead(models::JsonValue& pod);
+// A worker-only firmware module is memory mapped too. Its reported length
+// estimates compiled code when the control plane cannot parse its bytes.
+size_t set_pod_overhead(models::JsonValue& pod, size_t remote_embedded_bytes = 0);
 
 // The operand stack a compiled module can need at most: the deepest chain of
 // calls, each frame as large as wasm3 compiled it, an indirect call reaching

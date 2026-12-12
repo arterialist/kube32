@@ -363,6 +363,8 @@ def exercise(board, initial, upgrade):
     board.boot()
     node = board.join_wifi()
     node_path = "/api/v1/nodes/" + node["name"]
+    module = (Path(__file__).resolve().parents[2] / "images" / "echo.wasm").read_bytes()
+    pinned = "embedded/echo@sha256:" + hashlib.sha256(module).hexdigest()
     if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
         raise RuntimeError("Unexpected initial firmware")
     interrupt_guest(board)
@@ -383,16 +385,21 @@ def exercise(board, initial, upgrade):
     }, expected=201)
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
-        "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+        "spec": {"containers": [{"name": "echo", "image": pinned,
                                  "startupProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 1},
                                  "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080},
                                                     "periodSeconds": 1, "successThreshold": 2}}]},
     }, expected=201)
 
     def check_pod():
+        images = board.request(node_path)["status"]["images"]
+        if not any(pinned in image["names"] and image["sizeBytes"] == len(module) for image in images):
+            raise RuntimeError("The board did not register its embedded echo image")
         current = board.wait("the original Wasm Pod", PODS + "/echo", ready)
         if current["metadata"]["uid"] != pod["metadata"]["uid"] or current["spec"]["nodeName"] != node["name"]:
             raise RuntimeError("The S3 lost the Pod or its binding")
+        if current["status"]["containerStatuses"][0]["imageID"] != pinned.split("@")[1]:
+            raise RuntimeError("The S3 loaded different module bytes after reboot")
         resources = current["spec"]["containers"][0]["resources"]
         if resources["requests"]["memory"] != "32Ki" or resources["limits"]["memory"] != "64Ki":
             raise RuntimeError(f"The S3 lost the default memory request or limit: {resources}")

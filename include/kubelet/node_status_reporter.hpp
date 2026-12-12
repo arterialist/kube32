@@ -92,6 +92,7 @@ class NodeStatusReporter {
 public:
     // Includes the worker's peripheral masks, firmware and condition times.
     static constexpr size_t kRegistrationBufBytes = 2496;
+    static size_t registration_buffer_bytes();
     static constexpr size_t kHeartbeatBufBytes = 1664;
 
     explicit NodeStatusReporter(const std::string& node_name, const std::string& node_ip, bool control_plane = false);

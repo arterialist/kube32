@@ -27,13 +27,8 @@ set(WASM3_SRCS
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     idf_build_get_property(kube32_python PYTHON)
     set(kube32_root ${CMAKE_CURRENT_LIST_DIR}/..)
-    execute_process(COMMAND ${kube32_python} ${kube32_root}/tools/embed_assets.py --esp
-                    WORKING_DIRECTORY ${kube32_root} RESULT_VARIABLE kube32_embed_rc)
-    if(NOT kube32_embed_rc EQUAL 0)
-        message(FATAL_ERROR "tools/embed_assets.py failed")
-    endif()
-    file(GLOB_RECURSE kube32_image_files CONFIGURE_DEPENDS ${kube32_root}/images/*)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${kube32_root}/tools/embed_assets.py ${kube32_image_files})
+    include(${kube32_root}/cmake/kube32_images.cmake)
+    kube32_images("${kube32_root}" "${kube32_python}")
 endif()
 
 set(KUBE32_APP_SRCS
@@ -104,6 +99,7 @@ set(KUBE32_APP_SRCS
     models/daemonset.cpp
     models/job.cpp
     models/finalizers.cpp
+    models/image.cpp
     models/cronjob.cpp
     models/probe.cpp
     models/volume.cpp
@@ -156,7 +152,7 @@ set(KUBE32_APP_SRCS
     app/pod_checkpoint_api.cpp
     app/console_relay.cpp
     app/improv_serial.cpp
-    embedded/embedded_blobs_esp.cpp
+    ${CMAKE_BINARY_DIR}/generated/embedded_blobs.cpp
     scheduler/scheduler.cpp
     scheduler/peripheral_placement.cpp
     scheduler/topology.cpp

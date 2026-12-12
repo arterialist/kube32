@@ -151,6 +151,7 @@ else()
         src/models/daemonset.cpp
         src/models/job.cpp
         src/models/finalizers.cpp
+        src/models/image.cpp
         src/models/cronjob.cpp
         src/models/probe.cpp
         src/models/volume.cpp
@@ -267,15 +268,8 @@ else()
     # Embedded images (images/*.wasm) and static bundles (images/web/<bundle>/)
     # are turned into a generated source so the host simulator serves the same
     # bytes as the firmware.
-    file(GLOB KUBE32_EMBED_INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/images/*.wasm)
-    file(GLOB_RECURSE KUBE32_EMBED_BUNDLE_INPUTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/images/web/*)
-    list(APPEND KUBE32_EMBED_INPUTS ${KUBE32_EMBED_BUNDLE_INPUTS})
-    add_custom_command(
-        OUTPUT ${CMAKE_BINARY_DIR}/generated/embedded_blobs.cpp
-        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_assets.py --host-out ${CMAKE_BINARY_DIR}/generated
-        DEPENDS ${KUBE32_EMBED_INPUTS} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_assets.py
-        COMMENT "Embedding Wasm images and web assets"
-    )
+    include(cmake/kube32_images.cmake)
+    kube32_images("${CMAKE_CURRENT_SOURCE_DIR}" python3)
 
     # Build identity for GET /version (commit, tree state, build time). The
     # header is regenerated when a source file or the git checkout changes.
@@ -416,6 +410,10 @@ else()
     )
     target_link_libraries(test_scheduler PRIVATE kube32_core)
     add_test(NAME test_scheduler COMMAND test_scheduler)
+
+    add_executable(test_image_placement tests/test_image_placement.cpp)
+    target_link_libraries(test_image_placement PRIVATE kube32_core)
+    add_test(NAME test_image_placement COMMAND test_image_placement)
 
     add_executable(test_topology tests/test_topology.cpp)
     target_link_libraries(test_topology PRIVATE kube32_core)

@@ -1,4 +1,5 @@
 #include "runtime/image_registry.hpp"
+#include "models/image.hpp"
 #include "storage/blob_store.hpp"
 #include "runtime/pod_memory_pool.h"
 
@@ -42,8 +43,13 @@ std::string ImageRegistry::normalize_key(const std::string& image_ref) {
 const EmbeddedImage* ImageRegistry::resolve(const std::string& image_ref, std::string* out_key) const {
     std::string key = normalize_key(image_ref);
     if (out_key) *out_key = key;
+    if (image_ref.rfind("wasm://inline/", 0) == 0 || image_ref.rfind("inline/", 0) == 0) return nullptr;
+    const models::EmbeddedReference ref(image_ref);
+    if (!ref.valid) return nullptr;
     for (const auto& img : images_) {
-        if (key == img.name) return &img;
+        if (key != img.name) continue;
+        if (ref.pinned() && (!img.sha256 || ref.digest != img.sha256)) return nullptr;
+        return &img;
     }
     return nullptr;
 }

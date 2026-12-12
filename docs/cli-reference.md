@@ -214,10 +214,11 @@ python3 tools/tessera_loadtest.py http://<control-plane-address> --clients 4 --s
 `tools/embed_assets.py` compiles `images/*.wasm` into `EmbeddedImage` entries keyed by file stem, and `images/web/<bundle>/<path>[.gz]` into `EmbeddedAsset` entries for `StaticBundle` ingress backends and `k32_resp_asset`:
 
 ```
-tools/embed_assets.py --host-out build/generated
-tools/embed_assets.py --esp
+python3 tools/embed_assets.py --host-out build/generated
+python3 tools/embed_assets.py --host-out build/generated --images echo,driver-chip-temp
 ```
 
-- `--host-out <dir>` writes `<dir>/embedded_blobs.cpp` for CMake host builds.
-- `--esp` writes `src/embedded/embedded_blobs_esp.cpp` and `src/embedded/embedded_files.cmake`; PlatformIO invokes it via `tools/pio_embed.py`.
+- `--host-out <dir>` writes `<dir>/embedded_blobs.cpp`. PlatformIO, ESP-IDF and host builds each generate their own table under the build directory.
+- `--images` accepts `all` (default), `none` or a comma-separated list of module names. For a firmware build, [set `KUBE32_EMBED_IMAGES`](firmware-updates.md#choose-the-modules-on-a-board).
+- The legacy `--esp` option writes `src/embedded/embedded_blobs_esp.cpp` and `src/embedded/embedded_files.cmake` for manual use.
 - Files ending in `.gz` are served at `/<path>` with `Content-Encoding: gzip`.

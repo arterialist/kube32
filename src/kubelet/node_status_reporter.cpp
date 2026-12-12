@@ -1,6 +1,7 @@
 #include "kubelet/node_status_reporter.hpp"
 #include "wasm3.h"
 #include "runtime/pod_memory_pool.h"
+#include "runtime/image_registry.hpp"
 #include "osal/system.hpp"
 #include "hal/capability_firewall.hpp"
 #include "hal/sd_card.hpp"
@@ -127,6 +128,7 @@ NodeTelemetry NodeStatusReporter::collect_telemetry() const {
 static const char* const kOptionalResources[] = {
     "esp.io/gpio", "esp32.io/gpio", "esp.io/i2c", "esp32.io/i2c", "esp.io/uart", "esp32.io/uart",
     "esp.io/adc", "esp32.io/adc", "esp.io/rmt-tx", "esp32.io/rmt-tx", "esp.io/rmt-rx", "esp32.io/rmt-rx",
+    "esp.io/psram", "esp32.io/psram",
     "hardware.kube32.io/ipc", "hardware.kube32.io/tft-display", "hardware.kube32.io/keyboard",
     "hardware.kube32.io/speaker", "hardware.kube32.io/chip-temp", "hardware.kube32.io/sd", "hardware.kube32.io/microphone",
     "hardware.kube32.io/touch", "hardware.kube32.io/led", "hardware.kube32.io/camera", "hardware.kube32.io/interact",
@@ -369,6 +371,24 @@ void NodeStatusReporter::append_registration(Out& json, const NodeTelemetry& tel
     append_ready_condition(json, telemetry);
     append_firmware_condition(json, telemetry);
     json += "],";
+    // An empty list is authoritative. Older firmware omitted the field.
+    // Inventory changes only at boot, so it never rides on a heartbeat.
+    json += "\"images\":[";
+    bool first_image = true;
+    for (const auto& image : runtime::ImageRegistry::instance().inventory()) {
+        if (!first_image) json += ",";
+        first_image = false;
+        json += "{\"names\":[\"embedded/";
+        json += image.name;
+        if (image.sha256) {
+            json += "@sha256:";
+            json += image.sha256;
+        }
+        json += "\"],\"sizeBytes\":";
+        append_uint(json, image.len);
+        json += "}";
+    }
+    json += "],";
     // No address until the board has one: 0.0.0.0 is nobody's address
     if (!node_ip_.empty() && node_ip_ != "0.0.0.0") {
         json += "\"addresses\":[{\"type\":\"InternalIP\",\"address\":\"";
@@ -405,9 +425,22 @@ void NodeStatusReporter::append_registration(Out& json, const NodeTelemetry& tel
     json += "}}}";
 }
 
+size_t NodeStatusReporter::registration_buffer_bytes() {
+    // A re-registration patch also clears every missing resource in
+    // capacity and allocatable. Reserve for both maps before the heap
+    // fragments, even on a board with no peripherals.
+    size_t bytes = kRegistrationBufBytes;
+    for (const char* resource : kOptionalResources)
+        bytes += 2 * (8 + std::strlen(resource)); // ,"name":null
+    // Include the delimiters and a ten-digit module length.
+    for (const auto& image : runtime::ImageRegistry::instance().inventory())
+        bytes += 50 + std::strlen(image.name) + (image.sha256 ? 72 : 0);
+    return bytes;
+}
+
 std::string NodeStatusReporter::build_registration_json(const NodeTelemetry& telemetry, bool as_patch) const {
     std::string json;
-    json.reserve(1024);
+    json.reserve(registration_buffer_bytes());
     append_registration(json, telemetry, as_patch);
     return json;
 }

@@ -8,6 +8,7 @@
 #include "net/network_policy.hpp"
 #include "osal/thread.hpp"
 #include "osal/mutex.hpp"
+#include "osal/sha256.hpp"
 
 #include <algorithm>
 #include <string>
@@ -42,6 +43,8 @@ struct LocalPodRecord {
     std::string namespace_name;
     std::string container_name;
     std::string image;
+    osal::Sha256::Digest image_digest{};
+    bool has_image_digest{false};
     PodExecutionPhase execution_phase{PodExecutionPhase::Pending};
     std::string restart_policy{"Always"};    // spec.restartPolicy
     uint32_t restart_count{0};               // containers restarted so far (status restartCount)
@@ -311,7 +314,7 @@ private:
     ConditionClock firmware_clock_;
     // The Node object is written here, allocated at start while the heap is
     // whole: re-registering must work when the heap is fragmented
-    static constexpr size_t kRegistrationBufBytes = NodeStatusReporter::kRegistrationBufBytes;
+    size_t registration_bytes_{0};
     std::unique_ptr<char[]> registration_buf_;
     std::atomic<uint64_t> last_sync_ok_ms_{0};     // end of the last pod sync pass that listed pods
     // config_.api_server_host and api_server_port change in set_api_server

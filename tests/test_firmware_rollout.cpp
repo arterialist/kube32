@@ -14,6 +14,7 @@
 #include "api/firmware_api.hpp"
 #include "api/http_server.hpp"
 #include "controller/firmware_rollout_controller.hpp"
+#include "embedded/embedded_blobs.hpp"
 #include "hal/firmware_slots.hpp"
 #include "kubelet/kubelet.hpp"
 #include "kubelet/node_status_reporter.hpp"
@@ -60,7 +61,7 @@ void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32;
 
-static const uint16_t kPort = 18720;
+static uint16_t server_port;
 static const size_t kSlot = 1024 * 1024;
 
 // An image as esptool writes it: magic byte, the version marker in its
@@ -100,7 +101,7 @@ static Reply http(const std::string& method, const std::string& path, const std:
                   const std::string& content_type = "application/json") {
     osal::Socket s;
     Reply r;
-    if (!s.create(osal::SocketType::Tcp) || !s.connect("127.0.0.1", kPort, 2000)) return r;
+    if (!s.create(osal::SocketType::Tcp) || !s.connect("127.0.0.1", server_port, 2000)) return r;
     s.set_timeout(10000, 10000);
     std::string head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + content_type +
                        "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
@@ -290,7 +291,7 @@ struct Node {
     hal::FirmwareInfo builtin;
     std::shared_ptr<hal::FileFirmwareSlots> slots{};
     std::unique_ptr<kubelet::Kubelet> kubelet{};
-    uint16_t api_port{kPort};
+    uint16_t api_port{server_port};
     uint32_t confirm_timeout_ms{20000};
     int boots{0};
 };
@@ -393,6 +394,9 @@ static void create_rollout(const std::string& sha) {
 // firmware annotation and the longest condition message, still fit the
 // kubelet's fixed buffers, including times when the wall clock is set.
 static void test_node_documents_fit() {
+    size_t count = 0;
+    const auto* images = embedded::images(count);
+    runtime::ImageRegistry::instance().add_all(images, count);
     kubelet::NodeStatusReporter r("esp32-a1b2c3", "192.168.4.2", false);
     r.set_labels({{"kube32.io/board", "cardputer"}, {"i2c.kube32.io/0x76", "bus-0"}, {"i2c.kube32.io/0x28", "bus-0"}});
     r.set_kubelet_port(7000);
@@ -409,13 +413,16 @@ static void test_node_documents_fit() {
     std::memset(t.firmware_message, 'x', sizeof(t.firmware_message) - 1);
     t.firmware_message[sizeof(t.firmware_message) - 1] = 0;
     t.heartbeat_unix_ms = t.ready_transition_unix_ms = t.memory_pressure_transition_unix_ms = t.firmware_transition_unix_ms = 1793620800000;
-    char reg[kubelet::NodeStatusReporter::kRegistrationBufBytes], hb[kubelet::NodeStatusReporter::kHeartbeatBufBytes];
-    mem::FixedText reg_text(reg), hb_text(hb);
+    std::vector<char> reg(r.registration_buffer_bytes());
+    char hb[kubelet::NodeStatusReporter::kHeartbeatBufBytes];
+    mem::FixedText reg_text(reg.data(), reg.size()), hb_text(hb);
     const bool reg_fits = r.write_registration_json(reg_text, t);
     const bool hb_fits = r.write_heartbeat_patch_json(hb_text, t, false);
-    std::cout << "[node] registration " << r.build_registration_json(t).size() << " bytes, heartbeat "
+    std::cout << "[node] registration " << r.build_registration_json(t).size() << " bytes, patch "
+              << r.build_registration_json(t, true).size() << " of " << reg.size() << " bytes, heartbeat "
               << r.build_heartbeat_patch_json(t, false).size() << " bytes" << std::endl;
     assert(reg_fits && hb_fits);
+    assert(r.write_registration_json(reg_text, t, true));
     models::JsonValue doc = json(std::string(reg_text.view()));
     assert(doc.get("metadata")->get("annotations")->get_string(models::kAnnotationFirmwareState, "") == "Verifying");
 }
@@ -488,13 +495,16 @@ int main() {
     ControlPlane cp;
     cp.store = storage::create_radix_store(storage::StoreOptions{"/tmp", false});
     api::HttpServerOptions o;
-    o.port = kPort;
+    o.host = "127.0.0.1";
+    o.port = 0;
     o.workers = 3;
     o.worker_stack_bytes = 262144;
     o.watch_streams = 0;
     cp.server = std::make_unique<api::HttpServer>(o, *cp.store);
     cp.server->set_handler(&cp.handler);
     assert(cp.server->start());
+    server_port = cp.server->local_port();
+    assert(server_port != 0);
 
     Node cpn{"cp", temp_dir("cp"), true, {"v1", sha_of(v1), "", false}};
     Node w1{"w1", temp_dir("w1"), false, {"v1", sha_of(v1), "", false}};
@@ -678,7 +688,7 @@ int main() {
         while (!w2.slots->reboot_requested() && osal::System::get_uptime_ms() - t0 < 5000) osal::Thread::sleep_ms(50);
         assert(w2.slots->reboot_requested());
         power_off(w2);
-        w2.api_port = kPort;
+        w2.api_port = server_port;
         w2.confirm_timeout_ms = 20000;
         // The rollout was deleted. The first successful target check
         // clears the failure, so observe the write itself, even if the

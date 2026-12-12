@@ -176,6 +176,8 @@ public:
     bool start();
     void stop();
     bool is_running() const { return running_.load(); }
+    // Includes the port assigned by the OS when options.port was zero.
+    uint16_t local_port() const { return listen_sock_.local_port(); }
 
     // Custom handler consulted before the Kubernetes router.
     void set_handler(HttpHandler* handler) { handler_ = handler; }

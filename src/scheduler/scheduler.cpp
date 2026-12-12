@@ -5,7 +5,9 @@
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/local_volume.hpp"
+#include "controller/limit_range.hpp"
 #include "models/kube_models.hpp"
+#include "models/image.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/placement.hpp"
@@ -497,7 +499,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
             if (c.get_string("type", "") == "Ready") ready = c.get_string("status", "");
         }
     }
-    return controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
+    const auto hash = controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
                                                models::deleting(meta) ? "deleting" : "",
                                                models::firmware_update_pending(node) ? "updating" : "",
                                                allocatable ? allocatable->to_string() : std::string(),
@@ -505,6 +507,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
                                                models::volume_annotation(node, models::kStorageMedium),
                                                models::volume_annotation(node, models::kStorageCapacity),
                                                models::volume_annotation(node, models::kStorageFree)});
+    return models::hash_images(hash, status);
 }
 
 class SchedulerImpl : public Scheduler {
@@ -787,7 +790,12 @@ private:
         }
         if (models::deleting(pod_doc.get("metadata"))) return {false, "", "Pod is terminating"};
 
+        // A Pod can precede the first board that reports its image.
+        // Re-evaluate overhead on subsequent scheduling attempts.
+        if (!exclude_pod_key.empty() && models::required_image(pod_doc).required())
+            controller::set_admitted_overhead(store_, pod_doc);
         const auto* pod_spec = pod_doc.get("spec");
+        const auto image = models::required_image(pod_doc);
         std::unique_ptr<controller::LocalVolume> volume;
         if (pod_spec && pod_spec->get("volumes")) {
             // Insert a managed consumer before reserving its volume. A
@@ -877,6 +885,12 @@ private:
                 ++reasons["node(s) had untolerated taint {" + t->get_string("key") + ": " + t->get_string("value") + "}"];
                 continue;
             }
+            const auto available = models::match_image(image, n_doc);
+            if (available == models::ImageMatch::Missing) {
+                ++reasons["node(s) lack embedded image " + std::string(image.name) +
+                          (image.pinned() ? " at requested digest" : "")];
+                continue;
+            }
             if (volume && !volume->fits(n_doc, name, reason)) {
                 ++reasons[reason];
                 continue;
@@ -904,7 +918,10 @@ private:
             const int rank = prefers ? models::preferred_rank(pod_doc, n_doc) : -1;
             // Keep an explicit board preference ahead of the sum of any
             // number of soft affinity and taint rules.
-            const int priority = rank < 0 ? 0 : 64 - std::min(rank, 63);
+            // Prefer a known match over a legacy node with no inventory
+            // within the same requested board preference.
+            const int priority = (rank < 0 ? 0 : 64 - std::min(rank, 63)) * 2 +
+                                 (available == models::ImageMatch::Available);
             int64_t score = (pod_spec ? models::node_affinity_score(*pod_spec, n_doc) : 0) - 100LL * taints.avoid;
             for (const auto& [scorer, weight] : scorers_) {
                 score += static_cast<int64_t>(scorer->score(in_out_pod_json, n_json, pod_req, node_alloc, node_used) * weight);

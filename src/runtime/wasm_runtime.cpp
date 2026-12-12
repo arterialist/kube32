@@ -622,7 +622,7 @@ size_t estimate_pod_memory(const uint8_t* wasm, size_t len, uint32_t memory_limi
     return need;
 }
 
-size_t set_pod_overhead(models::JsonValue& pod) {
+size_t set_pod_overhead(models::JsonValue& pod, size_t remote_embedded_bytes) {
     models::JsonValue* spec = pod.get_mut("spec");
     if (!spec || !spec->is_object()) return 0;
     const models::JsonValue* meta = pod.get("metadata");
@@ -658,6 +658,8 @@ size_t set_pod_overhead(models::JsonValue& pod) {
             const std::string size = annotation("kube32.io/wasm-size");
             if (size.empty()) continue;
             module_len = static_cast<size_t>(models::parse_quantity(size));
+        } else if (remote_embedded_bytes && &c == &containers->arr_val.front()) {
+            module_len = remote_embedded_bytes;
         } else if (const EmbeddedImage* img = ImageRegistry::instance().resolve(image, nullptr)) {
             module = img->data;
             module_len = img->len;

@@ -5,7 +5,11 @@
 Import("env")
 import subprocess, sys, os, time
 root = env["PROJECT_DIR"]
-subprocess.check_call([sys.executable, os.path.join(root, "tools", "embed_assets.py"), "--esp"])
+gen_dir = os.path.join(env.subst("$BUILD_DIR"), "generated")
+profile = os.environ.get("KUBE32_EMBED_IMAGES", "all")
+env["ENV"]["KUBE32_EMBED_IMAGES"] = profile
+subprocess.check_call([sys.executable, os.path.join(root, "tools", "embed_assets.py"),
+                       "--host-out", gen_dir, "--images", profile])
 
 
 def git(*args):
@@ -18,13 +22,11 @@ def git(*args):
 
 def newest_input_mtime():
     newest = 0.0
-    generated = os.path.join(root, "src", "embedded")   # rewritten by embed_assets.py on every build
     for top in ("src", "include", "cmake"):
         for dirpath, _, files in os.walk(os.path.join(root, top)):
-            if dirpath == generated:
-                continue
             for f in files:
                 newest = max(newest, os.path.getmtime(os.path.join(dirpath, f)))
+    newest = max(newest, os.path.getmtime(os.path.join(gen_dir, "embedded_blobs.cpp")))
     for f in ("HEAD", "index", os.path.join("logs", "HEAD")):
         p = os.path.join(root, ".git", f)
         if os.path.exists(p):
@@ -32,7 +34,6 @@ def newest_input_mtime():
     return newest
 
 
-gen_dir = os.path.join(env.subst("$BUILD_DIR"), "generated")
 header = os.path.join(gen_dir, "kube32_build_info.h")
 os.makedirs(gen_dir, exist_ok=True)
 # The firmware version nodes report: $KUBE32_VERSION, or `git describe`.

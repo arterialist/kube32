@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -265,12 +266,55 @@ def worker_link(monitor, up):
                     raise RuntimeError(f"C3 monitor failed {cmd}: {reply}")
 
 
+def check_image_placement(control, worker, cp, node):
+    # Only the C3 carries the webhook module. Read its empty queue over
+    # HTTP. No channels are subscribed and no events leave the emulator.
+    name = "webhook"
+    module = (Path("images") / (name + ".wasm")).read_bytes()
+    image = "embedded/" + name + "@sha256:" + hashlib.sha256(module).hexdigest()
+
+    def inventory(board):
+        return {ref: item["sizeBytes"] for item in request("/api/v1/nodes/" + board)["status"]["images"]
+                for ref in item["names"]}
+
+    if image in inventory(cp) or inventory(node).get(image) != len(module):
+        raise RuntimeError("Unexpected S3/C3 embedded image profiles")
+
+    def create(pod, ref):
+        return request(PODS, "POST", {"metadata": {"name": pod}, "spec": {
+            "terminationGracePeriodSeconds": 1,
+            "containers": [{"name": "demo", "image": ref, "resources": {"limits": {"memory": "8Ki"}},
+                            "env": [{"name": "WEBHOOK_URL", "value": "http://127.0.0.1/unused"}]}]}}, expected=201)
+
+    unavailable = create("unavailable", "embedded/echo@sha256:" + "0" * 64)
+    if (unavailable["spec"].get("nodeName") or not any("2 node(s) lack embedded image echo" in c.get("message", "")
+            for c in unavailable["status"]["conditions"])):
+        raise RuntimeError(f"Unexpected digest placement: {unavailable}")
+    request(PODS + "/unavailable", "DELETE")
+    placed = create("worker-image", "wasm://" + image)
+    if placed["spec"].get("nodeName") != node:
+        raise RuntimeError(f"Expected the C3's embedded image: {placed}")
+    wait_for("the digest-pinned C3 module to become Ready", lambda: ready(request(PODS + "/worker-image")), control, worker)
+    image_id = request(PODS + "/worker-image")["status"]["containerStatuses"][0]["imageID"]
+    if image_id != image.split("@")[1]:
+        raise RuntimeError(f"Unexpected C3 module bytes: {image_id}")
+    if not placed["spec"].get("overhead", {}).get("memory"):
+        raise RuntimeError("The S3 did not account for a worker-only module")
+    stats = request("/", pod="worker-image")
+    if stats["queued"] or stats["delivered"] or stats["retrying"]:
+        raise RuntimeError("Unexpected worker module")
+    request(PODS + "/worker-image", "DELETE")
+    wait_for("the C3 to release its module", lambda: not request(PODS)["items"], control, worker)
+    print("S3 selected a worker-only module by digest and refused a mismatched build", flush=True)
+
+
 def exercise(control, worker, cp, monitor, partitions):
     node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
         raise RuntimeError("The C3 exposed its running partition as blob storage")
     worker_path = "/api/v1/nodes/" + node
+    check_image_placement(control, worker, cp, node)
     # Select the S3's current firmware. The single-slot C3 must stay
     # outside the rollout, even when both chips are Ready together.
     rollouts = "/apis/kube32.io/v1/firmwarerollouts"

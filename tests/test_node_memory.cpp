@@ -89,9 +89,6 @@ std::string schedule(scheduler::Scheduler& sched, storage::Store& store, const s
 }
 
 const runtime::EmbeddedImage* echo_image() {
-    size_t n = 0;
-    const runtime::EmbeddedImage* imgs = embedded::images(n);
-    runtime::ImageRegistry::instance().add_all(imgs, n);
     const runtime::EmbeddedImage* echo = runtime::ImageRegistry::instance().resolve("wasm://embedded/echo");
     assert(echo);
     return echo;
@@ -249,6 +246,9 @@ void test_internal_pool_node() {
 } // namespace
 
 int main(int argc, char** argv) {
+    size_t n = 0;
+    const auto* images = embedded::images(n);
+    runtime::ImageRegistry::instance().add_all(images, n);
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "psram") test_psram_node();
     else if (mode == "internal") test_internal_pool_node();

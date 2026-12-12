@@ -2,6 +2,7 @@
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -118,6 +119,60 @@ class PagedTables(Simulator):
 
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
+
+    def test_image_inventory(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
+        with open(os.path.join(REPO, "images", "echo.wasm"), "rb") as f:
+            module = f.read()
+        digest = "sha256:" + hashlib.sha256(module).hexdigest()
+        ref = "embedded/echo@" + digest
+        board = json.loads(self.kubectl("get", "node/board-b", "-o", "json"))
+        inventory = board["status"]["images"]
+        self.assertIn({"names": [ref], "sizeBytes": len(module)}, inventory)
+        self.assertIn(ref, self.kubectl("get", "nodes", "-o",
+                                       "jsonpath={.items[*].status.images[*].names[0]}").split())
+        self.kubectl("run", "pinned", "--image=" + ref, "--restart=Never")
+        self.kubectl("wait", "--for=condition=Ready", "pod/pinned", "--timeout=20s")
+        self.assertEqual(self.kubectl("get", "pod/pinned", "-o", "jsonpath={.status.containerStatuses[0].imageID}"), digest)
+
+        def announce(entries):
+            self.kubectl("patch", "node/board-b", "--subresource=status", "--type=merge", "-p",
+                         json.dumps({"status": {"images": entries}}))
+
+        def pod(name, image):
+            return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+                    "spec": {"nodeSelector": {"kubernetes.io/hostname": "board-b"},
+                             "containers": [{"name": "app", "image": image}]}}
+
+        # Emulate a worker registering a new firmware profile. A pending
+        # request must be reconsidered on inventory change alone.
+        announce([])
+        pending = json.loads(self.kubectl("create", "-f", "-", "-o", "json", body=pod("exact", ref)))
+        self.assertFalse(pending["spec"].get("nodeName"))
+        self.assertIn("lack embedded image echo", str(pending["status"]))
+        announce(inventory)
+        self.kubectl("wait", "--for=condition=Ready", "pod/exact", "--timeout=20s")
+        running = json.loads(self.kubectl("get", "pod/exact", "-o", "json"))
+        self.assertEqual(running["metadata"]["uid"], pending["metadata"]["uid"])
+        self.assertEqual(running["status"]["containerStatuses"][0]["imageID"], digest)
+        self.assertEqual(running["spec"]["nodeName"], "board-b")
+
+        # Direct binding bypasses placement. The worker independently
+        # enforces the digest, even if a stale inventory advertised it.
+        mismatch = pod("mismatch", "wasm://embedded/echo@sha256:" + "0" * 64)
+        mismatch["spec"]["nodeName"] = "board-b"
+        self.kubectl("create", "-f", "-", body=mismatch)
+        self.kubectl("wait", "--for=jsonpath={.status.reason}=ErrImagePull", "pod/mismatch", "--timeout=20s")
+        rejected = json.loads(self.kubectl("get", "pod/mismatch", "-o", "json"))
+        self.assertEqual(rejected["status"]["containerStatuses"][0]["name"], "app")
+
+        # A deliberately colliding inline name still runs the supplied
+        # bytes instead of the driver compiled into the worker.
+        inline = pod("supplied", "wasm://inline/driver-chip-temp")
+        inline["metadata"]["annotations"] = {"kube32.io/wasm-base64": base64.b64encode(module).decode()}
+        self.kubectl("create", "-f", "-", body=inline)
+        self.kubectl("wait", "--for=condition=Ready", "pod/supplied", "--timeout=20s")
+        self.assertEqual(self.kubectl("get", "pod/supplied", "-o", "jsonpath={.status.containerStatuses[0].imageID}"), digest)
 
     def test_local_volume(self):
         example = os.path.join(REPO, "examples", "local-volume")

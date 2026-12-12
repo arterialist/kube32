@@ -10,6 +10,10 @@ namespace kube32::controller {
 // Store the effective defaults so a GET shows the exact policy.
 storage::Status prepare_limit_range(models::JsonValue& object);
 
+// Fill spec.overhead from the local module or the reported size of
+// modules present only on other boards. Also used after a Pod edit.
+void set_admitted_overhead(storage::Store& store, models::JsonValue& pod);
+
 // The API and all workload controllers use the same ordering. Default
 // the container resources before the runtime or scheduler sizes a Pod.
 storage::Status create_admitted_pod(storage::Store& store, scheduler::Scheduler* scheduler,

@@ -5,7 +5,7 @@
 // from elsewhere (ModuleBytes, pod memory).
 //
 // Image references accepted by the kubelet:
-//   wasm://embedded/<name>[:tag]   -> looked up by <name> in the embedded table
+//   wasm://embedded/<name>[:tag][@sha256:<digest>] -> looked up by name and optional module digest
 //   wasm://sd/<name>[:tag]         -> /sd/kube32/images/<name>[-<tag>].wasm on the
 //                                    node's microSD card (pulled by the kubelet)
 //   wasm://<anything>/<name>[:tag] -> same lookup by the last path component
@@ -23,6 +23,7 @@ struct EmbeddedImage {
     const char* name;      // registry key, e.g. "my-app"
     const uint8_t* data;
     size_t len;
+    const char* sha256{nullptr};   // hex digest of the module, generated at build time
 };
 
 class ImageRegistry {
@@ -31,8 +32,10 @@ public:
 
     void add(const EmbeddedImage& image);
     void add_all(const EmbeddedImage* images, size_t count);
+    const std::vector<EmbeddedImage>& inventory() const { return images_; }
 
-    // Returns nullptr when the image is unknown. `out_key` receives the
+    // Returns nullptr for unknown images and digest mismatches. Explicit
+    // inline names never select a same-name firmware image. `out_key` receives the
     // normalized registry key for log messages.
     const EmbeddedImage* resolve(const std::string& image_ref, std::string* out_key = nullptr) const;
     static std::string normalize_key(const std::string& image_ref);

@@ -9,6 +9,7 @@
 #include "hal/sd_card.hpp"
 #include "hal/node_storage.hpp"
 #include "runtime/image_registry.hpp"
+#include "models/image.hpp"
 #include "storage/blob_store.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "runtime/pod_log.hpp"
@@ -184,7 +185,10 @@ bool Kubelet::start() {
     if (running_.load()) return true;
 
     running_.store(true);
-    if (!registration_buf_) registration_buf_.reset(new (std::nothrow) char[kRegistrationBufBytes]);
+    if (!registration_buf_) {
+        registration_bytes_ = NodeStatusReporter::registration_buffer_bytes();
+        registration_buf_.reset(new (std::nothrow) char[registration_bytes_]);
+    }
     osal::Thread::Config t_cfg;
     t_cfg.name = "k32_kubelet";
     t_cfg.stack_size = config_.task_stack_size;
@@ -325,7 +329,7 @@ void Kubelet::reconcile_node_registration() {
     if (firmware_) status_reporter_->set_annotations(firmware_->annotations());
     std::string reg_heap;
     std::string_view reg_json;
-    mem::FixedText reg(registration_buf_.get(), registration_buf_ ? kRegistrationBufBytes : 0);
+    mem::FixedText reg(registration_buf_.get(), registration_buf_ ? registration_bytes_ : 0);
     if (registration_buf_ && status_reporter_->write_registration_json(reg, t)) {
         reg_json = reg.view();
     } else {
@@ -348,9 +352,9 @@ void Kubelet::reconcile_node_registration() {
                 reg_heap = status_reporter_->build_registration_json(t, true);
                 reg_json = reg_heap;
             }
-            // Until the patch lands the Node may hold any of them: the
-            // heartbeats take them off then
-            if (!api_client_->patch_node_status(config_.node_name, reg_json)) status_reporter_->set_node_resources(~0u);
+            // A heartbeat cannot replace the previous firmware's module
+            // inventory. Retry registration before reporting Ready.
+            if (!api_client_->patch_node_status(config_.node_name, reg_json)) return;
             drop_stale_node_labels();
         }
         // Send the initial heartbeat before handing its state to the
@@ -1025,7 +1029,7 @@ bool Kubelet::wait_for(const std::string& pod_key, LocalPodRecord& rec, PodExecu
                                "\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},"
                                "{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"},"
                                "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],"
-                               "\"containerStatuses\":[{\"name\":\"" + rec.container_name + "\",\"image\":\"" + rec.image +
+                               "\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name) + "\",\"image\":\"" + json_escape(rec.image) +
                                "\",\"ready\":false,\"started\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(message) + "\"}}" +
                                last_state_json(rec) + "}]}}";
@@ -1212,7 +1216,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "\"reason\":\"CapabilityAdmissionFailed\",";
         status_patch += "\"message\":\"Capability Admission Rejected: " + json_escape(firewall_err) + "\",";
         status_patch += "\"containerStatuses\":[{";
-        status_patch += "\"name\":\"" + pod.name + "\",";
+        status_patch += "\"name\":\"" + json_escape(rec.container_name) + "\",";
         status_patch += "\"ready\":false,";
         status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
         status_patch += "\"state\":{\"terminated\":{\"exitCode\":1,\"reason\":\"CapabilityAdmissionFailed\"}}";
@@ -1238,7 +1242,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         rec.last_error_message = why;
         active_pods_[pod_key] = rec;
         std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"CapabilityAdmissionFailed\",\"message\":\"" + json_escape(why) +
-                                   "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
+                                   "\",\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name) + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                    "\"state\":{\"terminated\":{\"exitCode\":1,\"reason\":\"CapabilityAdmissionFailed\"}}}]}}";
         publish_exit(active_pods_.at(pod_key), std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: " + why, true);
@@ -1278,7 +1282,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             std::string status_patch = "{\"status\":{\"phase\":\"Pending\","
                                        "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"},"
                                        "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],"
-                                       "\"containerStatuses\":[{\"name\":\"" + rec.container_name + "\",\"image\":\"" + pod.image +
+                                       "\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name) + "\",\"image\":\"" + json_escape(pod.image) +
                                        "\",\"ready\":false,\"started\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                        "\"state\":{\"waiting\":{\"reason\":\"CreateContainerConfigError\",\"message\":\"" + json_escape(env_err) + "\"}}" +
                                        last_state_json(rec) + "}]}}";
@@ -1337,7 +1341,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 active_pods_[pod_key] = rec;
                 hal::CapabilityFirewall::instance().unregister_pod(pod_key);
                 std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) +
-                                           "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"image\":\"" + pod.image + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
+                                           "\",\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name) + "\",\"image\":\"" + json_escape(pod.image) + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                            "\"state\":{\"waiting\":{\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) + "\"}}}]}}";
                 publish_exit(active_pods_.at(pod_key), std::move(status_patch));
                 return false;
@@ -1357,6 +1361,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             image_bytes = img->data;
             image_len = img->len;
             asset_bundle = img->name;
+        } else if (const models::EmbeddedReference ref(pod.image); !ref.valid || ref.pinned()) {
+            image_error = "the board does not contain the requested embedded module and digest";
         } else if (auto digest = pod.annotations.find("kube32.io/wasm-sha256");
                    digest != pod.annotations.end() && !pod.annotations.count("kube32.io/wasm-base64")) {
             // An inline image the API server keeps apart from the pod
@@ -1417,8 +1423,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "\"reason\":\"" + reason + "\",";
         status_patch += "\"message\":\"" + json_escape(message) + "\",";
         status_patch += "\"containerStatuses\":[{";
-        status_patch += "\"name\":\"" + pod.name + "\",";
-        status_patch += "\"image\":\"" + pod.image + "\",";
+        status_patch += "\"name\":\"" + json_escape(rec.container_name) + "\",";
+        status_patch += "\"image\":\"" + json_escape(pod.image) + "\",";
         status_patch += "\"ready\":false,";
         status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
         status_patch += "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(message) + "\"}}";
@@ -1435,8 +1441,14 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                     image_key.c_str());
         const std::string why = image_error.empty() ? "not present in the node image registry" : image_error;
         record_pod_event(rec, "Failed", "Failed to pull image \"" + pod.image + "\": " + why, true);
-        return fail_pod("ErrImagePull", "image " + pod.image + ": " + json_escape(why), 1);
+        return fail_pod("ErrImagePull", "image " + pod.image + ": " + why, 1);
     }
+    // Record the bytes handed to the runtime. A later SD card write or
+    // replacement of a blob must not change an existing container's ID.
+    rec.image_digest = osal::Sha256::of(image_bytes, image_len);
+    rec.has_image_digest = true;
+    if (const models::EmbeddedReference ref(pod.image); ref.pinned() && ref.digest != osal::Sha256::hex(rec.image_digest))
+        return fail_pod("ErrImagePull", "embedded module bytes do not match the requested digest", 1);
     if (image_source != "sd card" && image_source != "control plane") {
         record_pod_event(rec, "Pulled", "Container image \"" + pod.image + "\" already present on machine (" +
                                         std::to_string(image_len) + " bytes, " + image_source + ")", false);
@@ -1582,6 +1594,12 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     return true;
 }
 
+static void append_image_status(std::string& patch, const LocalPodRecord& rec) {
+    patch += "\"image\":\"" + json_escape(rec.image) + "\",";
+    if (rec.has_image_digest)
+        patch += "\"imageID\":\"sha256:" + osal::Sha256::hex(rec.image_digest) + "\",";
+}
+
 // Initial start, probe results, checkpoint transitions and partition
 // recovery must all report the same view of this container.
 void Kubelet::publish_running(LocalPodRecord& rec) {
@@ -1606,7 +1624,7 @@ void Kubelet::publish_running(LocalPodRecord& rec) {
         }
     }
     patch += "],\"containerStatuses\":[{\"name\":\"" + json_escape(rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
-    patch += "\"image\":\"" + json_escape(rec.image) + "\",";
+    append_image_status(patch, rec);
     patch += ready ? "\"ready\":true," : "\"ready\":false,";
     patch += started ? "\"started\":true," : "\"started\":false,";
     patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
@@ -1681,7 +1699,8 @@ void Kubelet::handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerSt
     status_patch += "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"},"
                     "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],";
     status_patch += "\"containerStatuses\":[{";
-    status_patch += "\"name\":\"" + (rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
+    status_patch += "\"name\":\"" + json_escape(rec.container_name.empty() ? rec.name : rec.container_name) + "\",";
+    append_image_status(status_patch, rec);
     status_patch += "\"ready\":false,";
     status_patch += "\"started\":false,";
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
@@ -1716,7 +1735,8 @@ void Kubelet::handle_pod_completion(LocalPodRecord& rec, const runtime::Containe
     status_patch += "{\"status\":{\"phase\":\"Succeeded\",";
     status_patch += "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodCompleted\"},"
                     "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"PodCompleted\"}],";
-    status_patch += "\"containerStatuses\":[{\"name\":\"" + cname + "\",\"ready\":false,\"started\":false,";
+    status_patch += "\"containerStatuses\":[{\"name\":\"" + json_escape(cname) + "\",\"ready\":false,\"started\":false,";
+    append_image_status(status_patch, rec);
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
     status_patch += "\"state\":{\"terminated\":{\"exitCode\":0,\"reason\":\"Completed\"" +
                     (now.empty() ? std::string() : ",\"finishedAt\":\"" + now + "\"") + "}}}]}}";
@@ -1777,7 +1797,8 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
     status_patch += "{\"status\":{\"phase\":\"Running\",";
     status_patch += "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"},"
                     "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],";
-    status_patch += "\"containerStatuses\":[{\"name\":\"" + cname + "\",\"image\":\"" + rec.image + "\",\"ready\":false,\"started\":false,";
+    status_patch += "\"containerStatuses\":[{\"name\":\"" + json_escape(cname) + "\",\"ready\":false,\"started\":false,";
+    append_image_status(status_patch, rec);
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
     status_patch += "\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"" + json_escape(backoff) + "\"}}";
     status_patch += last_state_json(rec);

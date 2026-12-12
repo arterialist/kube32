@@ -13,6 +13,7 @@
 #include "controller/resource_quota.hpp"
 #include "controller/limit_range.hpp"
 #include "models/finalizers.hpp"
+#include "models/image.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
@@ -1886,6 +1887,8 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
     if (why.empty() && !old_volume && volume.managed() && !spec->get_string("nodeName").empty())
         why = "nodeName bypasses local volume binding. Use nodeSelector instead";
     const auto* pod = is_template ? object.get("spec")->get("template") : &object;
+    if (why.empty() && !models::required_image(*pod).valid)
+        why = "containers[0].image must use embedded/<name>[:tag] with an optional @sha256: followed by 64 lowercase hex digits";
     if (why.empty() && !old_volume && models::volume_binding(*pod) != models::VolumeBinding{})
         why = "volume binding annotations are owned by the scheduler";
     if (why.empty() && old_volume && !(volume == *old_volume))
@@ -2452,7 +2455,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                     (before_volume.managed() && volume_node != target.get("spec")->get_string("nodeName")))
                     return make_status(422, "Invalid", "The scheduler owns local volume binding");
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
-                runtime::set_pod_overhead(target);
+                controller::set_admitted_overhead(store_, target);
             }
             const std::string updated = target.to_string();
             uint64_t written = 0;

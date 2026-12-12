@@ -9,6 +9,7 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 
 ## Features
 
+- [Run a specific Wasm build](docs/architecture/scheduler.md#place-pods-by-embedded-image) across boards with different firmware. Choose the modules each board carries, schedule by SHA-256 digest and check the bytes the kubelet started with `kubectl`.
 - [Schedule pods on specific boards](docs/architecture/scheduler.md#reserve-a-board) with node selectors, required and weighted node affinity, taints and tolerations. [Place related Pods together or apart](docs/architecture/scheduler.md#place-pods-together-or-apart) with inter-Pod affinity. [Spread replicas across boards or zones](docs/architecture/scheduler.md#spread-replicas-across-boards) and [roll out Deployments](docs/deployments.md) with availability budgets, readiness delays and progress deadlines.
 - Kubernetes API serving Pod, Node, Namespace, Service, Endpoints, EndpointSlice, Ingress, NetworkPolicy, Deployment, DaemonSet, Job, CronJob, PodDisruptionBudget, PersistentVolumeClaim, ConfigMap, Secret, Lease, Event, Device, Checkpoint, FirmwareRollout, and metrics for `kubectl` and k9s, including watch streams, Table output, OpenAPI v3 validation, and log tailing.
 - [Run a sensor on each board](docs/architecture/scheduler.md#daemonset) with a DaemonSet. Start a replacement alongside the old Pod when there is spare RAM, or release an exclusive device before replacing its Pod.

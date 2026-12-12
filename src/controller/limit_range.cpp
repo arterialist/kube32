@@ -1,8 +1,11 @@
 #include "controller/limit_range.hpp"
 
 #include "models/resources.hpp"
+#include "models/image.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "scheduler/scheduler.hpp"
+
+#include <algorithm>
 
 namespace kube32::controller {
 namespace {
@@ -298,6 +301,35 @@ Status prepare_limit_range(JsonValue& doc) {
     return Status::Ok();
 }
 
+void set_admitted_overhead(Store& store, JsonValue& pod) {
+    const auto image = models::required_image(pod);
+    size_t remote = 0;
+    if (image.required() && image.valid) {
+        const auto* spec = pod.get("spec");
+        const auto& ref = spec->get("containers")->arr_val.front().get("image")->str_val;
+        const auto* local = runtime::ImageRegistry::instance().resolve(ref);
+        // The same bytes may be embedded under a second module name.
+        // Skip only an exact name/digest pair for this workload.
+        const std::string identical = local && local->sha256
+            ? std::string("\"embedded/") + local->name + "@sha256:" + local->sha256 + "\"" : "";
+        const auto target = spec->get_string("nodeName");
+        // Use one conservative estimate until binding. The common case is
+        // a homogeneous fleet. Skip parsing Nodes with the same digest.
+        store.visit("/registry/nodes/", [&](const std::string& key, const std::string& raw) {
+            if ((!target.empty() && target != "<none>" && key != "/registry/nodes/" + target) ||
+                raw.find(image.name) == std::string::npos || (!identical.empty() && raw.find(identical) != std::string::npos))
+                return true;
+            JsonValue node;
+            std::string err;
+            size_t size = 0;
+            if (models::parse_json(raw, node, err) && models::match_image(image, node, &size) == models::ImageMatch::Available &&
+                (!local || size > local->len)) remote = std::max(remote, size);
+            return true;
+        });
+    }
+    runtime::set_pod_overhead(pod, remote);
+}
+
 Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const std::string& key,
                            JsonValue& pod, std::string* response, uint64_t* version, bool bind) {
     auto* spec = pod.get_mut("spec");
@@ -318,7 +350,7 @@ Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const 
         auto error = models::validate_pod_resources(*spec);
         if (!error.empty()) return Status::Forbidden("LimitRange defaults conflict with " + error);
     }
-    runtime::set_pod_overhead(pod);
+    set_admitted_overhead(store, pod);
     std::string manifest = pod.to_string();
     auto result = scheduler ? scheduler->create_pod(key, manifest, version, bind) :
         store.put_extended(key, manifest, false, true, 0, version);

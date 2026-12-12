@@ -38,7 +38,7 @@ Candidate nodes must pass each filter in order:
 1. Excluded source node check (when selecting a migration target).
 2. The Node is `Ready`. A cordoned board requires a toleration for `node.kubernetes.io/unschedulable:NoSchedule`.
 3. `nodeName` matches if specified.
-4. The Node matches `nodeSelector` and required node affinity. The Pod tolerates any `NoSchedule` and `NoExecute` taints.
+4. The Node matches `nodeSelector` and required node affinity. The Pod tolerates any `NoSchedule` and `NoExecute` taints. Its [embedded image](#place-pods-by-embedded-image) and [local volume](../storage.md) must be available on that board.
 5. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
 6. The sum of memory requests and the Pod's `spec.overhead.memory` fits in the remaining allocatable `memory`. A Pod without a positive memory request or limit counts as 64 KiB, the one page of linear memory the kubelet gives it.
 7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
@@ -58,6 +58,27 @@ Allocatable resources come from `status.allocatable` or `capacity`. Allocatable 
 | Board without PSRAM | The `80 KiB` pool block (`56 KiB` when free internal SRAM is under 260 KiB) | not reported |
 
 As kube-scheduler does, the scheduler subtracts the requests and Pod Overhead of every pod bound to the node that is not `Succeeded` or `Failed`, whether its kubelet has started it or not. Capacity `memory` is the board's internal RAM plus its PSRAM. What pods can be given now is in the Node's `kube32.io/memory-free` annotation ([memory figures](../hardware-spec.md#node-and-pod-memory-figures)).
+
+### Place Pods by embedded image
+
+A board can save flash by [building only the modules it needs](../firmware-updates.md#choose-the-modules-on-a-board). At registration the kubelet lists each module by name, SHA-256 and byte length in [`Node.status.images`](https://kubernetes.io/docs/reference/kubernetes-api/core/node-v1/). The board sends this list again on a new registration and leaves it out of heartbeats.
+
+To see what each board can run, then pin a Pod to the exact `echo.wasm` in your checkout, run these commands from the repository root.
+
+```sh
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{range .status.images[*]}{"  "}{.names[0]}{"  "}{.sizeBytes}{" bytes\n"}{end}{end}'
+sha=$(shasum -a 256 images/echo.wasm | awk '{print $1}')
+kubectl run pinned --image="embedded/echo@sha256:$sha" --restart=Never
+kubectl wait --for=condition=Ready pod/pinned --timeout=30s
+kubectl get pod pinned -o jsonpath='{.status.containerStatuses[0].imageID}{"\n"}'
+kubectl delete pod pinned
+```
+
+The [digest](https://kubernetes.io/docs/concepts/containers/images/#image-names) covers the Wasm module alone. It excludes the web bundle and the firmware. The kubelet hashes the actual module before starting it and reports `sha256:<64 lowercase hex digits>` as `imageID`. `embedded/echo` and `wasm://embedded/echo:v1` select the module by name. A tag alone cannot distinguish firmware versions.
+
+If no board matches, the Pod stays Pending. Check `kubectl describe pod pinned` for `FailedScheduling`. When a matching board registers, the scheduler retries the same Pod and accounts for the module's size even if the control plane lacks it. A firmware change leaves existing bindings in place. An updated kubelet that cannot satisfy a pin reports `ErrImagePull`.
+
+An empty `images` array means a board has no embedded modules. Older firmware omitted the field. Within the same board preference the scheduler favors a known match over a legacy board, and allows a legacy board only for an unpinned image. Upgrade workers before relying on pins. Setting `spec.nodeName` bypasses the scheduler, and old kubelets cannot enforce a digest.
 
 ### Peripheral reservations
 
