@@ -28,6 +28,7 @@
 #include <map>
 
 #if defined(ESP_PLATFORM)
+#include "esp_idf_version.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #endif
@@ -1962,7 +1963,13 @@ void AppPodHost::worker_main(Worker& w) {
 #if defined(ESP_PLATFORM)
     // Calls into pods run here, on this stack
     if (w.opts.own_interpreter_stack) {
-        kube32_interp_stack_add(w.opts.stack_buffer ? w.opts.stack_buffer : pxTaskGetStackStart(nullptr), w.opts.stack_bytes);
+        void* stack = w.opts.stack_buffer;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+        if (!stack) stack = xTaskGetStackStart(nullptr);
+#else
+        if (!stack) stack = pxTaskGetStackStart(nullptr);
+#endif
+        kube32_interp_stack_add(stack, w.opts.stack_bytes);
     }
 #endif
     uint64_t last_sleep_ms = osal::System::get_uptime_ms();

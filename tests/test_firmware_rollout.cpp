@@ -288,8 +288,8 @@ struct Node {
     std::string dir;
     bool control_plane{false};
     hal::FirmwareInfo builtin;
-    std::shared_ptr<hal::FileFirmwareSlots> slots;
-    std::unique_ptr<kubelet::Kubelet> kubelet;
+    std::shared_ptr<hal::FileFirmwareSlots> slots{};
+    std::unique_ptr<kubelet::Kubelet> kubelet{};
     uint16_t api_port{kPort};
     uint32_t confirm_timeout_ms{20000};
     int boots{0};
