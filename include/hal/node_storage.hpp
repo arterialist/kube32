@@ -49,8 +49,9 @@ NodeStorageInfo node_storage_info();
 StorageMedium node_storage_medium();
 const char* storage_medium_name(StorageMedium medium);
 
-// "" when nothing is mounted.
-std::string node_storage_root();
+// Look up the path and medium together without querying filesystem space.
+// "" when no suitable volume is mounted.
+std::string node_storage_root(bool require_card = false);
 // <root>/kube32/<relative>, "" when nothing is mounted.
 std::string node_storage_path(const std::string& relative);
 

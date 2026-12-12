@@ -217,9 +217,10 @@ StorageMedium node_storage_medium() {
     return s_info.medium;
 }
 
-std::string node_storage_root() {
+std::string node_storage_root(bool require_card) {
     std::lock_guard<std::mutex> lock(s_mutex);
     follow_card_locked();
+    if (require_card && s_info.medium != StorageMedium::SdCard) return {};
     return s_info.root;
 }
 

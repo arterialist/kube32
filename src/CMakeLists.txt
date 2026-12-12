@@ -98,6 +98,7 @@ set(KUBE32_APP_SRCS
     models/daemonset.cpp
     models/job.cpp
     models/probe.cpp
+    models/volume.cpp
     models/json_patch.cpp
     models/label_selector.cpp
     models/peripherals.cpp

@@ -151,6 +151,7 @@ else()
         src/models/daemonset.cpp
         src/models/job.cpp
         src/models/probe.cpp
+        src/models/volume.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp
         src/models/label_selector.cpp

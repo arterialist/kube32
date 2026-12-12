@@ -55,6 +55,30 @@ static std::unique_ptr<storage::Store> ram_store() {
 
 static const char* kConfigMap = R"({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings"},"data":{"a":"1"}})";
 
+static void test_volume_admission() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    const std::string pods = "/api/v1/namespaces/default/pods";
+    auto spec = [](const std::string& mount) {
+        return R"({"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"samples","readOnly":true}}],
+        "containers":[{"name":"app","image":"wasm://app","volumeMounts":[)" + mount + "]}]}";
+    };
+    for (const std::string& mount : {R"({"name":"missing","mountPath":"/data"})", R"({"name":"data","mountPath":"."})",
+                                   R"({"name":"data","mountPath":"/data","readOnly":"yes"})",
+                                   R"({"name":"data","mountPath":"/data","subPath":"logs"})"}) {
+        const auto bad = spec(mount);
+        assert(call(h, HttpMethod::Post, pods, R"({"metadata":{"name":"bad"},"spec":)" + bad + "}").status_code == 422);
+        assert(call(h, HttpMethod::Post, "/apis/apps/v1/namespaces/default/deployments",
+                    R"({"metadata":{"name":"bad"},"spec":{"template":{"spec":)" + bad + "}}}").status_code == 422);
+    }
+    auto body = R"({"metadata":{"name":"safe"},"spec":)" + spec(R"({"name":"data","mountPath":"/data"})") + "}";
+    assert(call(h, HttpMethod::Post, pods, body).status_code == 201);
+    for (auto change : {R"({"spec":{"volumes":null}})", R"({"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"samples"}}]}})",
+                        R"({"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"other","readOnly":true}}]}})"})
+        assert(call(h, HttpMethod::Patch, pods + "/safe", change).status_code == 422);
+    assert(call(h, HttpMethod::Patch, pods + "/safe", R"({"metadata":{"labels":{"env":"prod"}}})").status_code == 200);
+}
+
 static void test_bearer_token_authentication() {
     std::cout << "[RUN] test_bearer_token_authentication" << std::endl;
     auto store = ram_store();
@@ -819,6 +843,7 @@ int main() {
     test_pod_identity_and_delete_preconditions();
     test_probes_and_metrics();
     test_node_condition_times_through_api();
+    test_volume_admission();
     test_bearer_token_authentication();
     test_dry_run_stores_nothing();
     test_list_pagination();

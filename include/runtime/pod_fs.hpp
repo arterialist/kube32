@@ -62,7 +62,7 @@ private:
     };
 
     // Returns 0 and the volume root, or K32_ERR_PERM / K32_ERR_NODEV.
-    int32_t resolve_root(const std::string& pod_id, std::string& out_root);
+    int32_t resolve_root(const std::string& pod_id, std::string& out_root, bool writing);
     static int32_t errno_to_k32(int err);
     // read()/write() of up to `len` bytes through stage_, a chunk at a time;
     // -1 with errno set when nothing moved and the call failed.

@@ -57,8 +57,7 @@ std::string pod_log_storage_root() {
     // erases that freeze both CPU cores for tens of milliseconds and wear out
     // on-chip flash. Persist logs automatically only when an SD card is
     // mounted; the in-memory rings still serve current and previous logs.
-    if (hal::node_storage_medium() != hal::StorageMedium::SdCard) return std::string();
-    return hal::node_storage_root();
+    return hal::node_storage_root(true);
 #else
     return hal::node_storage_root();
 #endif
@@ -401,7 +400,8 @@ private:
     }
 
     static bool remove_directory(const std::string& dir) {
-        std::unique_ptr<DIR, decltype(&::closedir)> d(::opendir(dir.c_str()), ::closedir);
+        auto close = [](DIR* handle) { ::closedir(handle); };
+        std::unique_ptr<DIR, decltype(close)> d(::opendir(dir.c_str()), close);
         if (!d) return errno == ENOENT;
         while (struct dirent* de = ::readdir(d.get())) {
             std::string_view name = de->d_name;

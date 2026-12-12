@@ -2,6 +2,8 @@
 #include "models/kube_models.hpp"
 #include "models/migration.hpp"
 #include "models/resources.hpp"
+#include "models/volume.hpp"
+#include "models/label_selector.hpp"
 #include "osal/thread.hpp"
 #if defined(ESP_PLATFORM)
 #include "esp_adc/adc_oneshot.h"
@@ -513,9 +515,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
     }
 
     DeviceGrant grant;
-    std::string sd_claim;
+    models::PodVolume volume;
     bool sd_requested = false;
-    bool card_volume = false;
     uint32_t generic_gpio_count = 0;
     uint32_t generic_i2c_count = 0;
     uint32_t generic_uart_count = 0;
@@ -822,42 +823,27 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
             }
         }
 
-        // volumes: [{name: data, "kube32.io/sd": {claim: notes}}], or the
-        // standard shape kubectl validates: [{name: data, persistentVolumeClaim: {claimName: notes}}]
-        const models::JsonValue* volumes = spec->get("volumes");
-        if (volumes && volumes->is_array()) {
-            for (const auto& v : volumes->arr_val) {
-                if (!v.is_object()) continue;
-                const models::JsonValue* sd = v.get("kube32.io/sd");
-                const models::JsonValue* pvc = v.get("persistentVolumeClaim");
-                std::string claim;
-                if (sd && sd->is_object()) { claim = sd->get_string("claim", ""); card_volume = true; }
-                else if (pvc && pvc->is_object()) claim = pvc->get_string("claimName", "");
-                else continue;
-                if (claim.empty()) claim = v.get_string("name", "");
-                if (!valid_sd_claim(claim)) {
-                    cleanup_claimed();
-                    out_error = "Invalid kube32.io/sd volume claim '" + claim + "' (1..32 chars of a-z, 0-9, '-')";
-                    return false;
-                }
-                if (!sd_claim.empty() && sd_claim != claim) {
-                    cleanup_claimed();
-                    out_error = "A pod may mount one kube32.io/sd volume (claims '" + sd_claim + "' and '" + claim + "')";
-                    return false;
-                }
-                sd_claim = claim;
-            }
+        if (auto why = models::parse_volume(*spec, volume); !why.empty()) {
+            cleanup_claimed();
+            out_error = std::move(why);
+            return false;
         }
     }
 
-    if (sd_requested && sd_claim.empty()) {
+    const auto slash = pod_id.find('/');
+    if (!volume.claim.empty() && slash != std::string::npos && !models::valid_namespace_name(std::string_view(pod_id).substr(0, slash))) {
+        cleanup_claimed();
+        out_error = "Invalid namespace for volume claim";
+        return false;
+    }
+    if (sd_requested && volume.claim.empty()) {
         cleanup_claimed();
         out_error = "hardware.kube32.io/sd requested but spec.volumes names no kube32.io/sd claim";
         return false;
     }
     // A volume lives on the node's storage root; kube32.io/sd volumes and
     // hardware.kube32.io/sd requests insist on the card
-    if (!sd_claim.empty()) grant.capabilities_mask |= KUBE32_CAP_SD;
+    if (!volume.claim.empty()) grant.capabilities_mask |= KUBE32_CAP_SD;
 
     // Buses first, then their pins, then pins handed out by count: a bus's
     // default pins must not go to the same pod as plain GPIOs.
@@ -908,8 +894,9 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
     record.follows_hardware = follows;
     record.action = SecurityAction::LogAndDeny;
     record.violation_count = 0;
-    record.sd_claim = sd_claim;
-    record.card_required = !sd_claim.empty() && (sd_requested || card_volume);
+    record.sd_claim = std::move(volume.claim);
+    record.card_required = sd_requested || volume.card;
+    record.volume_read_only = volume.read_only;
     record.buses = buses;
     record.rmt = rmt;
     record.has_i2c_device = !i2c_device_annotation.empty();
@@ -922,11 +909,7 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
 }
 
 bool CapabilityFirewall::valid_sd_claim(const std::string& claim) {
-    if (claim.empty() || claim.size() > 32 || claim[0] == '-') return false;
-    for (char c : claim) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-    }
-    return true;
+    return models::valid_volume_claim(claim);
 }
 
 bool CapabilityFirewall::volume_needs_card(const std::string& pod_id) const {
@@ -1409,7 +1392,7 @@ bool CapabilityFirewall::check_permission(const std::string& pod_id, PeripheralT
             permitted = grant.has_capability(KUBE32_CAP_QR_SCANNER);
             break;
         case PeripheralType::SdCard:
-            permitted = grant.has_capability(KUBE32_CAP_SD);
+            permitted = grant.has_capability(KUBE32_CAP_SD) && (!it->second.volume_read_only || mode == AccessMode::Read);
             break;
         case PeripheralType::ServiceCall:
             permitted = grant.has_capability(KUBE32_CAP_SERVICE_CALL);

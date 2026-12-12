@@ -81,6 +81,7 @@ struct PodSecurityRecord {
     // Volume claim: a directory under <node storage root>/kube32/volumes/
     // (hal/node_storage.hpp), from a persistentVolumeClaim or kube32.io/sd volume
     std::string sd_claim;
+    bool volume_read_only{false};
     bool card_required{false};   // kube32.io/sd volume or hardware.kube32.io/sd: only a microSD card will do
     std::vector<BusAssignment> buses;   // I2C/UART controllers with their pins (drivers installed)
     std::vector<RmtAssignment> rmt;     // RMT channels with their pins and settings (channels created)

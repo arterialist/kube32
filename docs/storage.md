@@ -123,7 +123,11 @@ spec:
           hardware.kube32.io/sd: "1"
 ```
 
-The capability firewall enforces these admission rules:
+The default namespace keeps the original path. Other namespaces use `<root>/kube32/volumes/_ns/<namespace>/<claim>/`. When upgrading a non-default namespace, stop writers and copy its data to the new directory before restarting the Pod. Check ownership first if several namespaces shared the old path.
+
+Set `persistentVolumeClaim.readOnly: true` to make the claim read-only. A container can also request `volumeMounts[].readOnly: true`. Either setting prevents file creation, modification, truncation and deletion. The Wasm filesystem uses paths relative to its single volume. A mount must name that volume, use an absolute `mountPath` and omit subpaths. Replace the Pod to change its volume.
+
+The capability firewall enforces these admission rules.
 
 * Claim names must be 1 to 32 characters of `a-z`, `0-9`, and `-`, with no leading `-`. A pod can declare one claim, and multiple pods can share a claim.
 * Requesting `hardware.kube32.io/sd` without a volume claim fails with `CapabilityAdmissionFailed`.

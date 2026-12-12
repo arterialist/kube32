@@ -319,6 +319,65 @@ void test_pod_fs_abi() {
 }
 
 // ---------------------------------------------------------------------------
+void test_namespaced_volumes() {
+    auto& fw = hal::CapabilityFirewall::instance();
+    auto& fs = runtime::PodFs::instance();
+    fw.reset();
+    std::string err;
+    auto manifest = [](std::string source, std::string mount) {
+        return R"({"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"notes")" + source +
+               R"(}}],"containers":[{"name":"app")" + mount + "}]}}";
+    };
+    const auto writable = manifest("", "");
+    assert(fw.register_pod("default/app", writable, err));
+    assert(fw.register_pod("factory/app", writable, err));
+    assert(fs.volume_root("default/app") == g_root + "/kube32/volumes/notes");
+    assert(fs.volume_root("factory/app") != fs.volume_root("default/app"));
+    int fd = fs.open("factory/app", "reading", K32_FS_O_CREAT | K32_FS_O_RDWR);
+    assert(fd >= 0 && fs.write("factory/app", fd, reinterpret_cast<const uint8_t*>("42"), 2) == 2);
+    assert(fs.close("factory/app", fd) == 0);
+    assert(fs.open("default/app", "reading", K32_FS_O_RDONLY) == K32_ERR_NOENT);
+    assert(!fw.register_pod("../bad", writable, err));
+    assert(!fw.register_pod("factory/bad", manifest(R"(,"readOnly":"false")", ""), err));
+    for (const std::string& readonly : {manifest(R"(,"readOnly":true)", ""),
+             manifest("", R"(,"volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}])"),
+             manifest(R"(,"readOnly":true)", R"(,"volumeMounts":[{"name":"data","mountPath":"/data","readOnly":false}])")}) {
+        const std::string pod = "factory/reader";
+        assert(fw.register_pod(pod, readonly, err));
+        assert(fs.volume_root(pod) == fs.volume_root("factory/app"));
+        int r = fs.open(pod, "reading", K32_FS_O_RDONLY);
+        assert(r >= 0 && fs.size(pod, r) == 2);
+        uint8_t bytes[2];
+        assert(fs.read(pod, r, bytes, 2) == 2 && !std::memcmp(bytes, "42", 2));
+        assert(fs.write(pod, r, bytes, 2) == K32_ERR_PERM);
+        assert(fs.close(pod, r) == 0);
+        char entries[256];
+        assert(fs.list(pod, "", entries, sizeof(entries)) > 0);
+        for (uint32_t flags : {K32_FS_O_WRONLY, K32_FS_O_RDWR, K32_FS_O_CREAT, K32_FS_O_TRUNC, K32_FS_O_APPEND})
+            assert(fs.open(pod, "reading", flags) == K32_ERR_PERM);
+        assert(fs.remove(pod, "reading") == K32_ERR_PERM);
+        fs.release_pod(pod);
+        fw.unregister_pod(pod);
+    }
+    assert(read_file(fs.volume_root("factory/app") + "/reading") == "42");
+    // A host-side symlink (including an intermediate directory) is never
+    // an alternate route to a different namespace's claim.
+    const auto root = fs.volume_root("default/app");
+    const auto other = fs.volume_root("factory/app");
+    assert(symlink(other.c_str(), (root + "/other").c_str()) == 0);
+    assert(symlink((other + "/reading").c_str(), (root + "/link").c_str()) == 0);
+    assert(fs.open("default/app", "link", K32_FS_O_RDONLY) < 0);
+    assert(fs.open("default/app", "other/reading", K32_FS_O_RDONLY) < 0);
+    char names[256];
+    assert(fs.list("default/app", "other", names, sizeof(names)) < 0);
+    assert(fs.remove("default/app", "other/reading") < 0);
+    assert(read_file(other + "/reading") == "42");
+    assert(unlink((root + "/other").c_str()) == 0 && unlink((root + "/link").c_str()) == 0);
+    fs.release_pod("factory/app");
+    fs.release_pod("default/app");
+    fw.reset();
+}
+
 void test_sd_image_refs() {
     std::string name, tag;
     assert(runtime::parse_sd_image_ref("wasm://sd/echo", name, tag) && name == "echo" && tag.empty());
@@ -585,6 +644,7 @@ int main() {
     test_hal_with_env();
     test_firewall_sd_grant();
     test_pod_fs_abi();
+    test_namespaced_volumes();
     test_sd_image_refs();
     test_kubelet_pulls_image_from_sd();
     test_sdnote_guest_end_to_end();

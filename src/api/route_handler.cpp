@@ -14,6 +14,7 @@
 #include "models/daemonset.hpp"
 #include "models/job.hpp"
 #include "models/probe.hpp"
+#include "models/volume.hpp"
 #include "models/kube_lease.hpp"
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
@@ -1634,14 +1635,22 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
 }
 
 static std::string pod_spec_error(const models::JsonValue& object, bool is_template = false,
-                                  const std::shared_ptr<const models::ProbePlan>* previous = nullptr) {
+                                  const std::shared_ptr<const models::ProbePlan>* previous = nullptr,
+                                  const models::PodVolume* old_volume = nullptr) {
     const auto* spec = object.get("spec");
     if (spec && is_template) {
         const auto* tmpl = spec->get("template");
         spec = tmpl ? tmpl->get("spec") : nullptr;
     }
-    if (!spec) return previous && *previous ? "spec with health probes cannot be removed" : "";
+    if (!spec) {
+        if (old_volume && !old_volume->claim.empty()) return "spec with a volume cannot be removed";
+        return previous && *previous ? "spec with health probes cannot be removed" : "";
+    }
     auto why = models::validate_pod_placement(*spec);
+    models::PodVolume volume;
+    if (why.empty()) why = models::parse_volume(*spec, volume);
+    if (why.empty() && old_volume && !(volume == *old_volume))
+        why = "volumes and volume mounts are immutable. Replace the Pod to change its volume";
     std::shared_ptr<const models::ProbePlan> probes;
     if (why.empty()) why = models::parse_probes(*spec, probes);
     if (why.empty() && previous && !models::same_probes(previous->get(), probes.get()))
@@ -2203,7 +2212,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             }
             const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
             std::shared_ptr<const models::ProbePlan> before_probes;
-            if (!status_only && target.get("spec")) models::parse_probes(*target.get("spec"), before_probes);
+            models::PodVolume before_volume;
+            if (!status_only && target.get("spec")) {
+                models::parse_probes(*target.get("spec"), before_probes);
+                models::parse_volume(*target.get("spec"), before_volume);
+            }
             PodReadyWindow window;
             models::JsonValue saved_status;
             const bool had_status = target.get("status") != nullptr;
@@ -2240,7 +2253,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             } else {
                 if (had_status) target.set("status", std::move(saved_status));
                 else target.remove("status");
-                if (auto why = pod_spec_error(target, false, &before_probes); !why.empty()) return make_status(422, "Invalid", why);
+                if (auto why = pod_spec_error(target, false, &before_probes, &before_volume); !why.empty())
+                    return make_status(422, "Invalid", why);
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 runtime::set_pod_overhead(target);
             }
