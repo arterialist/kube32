@@ -47,23 +47,20 @@ static void expect(const std::string& body, const std::string& json) {
     assert(same(got, want));
 }
 
-// Length-delimited field
-static std::string pb(int number, const std::string& payload) {
+static std::string varint(uint64_t value) {
     std::string out;
-    out += static_cast<char>(number << 3 | 2);
-    size_t len = payload.size();
-    while (len >= 0x80) { out += static_cast<char>(len | 0x80); len >>= 7; }
-    out += static_cast<char>(len);
-    return out + payload;
+    while (value >= 0x80) { out += static_cast<char>(value | 0x80); value >>= 7; }
+    out += static_cast<char>(value);
+    return out;
+}
+
+static std::string pb(int number, const std::string& payload) {
+    return varint(number << 3 | 2) + varint(payload.size()) + payload;
 }
 
 // Varint field
 static std::string pbv(int number, uint64_t value) {
-    std::string out;
-    out += static_cast<char>(number << 3);
-    while (value >= 0x80) { out += static_cast<char>(value | 0x80); value >>= 7; }
-    out += static_cast<char>(value);
-    return out;
+    return varint(number << 3) + varint(value);
 }
 
 static std::string envelope(const std::string& api_version, const std::string& kind, const std::string& raw) {
@@ -179,8 +176,32 @@ int main() {
     expect(envelope("policy/v1", "Eviction", pb(1, pb(1, "echo")) + pb(2, opts)),
            R"({"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"echo"},
                "deleteOptions":{"gracePeriodSeconds":0,"preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]}})");
+    // Real PodSpec tags include multi-byte keys. Keep empty selectors,
+    // signed tolerations, zero grace and both fragments of an Affinity.
+    auto job = [](const std::string& fields) {
+        return envelope("batch/v1", "Job", pb(2, pb(6, pb(2, fields))));
+    };
+    const auto affinity = pb(18, pb(2, pb(1, pb(1, "") + pb(3, "zone") + pb(4, "")))) +
+                          pb(18, pb(3, pb(1, pb(3, "rack"))));
+    expect(job(pbv(4, 0) + pb(10, "board") + affinity + pb(22, pb(2, "Exists") + pb(4, "NoExecute") + pbv(5, -1)) +
+               pb(32, pb(1, "memory") + pb(2, pb(1, "8Ki"))) + pb(33, pbv(1, 1) + pb(2, "zone") + pb(3, "DoNotSchedule"))),
+        R"({"apiVersion":"batch/v1","kind":"Job","spec":{"template":{"spec":{
+            "terminationGracePeriodSeconds":0,"nodeName":"board",
+            "affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{
+                "labelSelector":{},"topologyKey":"zone","namespaceSelector":{}}]},
+                "podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"rack"}]}},
+            "tolerations":[{"operator":"Exists","effect":"NoExecute","tolerationSeconds":-1}],
+            "overhead":{"memory":"8Ki"},"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"zone","whenUnsatisfiable":"DoNotSchedule"}]
+        }}}})");
+
     // Other kinds and malformed bodies are refused without a crash
     std::string out, why;
+    for (const auto& bad : {pbv(18, 1), pbv(7, 0), pb(7, pbv(1, 0)), pb(18, pb(2, pb(1, pbv(4, 0)))),
+            pb(22, pb(5, "3")), pb(32, pb(2, pbv(1, 1))), pb(33, pb(1, "1")),
+            pbv(4, 9007199254740992ULL), pb(0, ""), varint(1ULL << 35) + pb(1, ""),
+            std::string("\x20") + std::string(9, '\x80') + '\x04'}) {
+        assert(!api::protobuf_body_to_json(job(bad), out, why));
+    }
     for (const auto& bad : {pbv(2, 0), pb(2, pbv(5, 0)), pb(2, pb(2, pbv(1, 0))), pb(2, opts) + pb(2, "")})
         assert(!api::protobuf_body_to_json(envelope("policy/v1", "Eviction", bad), out, why));
     assert(!api::protobuf_body_to_json(envelope("apps/v1", "StatefulSet", ""), out, why));

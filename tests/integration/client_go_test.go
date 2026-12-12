@@ -1,0 +1,122 @@
+// Run from federation/ to reuse its pinned Kubernetes client modules.
+// This test never reads kubeconfig. CI points it at its disposable simulator.
+package integration
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/diff"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+)
+
+func typedClient(t *testing.T) *kubernetes.Clientset {
+	t.Helper()
+	server := os.Getenv("KUBE32_TEST_API")
+	if server == "" {
+		t.Skip("set KUBE32_TEST_API to a disposable kube32-sim URL")
+	}
+	c, err := kubernetes.NewForConfig(&rest.Config{
+		Host: server, Timeout: 10 * time.Second,
+		ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeProtobuf, AcceptContentTypes: runtime.ContentTypeJSON},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func placement() v1.PodTemplateSpec {
+	grace, seconds, domains := int64(0), int64(3), int32(2)
+	optional, links := true, false
+	honor, ignore := v1.NodeInclusionPolicyHonor, v1.NodeInclusionPolicyIgnore
+	peer := v1.PodAffinityTerm{
+		TopologyKey: v1.LabelHostname, Namespaces: []string{"line-a", "line-b"},
+		NamespaceSelector: &metav1.LabelSelector{},
+		LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "sensor"}},
+		MatchLabelKeys:    []string{"batch"}, MismatchLabelKeys: []string{"tenant"},
+	}
+	node := v1.NodeSelectorTerm{
+		MatchExpressions: []v1.NodeSelectorRequirement{{Key: "zone", Operator: v1.NodeSelectorOpIn, Values: []string{"east", "west"}}},
+		MatchFields:      []v1.NodeSelectorRequirement{{Key: "metadata.name", Operator: v1.NodeSelectorOpNotIn, Values: []string{"retired"}}},
+	}
+	return v1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "sampler"}},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name: "echo", Image: "wasm://embedded/echo:v1",
+				Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("16Ki")}},
+				EnvFrom: []v1.EnvFromSource{{Prefix: "CFG_", ConfigMapRef: &v1.ConfigMapEnvSource{
+					LocalObjectReference: v1.LocalObjectReference{Name: "settings"}, Optional: &optional,
+				}}},
+				Env: []v1.EnvVar{
+					{Name: "RATE", Value: "10"},
+					{Name: "BOARD", ValueFrom: &v1.EnvVarSource{FieldRef: &v1.ObjectFieldSelector{FieldPath: "spec.nodeName"}}},
+					{Name: "ACCESS", ValueFrom: &v1.EnvVarSource{SecretKeyRef: &v1.SecretKeySelector{
+						LocalObjectReference: v1.LocalObjectReference{Name: "access"}, Key: "token", Optional: &optional,
+					}}},
+				},
+				SecurityContext: &v1.SecurityContext{Capabilities: &v1.Capabilities{Add: []v1.Capability{"CHANNEL_IPC"}}},
+			}},
+			EnableServiceLinks:            &links,
+			TerminationGracePeriodSeconds: &grace, SchedulerName: "default-scheduler",
+			Overhead:     v1.ResourceList{v1.ResourceMemory: resource.MustParse("8Ki")},
+			NodeSelector: map[string]string{"line": "a", "rack": "blue"},
+			Tolerations: []v1.Toleration{
+				{Key: "reserved", Operator: v1.TolerationOpEqual, Value: "bench", Effect: v1.TaintEffectNoExecute, TolerationSeconds: &seconds},
+				{Key: "service", Operator: v1.TolerationOpExists, Effect: v1.TaintEffectNoSchedule},
+			},
+			Affinity: &v1.Affinity{
+				NodeAffinity: &v1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution:  &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{node}},
+					PreferredDuringSchedulingIgnoredDuringExecution: []v1.PreferredSchedulingTerm{{Weight: 42, Preference: node}},
+				},
+				PodAffinity:     &v1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{peer}},
+				PodAntiAffinity: &v1.PodAntiAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []v1.WeightedPodAffinityTerm{{Weight: 7, PodAffinityTerm: peer}}},
+			},
+			TopologySpreadConstraints: []v1.TopologySpreadConstraint{{
+				MaxSkew: 1, TopologyKey: v1.LabelHostname, WhenUnsatisfiable: v1.DoNotSchedule, MinDomains: &domains,
+				NodeTaintsPolicy: &honor, NodeAffinityPolicy: &ignore,
+				LabelSelector:  &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: metav1.LabelSelectorOpExists}}},
+				MatchLabelKeys: []string{"batch"},
+			}},
+		},
+	}
+}
+
+func TestPlacementOverProtobuf(t *testing.T) {
+	client := typedClient(t)
+	ctx := context.Background()
+	opts := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
+	meta := metav1.ObjectMeta{Name: "typed-placement"}
+	tmpl := placement()
+	check := func(kind string, got v1.PodTemplateSpec) {
+		t.Helper()
+		if !equality.Semantic.DeepEqual(tmpl.Spec, got.Spec) {
+			t.Errorf("%s changed the Pod spec on the wire (-want +got)\n%s", kind, diff.Diff(tmpl.Spec, got.Spec))
+		}
+	}
+	deployment, err := client.AppsV1().Deployments("default").Create(ctx, &appsv1.Deployment{ObjectMeta: meta,
+		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: tmpl.Labels}, Template: tmpl}}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Deployment", deployment.Spec.Template)
+
+	tmpl.Spec.RestartPolicy = v1.RestartPolicyNever
+	job, err := client.BatchV1().Jobs("default").Create(ctx, &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Template: tmpl}}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Job", job.Spec.Template)
+}

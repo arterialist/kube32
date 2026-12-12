@@ -208,10 +208,15 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 | `sendInitialEvents=true` | initial `ADDED` events followed by a `BOOKMARK` annotated `k8s.io/initial-events-end` |
 | Stream lifetime | 1800 s, or `timeoutSeconds` |
 
+## Typed clients
+
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+
+The decoder covers the fields kube32 uses. In Deployment and Job templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, service links and termination grace periods. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
+
 ## Limitations
 
 - Server-side apply returns `415 UnsupportedMediaType`; use `kubectl apply` without `--server-side`.
-- Request bodies must be JSON, except `ConfigMap`, `Secret`, `Namespace`, `Service`, `Deployment`, `Job`, `PodDisruptionBudget`, `Eviction`, `SelfSubjectAccessReview` and `SelfSubjectRulesReview`, which also accept protobuf (`kubectl create configmap|secret|namespace|deployment|job|service` and `kubectl drain` work); other kinds in protobuf return `415 UnsupportedMediaType` with the reason.
 - A persisted create or update that exceeds the object store capacity returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`), checked before writing; shrinking writes always pass, and a lost create race returns `409 AlreadyExists`.
 - There is no RBAC; authenticated callers have full access to all resources.
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.

@@ -170,6 +170,7 @@ jobs:
             python3 tests/integration/runner.py --suite "$suite"
           done
           python3 tests/integration/test_api_client_compat.py
+          (cd federation && KUBE32_TEST_API=http://127.0.0.1:6443 go test -count=1 -v ../tests/integration/client_go_test.go)
       - name: Suites that start their own clusters (cluster, federation, devices, llm)
         run: |
           python3 tests/integration/runner.py --suite cluster

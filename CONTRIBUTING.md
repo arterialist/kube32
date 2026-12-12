@@ -143,7 +143,10 @@ Start a single-node simulator that models a board without PSRAM, as CI does, the
 ```bash
 ./build/kube32-sim --role standalone --workers "" --psram 0 &
 python3 tests/integration/runner.py --target sim --server http://127.0.0.1:6443 --suite api
+(cd federation && KUBE32_TEST_API=http://127.0.0.1:6443 go test -count=1 -v ../tests/integration/client_go_test.go)
 ```
+
+The Go test reuses the federation module's pinned Kubernetes client. It sends protobuf creates with `dryRun=All` to the specified simulator and compares each returned Pod template with the one the client sent.
 
 The `llm` suite and parts of the `cluster` suite need clang with lld (wasm-ld), kubectl and numpy. A suite that lacks one of them prints `[SKIP]` locally and fails when `CI=true` or `KUBE32_REQUIRE_TOOLS=1` is set. `tools/ci/Dockerfile` builds an image with the full toolchain:
 
