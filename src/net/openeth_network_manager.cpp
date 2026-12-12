@@ -41,13 +41,25 @@ public:
         phy_cfg.reset_gpio_num = -1;
         esp_eth_mac_t* mac = esp_eth_mac_new_openeth(&mac_cfg);
         esp_eth_phy_t* phy = esp_eth_phy_new_generic(&phy_cfg);
+        if (!mac || !phy) return false;
+        // QEMU resets its RX descriptor index to zero on a rising RXEN
+        // (hw/net/opencores_eth.c, open_eth_moder_host_write). The IDF
+        // OpenETH MAC retains cur_rx_desc across link changes. Keep the
+        // receiver enabled so both ends continue at the same descriptor.
+        // The PHY and netif still handle real carrier loss, DHCP and routes.
+        static const auto set_link = mac->set_link;
+        mac->set_link = [](esp_eth_mac_t* dev, eth_link_t link) -> esp_err_t {
+            return link == ETH_LINK_DOWN ? ESP_OK : set_link(dev, link);
+        };
         esp_eth_config_t eth_cfg = ETH_DEFAULT_CONFIG(mac, phy);
-        if (!mac || !phy || esp_eth_driver_install(&eth_cfg, &eth_) != ESP_OK) {
+        if (esp_eth_driver_install(&eth_cfg, &eth_) != ESP_OK) {
             ESP_LOGE(TAG, "Ethernet driver install failed");
             return false;
         }
         esp_netif_attach(netif_, esp_eth_new_netif_glue(eth_));
         esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &on_got_ip, this);
+        esp_event_handler_register(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, &on_lost_ip, this);
+        esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, &on_lost_ip, this);
         return true;
     }
 
@@ -83,6 +95,9 @@ public:
 private:
     static void on_got_ip(void* arg, esp_event_base_t, int32_t, void*) {
         xEventGroupSetBits(static_cast<OpenEthNetworkManager*>(arg)->events_, kGotIp);
+    }
+    static void on_lost_ip(void* arg, esp_event_base_t, int32_t, void*) {
+        xEventGroupClearBits(static_cast<OpenEthNetworkManager*>(arg)->events_, kGotIp);
     }
 
     esp_netif_t* netif_{nullptr};

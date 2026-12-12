@@ -154,7 +154,7 @@ def worker_link(monitor, up):
                     raise RuntimeError(f"C3 monitor failed {cmd}: {reply}")
 
 
-def exercise(control, worker, cp, monitor):
+def exercise(control, worker, cp, monitor, partitions):
     node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
@@ -346,18 +346,20 @@ def exercise(control, worker, cp, monitor):
     name = target["metadata"]["name"]
     if request("/before-link-loss", pod=name).get("requests") != 1:
         raise RuntimeError("Expected a fresh echo instance on the C3")
-    worker_link(monitor, False)
-    try:
-        wait_for("C3 lease expiry to withdraw one ready replica", partitioned, control, worker, timeout=125)
-        other = next(p for p in request(PODS)["items"] if p["spec"]["nodeName"] == cp)
-        request(PODS + "/" + other["metadata"]["name"] + "/eviction", "POST", eviction, expected=429)
-    finally:
-        worker_link(monitor, True)
-    wait_for("C3 reconnect and fresh Pod readiness", lambda: distributed() and allowance(1) and firmware_node("esp32c3"),
-             control, worker, timeout=120)
-    if request(workload)["metadata"]["uid"] != uid or request("/after-link-loss", pod=name).get("requests") != 2:
-        raise RuntimeError("A brief partition replaced the C3 Pod or lost its state")
-    print(name, "retained its binding and echo counter after reconnect", flush=True)
+    # Multiple link transitions exercise different receive-ring positions.
+    for cycle in range(partitions):
+        worker_link(monitor, False)
+        try:
+            wait_for("C3 lease expiry to withdraw one ready replica", partitioned, control, worker, timeout=125)
+            other = next(p for p in request(PODS)["items"] if p["spec"]["nodeName"] == cp)
+            request(PODS + "/" + other["metadata"]["name"] + "/eviction", "POST", eviction, expected=429)
+        finally:
+            worker_link(monitor, True)
+        wait_for("C3 reconnect and fresh Pod readiness", lambda: distributed() and allowance(1) and firmware_node("esp32c3"),
+                 control, worker, timeout=120)
+        if request(workload)["metadata"]["uid"] != uid or request("/after-link-loss", pod=name).get("requests") != cycle + 2:
+            raise RuntimeError("A brief partition replaced the C3 Pod or lost its state")
+        print(name, "retained its binding and echo counter after reconnect", cycle + 1, flush=True)
     request(budget, "DELETE")
     request(DEPLOYMENTS + "/distributed", "DELETE")
     wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
@@ -515,7 +517,10 @@ def main():
     parser.add_argument("--flash", type=Path, default=Path("build-qemu/flash-merged.bin"))
     parser.add_argument("--control-qemu", help="path to Espressif qemu-system-xtensa")
     parser.add_argument("--qemu", help="path to Espressif qemu-system-riscv32")
+    parser.add_argument("--partitions", type=int, default=2, help="worker link loss and recovery cycles (default 2)")
     args = parser.parse_args()
+    if args.partitions < 1:
+        parser.error("--partitions must be positive")
     for port in (API_PORT, POD_PORT, INGRESS_PORT):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -529,7 +534,7 @@ def main():
         with process("esp32s3", control_cmd, work) as control:
             cp = wait_for("the FreeRTOS/xtensa control plane", control_ready, control, timeout=150)
             with process("esp32c3", worker_cmd, work) as worker:
-                exercise(control, worker, cp, work / "network.qmp")
+                exercise(control, worker, cp, work / "network.qmp", args.partitions)
                 pod_uid = serve_local(control, cp)
             budget = request(BUDGETS, "POST", {
                 "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "local"},
