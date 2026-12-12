@@ -84,6 +84,20 @@ void test_visit_matches_list() {
     size_t seen = 0;
     store->visit("/registry/", [&seen](const std::string&, const std::string&) { return ++seen < 3; });
     assert(seen == 3);
+    // Replacing a prefix key must preserve its descendants' revisions.
+    uint64_t replaced = 0, child = 0;
+    std::string value;
+    assert(store->get_extended(keys[1], value, &child).ok());
+    assert(store->put_extended(keys[0], R"({"metadata":{"name":"new"}})", true, false, 0, &replaced).ok());
+    assert(replaced > child && child > 0);
+    seen = 0;
+    assert(store->visit_versioned("/registry/pods/default/", [&](const std::string& key, const std::string& json, uint64_t rv) {
+        assert(key == keys[seen]);
+        assert(rv == (seen ? child : replaced));
+        if (seen) assert(json == value);
+        return ++seen < 2;
+    }).ok());
+    assert(seen == 2);
     std::cout << "[PASS] test_visit_matches_list" << std::endl;
 }
 

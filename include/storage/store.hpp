@@ -117,6 +117,7 @@ struct PersistenceStats {
 // One stored object as Store::visit() hands it over: its key and value, both
 // valid only during the call. Returning false ends the visit.
 using Visitor = mem::FunctionRef<bool(const std::string& key, const std::string& json)>;
+using VersionedVisitor = mem::FunctionRef<bool(const std::string& key, const std::string& json, uint64_t version)>;
 
 class Store {
 public:
@@ -152,6 +153,11 @@ public:
             if (!fn(keys[i], jsons[i])) break;
         }
         return s;
+    }
+    // Same lifetime as visit(). Backends without an indexed revision
+    // supply zero so callers can fall back to metadata.resourceVersion.
+    virtual Status visit_versioned(const std::string& prefix, VersionedVisitor fn) {
+        return visit(prefix, [&](const std::string& key, const std::string& json) { return fn(key, json, 0); });
     }
     virtual uint32_t watch(const std::string& prefix, WatchCallback cb) = 0;
     virtual void unwatch(uint32_t watch_id) = 0;

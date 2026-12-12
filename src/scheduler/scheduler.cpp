@@ -136,16 +136,8 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
     return spec;
 }
 
-ResourceSpec extract_node_allocatable(const std::string& node_json) {
+static ResourceSpec node_allocatable(const models::JsonValue& doc) {
     ResourceSpec spec;
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(node_json, doc, err) || !doc.is_object()) {
-        // No reported status means no known capacity: nothing fits until the
-        // kubelet reports what the board actually has.
-        return spec;
-    }
-
     const models::JsonValue* status = doc.get("status");
     if (!status || !status->is_object()) {
         // No reported status means no known capacity: nothing fits until the
@@ -177,6 +169,13 @@ ResourceSpec extract_node_allocatable(const std::string& node_json) {
     return spec;
 }
 
+ResourceSpec extract_node_allocatable(const std::string& node_json) {
+    models::JsonValue doc;
+    std::string err;
+    if (!models::parse_json(node_json, doc, err) || !doc.is_object()) return {};
+    return node_allocatable(doc);
+}
+
 static uint64_t resource_version_of(const models::JsonValue& doc) {
     const models::JsonValue* meta = doc.get("metadata");
     std::string rv = meta ? meta->get_string("resourceVersion", "") : "";
@@ -193,7 +192,13 @@ static bool container_running(const models::JsonValue* status) {
     return true;
 }
 
-// What the pods bound to each node in `node_versions` (name -> the
+struct NodeUse {
+    uint64_t version{0};
+    ResourceSpec allocated;
+};
+using NodeUsage = std::map<std::string, NodeUse>;
+
+// What the pods bound to each node in the map (name -> the
 // resourceVersion of its last status write) take of its allocatable
 // figures; one list of the pods serves every node.
 //   Memory and PSRAM: allocatable is fixed (what pods can be given with no
@@ -205,11 +210,9 @@ static bool container_running(const models::JsonValue* status) {
 //   (Pending), containers waiting to restart, and pods that started after
 //   the node's last status write (the store's resourceVersion is one global
 //   counter, so a pod written after the node is newer than its report).
-static std::map<std::string, ResourceSpec> allocated_by_node(storage::Store& store, const std::map<std::string, uint64_t>& node_versions,
-                                                             const std::string& exclude_pod_key) {
-    std::map<std::string, ResourceSpec> allocated;
+static void account_pods(storage::Store& store, NodeUsage& nodes, const std::string& exclude_pod_key) {
     // Each pod is read in place and parsed once
-    store.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
+    store.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
         if (!exclude_pod_key.empty() && key == exclude_pod_key) return true;
 
         models::JsonValue doc;
@@ -219,22 +222,23 @@ static std::map<std::string, ResourceSpec> allocated_by_node(storage::Store& sto
         const models::JsonValue* spec = doc.get("spec");
         if (!spec || !spec->is_object()) return true;
 
-        auto node = node_versions.find(spec->get_string("nodeName", ""));
-        if (node == node_versions.end()) return true;
-        const uint64_t node_rv = node->second;
+        auto node = nodes.find(spec->get_string("nodeName", ""));
+        if (node == nodes.end()) return true;
+        const uint64_t node_rv = node->second.version;
 
         const models::JsonValue* status = doc.get("status");
         std::string phase = status ? status->get_string("phase", "") : "";
         if (phase == "Succeeded" || phase == "Failed") return true;
-        allocated[node->first].pods++;   // a pod count is not in any report: every bound pod counts
+        node->second.allocated.pods++;   // a pod count is not in any report: every bound pod counts
 
         ResourceSpec req = pod_resource_requests(doc);
-        ResourceSpec& used = allocated[node->first];
+        ResourceSpec& used = node->second.allocated;
         used.memory_bytes += req.memory_bytes;
         used.psram_bytes += req.psram_bytes;
 
         if (phase != "Running" && phase != "Pending") return true;
-        const bool reflected = phase == "Running" && container_running(status) && node_rv > 0 && resource_version_of(doc) < node_rv;
+        const bool reflected = phase == "Running" && container_running(status) && node_rv > 0 &&
+                               (version ? version : resource_version_of(doc)) < node_rv;
         if (reflected) return true;
         used.gpio_pins += req.gpio_pins;
         used.i2c_buses += req.i2c_buses;
@@ -244,40 +248,25 @@ static std::map<std::string, ResourceSpec> allocated_by_node(storage::Store& sto
         used.adc_channels += req.adc_channels;
         return true;
     });
-
-    return allocated;
 }
 
 ResourceSpec calculate_node_allocated_resources(storage::Store& store, const std::string& node_name, const std::string& exclude_pod_key) {
     uint64_t node_rv = 0;
     {
         std::string node_json;
-        models::JsonValue node_doc;
-        std::string err;
-        if (store.get("/registry/nodes/" + node_name, node_json).ok() && models::parse_json(node_json, node_doc, err)) {
-            node_rv = resource_version_of(node_doc);
-        }
+        store.get_extended("/registry/nodes/" + node_name, node_json, &node_rv);
     }
-    return allocated_by_node(store, {{node_name, node_rv}}, exclude_pod_key)[node_name];
+    NodeUsage nodes;
+    nodes[node_name].version = node_rv;
+    account_pods(store, nodes, exclude_pod_key);
+    return nodes.begin()->second.allocated;
 }
 
 // =============================================================================
 // Standard Predicates Implementations
 // =============================================================================
 
-bool NodeSchedulablePredicate::evaluate(const std::string&,
-                                       const std::string& node_json,
-                                       const ResourceSpec&,
-                                       const ResourceSpec&,
-                                       const ResourceSpec&,
-                                       std::string& failure_reason) {
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(node_json, doc, err) || !doc.is_object()) {
-        failure_reason = "node(s) could not be read";
-        return false;
-    }
-
+static bool schedulable(const models::JsonValue& doc, std::string& failure_reason) {
     const models::JsonValue* spec = doc.get("spec");
     if (spec && spec->is_object() && spec->get_bool("unschedulable", false)) {
         failure_reason = "node(s) were unschedulable";
@@ -311,6 +300,21 @@ bool NodeSchedulablePredicate::evaluate(const std::string&,
         return false;
     }
     return true;
+}
+
+bool NodeSchedulablePredicate::evaluate(const std::string&,
+                                       const std::string& node_json,
+                                       const ResourceSpec&,
+                                       const ResourceSpec&,
+                                       const ResourceSpec&,
+                                       std::string& failure_reason) {
+    models::JsonValue doc;
+    std::string err;
+    if (!models::parse_json(node_json, doc, err) || !doc.is_object()) {
+        failure_reason = "node(s) could not be read";
+        return false;
+    }
+    return schedulable(doc, failure_reason);
 }
 
 bool NodeMemoryPredicate::evaluate(const std::string&,
@@ -406,27 +410,12 @@ bool NodePodCountPredicate::evaluate(const std::string&,
     return false;
 }
 
-bool NodeSelectorPredicate::evaluate(const std::string& pod_json,
-                                     const std::string& node_json,
-                                     const ResourceSpec&,
-                                     const ResourceSpec&,
-                                     const ResourceSpec&,
-                                     std::string& failure_reason) {
-    models::JsonValue pod_doc;
-    std::string err;
-    if (!models::parse_json(pod_json, pod_doc, err) || !pod_doc.is_object()) return true;
-
+static bool matches_selector(const models::JsonValue& pod_doc, const models::JsonValue& node_doc, std::string& failure_reason) {
     const models::JsonValue* spec = pod_doc.get("spec");
     if (!spec || !spec->is_object()) return true;
 
     const models::JsonValue* sel = spec->get("nodeSelector");
     if (!sel || !sel->is_object() || sel->obj_val.empty()) return true;
-
-    models::JsonValue node_doc;
-    if (!models::parse_json(node_json, node_doc, err) || !node_doc.is_object()) {
-        failure_reason = "node(s) could not be read";
-        return false;
-    }
 
     const models::JsonValue* meta = node_doc.get("metadata");
     const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
@@ -445,6 +434,39 @@ bool NodeSelectorPredicate::evaluate(const std::string& pod_json,
     return true;
 }
 
+bool NodeSelectorPredicate::evaluate(const std::string& pod_json,
+                                     const std::string& node_json,
+                                     const ResourceSpec&,
+                                     const ResourceSpec&,
+                                     const ResourceSpec&,
+                                     std::string& failure_reason) {
+    models::JsonValue pod_doc;
+    std::string err;
+    if (!models::parse_json(pod_json, pod_doc, err) || !pod_doc.is_object()) return true;
+
+    models::JsonValue node_doc;
+    if (!models::parse_json(node_json, node_doc, err) || !node_doc.is_object()) {
+        failure_reason = "node(s) could not be read";
+        return false;
+    }
+
+    return matches_selector(pod_doc, node_doc, failure_reason);
+}
+
+static bool matches_pin(const models::JsonValue& pod_doc, const std::string& nname, std::string& failure_reason) {
+    const models::JsonValue* spec = pod_doc.get("spec");
+    if (!spec || !spec->is_object()) return true;
+
+    std::string node_name_pin = spec->get_string("nodeName", "");
+    if (node_name_pin.empty() || node_name_pin == "<none>") return true;
+
+    if (nname != node_name_pin) {
+        failure_reason = "node(s) didn't match the requested node name";
+        return false;
+    }
+    return true;
+}
+
 bool NodeNamePredicate::evaluate(const std::string& pod_json,
                                  const std::string& node_json,
                                  const ResourceSpec&,
@@ -455,12 +477,6 @@ bool NodeNamePredicate::evaluate(const std::string& pod_json,
     std::string err;
     if (!models::parse_json(pod_json, pod_doc, err) || !pod_doc.is_object()) return true;
 
-    const models::JsonValue* spec = pod_doc.get("spec");
-    if (!spec || !spec->is_object()) return true;
-
-    std::string node_name_pin = spec->get_string("nodeName", "");
-    if (node_name_pin.empty() || node_name_pin == "<none>") return true;
-
     models::JsonValue node_doc;
     if (!models::parse_json(node_json, node_doc, err) || !node_doc.is_object()) {
         failure_reason = "node(s) could not be read";
@@ -469,12 +485,7 @@ bool NodeNamePredicate::evaluate(const std::string& pod_json,
 
     const models::JsonValue* meta = node_doc.get("metadata");
     std::string nname = meta ? meta->get_string("name", "") : "";
-
-    if (nname != node_name_pin) {
-        failure_reason = "node(s) didn't match the requested node name";
-        return false;
-    }
-    return true;
+    return matches_pin(pod_doc, nname, failure_reason);
 }
 
 // =============================================================================
@@ -545,12 +556,7 @@ public:
           trigger_(store, controller::ReconcileTriggerConfig{config.reconcile_interval_ms, config.resync_interval_ms}) {
         trigger_.watch("/registry/pods/");
         trigger_.watch_fields("/registry/nodes/", node_fingerprint);
-        // Default filters, in kube-scheduler's order: node state, placement
-        // (name, selector), then resources. The first one a node fails is
-        // its reason in the FailedScheduling message.
-        add_predicate(std::make_shared<NodeSchedulablePredicate>());
-        add_predicate(std::make_shared<NodeNamePredicate>());
-        add_predicate(std::make_shared<NodeSelectorPredicate>());
+        // Resource predicates follow the parsed node and placement checks.
         add_predicate(std::make_shared<NodePodCountPredicate>());
         add_predicate(std::make_shared<NodeMemoryPredicate>());
         add_predicate(std::make_shared<NodePSRAMPredicate>());
@@ -822,92 +828,78 @@ private:
         const uint32_t need = models::follows_hardware(pod_doc) ? models::pod_needs(pod_doc) : 0;
         const bool prefers = in_out_pod_json.find(models::kAnnotationPreferNodes) != std::string::npos;
 
-        // Fetch all nodes
-        std::vector<std::string> node_jsons;
-        store_.list("/registry/nodes/", node_jsons);
-
-        struct Candidate {
-            std::string name;
-            std::string ip{"127.0.0.1"};
-            int64_t total_score{0};
-            uint32_t devices{0};   // its on-board devices, read for a pod with a need
-            int rank{-1};          // the first kube32.io/prefer-nodes entry it matches
-        };
-
-        std::vector<Candidate> qualified;
-        std::map<std::string, size_t> reasons;   // why nodes were filtered out, with counts
-
-        // What the pods bound to each node take of its allocatable figures
-        // (allocated_by_node): one list of the pods for all nodes. Each node
-        // is parsed on its own; its name and first address are kept.
-        std::vector<Candidate> n_info(node_jsons.size());
-        std::map<std::string, uint64_t> node_versions;
-        for (size_t i = 0; i < node_jsons.size(); ++i) {
-            models::JsonValue n_doc;
-            if (!models::parse_json(node_jsons[i], n_doc, err) || !n_doc.is_object()) continue;
-            const models::JsonValue* meta = n_doc.get("metadata");
-            n_info[i].name = meta ? meta->get_string("name", "") : "";
-            if (n_info[i].name.empty()) continue;
-            node_versions[n_info[i].name] = resource_version_of(n_doc);
-            const models::JsonValue* status = n_doc.get("status");
-            const models::JsonValue* addrs = status && status->is_object() ? status->get("addresses") : nullptr;
-            if (addrs && addrs->is_array() && !addrs->arr_val.empty()) {
-                n_info[i].ip = addrs->arr_val[0].get_string("address", "127.0.0.1");
+        // Keep names, revisions and usage across the Pod pass. A full set
+        // of Node documents can exhaust a 2 MiB board's remaining heap.
+        constexpr char prefix[] = "/registry/nodes/";
+        NodeUsage nodes;
+        store_.visit_versioned(prefix, [&](const std::string& key, const std::string& json, uint64_t version) {
+            if (!version) {
+                models::JsonValue doc;
+                if (models::parse_json(json, doc, err)) version = resource_version_of(doc);
             }
-            if (need) n_info[i].devices = models::node_devices(n_doc);
-            if (prefers) n_info[i].rank = models::preferred_rank(pod_doc, n_doc);
-        }
-        std::map<std::string, ResourceSpec> used_by_node = allocated_by_node(store_, node_versions, exclude_pod_key);
+            nodes[key.substr(sizeof(prefix) - 1)].version = version;
+            return true;
+        });
+        account_pods(store_, nodes, exclude_pod_key);
 
-        for (size_t i = 0; i < node_jsons.size(); ++i) {
-            const std::string& n_json = node_jsons[i];
-            const std::string& nname = n_info[i].name;
-            if (nname.empty()) { reasons["node(s) could not be read"]++; continue; }
-            if (nname == exclude_node) { reasons["node(s) were the node the pod leaves"]++; continue; }
-
-            ResourceSpec node_alloc = extract_node_allocatable(n_json);
-            const ResourceSpec& node_used = used_by_node[nname];
-
-            bool passes = true;
+        // Score one node at a time outside the store lock. Reuse its parsed
+        // fields for all built-in filters. Map order breaks ties by name.
+        std::string winner;
+        int64_t best_score = 0;
+        std::map<std::string, size_t> reasons;
+        for (const auto& [name, usage] : nodes) {
+            if (name == exclude_node) { ++reasons["node(s) were the node the pod leaves"]; continue; }
+            std::string n_json;
+            models::JsonValue n_doc;
+            if (!store_.get(prefix + name, n_json).ok() || !models::parse_json(n_json, n_doc, err) ||
+                !n_doc.get("metadata") || n_doc.get("metadata")->get_string("name") != name) {
+                ++reasons["node(s) could not be read"];
+                continue;
+            }
             std::string reason;
+            if (!schedulable(n_doc, reason) || !matches_pin(pod_doc, name, reason) || !matches_selector(pod_doc, n_doc, reason)) {
+                ++reasons[reason];
+                continue;
+            }
+            const ResourceSpec node_alloc = node_allocatable(n_doc);
+            const ResourceSpec& node_used = usage.allocated;
+            bool passes = true;
             for (const auto& pred : predicates_) {
                 if (!pred->evaluate(in_out_pod_json, n_json, pod_req, node_alloc, node_used, reason)) {
+                    ++reasons[reason.empty() ? std::string(pred->name()) : reason];
                     passes = false;
-                    reasons[reason.empty() ? std::string(pred->name()) : reason]++;
                     break;
                 }
             }
-            if (const uint32_t missing = need & ~n_info[i].devices; passes && missing) {
-                passes = false;
-                reasons["Insufficient " + models::devices_text(missing & (0u - missing))]++;   // the first one missing
+            if (!passes) continue;
+            if (const uint32_t missing = need ? need & ~models::node_devices(n_doc) : 0) {
+                ++reasons["Insufficient " + models::devices_text(missing & (0u - missing))];
+                continue;
             }
 
-            if (passes) {
-                Candidate cand = n_info[i];
-
-                // Calculate score. A preferred node's rank outweighs the
-                // scorers' 0 to 100.
-                int64_t score_sum = cand.rank < 0 ? 0 : 1000 * (64 - std::min(cand.rank, 63));
-                for (const auto& s_entry : scorers_) {
-                    score_sum += static_cast<int64_t>(s_entry.first->score(in_out_pod_json, n_json, pod_req, node_alloc, node_used) * s_entry.second);
-                }
-                cand.total_score = score_sum;
-                qualified.push_back(cand);
+            const int rank = prefers ? models::preferred_rank(pod_doc, n_doc) : -1;
+            int64_t score = rank < 0 ? 0 : 1000 * (64 - std::min(rank, 63));
+            for (const auto& [scorer, weight] : scorers_) {
+                score += static_cast<int64_t>(scorer->score(in_out_pod_json, n_json, pod_req, node_alloc, node_used) * weight);
+            }
+            if (winner.empty() || score > best_score) {
+                winner = name;
+                best_score = score;
             }
         }
 
-        if (qualified.empty()) {
+        if (winner.empty()) {
             // Unschedulable. The message has kube-scheduler's shape: one count
             // per reason, sorted ("0/2 nodes are available: 1 Insufficient
             // memory, 1 node(s) didn't match Pod's node affinity/selector.").
             std::string message;
-            if (node_jsons.empty()) {
+            if (nodes.empty()) {
                 message = "no nodes available to schedule pods";
             } else {
                 std::vector<std::string> parts;
                 for (const auto& r : reasons) parts.push_back(std::to_string(r.second) + " " + r.first);
                 std::sort(parts.begin(), parts.end());
-                message = "0/" + std::to_string(node_jsons.size()) + " nodes are available: ";
+                message = "0/" + std::to_string(nodes.size()) + " nodes are available: ";
                 for (size_t k = 0; k < parts.size(); ++k) message += (k ? ", " : "") + parts[k];
                 message += ".";
             }
@@ -968,19 +960,12 @@ private:
             return {false, "", message};
         }
 
-        // Sort candidates: highest score first, lexicographical tie-break
-        std::sort(qualified.begin(), qualified.end(), [](const Candidate& a, const Candidate& b) {
-            if (a.total_score != b.total_score) return a.total_score > b.total_score;
-            return a.name < b.name;
-        });
-
-        const Candidate& winner = qualified.front();
-        if (!event) return {true, winner.name, ""};
+        if (!event) return {true, winner, ""};
 
         // Mutate spec.nodeName
         models::JsonValue* spec = pod_doc.get_mut("spec");
         if (spec) {
-            spec->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, winner.name, {}, {}});
+            spec->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, winner, {}, {}});
         }
 
         // Status after binding: Pending with PodScheduled=True. Phase, IPs,
@@ -1018,14 +1003,14 @@ private:
             ev.involved.namespace_name = pns;
             ev.involved.uid = pmeta ? pmeta->get_string("uid", "") : "";
             ev.reason = "Scheduled";
-            ev.message = "Successfully assigned " + pns + "/" + pname + " to " + winner.name;
+            ev.message = "Successfully assigned " + pns + "/" + pname + " to " + winner;
             ev.component = "default-scheduler";
         }
 
         pod_doc.set("status", std::move(status_val));
         in_out_pod_json = pod_doc.to_string();
 
-        return {true, winner.name, ""};
+        return {true, winner, ""};
     }
 
     storage::Store& store_;

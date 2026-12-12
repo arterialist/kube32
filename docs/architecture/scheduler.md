@@ -25,6 +25,8 @@ The scheduling loop handles unbound pods and pods whose node was deleted. It ski
 
 Passes are at least 3 s apart on hardware and `--reconcile-interval` apart on the simulator. An attempt that ends with the same verdict leaves the pod unchanged and records a `FailedScheduling` event.
 
+Each decision keeps just the name, revision and allocation counters for each Node. It reads bound Pods in one pass, then parses and scores one Node at a time. Run `build/test_api_memory --placement` after a host build to measure the temporary heap used by one decision. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods. It excludes the storage for the cluster itself. Larger individual manifests can require more space.
+
 ### Filters
 
 Candidate nodes must pass each filter in order:

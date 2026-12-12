@@ -254,6 +254,9 @@ public:
         return real_.list_extended(prefix, out, keys);
     }
     storage::Status visit(const std::string& prefix, storage::Visitor fn) override { return real_.visit(prefix, fn); }
+    storage::Status visit_versioned(const std::string& prefix, storage::VersionedVisitor fn) override {
+        return real_.visit_versioned(prefix, fn);
+    }
     uint32_t watch(const std::string& prefix, storage::WatchCallback cb) override { return real_.watch(prefix, std::move(cb)); }
     void unwatch(uint32_t id) override { real_.unwatch(id); }
     uint64_t current_version() const override { return real_.current_version(); }

@@ -205,6 +205,11 @@ void RadixTree::list(const std::string& prefix, std::vector<std::string>& out_va
 
 bool RadixTree::visit(const std::string& prefix,
                       mem::FunctionRef<bool(const std::string&, const std::string&)> fn) const {
+    return visit_versioned(prefix, [&](const std::string& key, const std::string& value, uint64_t) { return fn(key, value); });
+}
+
+bool RadixTree::visit_versioned(const std::string& prefix,
+                                mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const {
     // One key buffer for the whole walk: no allocation per object
     std::string path;
     const RadixNode* current = root_.get();
@@ -232,10 +237,10 @@ bool RadixTree::visit(const std::string& prefix,
 }
 
 bool RadixTree::visit_all(const RadixNode* node, std::string& path,
-                          mem::FunctionRef<bool(const std::string&, const std::string&)> fn) const {
+                          mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const {
     const size_t len = path.size();
     path += node->prefix;
-    bool more = !node->is_leaf || fn(path, node->value);
+    bool more = !node->is_leaf || fn(path, node->value, node->resource_version);
     for (size_t i = 0; more && i < node->children.size(); ++i) more = visit_all(node->children[i].get(), path, fn);
     path.resize(len);
     osal::Thread::yield();

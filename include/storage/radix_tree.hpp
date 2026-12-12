@@ -58,6 +58,8 @@ public:
     // False when it was stopped.
     bool visit(const std::string& prefix,
                mem::FunctionRef<bool(const std::string& key, const std::string& value)> fn) const;
+    bool visit_versioned(const std::string& prefix,
+                         mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const;
     void iterate_all(const std::function<void(const std::string& key, 
                                               const std::string& value, 
                                               uint64_t ver, bool ephemeral)>& fn) const;
@@ -80,7 +82,7 @@ private:
                      const std::string& current_path, std::vector<std::string>& out_values, 
                      std::vector<std::string>* out_keys) const;
     bool visit_all(const RadixNode* node, std::string& path,
-                   mem::FunctionRef<bool(const std::string&, const std::string&)> fn) const;
+                   mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const;
     void iterate_recursive(const RadixNode* current, const std::string& current_path,
                            const std::function<void(const std::string&, const std::string&, 
                                                     uint64_t, bool)>& fn) const;
