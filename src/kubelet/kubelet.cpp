@@ -408,11 +408,29 @@ void Kubelet::patch_node_annotations() {
     found_annotations_ = std::move(found);
 }
 
-bool Kubelet::patch_status(const std::string& ns, const std::string& name, const std::string& uid, std::string patch) {
+static void add_status_uid(std::string& patch, const std::string& uid) {
     // All status reports here start with {"status":...}. An old report
     // must never mark a new Pod with the same name Ready or Failed.
     if (!uid.empty()) patch.insert(1, "\"metadata\":{\"uid\":\"" + json_escape(uid) + "\"},");
+}
+
+bool Kubelet::patch_status(const std::string& ns, const std::string& name, const std::string& uid, std::string patch) {
+    add_status_uid(patch, uid);
     return api_client_->patch_pod_status(ns, name, patch);
+}
+
+// The container and its exit time are gone after this call. Move the
+// already built PATCH into its UID's record before attempting I/O. Retries
+// must neither execute the job again nor generate another completion Event.
+void Kubelet::publish_terminal(LocalPodRecord& rec, std::string patch) {
+    add_status_uid(patch, rec.uid);
+    rec.terminal_patch = std::move(patch);
+    retry_terminal(rec);
+}
+
+void Kubelet::retry_terminal(LocalPodRecord& rec) {
+    if (api_client_->patch_pod_status(rec.namespace_name, rec.name, rec.terminal_patch))
+        std::string().swap(rec.terminal_patch);
 }
 
 void Kubelet::record_pod_needs() {
@@ -762,6 +780,10 @@ void Kubelet::sync_assigned_pods() {
                 LocalPodRecord& rec = it->second;
                 rec.listed_pass = pass;
                 const PodExecutionPhase phase = rec.execution_phase;
+                // The server may have stored a final status even though its
+                // reply was lost. A terminal phase on this UID is conclusive.
+                if (!rec.terminal_patch.empty() && (e.phase == "Succeeded" || e.phase == "Failed"))
+                    std::string().swap(rec.terminal_patch);
                 if (phase == PodExecutionPhase::Running && (e.phase != "Running" || e.readiness_withdrawn)) {
                     // After a partition, recheck the local container before
                     // restoring a Ready condition the control plane withdrew.
@@ -874,11 +896,10 @@ void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
     rec.execution_phase = PodExecutionPhase::Failed;
     rec.last_error_message = "Pod was rejected: Node didn't have enough resource: pods, requested: 1, used: " +
                              std::to_string(admitted_pods()) + ", capacity: " + std::to_string(config_.max_pods);
-    active_pods_[pod.namespace_name + "/" + pod.name] = rec;
+    auto& stored = (active_pods_[pod.namespace_name + "/" + pod.name] = rec);
     std::cout << "[KUBELET] " << rec.namespace_name << "/" << rec.name << ": " << rec.last_error_message << std::endl;
-    patch_status(pod.namespace_name, pod.name, pod.uid,
-                                  "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
-                                  "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
+    publish_terminal(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
+                             "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
     record_pod_event(rec, "OutOfpods", rec.last_error_message, true);
 }
 
@@ -1126,7 +1147,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             active_pods_[pod_key] = rec;
             std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfmemory\",\"message\":\"" + json_escape(why) + "\"," +
                                        "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}";
-            patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
+            publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
             record_pod_event(rec, "OutOfmemory", why, true);
             return false;
         }
@@ -1165,7 +1186,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "{\"status\":{";
         status_patch += "\"phase\":\"Failed\",";
         status_patch += "\"reason\":\"CapabilityAdmissionFailed\",";
-        status_patch += "\"message\":\"Capability Admission Rejected: " + firewall_err + "\",";
+        status_patch += "\"message\":\"Capability Admission Rejected: " + json_escape(firewall_err) + "\",";
         status_patch += "\"containerStatuses\":[{";
         status_patch += "\"name\":\"" + pod.name + "\",";
         status_patch += "\"ready\":false,";
@@ -1174,7 +1195,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "}]";
         status_patch += "}}";
 
-        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
+        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: capability admission rejected: " + firewall_err, true);
         return false;
     }
@@ -1195,7 +1216,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"CapabilityAdmissionFailed\",\"message\":\"" + json_escape(why) +
                                    "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                    "\"state\":{\"terminated\":{\"exitCode\":1,\"reason\":\"CapabilityAdmissionFailed\"}}}]}}";
-        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
+        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: " + why, true);
         return false;
     }
@@ -1294,7 +1315,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) +
                                            "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"image\":\"" + pod.image + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                            "\"state\":{\"waiting\":{\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) + "\"}}}]}}";
-                patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
+                publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
                 return false;
             }();
         }
@@ -1370,16 +1391,16 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "{\"status\":{";
         status_patch += "\"phase\":\"Failed\",";
         status_patch += "\"reason\":\"" + reason + "\",";
-        status_patch += "\"message\":\"" + message + "\",";
+        status_patch += "\"message\":\"" + json_escape(message) + "\",";
         status_patch += "\"containerStatuses\":[{";
         status_patch += "\"name\":\"" + pod.name + "\",";
         status_patch += "\"image\":\"" + pod.image + "\",";
         status_patch += "\"ready\":false,";
         status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
-        status_patch += "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + message + "\"}}";
+        status_patch += "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(message) + "\"}}";
         status_patch += "}]";
         status_patch += "}}";
-        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
+        publish_terminal(active_pods_.at(pod_key), std::move(status_patch));
         (void)exit_code;
         return false;
     };
@@ -1611,7 +1632,7 @@ void Kubelet::handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerSt
     status_patch += "}]";
     status_patch += "}}";
 
-    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
+    publish_terminal(rec, std::move(status_patch));
     record_pod_event(rec, "Failed", "Container " + (rec.container_name.empty() ? rec.name : rec.container_name) +
                                     " terminated: " + reason + " (exit code " + std::to_string(exit_code) + "): " + rec.last_error_message, true);
 }
@@ -1640,7 +1661,7 @@ void Kubelet::handle_pod_completion(LocalPodRecord& rec, const runtime::Containe
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
     status_patch += "\"state\":{\"terminated\":{\"exitCode\":0,\"reason\":\"Completed\"" +
                     (now.empty() ? std::string() : ",\"finishedAt\":\"" + now + "\"") + "}}}]}}";
-    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
+    publish_terminal(rec, std::move(status_patch));
     (void)cs;
     record_pod_event(rec, "Completed", "Container " + cname + " exited with code 0", false);
 }
@@ -1774,6 +1795,8 @@ void Kubelet::monitor_and_report_pod_statuses() {
                          "{\"type\":\"Ready\",\"status\":\"%s\"}]}}", st, st);
                 if (patch_status(rec.namespace_name, rec.name, rec.uid, patch)) rec.frozen = frozen;
             }
+        } else if (!rec.terminal_patch.empty()) {
+            retry_terminal(rec);
         }
         ship_pod_logs_locked(pod_key, rec);
     }

@@ -76,6 +76,7 @@ struct LocalPodRecord {
     uint64_t last_cpu_wall_us{0};
     bool frozen{false};                      // reported not Ready while frozen for a checkpoint
     bool running_status_synced{false};       // API server acknowledged phase=Running for this container
+    std::string terminal_patch;              // retained only until the final status is acknowledged
     std::string restored_from;               // the Checkpoint the container started from
 };
 
@@ -239,6 +240,8 @@ private:
     void handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerStatus& cs);
     void handle_pod_failure(LocalPodRecord& rec, const std::string& exit_msg, int32_t exit_code = 137, const std::string& reason = "ContainerFailed");
     void record_pod_event(const LocalPodRecord& rec, const char* reason, const std::string& message, bool warning);
+    void publish_terminal(LocalPodRecord& rec, std::string patch);
+    void retry_terminal(LocalPodRecord& rec);
     // The pod cannot start for lack of memory now: it stays Pending with the
     // reason in its container status and is admitted again after
     // memory_retry_ms. Status and Event go out when it starts waiting.

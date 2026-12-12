@@ -21,6 +21,8 @@ public:
     std::string last_node_patch;
     std::vector<std::pair<KubePod, std::string>> mock_pods;
     std::string last_pod_status_patch;
+    int rejected_status_writes{0};
+    size_t status_writes{0};
     std::string finalized_uid;
     int register_count{0};
     NodeHeartbeat heartbeat{NodeHeartbeat::Accepted};
@@ -65,6 +67,11 @@ public:
         (void)ns;
         (void)name;
         last_pod_status_patch = status_patch_json;
+        ++status_writes;
+        if (rejected_status_writes > 0) {
+            --rejected_status_writes;
+            return false;
+        }
         return true;
     }
 
@@ -688,6 +695,68 @@ void test_kubelet_rechecks_readiness() {
     assert(rt.deploy_count == 1);
 }
 
+void test_kubelet_retries_terminal_status() {
+    for (int code : {0, 3}) {
+        KubeletConfig cfg;
+        cfg.node_name = "test-node-01";
+        MockControlledRuntime rt;
+        auto client = std::make_unique<MockKubeClient>();
+        auto* c = client.get();
+        const auto manifest = pod_manifest_with_policy("sample", "Never");
+        c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+        Kubelet k(cfg, rt, std::move(client));
+        k.sync_assigned_pods();
+        rt.mock_status.phase = kube32::runtime::ContainerPhase::Terminated;
+        rt.mock_status.exit_code = code;
+        rt.mock_status.exit_message = "entry point returned " + std::to_string(code);
+        c->rejected_status_writes = 2;
+        k.monitor_and_report_pod_statuses();
+        const auto result = c->last_pod_status_patch;
+        const auto writes = c->status_writes;
+        assert(result.find(R"("uid":"u-sample")") != std::string::npos);
+        assert(result.find(code ? R"("phase":"Failed")" : R"("phase":"Succeeded")") != std::string::npos);
+        for (int i = 0; i < 3; ++i) {
+            k.sync_assigned_pods();
+            k.monitor_and_report_pod_statuses();
+            assert(c->last_pod_status_patch == result);
+        }
+        assert(c->status_writes == writes + 2);
+        assert(rt.deploy_count == 1 && rt.terminate_count == 1);
+    }
+    for (bool replace : {false, true}) {
+        KubeletConfig cfg;
+        cfg.node_name = "test-node-01";
+        MockControlledRuntime rt;
+        auto client = std::make_unique<MockKubeClient>();
+        auto* c = client.get();
+        auto manifest = pod_manifest_with_policy("sample", "Never");
+        c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+        Kubelet k(cfg, rt, std::move(client));
+        k.sync_assigned_pods();
+        rt.mock_status.phase = kube32::runtime::ContainerPhase::Terminated;
+        rt.mock_status.exit_code = 0;
+        rt.mock_status.exit_message = "entry point returned 0";
+        c->rejected_status_writes = 1;
+        k.monitor_and_report_pod_statuses();
+        const auto writes = c->status_writes;
+        if (replace) {
+            manifest.replace(manifest.find("u-sample"), 8, "new-uid");
+            rt.mock_status.phase = kube32::runtime::ContainerPhase::Running;
+        } else {
+            manifest.pop_back();
+            manifest += R"(,"status":{"phase":"Succeeded"}})";
+        }
+        c->mock_pods.front() = {parse_pod_manifest(manifest), manifest};
+        k.sync_assigned_pods();
+        k.monitor_and_report_pod_statuses();
+        assert(c->status_writes == writes + (replace ? 1 : 0));
+        if (replace) {
+            assert(c->last_pod_status_patch.find(R"("uid":"new-uid")") != std::string::npos);
+            assert(c->last_pod_status_patch.find(R"("phase":"Running")") != std::string::npos);
+        }
+    }
+}
+
 void test_kubelet_restart_policy() {
     std::cout << "[RUN] test_kubelet_restart_policy" << std::endl;
     using kube32::runtime::ContainerPhase;
@@ -896,6 +965,7 @@ int main() {
     test_kubelet_dynamic_trap_status_reporting();
     test_kubelet_rechecks_readiness();
     test_kubelet_restart_policy();
+    test_kubelet_retries_terminal_status();
     test_http_chunked_response_decoding();
 
     std::cout << "All Kubelet tests passed successfully!" << std::endl;
