@@ -8,4 +8,6 @@ dependencies:
   espressif/esp32-camera:
     version: "^2.0.14"
     rules:
+      # Other targets omit the S3-only symbol from sdkconfig.json.
+      - if: "target == esp32s3"
       - if: "$CONFIG{KUBE32_BOARD_ATOMS3R_CAM} == True"
