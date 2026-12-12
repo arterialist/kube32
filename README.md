@@ -32,7 +32,7 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 | Control plane or worker | ESP32-S31, 16 MB flash, octal PSRAM | Espressif ESP32-S31-Function-CoreBoard-1 (`s31-coreboard`), ESP-Mosaico (`esp-mosaico`, 480x480 AMOLED, touch, audio, Camera/Interaction modules) |
 | Host / Linux SBC | macOS or Linux (`x86_64` / `arm64`) | `kube32-sim`, M5Stack Cardputer Zero (`--board cardputer-zero`), or macOS CoreAudio (`--board macos`) |
 
-See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets.
+See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets. To run a firmware cluster without boards, see [ESP32-S3 control plane and ESP32-C3 worker in Espressif QEMU](CONTRIBUTING.md#two-board-cluster-in-espressif-qemu).
 
 ## Performance
 

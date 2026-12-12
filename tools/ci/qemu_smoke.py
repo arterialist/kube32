@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an ESP32-C3 worker against a control-plane-only simulator in an isolated container."""
+"""Exercise two ESP-IDF firmware images in Espressif QEMU on an isolated network."""
 
 from __future__ import annotations
 
@@ -18,23 +18,28 @@ import time
 
 API_PORT = 6443
 POD_PORT = 27000
+INGRESS_PORT = 28080
 DEPLOYMENTS = "/apis/apps/v1/namespaces/default/deployments"
 PODS = "/api/v1/namespaces/default/pods"
 
 
-def request(path, method="GET", body=None, *, pod=None, port=API_PORT):
+def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False):
     if pod:
         port = POD_PORT
     headers = {"X-Kube32-Pod": "default/" + pod} if pod else {}
     if body is not None:
         headers["Content-Type"] = "application/merge-patch+json" if method == "PATCH" else "application/json"
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request(method, path, json.dumps(body) if body is not None else None, headers)
         response = conn.getresponse()
         data = response.read()
+        if starting and response.status in (404, 502, 503, 504):
+            return None
         if not 200 <= response.status < 300:
             raise RuntimeError(f"{method} {path} returned {response.status}: {data[:600]!r}")
+        if text:
+            return data.decode("ascii")
         return json.loads(data) if data and method != "DELETE" else None
     finally:
         conn.close()
@@ -43,13 +48,22 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT):
 @contextlib.contextmanager
 def process(name, command, work):
     log = work / (name + ".log")
+    serial = work / (name + ".uart")
+    command = command + ["-serial", "file:" + serial.name]
     with log.open("wb") as output:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, cwd=work)
         try:
             yield child
+            console = serial.read_text(errors="replace")
+            for line in console.splitlines():
+                if "[FIRMWARE]" in line or "[BLOBS]" in line or "[STORE] journal" in line:
+                    print(name, line, flush=True)
+            for marker in ("Guru Meditation", "panic'ed", "abort() was called", "Rebooting...", "watchdog got triggered"):
+                if marker in console:
+                    raise RuntimeError(f"{name} reported {marker}")
         except BaseException:
-            if name == "esp32c3" and (work / "uart.log").exists():
-                uart = (work / "uart.log").read_text(errors="replace")
+            if serial.exists():
+                uart = serial.read_text(errors="replace")
                 print("\n".join(uart.splitlines()[-50:]), file=sys.stderr)
             print(f"Last lines from {name}", file=sys.stderr)
             print("\n".join(log.read_text(errors="replace").splitlines()[-65:]), file=sys.stderr)
@@ -86,22 +100,37 @@ def ready(item):
                for c in item.get("status", {}).get("conditions", []))
 
 
-def firmware_node():
+def firmware_node(chip):
     nodes = request("/api/v1/nodes")["items"]
-    if not nodes:
+    if len(nodes) > 2:
+        raise RuntimeError("Unexpected node in the isolated emulator network")
+    for node in nodes:
+        annotations = node["metadata"]["annotations"]
+        if annotations.get("kube32.io/firmware-chip") != chip or not ready(node):
+            continue
+        info = node["status"]["nodeInfo"]
+        arch, slot = {"esp32c3": ("riscv32", 0), "esp32s3": ("xtensa", 0x340000)}[chip]
+        if (info["operatingSystem"], info["architecture"]) != ("freertos", arch):
+            raise RuntimeError(f"Unexpected {chip} node info: {info}")
+        if annotations.get("kube32.io/firmware-slot-bytes") != str(slot):
+            raise RuntimeError(f"Incorrect {chip} update slot capacity")
+        return node["metadata"]["name"]
+
+
+def control_ready():
+    if not request("/readyz", text=True, starting=True):
         return None
-    info = nodes[0]["status"]["nodeInfo"]
-    if len(nodes) != 1 or (info["operatingSystem"], info["architecture"]) != ("freertos", "riscv32"):
-        raise RuntimeError(f"Expected just the emulated board, got {len(nodes)} nodes and {info}")
-    if ready(nodes[0]):
-        annotations = nodes[0]["metadata"]["annotations"]
-        if annotations.get("kube32.io/firmware-slot-bytes") != "0" or annotations.get("kube32.io/firmware-chip") != "esp32c3":
-            raise RuntimeError("Incorrect single-slot C3 firmware capabilities")
-        return nodes[0]["metadata"]["name"]
+    node = firmware_node("esp32s3")
+    if node:
+        stats = request("/metrics", text=True)
+        for sample in ("kube32_ready 1", "kube32_journal_enabled 1", "kube32_journal_write_errors_total 0"):
+            if sample not in stats.splitlines():
+                raise RuntimeError(f"Unexpected S3 health, missing {sample}")
+        return node
 
 
-def exercise(sim, board):
-    node = wait_for("the FreeRTOS/riscv32 worker to register Ready", firmware_node, sim, board)
+def exercise(control, worker):
+    node = wait_for("the FreeRTOS/riscv32 worker to register Ready", lambda: firmware_node("esp32c3"), control, worker)
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
         raise RuntimeError("The C3 exposed its running partition as blob storage")
@@ -139,7 +168,7 @@ def exercise(sim, board):
             request(DEPLOYMENTS + "/probe", "PATCH", {
                 "spec": {"template": {"metadata": {"labels": {"revision": str(revision)}}}},
             })
-        name = wait_for(f"pod revision {revision} to become Ready", running, sim, board)
+        name = wait_for(f"pod revision {revision} to become Ready", running, control, worker)
         for count in (1, 2):
             path = f"/probe/{revision}/{count}"
             echo = request(path, pod=name)
@@ -149,47 +178,107 @@ def exercise(sim, board):
         previous = name
 
     request(DEPLOYMENTS + "/probe", "DELETE")
-    wait_for("the worker to release the last pod", lambda: not request(PODS)["items"], sim, board)
+    wait_for("the worker to release the last pod", lambda: not request(PODS)["items"], control, worker)
+
+
+def serve_local(control, node):
+    # Exercise all three API resources and the actual port 80 Ingress path.
+    request("/api/v1/namespaces/default/services", "POST", {
+        "apiVersion": "v1", "kind": "Service", "metadata": {"name": "echo"},
+        "spec": {"selector": {"app": "echo"}, "ports": [{"name": "http", "port": 80, "targetPort": 7000}]},
+    })
+    backend = {"service": {"name": "echo", "port": {"number": 80}}}
+    request("/apis/networking.k8s.io/v1/namespaces/default/ingresses", "POST", {
+        "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "echo"},
+        "spec": {"rules": [{"http": {"paths": [{"path": "/echo", "pathType": "Prefix", "backend": backend}]}}]},
+    })
+    resources = {"memory": "64Ki", "esp32.io/psram": "64Ki"}
+    pod = request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "local", "labels": {"app": "echo"}},
+        "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                 "ports": [{"name": "http", "containerPort": 7000}],
+                                 "resources": {"requests": resources, "limits": resources}}]},
+    })
+    if pod["spec"].get("nodeName") != node:
+        raise RuntimeError("Pod requesting PSRAM was not assigned to the S3")
+    wait_for("the S3 pod to become Ready", lambda: ready(request(PODS + "/local")), control)
+    ingress(control, "/echo/before")
+    return pod["metadata"]["uid"]
+
+
+def ingress(control, path):
+    reply = wait_for("Ingress to serve " + path, lambda: request(path, port=INGRESS_PORT, starting=True), control)
+    if reply.get("pod") != "echo" or path not in reply.get("request", ""):
+        raise RuntimeError(f"Bad Ingress response: {reply}")
+
+
+def emulator(chip, flash, work, qemu):
+    target = "xtensa" if chip == "esp32s3" else "riscv32"
+    if not qemu:
+        binary = "qemu-system-" + target
+        tools = Path(os.environ.get("IDF_TOOLS_PATH", "~/.espressif")).expanduser()
+        matches = sorted(tools.glob(f"tools/qemu-{target}/*/qemu/bin/{binary}"))
+        qemu = shutil.which(binary) or (str(matches[-1]) if matches else None)
+        if not qemu:
+            raise RuntimeError(f"Install Espressif {binary}")
+
+    shutil.copyfile(flash, work / (chip + ".bin"))
+    cmd = [qemu, "-M", chip, "-nographic", "-monitor", "none", "-no-reboot",
+           "-drive", f"file={chip}.bin,if=mtd,format=raw"]
+    if chip == "esp32s3":
+        # QEMU's virtual eFuses start blank. Set a distinct local MAC
+        # (BLK1) and BLK_VERSION_MAJOR=1 (BLK2 bit 128). This selects IDF's
+        # factory calibration path. The emulator has no analog ADC to poll.
+        efuses = bytearray(1024)
+        efuses[0x18:0x1e] = bytes.fromhex("030000000002")
+        efuses[0x40] = 1
+        (work / "efuses.bin").write_bytes(efuses)
+        cmd += ["-m", "2M", "-drive", "file=efuses.bin,if=none,format=raw,id=efuse",
+                "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse"]
+        nic = f"hostfwd=tcp:127.0.0.1:{API_PORT}-:6443,hostfwd=tcp:127.0.0.1:{INGRESS_PORT}-:80"
+    else:
+        # The C3's default AP gateway maps to the S3's forwarded API port.
+        nic = f"net=192.168.4.0/24,host=192.168.4.1,hostfwd=tcp:127.0.0.1:{POD_PORT}-:7000"
+    return cmd + ["-nic", "user,model=open_eth," + nic]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sim", type=Path, default=Path("build-host/kube32-sim"))
+    parser.add_argument("--control-flash", type=Path, default=Path("build-qemu-s3/flash-merged.bin"))
     parser.add_argument("--flash", type=Path, default=Path("build-qemu/flash-merged.bin"))
-    parser.add_argument("--qemu", default=shutil.which("qemu-system-riscv32"))
+    parser.add_argument("--control-qemu", help="path to Espressif qemu-system-xtensa")
+    parser.add_argument("--qemu", help="path to Espressif qemu-system-riscv32")
     args = parser.parse_args()
-    if not args.qemu:
-        tools = Path(os.environ.get("IDF_TOOLS_PATH", "~/.espressif")).expanduser()
-        matches = sorted(tools.glob("tools/qemu-riscv32/*/qemu/bin/qemu-system-riscv32"))
-        if not matches:
-            parser.error("Install Espressif qemu-riscv32 or pass --qemu")
-        args.qemu = str(matches[-1])
-
-    for port in (API_PORT, POD_PORT):
+    for port in (API_PORT, POD_PORT, INGRESS_PORT):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", port))
 
     with tempfile.TemporaryDirectory(prefix="kube32-qemu-") as temp:
         work = Path(temp)
-        shutil.copyfile(args.flash, work / "flash.bin")
-        control = [str(args.sim.resolve()), "--role", "control-plane", "--node-name", "cp-qemu",
-                   "--workers", "", "--port", str(API_PORT), "--data-dir", str(work / "data")]
-        # Map the board's default AP gateway to the container's loopback.
-        emulator = [args.qemu, "-M", "esp32c3", "-nographic", "-monitor", "none", "-no-reboot", "-serial", "file:uart.log",
-                    "-drive", "file=flash.bin,if=mtd,format=raw",
-                    "-nic", f"user,model=open_eth,net=192.168.4.0/24,host=192.168.4.1,hostfwd=tcp:127.0.0.1:{POD_PORT}-:7000"]
-        with process("control-plane", control, work) as sim:
-            wait_for("an empty control plane", lambda: request("/api/v1/nodes")["items"] == [], sim, timeout=15)
-            with process("esp32c3", emulator, work) as board:
-                exercise(sim, board)
-                console = (work / "uart.log").read_text(errors="replace")
-                for line in console.splitlines():
-                    if "[FIRMWARE]" in line or "[BLOBS]" in line:
-                        print(line)
-                if any(marker in console for marker in ("Guru Meditation", "panic'ed", "abort() was called", "Rebooting...")):
-                    raise RuntimeError("The worker crashed or rebooted during the test")
-    print("ESP32-C3 firmware smoke test passed")
+        control_cmd = emulator("esp32s3", args.control_flash, work, args.control_qemu)
+        worker_cmd = emulator("esp32c3", args.flash, work, args.qemu)
+        maps = "/api/v1/namespaces/default/configmaps"
+        with process("esp32s3", control_cmd, work) as control:
+            cp = wait_for("the FreeRTOS/xtensa control plane", control_ready, control, timeout=150)
+            with process("esp32c3", worker_cmd, work) as worker:
+                exercise(control, worker)
+                pod_uid = serve_local(control, cp)
+            # Stop the VM immediately after the acknowledgement. No graceful
+            # shutdown or final flush. Keep the same emulated flash and eFuses.
+            saved = request(maps, "POST", {"kind": "ConfigMap", "apiVersion": "v1",
+                                           "metadata": {"name": "restart"}, "data": {"value": "saved"}})
+            control.kill()
+            control.wait(timeout=5)
+        with process("recovery", control_cmd, work) as control:
+            restored = wait_for("S3 journal recovery", control_ready, control, timeout=150)
+            after = request(maps + "/restart")
+            if restored != cp or saved["metadata"]["uid"] != after["metadata"]["uid"] or after["data"] != saved["data"]:
+                raise RuntimeError("An acknowledged ConfigMap did not survive a control-plane restart")
+            if request(PODS + "/local")["metadata"]["uid"] != pod_uid:
+                raise RuntimeError("The recovered Pod identity changed")
+            ingress(control, "/echo/after")
+    print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 
 if __name__ == "__main__":

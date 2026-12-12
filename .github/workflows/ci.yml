@@ -265,7 +265,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . "$IDF_PATH/export.sh"
           idf.py -B "build-${{ matrix.target }}" -DIDF_TARGET="${{ matrix.target }}" -DSDKCONFIG="build-${{ matrix.target }}/sdkconfig" build
-      - name: Boot a C3 worker in Espressif QEMU and exercise two Wasm revisions
+      - name: Run an S3 control plane and C3 worker in Espressif QEMU and recover the flash journal
         if: matrix.target == 'esp32c3'
         timeout-minutes: 20
         shell: bash
