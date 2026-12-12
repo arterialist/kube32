@@ -683,6 +683,56 @@ static void test_commit_defers_only_quota_usage() {
     assert(recovered.find("lab.example.com/save") != std::string::npos);
 }
 
+// Readiness can flap frequently during network loss. A revision change,
+// even one that reuses an existing template, must still survive a reboot.
+static void test_commit_defers_only_replica_counts() {
+    // Top-level status can precede metadata. Similar names, escaped
+    // quotes, braces and status fields inside the template are durable.
+    const std::string key = "/registry/replicasets/lab/reader-abc";
+    auto fingerprint = [&](const char* version, int ready, const char* nested) {
+        auto rs = R"({"status":{"readyReplicas":)" + std::to_string(ready) +
+            R"(,"message":"} \"metadata\" ]"},"spec":{"template":{"metadata":{"labels":{"status":")" + nested +
+            R"("}}}},"metadata":{"name":"reader-abc","resourceVersion":")" + version + R"("}})";
+        return durable_fingerprint(key, rs);
+    };
+    assert(fingerprint("9", 0, "yes") == fingerprint("10", 1, "yes"));
+    assert(fingerprint("9", 0, "yes") != fingerprint("10", 1, "no"));
+    RamFlashRegion flash(64 * 4096);
+    auto options = log_options(flash);
+    options.deferred_flush_delay_ms = 60000;
+    auto store = create_radix_store(options);
+    assert(store->recover().ok());
+    auto update = [&](int revision, int desired, int ready) {
+        auto rs = R"({"metadata":{"name":"reader-abc","annotations":{"deployment.kubernetes.io/revision":")" +
+            std::to_string(revision) + R"("}},"spec":{"replicas":)" + std::to_string(desired) +
+            R"(,"template":{"metadata":{"labels":{"status":"ignored"}}}},"status":{"readyReplicas":)" +
+            std::to_string(ready) + "}}";
+        assert(store->put(key, rs, true).ok());
+    };
+    update(1, 1, 0);
+    update(1, 1, 1);
+    assert(store->commit().ok());
+    PersistenceStats stats;
+    assert(store->persistence_stats(stats) && stats.live_keys == 1 && stats.pending_keys == 0);
+    const auto baseline = stats.records_written;
+    for (int i = 0; i < 10; ++i) {
+        update(1, 1, i % 2);
+        assert(store->commit().ok());
+    }
+    assert(store->persistence_stats(stats) && stats.records_written == baseline && stats.pending_keys == 1);
+    update(1, 0, 0);
+    assert(store->commit().ok());
+    assert(store->persistence_stats(stats) && stats.records_written == baseline + 1 && stats.pending_keys == 0);
+    update(3, 0, 0);
+    assert(store->commit().ok());
+    assert(store->persistence_stats(stats) && stats.records_written == baseline + 2);
+    store = create_radix_store(options);
+    assert(store->recover().ok());
+    std::string old;
+    assert(store->get(key, old).ok() && old.find(R"("deployment.kubernetes.io/revision":"3")") != std::string::npos);
+    assert(old.find(R"("replicas":0)") != std::string::npos);
+}
+
 // A change that only moves heartbeat fields can wait for the deferred interval.
 static void test_commit_leaves_heartbeats_deferred() {
     std::cout << "[RUN] test_commit_leaves_heartbeats_deferred" << std::endl;
@@ -1120,6 +1170,7 @@ int main() {
     test_commit_groups_concurrent_writers();
     test_commit_leaves_heartbeats_deferred();
     test_commit_defers_only_quota_usage();
+    test_commit_defers_only_replica_counts();
     test_unpersisted_write_keeps_key_in_journal();
     std::cout << "All flash journal tests passed" << std::endl;
     return 0;

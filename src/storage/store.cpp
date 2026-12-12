@@ -1,4 +1,5 @@
 #include "storage/store.hpp"
+#include "models/json_view.hpp"
 #include "storage/radix_tree.hpp"
 #include "storage/littlefs_journal.hpp"
 #include "storage/flash_log.hpp"
@@ -16,36 +17,12 @@
 
 namespace kube32::storage {
 
-// Find a direct member of an object without allocating a DOM. A template
-// can have its own metadata before the Deployment's, and quoted values can
-// contain the field name. Only a key followed by a colon is a match.
-static size_t member_value(const std::string& json, size_t open, std::string_view quoted_key) {
-    int depth = 0;
-    for (size_t i = open; i < json.size(); ++i) {
-        const char c = json[i];
-        if (c == '{' || c == '[') ++depth;
-        else if (c == '}' || c == ']') {
-            if (--depth == 0) break;
-        } else if (c == '"') {
-            const size_t start = i;
-            while (++i < json.size() && json[i] != '"') {
-                if (json[i] == '\\') ++i;
-            }
-            if (depth != 1 || i >= json.size() || i - start + 1 != quoted_key.size() ||
-                json.compare(start, quoted_key.size(), quoted_key) != 0) continue;
-            const size_t colon = json.find_first_not_of(" \t\r\n", i + 1);
-            if (colon != std::string::npos && json[colon] == ':') return json.find_first_not_of(" \t\r\n", colon + 1);
-        }
-    }
-    return std::string::npos;
-}
-
 std::string inject_resource_version(const std::string& json, uint64_t version) {
     if (json.find("\"metadata\"") == std::string::npos) return json;
-    const size_t open = member_value(json, 0, "\"metadata\"");
+    const size_t open = models::member_offset(json, 0, "metadata");
     if (open == std::string::npos || json[open] != '{') return json;
     const std::string ver = "\"" + std::to_string(version) + "\"";
-    const size_t start = member_value(json, open, "\"resourceVersion\"");
+    const size_t start = models::member_offset(json, open, "resourceVersion");
     if (start != std::string::npos) {
         size_t end = start;
         if (json[start] == '"') {
@@ -794,9 +771,9 @@ private:
     }
 
     static uint64_t extract_resource_version(const std::string& json) {
-        const size_t meta = member_value(json, 0, "\"metadata\"");
+        const size_t meta = models::member_offset(json, 0, "metadata");
         const size_t start = meta == std::string::npos ? 0 : meta;
-        size_t pos = member_value(json, start, "\"resourceVersion\"");
+        size_t pos = models::member_offset(json, start, "resourceVersion");
         if (pos == std::string::npos) return 1;
         if (json[pos] == '"') ++pos;
         uint64_t val = 0;

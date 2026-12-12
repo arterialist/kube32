@@ -171,6 +171,7 @@ else()
         src/net/api_follow.cpp
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
+        src/controller/deployment_history.cpp
         src/controller/workload_controller.cpp
         src/controller/namespace_controller.cpp
         src/controller/finalization.cpp
@@ -414,6 +415,10 @@ else()
     add_executable(test_image_placement tests/test_image_placement.cpp)
     target_link_libraries(test_image_placement PRIVATE kube32_core)
     add_test(NAME test_image_placement COMMAND test_image_placement)
+
+    add_executable(test_deployment_history tests/test_deployment_history.cpp)
+    target_link_libraries(test_deployment_history PRIVATE kube32_core)
+    add_test(NAME test_deployment_history COMMAND test_deployment_history)
 
     add_executable(test_topology tests/test_topology.cpp)
     target_link_libraries(test_topology PRIVATE kube32_core)

@@ -275,7 +275,7 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     pod.set("status", std::move(st));
 
     const std::string key = "/registry/pods/" + ns + "/" + pod_name;
-    auto created = create_admitted_pod(store_, scheduler_, key, pod);
+    auto created = create_admitted_pod(store_, scheduler_, key, std::move(pod));
     if (!created.ok()) {
         record(owner_kind, owner_api, owner_name, ns, owner_uid, "FailedCreate", "Could not create pod: " + created.message, true);
         trigger_.wake_at(osal::System::get_uptime_ms() + 5000);

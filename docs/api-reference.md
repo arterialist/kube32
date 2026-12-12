@@ -54,6 +54,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Secret | | get, list, watch, create, update, patch, delete | Stored in the object store |
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
+| `apps/v1` | ReplicaSet | `rs` | get, list, watch, read `status` | [Deployment rollout history and undo](deployments.md#inspect-and-undo-a-rollout). Managed by the Deployment controller |
 | `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | [One Pod per eligible board](architecture/scheduler.md#daemonset). Supports RollingUpdate with maxUnavailable or maxSurge, minReadySeconds and OnDelete. |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
 | `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete, read `status` | [Indexed tasks, work queues, suspension, deadlines, retries and cleanup](architecture/scheduler.md#job) |

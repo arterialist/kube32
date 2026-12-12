@@ -14,4 +14,9 @@ bool valid_namespace_name(std::string_view name);
 // explicitly in the selector.
 bool selector_has_key(const JsonValue& selector, std::string_view key);
 
+// Validate the immutable selector against the Pod template. Controllers
+// own the revision label and add it after admission.
+std::string workload_selector(const JsonValue& spec, const JsonValue* meta, const JsonValue* old,
+                              std::string_view revision_label);
+
 } // namespace kube32::models

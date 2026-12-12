@@ -1,6 +1,7 @@
 #include "controller/disruption_budget.hpp"
 
 #include "models/availability.hpp"
+#include "models/deployment.hpp"
 #include "models/firmware.hpp"
 #include "models/label_selector.hpp"
 #include "models/migration.hpp"
@@ -75,16 +76,6 @@ bool read_moves(storage::Store& store, const std::string& ns, Reservations& move
     return result.ok() && complete;
 }
 
-const JsonValue* deployment_owner(const JsonValue& meta) {
-    if (const auto* refs = meta.get("ownerReferences")) {
-        for (const auto& ref : refs->arr_val) {
-            if (ref.get_bool("controller") && ref.get_string("kind") == "Deployment" &&
-                ref.get_string("apiVersion") == "apps/v1") return &ref;
-        }
-    }
-    return nullptr;
-}
-
 // Never use the number of currently running replicas as the denominator
 // for a percentage. In particular that would shrink the budget as boards
 // go offline. Read each distinct Deployment once, outside the Pod visit.
@@ -104,7 +95,7 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
         if (!models::matches_labels(selector, meta.get("labels"))) return true;
         if (!budget.needs_scale()) ++out.expected;
         else {
-            const auto* owner = deployment_owner(meta);
+            const auto* owner = models::deployment_owner(meta);
             if (!owner || owner->get_string("uid").empty() || owner->get_string("name").empty()) out.scale_known = false;
             else owners.emplace(owner->get_string("uid"), owner->get_string("name"));
         }

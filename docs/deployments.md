@@ -39,6 +39,29 @@ kubectl get pods -l app=echo-fleet -o wide
 kubectl get events --sort-by=.metadata.creationTimestamp
 ```
 
-Reapply your last known good manifest to restore its template. kube32 owns pods directly and keeps no ReplicaSet history for `kubectl rollout undo`. Keep versioned manifests and image digests outside the cluster. Delete the example with `kubectl delete deployment echo-fleet`.
+## Inspect and undo a rollout
+
+The control board stores each deployed Pod template in an `apps/v1` ReplicaSet. You can restore an earlier build with stock `kubectl` even after the control board restarts. The example above has two revisions after its first restart.
+
+```sh
+kubectl get rs -l app=echo-fleet -o wide
+kubectl rollout history deployment/echo-fleet
+kubectl rollout history deployment/echo-fleet --revision=1
+kubectl rollout undo deployment/echo-fleet --to-revision=1 --dry-run=server
+kubectl rollout undo deployment/echo-fleet --to-revision=1
+kubectl rollout status deployment/echo-fleet --timeout=120s
+```
+
+Omit `--to-revision` to return to the preceding revision. Resume a paused Deployment before undoing it. Undo restores the template and its recorded annotations. The current replica count, surge and availability limits, and rollout strategy remain in effect. Returning to a retained template advances its existing ReplicaSet to a new revision number.
+
+For an operator-readable history, put the reason for a release in the Deployment's `metadata.annotations["kubernetes.io/change-cause"]`. A scale change or an annotation on the Deployment alone does not create another revision. A change to `spec.template` does, including the timestamp set by `kubectl rollout restart`.
+
+### Retention on a small control board
+
+Following the [Deployment history rules](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#clean-up-policy), `spec.revisionHistoryLimit` defaults to 10 old ReplicaSets. Set it to a smaller number to conserve flash. Zero removes inactive sets once the rollout is complete. During a stalled rollout, old sets can temporarily exceed the limit. A quota on `count/replicasets.apps` needs room for the incoming revision too. If the board cannot record a revision, check `ReplicaFailure` before retiring the old build.
+
+The board keeps the Wasm bytes of an inline image while any retained template references it. For embedded images, [pin the digest](architecture/scheduler.md#place-pods-by-embedded-image) and keep a matching board available. A revision records references to ConfigMaps, Secrets, storage and firmware modules. It cannot restore a file or configuration that changed independently.
+
+ReplicaSets are controller-managed. Inspect them with `get`, `list` and `watch` and make changes through the Deployment. A cluster upgraded from a version without history starts with its current template. Keep versioned manifests outside the cluster. Remove the example and its history with `kubectl delete deployment echo-fleet`.
 
 See [how the controller counts progress](architecture/scheduler.md#deployment-controller).

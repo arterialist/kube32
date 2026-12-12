@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/cronjob.hpp"
+#include "models/deployment.hpp"
 #include "models/migration.hpp"
 #include "models/volume.hpp"
 
@@ -25,6 +26,7 @@ inline constexpr NamespacedResource kNamespacedResources[] = {
     {"/registry/jobs/", "jobs.batch", SweepStage::Owners},
     {"/registry/daemonsets/", "daemonsets.apps", SweepStage::Owners},
     {"/registry/deployments/", "deployments.apps", SweepStage::Owners},
+    {models::kReplicaSets, "replicasets.apps", SweepStage::Owners},
     {"/registry/devices/", "devices.kube32.io", SweepStage::Owners},
     {models::kCheckpointPrefix, "checkpoints.kube32.io", SweepStage::Owners},
     {"/registry/pods/", "pods", SweepStage::Pods},

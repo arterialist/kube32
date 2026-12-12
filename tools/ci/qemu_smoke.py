@@ -21,6 +21,7 @@ API_PORT = 6443
 POD_PORT = 27000
 INGRESS_PORT = 28080
 DEPLOYMENTS = "/apis/apps/v1/namespaces/default/deployments"
+REPLICA_SETS = "/apis/apps/v1/namespaces/default/replicasets"
 PODS = "/api/v1/namespaces/default/pods"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 NAMESPACES = "/api/v1/namespaces"
@@ -31,7 +32,9 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
         port = POD_PORT
     headers = {"X-Kube32-Pod": "default/" + pod} if pod else {}
     if body is not None:
-        headers["Content-Type"] = "application/merge-patch+json" if method == "PATCH" else "application/json"
+        headers["Content-Type"] = "application/json"
+        if method == "PATCH":
+            headers["Content-Type"] = "application/json-patch+json" if isinstance(body, list) else "application/merge-patch+json"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request(method, path, json.dumps(body) if body is not None else None, headers)
@@ -426,11 +429,36 @@ def exercise(control, worker, cp, monitor, partitions):
         return pending()
 
     wait_for("NoExecute eviction and a Pending replacement", replaced, control, worker)
+
+    # Roll back from the archived ReplicaSet with the JSON Patch sent
+    # by kubectl. The old set must recover its identity and run on C3.
+    def revisions():
+        sets = request(REPLICA_SETS + "?labelSelector=app%3Dprobe")["items"]
+        return {int(rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"]): rs for rs in sets}
+
+    versions = revisions()
+    if set(versions) != {1, 2}:
+        raise RuntimeError("S3 did not keep both probe revisions")
+    original = versions[1]
+    restore = original["spec"]["template"]
+    del restore["metadata"]["labels"]["pod-template-hash"]
+    previous = request(PODS)["items"][0]["metadata"]["name"]
+    request(DEPLOYMENTS + "/probe", "PATCH", [{"op": "replace", "path": "/spec/template", "value": restore}])
+    wait_for("the S3 to restore the first ReplicaSet", lambda: 3 in revisions(), control, worker)
+    request(worker_path, "PATCH", {"spec": {"taints": None}})
+    restored = wait_for("the C3 to serve the restored build", running, control, worker)
+    owner = request(f"{PODS}/{restored}")["metadata"]["ownerReferences"][0]
+    if (owner["kind"] != "ReplicaSet" or owner["uid"] != original["metadata"]["uid"] or
+            revisions()[3]["metadata"]["uid"] != owner["uid"] or request("/restored", pod=restored).get("requests") != 1):
+        raise RuntimeError("C3 did not run the original revision")
+    print("S3 rolled back to a retained ReplicaSet and C3 served the restored Pod", flush=True)
     request(DEPLOYMENTS + "/probe", "DELETE")
     wait_for("the worker to release the last pod", lambda: not request(PODS)["items"], control, worker)
+    wait_for("probe revision cleanup", lambda: not revisions(), control, worker)
 
     # The S3 has room for both replicas. Require independent hosts, then
     # make the scheduler re-evaluate the pending replica on the C3.
+    request(worker_path, "PATCH", {"spec": {"taints": [taint]}})
     labels = {"app": "distributed"}
     template["metadata"]["labels"] = labels
     del template["spec"]["affinity"]
@@ -453,7 +481,7 @@ def exercise(control, worker, cp, monitor, partitions):
             return False
         bound = [p for p in pods if p["spec"].get("nodeName")]
         if len(bound) > 1:
-            raise RuntimeError("The S3 accepted both replicas despite minDomains=2")
+            raise RuntimeError(f"Both replicas were bound while the C3 was reserved: {[p['spec']['nodeName'] for p in bound]}")
         return (len(bound) == 1 and bound[0]["spec"]["nodeName"] == cp and ready(bound[0])
                 and any("topology spread" in c.get("message", "") for p in pods
                         for c in p["status"].get("conditions", [])))

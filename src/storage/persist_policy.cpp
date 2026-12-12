@@ -1,4 +1,6 @@
 #include "storage/persist_policy.hpp"
+#include "models/deployment.hpp"
+#include "models/json_view.hpp"
 #include "models/kube_models.hpp"
 #include "models/image.hpp"
 #include "models/peripherals.hpp"
@@ -12,13 +14,14 @@ PersistClass persist_class(const std::string& key) {
     if (key.rfind("/registry/leases/", 0) == 0 || key.rfind("/registry/events/", 0) == 0) {
         return PersistClass::Ephemeral;
     }
-    if (key.rfind("/registry/nodes/", 0) == 0 || key.rfind("/registry/resourcequotas/", 0) == 0)
+    if (key.rfind("/registry/nodes/", 0) == 0 || key.rfind("/registry/resourcequotas/", 0) == 0 ||
+        key.rfind(models::kReplicaSets, 0) == 0)
         return PersistClass::Deferred;
     if (key.rfind(kFlashOnlyPrefix, 0) == 0) return PersistClass::FlashOnly;
     return PersistClass::Immediate;
 }
 
-static uint64_t fnv(uint64_t h, const std::string& s) {
+static uint64_t fnv(uint64_t h, std::string_view s) {
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
     h ^= 0xFF;
     h *= 1099511628211ull;
@@ -26,9 +29,24 @@ static uint64_t fnv(uint64_t h, const std::string& s) {
 }
 
 uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
+    uint64_t h = 1469598103934665603ull;
+    if (key.rfind(models::kReplicaSets, 0) == 0) {
+        // ReplicaSets always have status. Hash the original bytes on
+        // either side of the two volatile values without constructing a
+        // second Pod template while the controller still holds the first.
+        const auto meta = models::member_view(json, "metadata");
+        auto first = models::member_view(meta, "resourceVersion");
+        auto second = models::member_view(json, "status");
+        if (first.empty() || second.empty()) return fnv(h, json);
+        if (first.data() > second.data()) std::swap(first, second);
+        const std::string_view raw = json;
+        const auto after = first.data() + first.size();
+        h = fnv(h, raw.substr(0, first.data() - raw.data()));
+        h = fnv(h, std::string_view(after, second.data() - after));
+        return fnv(h, raw.substr(second.data() - raw.data() + second.size()));
+    }
     models::JsonValue doc;
     std::string err;
-    uint64_t h = 1469598103934665603ull;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return fnv(h, json);
     if (key.rfind("/registry/resourcequotas/", 0) == 0) {
         // Usage is a projection of the registry. An API commit must still

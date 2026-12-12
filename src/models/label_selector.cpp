@@ -57,6 +57,29 @@ bool selector_has_key(const JsonValue& selector, std::string_view key) {
     return false;
 }
 
+std::string workload_selector(const JsonValue& spec, const JsonValue* meta, const JsonValue* old,
+                              std::string_view revision_label) {
+    // Older kube32 manifests omit the selector and use owner references
+    // only. When supplied, the selector is part of the controller identity.
+    const auto* selector = spec.get("selector");
+    const auto* before = old ? old->get("spec") : nullptr;
+    const auto* prior = before ? before->get("selector") : nullptr;
+    if (prior && (!selector || !json_equal(*prior, *selector))) return "spec.selector is immutable";
+    if (selector) {
+        std::string error;
+        if (!validate_label_selector(selector, "spec.selector", error)) return error;
+        const auto* labels = selector->get("matchLabels");
+        const auto* expressions = selector->get("matchExpressions");
+        if ((!labels || labels->obj_val.empty()) && (!expressions || expressions->arr_val.empty()))
+            return "spec.selector may not be empty";
+        if (selector_has_key(*selector, revision_label))
+            return "spec.selector cannot select the controller's revision label";
+        if (!matches_labels(selector, meta ? meta->get("labels") : nullptr))
+            return "spec.selector must match spec.template.metadata.labels";
+    }
+    return {};
+}
+
 bool matches_labels(const JsonValue* selector, const JsonValue* labels) {
     if (!selector || !selector->is_object()) return false;
     if (const auto* pairs = selector->get("matchLabels")) {

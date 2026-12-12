@@ -879,6 +879,20 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             if (rest == "deployments") {
                 match.category = RouteCategory::DeploymentsNsCollection;
                 return match;
+            } else if (rest == "replicasets" || rest.rfind("replicasets/", 0) == 0) {
+                if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                if (rest == "replicasets") {
+                    match.category = RouteCategory::ReplicaSetsNsCollection;
+                    return match;
+                }
+                const auto item = rest.substr(12);
+                const auto slash = item.find('/');
+                if (!valid_resource_segment(item.substr(0, slash))) return match;
+                if (slash == std::string_view::npos) match.category = RouteCategory::ReplicaSetItem;
+                else if (item.substr(slash) == "/status") match.category = RouteCategory::ReplicaSetStatus;
+                else return match;
+                match.resource_name = item.substr(0, slash);
+                return match;
             } else if (rest == "daemonsets") {
                 match.category = RouteCategory::DaemonSetsNsCollection;
                 return match;
@@ -976,6 +990,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     // Root collections across namespaces
     if (path == "/api/v1/services") {
         match.category = RouteCategory::ServicesNsCollection;
+        return match;
+    }
+    if (path == "/apis/apps/v1/replicasets") {
+        match.category = RouteCategory::ReplicaSetsNsCollection;
         return match;
     }
     if (path == "/apis/apps/v1/daemonsets") {
@@ -1548,6 +1566,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             return handle_metrics(req, match);
 
         // Stored like any object; the workload controller creates their pods
+        case RouteCategory::ReplicaSetsNsCollection:
+        case RouteCategory::ReplicaSetItem:
+        case RouteCategory::ReplicaSetStatus:
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
         case RouteCategory::DaemonSetStatus:
@@ -1559,6 +1580,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::JobItem: {
             ResourceInfo info;
             resource_info(match.category, info);
+            if (info.root == std::string_view(models::kReplicaSets) &&
+                req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+                return make_status(405, "MethodNotAllowed", "ReplicaSets are managed by their Deployment");
             if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus ||
                  match.category == RouteCategory::CronJobStatus) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
@@ -1721,6 +1745,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
             resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"apps/v1\",\"resources\":["
                         "{\"name\":\"deployments\",\"singularName\":\"deployment\",\"namespaced\":true,\"kind\":\"Deployment\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"deploy\"],\"categories\":[\"all\"]},"
+                        R"({"name":"replicasets","singularName":"replicaset","namespaced":true,"kind":"ReplicaSet","verbs":["get","list","watch"],"shortNames":["rs"],"categories":["all"]},)"
+                        R"({"name":"replicasets/status","singularName":"","namespaced":true,"kind":"ReplicaSet","verbs":["get"]},)"
                         "{\"name\":\"daemonsets\",\"singularName\":\"daemonset\",\"namespaced\":true,\"kind\":\"DaemonSet\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ds\"],\"categories\":[\"all\"]},"
                         R"({"name":"daemonsets/status","singularName":"","namespaced":true,"kind":"DaemonSet","verbs":["get"]},)"
@@ -2350,7 +2376,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             std::string pod_json;
             uint64_t version = 0;
             const bool schedule = explicit_node.empty() || explicit_node == "<none>";
-            auto ps = controller::create_admitted_pod(store_, dry_run() ? nullptr : scheduler_, key, doc,
+            auto ps = controller::create_admitted_pod(store_, dry_run() ? nullptr : scheduler_, key, std::move(doc),
                                                       &pod_json, &version, schedule);
             if (!ps.ok()) return store_failure(ps, "pods", pod_name);
 
@@ -2609,6 +2635,25 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
     return make_status(200, "Success", "pods \"" + name + "\" deleted");
 }
 
+// Revision numbers are assigned by the Deployment controller. Neither a
+// restored manifest nor an annotation replacement may roll the counter back.
+static void preserve_revision(models::JsonValue& meta, const models::JsonValue* previous = nullptr) {
+    const auto* prior = previous ? previous->get("annotations") : nullptr;
+    const auto* value = prior ? prior->get(models::kDeploymentRevision) : nullptr;
+    auto* annotations = meta.get_mut("annotations");
+    if (!value) {
+        if (annotations) annotations->remove(models::kDeploymentRevision);
+        return;
+    }
+    if (!annotations || !annotations->is_object()) {
+        models::JsonValue empty;
+        empty.type = models::JsonType::Object;
+        meta.set("annotations", std::move(empty));
+        annotations = meta.get_mut("annotations");
+    }
+    annotations->set(models::kDeploymentRevision, *value);
+}
+
 HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
     // Empty namespace on the collection means the cluster-wide listing
     const bool cluster_wide = match.namespace_name.empty() && match.category == RouteCategory::DeploymentsNsCollection;
@@ -2654,6 +2699,9 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             if (auto why = pod_spec_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
+            const auto& spec = *doc.get("spec");
+            if (auto why = models::workload_selector(spec, spec.get("template")->get("metadata"), nullptr, "pod-template-hash"); !why.empty())
+                return make_status(422, "Invalid", why);
             const std::string key = "/registry/deployments/" + ns + "/" + dep_name;
 
             std::string existing;
@@ -2666,6 +2714,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             // A restored manifest must never adopt another controller's
             // pods by copying its UID or observed generation.
             auto* new_meta = doc.get_mut("metadata");
+            preserve_revision(*new_meta);
             if (auto why = models::validate_finalizers(new_meta->get("finalizers")); !why.empty())
                 return make_status(422, "Invalid", why);
             for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion",
@@ -2831,12 +2880,16 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             if (auto why = pod_spec_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
+            const auto& spec = *doc.get("spec");
+            if (auto why = models::workload_selector(spec, spec.get("template")->get("metadata"), &old_doc, "pod-template-hash"); !why.empty())
+                return make_status(422, "Invalid", why);
             carry_server_fields(old_doc, doc, true);
             if (const auto* st = old_doc.get("status")) doc.set("status", *st);
             auto* meta = doc.get_mut("metadata");
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
                 return make_status(422, "Invalid", "Deployment metadata must match the request path");
             restore_identity(old_doc, *meta, name, ns);
+            preserve_revision(*meta, old_doc.get("metadata"));
         }
         const std::string updated = doc.to_string();
         auto ps = save_or_finalize(store_, key, doc, guard, updated, write.version, &write.version);
@@ -2880,6 +2933,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Service", "v1", "ServiceList", "services", "/registry/services/", true}; return true;
         case RouteCategory::DaemonSetsNsCollection: case RouteCategory::DaemonSetItem: case RouteCategory::DaemonSetStatus:
             out = {"DaemonSet", "apps/v1", "DaemonSetList", "daemonsets", "/registry/daemonsets/", true}; return true;
+        case RouteCategory::ReplicaSetsNsCollection: case RouteCategory::ReplicaSetItem: case RouteCategory::ReplicaSetStatus:
+            out = {"ReplicaSet", "apps/v1", "ReplicaSetList", "replicasets", models::kReplicaSets, true}; return true;
         case RouteCategory::JobsNsCollection: case RouteCategory::JobItem: case RouteCategory::JobStatus:
             out = {"Job", "batch/v1", "JobList", "jobs", "/registry/jobs/", true}; return true;
         case RouteCategory::CronJobsNsCollection: case RouteCategory::CronJobItem: case RouteCategory::CronJobStatus:
@@ -2933,6 +2988,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"api/v1", "", "v1", "Event", "events", true},
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
+        {"apis/apps/v1", "apps", "v1", "ReplicaSet", "replicasets", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
         {"apis/batch/v1", "batch", "v1", "CronJob", "cronjobs", true},
         {"apis/policy/v1", "policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", true},
@@ -3330,6 +3386,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::ClaimItem ||
                           match.category == RouteCategory::ClaimStatus ||
                           match.category == RouteCategory::SecretItem ||
+                          match.category == RouteCategory::ReplicaSetItem ||
+                          match.category == RouteCategory::ReplicaSetStatus ||
                           match.category == RouteCategory::DaemonSetItem ||
                           match.category == RouteCategory::DaemonSetStatus ||
                           match.category == RouteCategory::JobItem ||

@@ -204,7 +204,9 @@ Eviction after lease loss clears `spec.nodeName`, sets phase to `Pending` with r
 
 ## Deployment controller
 
-The controller manages pods directly by owner UID and labels each revision with a `pod-template-hash`. Each pass makes up to eight pod changes per Deployment. A terminating pod occupies its place in the surge budget until its kubelet releases it.
+The controller records each Pod template as a [ReplicaSet](../deployments.md#inspect-and-undo-a-rollout) owned by the Deployment UID. The ReplicaSet controls new Pods. Each Pod also references the Deployment for direct lookup and compatibility with older workers. Pods from earlier firmware that refer only to the Deployment keep running. The controller compares templates before reusing a `pod-template-hash` and keeps the revision counter in `deployment.kubernetes.io/revision`.
+
+Each pass makes up to eight Pod changes per Deployment. A terminating Pod occupies its place in the surge budget until its kubelet releases it. A change to the template while paused becomes a revision when the controller resumes.
 
 - `RollingUpdate` defaults to 25% surge rounded up and 25% unavailable rounded down. The controller removes unready old pods first and waits for sufficient available replicas before removing any healthy old pod.
 - `Recreate` waits for the previous generation to terminate before starting a replacement. This allows a new pod to claim a scarce peripheral or the entire node memory pool.

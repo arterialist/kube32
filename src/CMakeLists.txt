@@ -50,6 +50,7 @@ set(KUBE32_APP_SRCS
     api/inline_images.cpp
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
+    controller/deployment_history.cpp
     controller/workload_controller.cpp
     controller/namespace_controller.cpp
     controller/finalization.cpp

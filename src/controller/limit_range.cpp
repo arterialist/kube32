@@ -331,7 +331,7 @@ void set_admitted_overhead(Store& store, JsonValue& pod) {
 }
 
 Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const std::string& key,
-                           JsonValue& pod, std::string* response, uint64_t* version, bool bind) {
+                           JsonValue&& pod, std::string* response, uint64_t* version, bool bind) {
     auto* spec = pod.get_mut("spec");
     auto* containers = spec ? spec->get_mut("containers") : nullptr;
     bool changed = false;
@@ -352,6 +352,9 @@ Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const 
     }
     set_admitted_overhead(store, pod);
     std::string manifest = pod.to_string();
+    // The scheduler parses the admitted manifest while visiting existing
+    // Pods. Release this tree first, especially for large env lists.
+    pod = JsonValue{};
     auto result = scheduler ? scheduler->create_pod(key, manifest, version, bind) :
         store.put_extended(key, manifest, false, true, 0, version);
     if (result.ok() && response) *response = std::move(manifest);

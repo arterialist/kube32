@@ -1,4 +1,5 @@
 #include "controller/deployment_controller.hpp"
+#include "controller/deployment_history.hpp"
 #include "controller/finalization.hpp"
 #include "models/kube_models.hpp"
 #include "models/deployment.hpp"
@@ -97,18 +98,9 @@ std::string DeploymentController::template_hash(const std::string& template_json
     return out;
 }
 
-static std::string owner_uid_of(const models::JsonValue& pod) {
-    const models::JsonValue* meta = pod.get("metadata");
-    const models::JsonValue* refs = meta ? meta->get("ownerReferences") : nullptr;
-    if (!refs || !refs->is_array()) return "";
-    for (const auto& r : refs->arr_val) {
-        if (r.get_string("kind", "") == "Deployment") return r.get_string("uid", "");
-    }
-    return "";
-}
-
 storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
-                                                  const std::string& uid, const std::string& hash, std::string& pod_name) {
+                                                  const std::string& uid, const std::string& hash, const std::string& set_uid,
+                                                  std::string& pod_name) {
     models::JsonValue pod;
     pod.type = models::JsonType::Object;
     pod.set("kind", jstr("Pod"));
@@ -138,11 +130,19 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     models::JsonValue ref;
     ref.type = models::JsonType::Object;
     ref.set("apiVersion", jstr("apps/v1"));
+    ref.set("kind", jstr("ReplicaSet"));
+    ref.set("name", jstr(name + "-" + hash));
+    ref.set("uid", jstr(set_uid));
+    ref.set("controller", jbool(true));
+    ref.set("blockOwnerDeletion", jbool(true));
+    refs.arr_val.push_back(ref);
+    // Keep a non-controlling Deployment link for direct UID lookup on
+    // constrained boards and for workers running earlier firmware.
+    ref.remove("controller");
+    ref.remove("blockOwnerDeletion");
     ref.set("kind", jstr("Deployment"));
     ref.set("name", jstr(name));
     ref.set("uid", jstr(uid));
-    ref.set("controller", jbool(true));
-    ref.set("blockOwnerDeletion", jbool(true));
     refs.arr_val.push_back(std::move(ref));
     pmeta.set("ownerReferences", std::move(refs));
     pod.set("metadata", std::move(pmeta));
@@ -156,7 +156,7 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     st.set("phase", jstr("Pending"));
     pod.set("status", std::move(st));
     const std::string key = "/registry/pods/" + ns + "/" + pod_name;
-    return create_admitted_pod(store_, scheduler_, key, pod);
+    return create_admitted_pod(store_, scheduler_, key, std::move(pod));
 }
 
 storage::Status DeploymentController::delete_pod(const PodView& pod, bool& terminating) {
@@ -168,13 +168,16 @@ storage::Status DeploymentController::delete_pod(const PodView& pod, bool& termi
     if (!version || version != pod.version) return storage::Status::VersionConflict();
     models::JsonValue doc;
     if (!models::parse_json(json, doc, err)) return storage::Status::InternalError("Cannot read owned pod");
+    std::string().swap(json);
     const auto* spec = doc.get("spec");
     const std::string node = spec ? spec->get_string("nodeName", "") : "";
     auto* meta = doc.get_mut("metadata");
     terminating = !pod.terminal && !node.empty() && node != "<none>" && meta;
     if (!terminating) return remove_or_hold(store_, pod.key, version, doc);
     models::mark_deleting(*meta, models::pod_grace_period(spec));
-    return store_.put_extended(pod.key, doc.to_string(), true, true, version);
+    json = doc.to_string();
+    doc = {};
+    return store_.put_extended(pod.key, json, true, true, version);
 }
 
 void DeploymentController::reconcile() {
@@ -190,10 +193,12 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         models::JsonValue p;
         std::string err;
         if (!models::parse_json(json, p, err) || !p.is_object()) { complete = false; return false; }
-        PodView v;
-        v.owner_uid = owner_uid_of(p);
-        if (v.owner_uid.empty()) return true;
         const auto* pm = p.get("metadata");
+        const auto* owner = pm ? models::deployment_owner(*pm) : nullptr;
+        if (!owner) return true;
+        PodView v;
+        v.owner_uid = owner->get_string("uid");
+        if (v.owner_uid.empty()) return true;
         const auto* labels = pm->get("labels");
         v.key = key;
         v.ns = pm->get_string("namespace", "default");
@@ -239,6 +244,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
     }
     // Never infer a deleted owner from a partial scan.
     if (!complete) return;
+    DeploymentHistory::collect_orphans(store_, live);
     for (const auto& p : pods) {
         if (!p.terminating && !live.count(p.owner_uid)) {
             bool terminating = false;
@@ -265,26 +271,33 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     if (name.empty() || uid.empty()) return;
     const int64_t desired = policy.replicas;
     const int64_t minimum = desired - policy.unavailable;
-    const std::string hash = template_hash(tmpl->to_string());
+    std::string hash = template_hash(tmpl->to_string());
+    DeploymentHistory history(store_);
+    const auto recorded = history.open(dep, policy.paused, hash);
+    std::map<std::string, ReplicaCounts> by_hash;
     int64_t active = 0, updated = 0, ready = 0, available = 0, terminating = 0;
     int64_t finished = 0, updated_ready = 0, updated_available = 0;
     std::vector<const PodView*> owned;
     for (auto& p : pods) {
         if (p.owner_uid != uid || p.ns != ns) continue;
-        if (p.terminating) { ++terminating; continue; }
+        auto& counts = by_hash[p.hash];
+        if (p.terminating) { ++terminating; ++counts.terminating; continue; }
         owned.push_back(&p);
         if (p.terminal) {
             if (p.hash == hash) ++finished;
             continue;
         }
         ++active;
+        ++counts.active;
         if (p.hash == hash) ++updated;
         if (!p.ready) continue;
         ++ready;
+        ++counts.ready;
         if (p.hash == hash) ++updated_ready;
         if (!availability_.available(p.ready_id, now_ms, policy.min_ready_ms, trigger_)) continue;
         p.available = true;
         ++available;
+        ++counts.available;
         if (p.hash == hash) ++updated_available;
     }
 
@@ -308,7 +321,10 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     };
     size_t changes = 0;
     int64_t deferred = 0;
-    if (!policy.paused) {
+    if (!recorded.ok()) {
+        failed = "FailedCreate";
+        failure = "Could not record ReplicaSet: " + recorded.message;
+    } else if (!policy.paused) {
         // A bad image can fail before the next pass. Keep those pods for
         // diagnosis and reserve their places during an exponential backoff.
         // Changing the template or scaling down must still work immediately.
@@ -351,12 +367,14 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
                 break;
             }
             ++changes;
-            if (draining) ++terminating;
+            auto& counts = by_hash[p->hash];
+            if (draining) { ++terminating; ++counts.terminating; }
             if (!p->terminal) {
                 --active;
+                --counts.active;
                 if (current) --updated;
-                if (p->ready) --ready;
-                if (p->available) --available;
+                if (p->ready) { --ready; --counts.ready; }
+                if (p->available) { --available; --counts.available; }
             }
             event("SuccessfulDelete", "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1));
         }
@@ -367,7 +385,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
         while (!waiting && failed.empty() && changes < cfg_.max_changes_per_deployment &&
                updated + deferred < desired && active + terminating + deferred < desired + policy.surge) {
             std::string pod_name;
-            auto result = create_pod(*tmpl, ns, name, uid, hash, pod_name);
+            auto result = create_pod(*tmpl, ns, name, uid, hash, history.current_uid(), pod_name);
             if (!result.ok()) {
                 failed = "FailedCreate";
                 failure = result.message;
@@ -376,6 +394,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
             ++changes;
             ++active;
             ++updated;
+            ++by_hash[hash].active;
             event("SuccessfulCreate", "Created pod: " + pod_name);
         }
     }
@@ -388,6 +407,12 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     }
     const bool min_available = available >= minimum;
     const bool complete = updated == desired && available == desired && active == desired && !terminating && failed.empty();
+    if (recorded.ok()) {
+        const auto free = std::max<int64_t>(0, desired + policy.surge - active - terminating);
+        const bool draining = policy.recreate && (active != updated || terminating);
+        const auto target = draining ? updated : std::min(desired, updated + free);
+        if (!history.sync(by_hash, policy, target, complete).ok()) trigger_.wake_at(now_ms + 1000);
+    }
     bool timed_out = false;
     if (policy.paused || complete) {
         progress_.erase(uid);
@@ -465,7 +490,8 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     status.set("conditions", std::move(conds));
     std::string new_status = status.to_string();
     std::string old_status = (prev && prev->is_object()) ? prev->to_string() : "";
-    if (new_status != old_status) {
+    const bool changed_revision = recorded.ok() && history.stamp(dep);
+    if (changed_revision || new_status != old_status) {
         // Over the version read: a spec written meanwhile (kubectl scale) is
         // kept, and its change makes the next pass due
         dep.set("status", std::move(status));

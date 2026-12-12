@@ -71,6 +71,91 @@ class Simulator(unittest.TestCase):
         return result.stdout + result.stderr if not success else result.stdout
 
 
+class RolloutHistory(Simulator):
+    def test_undo_after_restart(self):
+        with open(os.path.join(REPO, "images", "echo.wasm"), "rb") as f:
+            module = f.read()
+        target = "deployment/sampler"
+        revision = "deployment.kubernetes.io/revision"
+        cause = "kubernetes.io/change-cause"
+        labels = {"app": "sampler"}
+        initial = {"apiVersion": "apps/v1", "kind": "Deployment",
+                   "metadata": {"name": "sampler", "annotations": {cause: "first working build"}},
+                   "spec": {"replicas": 1, "revisionHistoryLimit": 2, "selector": {"matchLabels": labels},
+                            "template": {"metadata": {"labels": labels, "annotations": {
+                                "kube32.io/wasm-base64": base64.b64encode(module).decode()}},
+                                "spec": {"terminationGracePeriodSeconds": 0,
+                                         "containers": [{"name": "sensor", "image": "inline/sensor"}]}}}}
+
+        def get(name):
+            return json.loads(self.kubectl("get", name, "-o", "json"))
+
+        def sets():
+            return {int(rs["metadata"]["annotations"][revision]): rs for rs in get("rs")["items"]}
+
+        def ready(number):
+            self.kubectl("rollout", "status", target, "--timeout=30s")
+            dep = get(target)
+            self.assertEqual(dep["metadata"]["annotations"][revision], str(number))
+            self.assertEqual(dep["status"]["availableReplicas"], 1)
+            return dep
+
+        self.kubectl("create", "-f", "-", body=initial)
+        first = ready(1)
+        rs1 = sets()[1]
+        self.assertEqual(rs1["metadata"]["ownerReferences"][0]["uid"], first["metadata"]["uid"])
+        pod = get("pods")["items"][0]
+        self.assertEqual(pod["metadata"]["ownerReferences"][0]["uid"], rs1["metadata"]["uid"])
+        self.assertIn(rs1["metadata"]["name"], self.kubectl("get", "rs", "-l", "app=sampler", "-o", "wide"))
+        self.assertIn("first working build", self.kubectl("rollout", "history", target))
+        self.assertIn("inline/sensor", self.kubectl("rollout", "history", target, "--revision=1"))
+
+        # Remove every live reference to the inline module except for
+        # its archived ReplicaSet, then interrupt the control plane.
+        second = {"metadata": {"annotations": {cause: "factory build"}},
+                  "spec": {"template": {"metadata": {"annotations": None},
+                           "spec": {"containers": [{"name": "sensor", "image": "embedded/echo:v2"}]}}}}
+        self.kubectl("patch", target, "--type=merge", "-p", json.dumps(second))
+        ready(2)
+        self.kubectl("wait", "--for=delete", "pod/" + pod["metadata"]["name"], "--timeout=20s")
+        factory_pod, = get("pods")["items"]
+        self.assertEqual(factory_pod["spec"]["containers"][0]["image"], "embedded/echo:v2")
+        self.assertEqual(set(sets()), {1, 2})
+        self.sim.kill()
+        self.sim.wait(timeout=10)
+        self.start()
+        ready(2)
+        self.assertIn("factory build", self.kubectl("rollout", "history", target))
+        self.kubectl("rollout", "undo", target, "--to-revision=1", "--dry-run=server")
+        self.assertEqual(ready(2)["metadata"]["annotations"][cause], "factory build")
+        self.kubectl("rollout", "undo", target)
+        restored = ready(3)
+        self.assertEqual(restored["metadata"]["annotations"][cause], "first working build")
+        self.assertEqual(sets()[3]["metadata"]["uid"], rs1["metadata"]["uid"])
+        self.assertEqual(set(sets()), {2, 3})
+        self.kubectl("wait", "--for=delete", "pod/" + factory_pod["metadata"]["name"], "--timeout=20s")
+        pod, = get("pods")["items"]
+        self.assertEqual(pod["metadata"]["ownerReferences"][0]["uid"], rs1["metadata"]["uid"])
+        self.assertEqual(pod["spec"]["containers"][0]["image"], "inline/sensor")
+        self.assertEqual(pod["status"]["containerStatuses"][0]["imageID"],
+                         "sha256:" + hashlib.sha256(module).hexdigest())
+        self.kubectl("rollout", "pause", target)
+        self.assertIn("paused", self.kubectl("rollout", "undo", target, success=False))
+        self.kubectl("rollout", "resume", target)
+        self.kubectl("rollout", "undo", target, "--to-revision=2")
+        ready(4)
+        self.kubectl("wait", "--for=delete", "pod/" + pod["metadata"]["name"], "--timeout=20s")
+        self.kubectl("patch", target, "--type=merge", "-p", '{"spec":{"revisionHistoryLimit":0}}')
+        ready(4)
+        self.kubectl("wait", "--for=delete", "rs/" + rs1["metadata"]["name"], "--timeout=15s")
+        self.assertEqual(set(sets()), {4})
+        self.assertIn("no rollout history", self.kubectl("rollout", "undo", target, success=False))
+        last = sets()[4]["metadata"]["name"]
+        self.kubectl("delete", target, "--timeout=15s")
+        self.kubectl("wait", "--for=delete", "rs/" + last, "--timeout=15s")
+        self.assertEqual(sets(), {})
+
+
 class PagedTables(Simulator):
     extra_args = ("--tls",)
 

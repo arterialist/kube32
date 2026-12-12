@@ -59,7 +59,8 @@ private:
     void reconcile_one(const std::string& key, uint64_t version, models::JsonValue& dep, std::vector<PodView>& pods, uint64_t now_ms);
     storage::Status delete_pod(const PodView& pod, bool& terminating);
     storage::Status create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
-                               const std::string& uid, const std::string& hash, std::string& pod_name);
+                               const std::string& uid, const std::string& hash, const std::string& set_uid,
+                               std::string& pod_name);
 
     // Timers use uptime even on boards without a wall clock. A new controller
     // conservatively observes readiness again before spending the budget.

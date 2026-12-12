@@ -25,24 +25,7 @@ std::string daemonset_policy(const JsonValue& doc, DaemonSetPolicy& out, const J
     if (meta && meta->get("deletionTimestamp") && !meta->get("deletionTimestamp")->is_null())
         return "spec.template.metadata.deletionTimestamp: cannot create a terminating Pod";
 
-    // Older kube32 manifests omit the selector and use owner references
-    // only. When supplied, the selector is part of the controller identity.
-    const auto* selector = spec->get("selector");
-    const auto* before = old ? old->get("spec") : nullptr;
-    const auto* prior = before ? before->get("selector") : nullptr;
-    if (prior && (!selector || !json_equal(*prior, *selector))) return "spec.selector is immutable";
-    if (selector) {
-        std::string error;
-        if (!validate_label_selector(selector, "spec.selector", error)) return error;
-        const auto* labels = selector->get("matchLabels");
-        const auto* expressions = selector->get("matchExpressions");
-        if ((!labels || labels->obj_val.empty()) && (!expressions || expressions->arr_val.empty()))
-            return "spec.selector may not be empty";
-        if (selector_has_key(*selector, "controller-revision-hash"))
-            return "spec.selector cannot select the controller's revision label";
-        if (!matches_labels(selector, meta ? meta->get("labels") : nullptr))
-            return "spec.selector must match spec.template.metadata.labels";
-    }
+    if (auto why = workload_selector(*spec, meta, old, "controller-revision-hash"); !why.empty()) return why;
 
     if (const auto* v = spec->get("minReadySeconds"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.minReadySeconds: expected a non-negative integer";

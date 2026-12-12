@@ -1,4 +1,5 @@
 #include "api/inline_images.hpp"
+#include "models/deployment.hpp"
 #include "models/cronjob.hpp"
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
@@ -22,7 +23,7 @@ constexpr char kDigestKey[] = "\"kube32.io/wasm-sha256\":";
 constexpr char kNotBase64[] = "metadata.annotations[kube32.io/wasm-base64]: Invalid value: the module is not base64";
 constexpr const char* kImagePrefix = "/images/";
 constexpr const char* kTemplateKinds[] = {
-    "/registry/pods/", "/registry/deployments/", "/registry/daemonsets/", "/registry/jobs/", models::kCronPrefix
+    "/registry/pods/", "/registry/deployments/", models::kReplicaSets, "/registry/daemonsets/", "/registry/jobs/", models::kCronPrefix
 };
 
 std::string image_key(const std::string& digest) { return kImagePrefix + digest; }

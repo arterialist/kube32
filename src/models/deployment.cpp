@@ -18,6 +18,23 @@ bool budget(const JsonValue* v, int64_t desired, bool surge, int64_t& count, boo
 
 } // namespace
 
+const JsonValue* deployment_owner(const JsonValue& meta) {
+    const auto* refs = meta.get("ownerReferences");
+    if (!refs) return nullptr;
+    bool replica_set = false;
+    const JsonValue* deployment = nullptr;
+    for (const auto& ref : refs->arr_val) {
+        if (ref.get_string("apiVersion") != "apps/v1") continue;
+        if (ref.get_string("kind") == "Deployment") {
+            if (ref.get_bool("controller")) return &ref;
+            deployment = &ref;
+        } else if (ref.get_bool("controller") && ref.get_string("kind") == "ReplicaSet") {
+            replica_set = true;
+        }
+    }
+    return replica_set ? deployment : nullptr;
+}
+
 std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
     out = DeploymentPolicy{};
     const auto* spec = doc.get("spec");
@@ -39,6 +56,10 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
     if (const auto* v = spec->get("replicas"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.replicas: expected a non-negative integer";
         out.replicas = static_cast<int64_t>(v->num_val);
+    }
+    if (const auto* v = spec->get("revisionHistoryLimit"); v && !v->is_null()) {
+        if (!valid_replica_count(*v)) return "spec.revisionHistoryLimit: expected a non-negative integer";
+        out.history_limit = static_cast<int64_t>(v->num_val);
     }
     if (const auto* v = spec->get("paused"); v && !v->is_null()) {
         if (!v->is_bool()) return "spec.paused: expected a boolean";

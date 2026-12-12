@@ -201,7 +201,8 @@ public:
     // journal. A no-op for the file journal and RAM-only stores.
     virtual Status flush(bool all = false) { (void)all; return Status::Ok(); }
     // Returns once every change made before the call is durable in the flash
-    // journal, deferred heartbeat and quota status and RAM-only keys aside.
+    // journal, except derived status (Node, ResourceQuota, ReplicaSet)
+    // and RAM-only keys.
     // Callers that overlap share one journal write and one sync. Not OK when
     // a change could not be written; it stays pending and is retried.
     virtual Status commit() { return Status::Ok(); }

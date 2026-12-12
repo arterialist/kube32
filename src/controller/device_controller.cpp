@@ -592,7 +592,7 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     auto desired = driver_pod(d, node, hash, !pod);
     if (!pod) {
         const std::string key = kPodPrefix + d.ns + "/" + pod_name;
-        auto result = create_admitted_pod(store_, scheduler_, key, desired);
+        auto result = create_admitted_pod(store_, scheduler_, key, std::move(desired));
         if (result.ok()) {
             event(d, "SuccessfulCreate", "Created driver pod: " + pod_name, false);
             if (on_demand) event(d, "Activated", has_subscriber ? "a pod subscribes to device." + d.name : "the Device is in use", false);
