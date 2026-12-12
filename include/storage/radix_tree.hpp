@@ -7,12 +7,13 @@
 #include <cstdint>
 
 #include "mem/function_ref.hpp"
+#include "storage/stored_value.hpp"
 
 namespace kube32::storage {
 
 struct RadixNode {
     std::string prefix;
-    std::string value;
+    StoredValue value;
     uint64_t resource_version{0};
     bool is_leaf{false};
     bool is_ephemeral{false};
@@ -36,7 +37,9 @@ public:
     // A put or remove that runs out of memory throws std::bad_alloc and
     // leaves the tree as it was.
     bool put(const std::string& key, std::string value, uint64_t version,
-             bool ephemeral, bool overwrite, bool* out_is_new = nullptr, std::string* previous = nullptr);
+             bool ephemeral, bool overwrite, bool* out_is_new = nullptr);
+    bool put_shared(const std::string& key, StoredValue value, uint64_t version,
+                    bool ephemeral, bool overwrite, bool* out_is_new = nullptr);
     bool get(const std::string& key, std::string& out_value, 
              uint64_t* out_version = nullptr, bool* out_is_ephemeral = nullptr, bool* out_on_flash = nullptr) const;
     // The stored value itself, valid until the tree next changes; nullptr
@@ -45,7 +48,7 @@ public:
                                 bool* out_is_ephemeral = nullptr, bool* out_on_flash = nullptr) const;
     // What get() would report, without copying the value
     bool stat(const std::string& key, size_t* out_value_bytes, uint64_t* out_version = nullptr,
-              bool* out_is_ephemeral = nullptr, bool* out_on_flash = nullptr) const;
+              bool* out_is_ephemeral = nullptr, bool* out_on_flash = nullptr, StoredValue* retained = nullptr) const;
     // Frees the value of `key` if it is still at `version` and marks it
     // on_flash. False when the key moved on or is gone.
     bool release_value(const std::string& key, uint64_t version);
@@ -60,6 +63,8 @@ public:
                mem::FunctionRef<bool(const std::string& key, const std::string& value)> fn) const;
     bool visit_versioned(const std::string& prefix,
                          mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const;
+    bool visit_shared(const std::string& prefix,
+                      mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn) const;
     void iterate_all(const std::function<void(const std::string& key, 
                                               const std::string& value, 
                                               uint64_t ver, bool ephemeral)>& fn) const;
@@ -72,8 +77,8 @@ private:
 
     static size_t common_prefix_len(const std::string& a, const std::string& b);
     bool insert_recursive(RadixNode* current, const std::string& key, 
-                          std::string& value, uint64_t version, 
-                          bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous);
+                          StoredValue& value, uint64_t version,
+                          bool ephemeral, bool overwrite, bool* out_is_new);
     const RadixNode* find_node(const RadixNode* current, const std::string& key) const;
     void collect_all(const RadixNode* node, const std::string& current_path, 
                      std::vector<std::string>& out_values, 
@@ -82,7 +87,7 @@ private:
                      const std::string& current_path, std::vector<std::string>& out_values, 
                      std::vector<std::string>* out_keys) const;
     bool visit_all(const RadixNode* node, std::string& path,
-                   mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const;
+                   mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn) const;
     void iterate_recursive(const RadixNode* current, const std::string& current_path,
                            const std::function<void(const std::string&, const std::string&, 
                                                     uint64_t, bool)>& fn) const;

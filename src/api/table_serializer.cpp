@@ -221,7 +221,7 @@ bool TableSerializer::serialize_deployments_table(ChunkedStreamWriter& writer,
 }
 
 bool TableSerializer::serialize_nodes_table_from_json(ChunkedStreamWriter& writer,
-                                                     const std::vector<std::string>& node_jsons,
+                                                     JsonRows node_jsons,
                                                      const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Node, resource_version)) return false;
@@ -235,7 +235,7 @@ bool TableSerializer::serialize_nodes_table_from_json(ChunkedStreamWriter& write
 }
 
 bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer,
-                                                    const std::vector<std::string>& pod_jsons,
+                                                    JsonRows pod_jsons,
                                                     const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Pod, resource_version)) return false;
@@ -249,7 +249,7 @@ bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer
 }
 
 bool TableSerializer::serialize_deployments_table_from_json(ChunkedStreamWriter& writer,
-                                                           const std::vector<std::string>& deployment_jsons,
+                                                           JsonRows deployment_jsons,
                                                            const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Deployment, resource_version)) return false;
@@ -263,12 +263,13 @@ bool TableSerializer::serialize_deployments_table_from_json(ChunkedStreamWriter&
 }
 
 bool TableSerializer::serialize_list(ChunkedStreamWriter& writer, std::string_view list_kind, std::string_view api_version,
-                                     const std::vector<std::string>& jsons, const ListMetadata& meta) {
+                                     JsonRows jsons, const ListMetadata& meta) {
     if (!writer.send_headers("application/json") || !writer.write("{\"kind\":") || !quoted(writer, list_kind) ||
         !writer.write(",\"apiVersion\":") || !quoted(writer, api_version) || !writer.write(",") ||
         !write_metadata(writer, meta) || !writer.write(",\"items\":[")) return false;
     bool first = true;
-    for (const auto& json : jsons) {
+    for (size_t i = 0; i < jsons.size(); ++i) {
+        const auto& json = jsons[i];
         if ((!first && !writer.write(",")) || !writer.write(json)) return false;
         first = false;
         osal::Thread::yield();
@@ -421,13 +422,14 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
 }
 
 bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::string_view kind,
-                                              const std::vector<std::string>& jsons, const ListMetadata& resource_version) {
+                                              JsonRows jsons, const ListMetadata& resource_version) {
     static constexpr Table fallback{"", {"NAME", "AGE"}};
     const auto* table = generic_table(kind);
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io") ||
         !write_header(writer, table ? *table : fallback, resource_version)) return false;
     bool first_row = true;
-    for (const auto& json : jsons) {
+    for (size_t i = 0; i < jsons.size(); ++i) {
+        const auto& json = jsons[i];
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(json, doc, err) || !doc.is_object()) continue;

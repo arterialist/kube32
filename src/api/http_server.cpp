@@ -17,6 +17,7 @@
 #include <sys/time.h>
 #include <fcntl.h>
 #include <exception>
+#include <optional>
 
 namespace kube32::api {
 
@@ -79,6 +80,16 @@ bool HttpConnection::send_simple(int status, std::string_view content_type, std:
     if (hl == 0 || !sock_->send_all(head, hl)) return false;
     if (body_len > 0 && !sock_->send_all(body.data(), body_len)) return false;
     return true;
+}
+
+// Runs when even constructing an HttpResponse or a Status can throw.
+// Keep the body in flash and use send_simple's fixed header buffer.
+static void send_out_of_memory(HttpConnection& conn) {
+    conn.set_close();
+    conn.send_simple(503, "application/json",
+                     R"({"kind":"Status","apiVersion":"v1","status":"Failure","message":"node is out of memory",)"
+                     R"("reason":"ServiceUnavailable","details":{"retryAfterSeconds":1},"code":503})",
+                     "Retry-After: 1\r\n");
 }
 
 bool HttpConnection::send_blob(std::string_view content_type, const uint8_t* data, size_t len, bool gzip, std::string_view etag, std::string_view cache_control) {
@@ -827,7 +838,11 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
         if (filter && !filter->finish()) return filter_failed();
     } catch (const std::bad_alloc&) {
         filter.reset();
-        return refuse_body(503, "ServiceUnavailable", "node is out of memory: the request body could not be read");
+        HttpConnection rejected(sock, req, buf, cap);
+        send_out_of_memory(rejected);
+        finish_rejected_upload(sock, buf, cap, req.chunked_body ? SIZE_MAX : req.content_length - body_read);
+        metrics_.errors.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<size_t>(-1);
     }
     if (filter || chunked_read) req.content_length = req.body.size();
     filter.reset();
@@ -865,15 +880,18 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
     }
     if (!handled) {
         if (route_handler_) {
-            HttpResponse resp;
+            std::optional<HttpResponse> response;
             try {
                 mem::MonotonicArena arena(w.scratch.data(), w.scratch.size());
-                resp = route_handler_->handle_request(req, arena, &sock);
+                response.emplace(route_handler_->handle_request(req, arena, &sock));
             } catch (const std::exception& e) {
                 printf("[HTTP] %s %.*s failed: %s\n", http_method_str(req.method), (int)(req.path.size() > 60 ? 60 : req.path.size()), req.path.data(), e.what());
-                resp = RouteHandler::make_status(503, "ServiceUnavailable", "node is out of memory");
+                send_out_of_memory(conn);
                 metrics_.errors.fetch_add(1, std::memory_order_relaxed);
+                metrics_.record(static_cast<uint32_t>(osal::Thread::get_time_us() - t_start));
+                return static_cast<size_t>(-1);
             }
+            const auto& resp = *response;
             if (resp.socket_taken) {
                 // Streaming handler owns the descriptor now (watch / log follow)
                 metrics_.record(static_cast<uint32_t>(osal::Thread::get_time_us() - t_start));

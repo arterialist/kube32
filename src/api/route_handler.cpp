@@ -407,7 +407,7 @@ public:
     storage::Status visit_versioned(const std::string& prefix, storage::VersionedVisitor fn) override {
         return real_.visit_versioned(prefix, fn);
     }
-    storage::Status visit_snapshot(const std::string& prefix, storage::Visitor fn, uint64_t& version) override {
+    storage::Status visit_snapshot(const std::string& prefix, storage::SnapshotVisitor fn, uint64_t& version) override {
         return real_.visit_snapshot(prefix, fn, version);
     }
     uint32_t observe_revisions(const std::string& prefix, storage::RevisionCallback cb, uint64_t& version) override {
@@ -1195,7 +1195,7 @@ static std::string scale_json(const std::string& name, const std::string& ns, co
 
 // Plain connections can send one chunk at a time. TLS keeps the session
 // alive between requests, so it gets a Content-Length response.
-static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& info, const std::vector<std::string>& jsons,
+static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& info, JsonRows jsons,
                                   const ListMetadata& meta, osal::Socket* sock = nullptr) {
     const std::string_view kind(info.kind);
     const bool table = req.as_table && (kind == "Node" || kind == "Pod" || kind == "Deployment" ||
@@ -1228,7 +1228,7 @@ static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& in
         if (!table) {
             size_t bytes = 96 + std::strlen(info.list_kind) + std::strlen(info.api_version) + jsons.size();
             if (!meta.continue_token.empty()) bytes += 64 + meta.continue_token.size();
-            for (const auto& json : jsons) bytes += json.size();
+            for (size_t i = 0; i < jsons.size(); ++i) bytes += jsons[i].size();
             resp.body.reserve(bytes);
         }
         ChunkedStreamWriter writer(resp.body);
@@ -1919,7 +1919,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             resp.is_chunked = false;
             return resp;
         } else if (req.method == HttpMethod::Get) {
-            std::vector<std::string> node_jsons;
+            std::vector<storage::StoredValue> node_jsons;
             HttpResponse sel_err;
             ListMetadata rv;
             if (!select_list(req, "/registry/nodes/", node_jsons, rv, sel_err)) return sel_err;
@@ -2154,17 +2154,23 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
 // ?inlineImages=omit (kubelets): the value of each kube32.io/wasm-base64
 // annotation is left empty, so a list stays small on nodes with little RAM;
 // the kubelet reads the module with the pod when it starts it.
-static void omit_inline_images(const HttpRequest& req, std::vector<std::string>& pod_jsons) {
+static void omit_inline_images(const HttpRequest& req, std::vector<storage::StoredValue>& pod_jsons) {
     std::string v;
     if (!query_param(req.query_string, "inlineImages", v) || v != "omit") return;
     static const std::string kKey = "\"kube32.io/wasm-base64\":\"";
-    for (auto& j : pod_jsons) {
+    for (auto& value : pod_jsons) {
+        const auto& j = storage::value_text(value);
         size_t at = j.find(kKey);
         if (at == std::string::npos) continue;
         size_t start = at + kKey.size();
         size_t end = start;
         while (end < j.size() && j[end] != '"') end += (j[end] == '\\') ? 2 : 1;
-        if (end < j.size()) j.erase(start, end - start);
+        if (end < j.size() && end > start) {
+            std::string stripped;
+            stripped.reserve(j.size() - (end - start));
+            stripped.append(j, 0, start).append(j, end, std::string::npos);
+            value = std::make_shared<const std::string>(std::move(stripped));
+        }
     }
 }
 
@@ -2249,7 +2255,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             resp.is_chunked = false;
             return resp;
         } else if (req.method == HttpMethod::Get) {
-            std::vector<std::string> pod_jsons;
+            std::vector<storage::StoredValue> pod_jsons;
             // fieldSelector (kubelets: spec.nodeName=<node>) and labelSelector
             HttpResponse sel_err;
             ListMetadata rv;
@@ -2275,7 +2281,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             resp.is_chunked = false;
             return resp;
         } else if (req.method == HttpMethod::Get) {
-            std::vector<std::string> pod_jsons;
+            std::vector<storage::StoredValue> pod_jsons;
             HttpResponse sel_err;
             ListMetadata rv;
             if (!select_list(req, "/registry/pods/" + ns + "/", pod_jsons, rv, sel_err)) return sel_err;
@@ -2617,7 +2623,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             resp.is_chunked = false;
             return resp;
         } else if (req.method == HttpMethod::Get) {
-            std::vector<std::string> dep_jsons;
+            std::vector<storage::StoredValue> dep_jsons;
             HttpResponse sel_err;
             ListMetadata rv;
             if (!select_list(req, cluster_wide ? std::string("/registry/deployments/") : "/registry/deployments/" + ns + "/", dep_jsons, rv, sel_err)) {
@@ -3019,11 +3025,12 @@ namespace {
 // A continuation carries the first page's revision, scope and last key.
 // The radix tree visits in branch order. Keep the smallest requested keys
 // so limit=1 holds one object even in a namespace with hundreds of Pods.
+template <class Row>
 struct ListWindow {
     uint64_t limit{0}, requested{0}, matches{0};
     bool exact{false};
     std::string start;
-    std::map<std::string, std::string> page;
+    std::map<std::string, Row> page;
 
     static std::string scope(const HttpRequest& req) {
         std::string fields, labels;
@@ -3060,7 +3067,7 @@ struct ListWindow {
 
     bool paged() const { return limit || !start.empty(); }
 
-    void add(const std::string& key, const std::string& json) {
+    void add(const std::string& key, const Row& json) {
         if (key <= start) return;
         ++matches;
         if (limit && page.size() == limit) {
@@ -3071,7 +3078,7 @@ struct ListWindow {
         page.emplace(key, json);
     }
 
-    void finish(const HttpRequest& req, ListMetadata& meta, std::vector<std::string>& out) {
+    void finish(const HttpRequest& req, ListMetadata& meta, std::vector<Row>& out) {
         if (matches > page.size()) {
             const uint64_t version = meta.version;
             const std::string raw = "{\"rv\":\"" + std::to_string(version) + "\",\"scope\":\"" +
@@ -3092,11 +3099,11 @@ HttpResponse missing_revision(uint64_t requested, uint64_t current) {
 
 } // namespace
 
-bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
+bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix, std::vector<storage::StoredValue>& jsons,
                                ListMetadata& meta, HttpResponse& err_out) const {
     uint64_t& version = meta.version;
     ListSelector sel;
-    ListWindow window;
+    ListWindow<storage::StoredValue> window;
     auto err = window.parse(req);
     if (!err.empty() || !ListSelector::from_query(req.query_string, sel, err)) {
         err_out = make_status(400, "BadRequest", err);
@@ -3107,7 +3114,7 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
     // contains its value at that revision. Keep references into the shared
     // replay ring. No second list or full snapshot is kept between requests.
     std::vector<storage::RevisionEvent> history;
-    std::map<std::string_view, const std::string*> before;
+    std::map<std::string_view, storage::StoredValue> before;
     bool prepared = false, available = true;
     auto prepare = [&] {
         prepared = true;
@@ -3117,16 +3124,16 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
         for (const auto& e : history) {
             using storage::WatchEventType;
             before.try_emplace(e->key, e->type == WatchEventType::Added ? nullptr :
-                                      e->type == WatchEventType::Deleted ? &e->json : &e->previous);
+                                      e->type == WatchEventType::Deleted ? e->value : e->displaced);
         }
         return true;
     };
-    auto emit = [&](const std::string& key, const std::string& json) {
-        if (!sel.matches_json(json)) return;
+    auto emit = [&](const std::string& key, const storage::StoredValue& json) {
+        if (!json || !sel.matches_json(*json)) return;
         if (window.paged()) window.add(key, json);
         else jsons.push_back(json);
     };
-    auto read = store_.visit_snapshot(prefix, [&](const std::string& key, const std::string& json) {
+    auto read = store_.visit_snapshot(prefix, [&](const std::string& key, const storage::StoredValue& json) {
         if (!prepared && !prepare()) return available = false;
         if (before.empty() || !before.count(key)) emit(key, json);
         return true;
@@ -3140,7 +3147,7 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
         err_out = missing_revision(window.requested, version);
         return false;
     }
-    for (const auto& [key, value] : before) if (value) emit(std::string(key), *value);
+    for (const auto& [key, value] : before) if (value) emit(std::string(key), value);
     if (window.exact) version = window.requested;
     if (window.paged()) window.finish(req, meta, jsons);
     return true;
@@ -3347,7 +3354,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
 
     if (!is_item) {
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
-            std::vector<std::string> jsons;
+            std::vector<storage::StoredValue> jsons;
             HttpResponse sel_err;
             ListMetadata rv;
             if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
@@ -3475,7 +3482,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (!lookup.ok()) return store_failure(lookup, plural, name);
         if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
             // kubectl get <kind> <name> prints the same columns as a list
-            return list_response(req, info, {existing}, store_.current_version());
+            return list_response(req, info, existing, store_.current_version());
         }
         HttpResponse resp;
         resp.status_code = 200;
@@ -3655,12 +3662,14 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
 
     if (match.category == RouteCategory::EventsCollection) {
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
-            std::vector<std::string> jsons;
+            std::vector<storage::StoredValue> jsons;
             HttpResponse sel_err;
             ListMetadata rv;
             if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
             // Table cells read core fields. Only plain lists need projection.
-            if (projection && !req.as_table) for (auto& j : jsons) j = EventRecorder::to_events_v1(j);
+            if (projection && !req.as_table) {
+                for (auto& j : jsons) j = std::make_shared<const std::string>(EventRecorder::to_events_v1(*j));
+            }
             return list_response(req, out_info, jsons, rv, client_sock);
         }
         if (req.method == HttpMethod::Post) {
@@ -4235,7 +4244,7 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
             const models::JsonValue* m = doc.get("metadata");
             if (!m || m->get_string("name", "") != want) continue;
             if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
-                return list_response(req, info, {o}, version);
+                return list_response(req, info, o, version);
             }
             HttpResponse resp;
             resp.status_code = 200;
@@ -4245,7 +4254,7 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
         }
         return make_status(404, "NotFound", plural + " \"" + want + "\" not found", want, slices ? "endpointslices" : "endpoints");
     }
-    ListWindow window;
+    ListWindow<std::string> window;
     if (auto why = window.parse(req); !why.empty()) return make_status(400, "BadRequest", why);
     if (window.requested > version || (window.exact && window.requested != version))
         return missing_revision(window.requested, version);

@@ -239,18 +239,19 @@ void WatchHub::finish(Stream& s) {
 // bound. Never hold either the store or hub lock while writing a frame.
 bool WatchHub::prime(Stream& s) {
     if (!s.watch.since_version || s.watch.send_initial_events) {
-        std::vector<std::string> jsons;
+        std::vector<storage::StoredValue> jsons;
         uint64_t snapshot = 0;
         const auto read = store_.visit_snapshot(s.watch.prefix, [&](const auto&, const auto& json) {
-            if (s.watch.selector.matches_json(json)) jsons.push_back(json);
+            if (json && s.watch.selector.matches_json(*json)) jsons.push_back(json);
             return true;
         }, snapshot);
         if (!read.ok() || s.watch.since_version > snapshot) {
             send_frame(s, frame("ERROR", expired_status(s.watch.since_version)));
             return false;
         }
-        for (const auto& json : jsons) {
-            if (!send_watch_event(s, "ADDED", json, snapshot)) return false;
+        for (auto& json : jsons) {
+            if (!send_watch_event(s, "ADDED", *json, snapshot)) return false;
+            json.reset();
             osal::Thread::yield();
         }
         s.sent_version = snapshot;

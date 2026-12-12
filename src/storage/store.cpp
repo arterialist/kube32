@@ -144,7 +144,8 @@ public:
             size_t bytes = 0;
             bool on_flash = false;
             uint64_t version = 0;
-            if (!tree_.stat(key, &bytes, &version, nullptr, &on_flash)) {
+            StoredValue removed;
+            if (!tree_.stat(key, &bytes, &version, nullptr, &on_flash, &removed)) {
                 return Status::NotFound();
             }
             if (expected_version && version != expected_version) return Status::VersionConflict();
@@ -154,9 +155,7 @@ public:
             // delete happens with its flush and its watch event, or not at all
             pending_callbacks = collect_matching_watchers(key);
             if (!pending_callbacks.empty() || observed(key)) {
-                event = std::make_shared<WatchEvent>();
-                event->type = WatchEventType::Deleted;
-                event->key = key;
+                event = std::make_shared<WatchEvent>(WatchEventType::Deleted, key, std::move(removed), current_version_ + 1);
             }
             auto slot = pending_.end();
             size_t rec = 0;
@@ -165,9 +164,7 @@ public:
                 rec = record_bytes_locked(key, bytes, on_flash);
             }
 
-            std::string deleted_val;
-            uint64_t deleted_ver = 0;
-            if (!tree_.remove(key, &deleted_val, &deleted_ver)) {
+            if (!tree_.remove(key)) {
                 return Status::NotFound();
             }
 
@@ -181,12 +178,8 @@ public:
                 }
             }
 
-            uint64_t new_version = ++current_version_;
-            if (event) {
-                event->json = std::move(deleted_val);
-                event->resource_version = new_version;
-                publish_revision(event);
-            }
+            ++current_version_;
+            if (event) publish_revision(event);
         }
 
         if (event) notify_watchers(pending_callbacks, *event);
@@ -322,7 +315,8 @@ public:
             uint64_t existing_ver = 0;
             bool existing_ephemeral = false;
             bool existing_on_flash = false;
-            bool exists = tree_.stat(key, &existing_bytes, &existing_ver, &existing_ephemeral, &existing_on_flash);
+            StoredValue previous;
+            bool exists = tree_.stat(key, &existing_bytes, &existing_ver, &existing_ephemeral, &existing_on_flash, &previous);
 
             if (expected_version > 0) {
                 if (!exists) {
@@ -347,7 +341,9 @@ public:
             const PersistClass pclass = persist_class(key);
             uint64_t new_ver = current_version_ + 1;
             // FlashOnly values are opaque bytes, stored as given
-            std::string stored = pclass == PersistClass::FlashOnly ? json : inject_resource_version(json, new_ver);
+            auto value = std::make_shared<const std::string>(
+                pclass == PersistClass::FlashOnly ? json : inject_resource_version(json, new_ver));
+            const auto& stored = *value;
 
             // A key in the journal stays there: a write that skips persistence
             // would leave the key RAM-only, and the next flush would write it
@@ -379,8 +375,8 @@ public:
             // write happens with its flush and its watch event, or not at all
             pending_callbacks = collect_matching_watchers(key);
             if (!pending_callbacks.empty() || observed(key)) {
-                event = std::make_shared<WatchEvent>(WatchEvent{
-                    exists ? WatchEventType::Modified : WatchEventType::Added, key, stored, new_ver});
+                event = std::make_shared<WatchEvent>(exists ? WatchEventType::Modified : WatchEventType::Added,
+                                                     key, value, new_ver, std::move(previous));
             }
             const bool scheduled = log_ && options_.enable_flash_persistence && persist;
             auto slot = pending_.end();
@@ -398,8 +394,7 @@ public:
                 slot = reserve_flush_locked(key);
             }
 
-            if (!tree_.put(key, std::move(stored), new_ver, !persist, overwrite, nullptr,
-                           event && exists ? &event->previous : nullptr)) {
+            if (!tree_.put_shared(key, std::move(value), new_ver, !persist, overwrite)) {
                 return Status::InternalError("Failed inserting key into state store index");
             }
             current_version_ = new_ver;
@@ -437,10 +432,12 @@ public:
         return Status::Ok();
     }
 
-    Status visit_snapshot(const std::string& prefix, Visitor fn, uint64_t& version) override {
+    Status visit_snapshot(const std::string& prefix, SnapshotVisitor fn, uint64_t& version) override {
         std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
         version = current_version_;
-        tree_.visit(prefix, fn);
+        tree_.visit_shared(prefix, [&](const std::string& key, const StoredValue& value, uint64_t) {
+            return fn(key, value);
+        });
         return Status::Ok();
     }
 

@@ -374,10 +374,50 @@ void test_store_concurrency() {
     std::cout << "[PASS] test_store_concurrency" << std::endl;
 }
 
+// Retained readers outlive any tree rewrite. The value they keep must
+// not pin other revisions through a linked chain of watch events.
+static void test_immutable_snapshots() {
+    StoreOptions options;
+    options.enable_flash_persistence = false;
+    auto store = create_radix_store(options);
+    const std::string prefix = "/registry/pods/default/";
+    const std::string key = prefix + "temp";
+    const std::string a(16384, 'a'), b(16384, 'b');
+    uint64_t version = 0;
+    RevisionEvent latest;
+    const auto id = store->observe_revisions(prefix, [&](const RevisionEvent& e) { latest = e; }, version);
+    assert(store->put(key, a, false).ok());
+    StoredValue held;
+    assert(store->visit_snapshot(prefix, [&](const std::string& path, const StoredValue& value) {
+        assert(path == key && !held && value == latest->value);
+        held = value;
+        return true;
+    }, version).ok());
+    assert(held && *held == a && latest->resource_version == version);
+    std::weak_ptr<const std::string> original = held;
+    std::thread writer([&] {
+        assert(store->put(key, b, true).ok());
+        assert(latest->displaced == held && latest->previous == a && latest->json == b);
+        auto current = latest->value;
+        assert(store->put(prefix + "te", "prefix", false).ok());
+        assert(store->remove(key).ok());
+        assert(latest->type == WatchEventType::Deleted && latest->value == current && latest->json == b);
+        assert(store->put(key, "replacement", false).ok());
+    });
+    writer.join();
+    assert(*held == a && latest->resource_version > version && latest->json == "replacement");
+    held.reset();
+    assert(original.expired());
+    store->unwatch(id);
+    store.reset();
+    assert(latest->json == "replacement");
+}
+
 int main() {
     std::cout << "=== Running Kube32 Storage Architecture Tests ===" << std::endl;
     test_radix_tree_edge_splitting_and_compaction();
     test_visit_matches_list();
+    test_immutable_snapshots();
     test_littlefs_journal_atomic_and_recovery();
     test_store_crud_and_occ();
     test_store_selective_persistence_and_recovery();

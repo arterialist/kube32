@@ -2,6 +2,7 @@
 
 #include "api/chunked_stream_writer.hpp"
 #include "models/kube_models.hpp"
+#include "storage/stored_value.hpp"
 
 #include <string>
 #include <string_view>
@@ -9,6 +10,25 @@
 #include <cstdint>
 
 namespace kube32::api {
+
+// Borrow either generated rows (e.g. Endpoints) or an immutable store
+// snapshot for the duration of a single serialization.
+class JsonRows {
+public:
+    JsonRows(const std::vector<std::string>& rows) : strings_(rows.data()), count_(rows.size()) {}
+    JsonRows(const std::vector<storage::StoredValue>& rows) : values_(rows.data()), count_(rows.size()) {}
+    JsonRows(const std::string& row) : strings_(&row), count_(1) {}
+
+    size_t size() const { return count_; }
+    const std::string& operator[](size_t i) const {
+        return strings_ ? strings_[i] : storage::value_text(values_[i]);
+    }
+
+private:
+    const std::string* strings_{nullptr};
+    const storage::StoredValue* values_{nullptr};
+    size_t count_;
+};
 
 enum class ResourceKind {
     Node,
@@ -42,15 +62,15 @@ public:
 
     // Direct from stored JSON manifests
     static bool serialize_nodes_table_from_json(ChunkedStreamWriter& writer,
-                                                const std::vector<std::string>& node_jsons,
+                                                JsonRows node_jsons,
                                                 const ListMetadata& resource_version = 0);
 
     static bool serialize_pods_table_from_json(ChunkedStreamWriter& writer,
-                                               const std::vector<std::string>& pod_jsons,
+                                               JsonRows pod_jsons,
                                                const ListMetadata& resource_version = 0);
 
     static bool serialize_deployments_table_from_json(ChunkedStreamWriter& writer,
-                                                      const std::vector<std::string>& deployment_jsons,
+                                                      JsonRows deployment_jsons,
                                                       const ListMetadata& resource_version = 0);
 
     // Fine-Grained Row-by-Row Streaming API
@@ -62,7 +82,7 @@ public:
 
     // JSON lists without a Table projection.
     static bool serialize_list(ChunkedStreamWriter& writer, std::string_view list_kind, std::string_view api_version,
-                               const std::vector<std::string>& jsons, const ListMetadata& meta);
+                               JsonRows jsons, const ListMetadata& meta);
     static bool serialize_nodes_list_from_json(ChunkedStreamWriter& writer,
                                                const std::vector<std::string>& node_jsons,
                                                const ListMetadata& resource_version = 0);
@@ -89,7 +109,7 @@ public:
     // stored object.
     static bool has_generic_table(std::string_view kind);
     static bool serialize_generic_table(ChunkedStreamWriter& writer, std::string_view kind,
-                                        const std::vector<std::string>& jsons, const ListMetadata& resource_version);
+                                        JsonRows jsons, const ListMetadata& resource_version);
     static std::string build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons, const ListMetadata& resource_version);
 
     // Formatting Helpers

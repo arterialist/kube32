@@ -121,7 +121,7 @@ public:
     storage::Status visit_versioned(const std::string& prefix, storage::VersionedVisitor fn) override {
         return real_.visit_versioned(prefix, fn);
     }
-    storage::Status visit_snapshot(const std::string& prefix, storage::Visitor fn, uint64_t& version) override {
+    storage::Status visit_snapshot(const std::string& prefix, storage::SnapshotVisitor fn, uint64_t& version) override {
         auto status = real_.visit_snapshot(prefix, fn, version);
         if (auto hook = std::exchange(after_snapshot, {})) hook();
         return status;

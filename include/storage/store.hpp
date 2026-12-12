@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "mem/function_ref.hpp"
+#include "storage/stored_value.hpp"
 
 namespace kube32::storage {
 
@@ -61,13 +62,18 @@ enum class WatchEventType {
 };
 
 struct WatchEvent {
+    WatchEvent(WatchEventType kind, const std::string& path, StoredValue object, uint64_t version, StoredValue prior = {})
+        : type(kind), key(path), resource_version(version), value(std::move(object)), displaced(std::move(prior)) {}
+
     WatchEventType type;
     std::string key;
-    std::string json;
     uint64_t resource_version;
-    // The value displaced by an update, for selector transitions and
-    // exact list snapshots. A delete carries its old object in json.
-    std::string previous{};
+    // The event pins only these two immutable payloads. A deletion
+    // carries the removed object in value. References retain the
+    // string interface used by synchronous watch callbacks.
+    const StoredValue value, displaced;
+    const std::string& json{value_text(value)};
+    const std::string& previous{value_text(displaced)};
 };
 
 using WatchCallback = std::function<void(const WatchEvent& event)>;
@@ -124,6 +130,7 @@ struct PersistenceStats {
 // One stored object as Store::visit() hands it over: its key and value, both
 // valid only during the call. Returning false ends the visit.
 using Visitor = mem::FunctionRef<bool(const std::string& key, const std::string& json)>;
+using SnapshotVisitor = mem::FunctionRef<bool(const std::string& key, const StoredValue& value)>;
 using VersionedVisitor = mem::FunctionRef<bool(const std::string& key, const std::string& json, uint64_t version)>;
 
 class Store {
@@ -174,7 +181,9 @@ public:
     }
     // Read a collection and its resourceVersion under the same lock,
     // including an empty collection. Set version before invoking fn.
-    virtual Status visit_snapshot(const std::string& prefix, Visitor fn, uint64_t& version) = 0;
+    // A reader may retain a copy of the handle after the visit, even if
+    // a concurrent write then changes or removes the object.
+    virtual Status visit_snapshot(const std::string& prefix, SnapshotVisitor fn, uint64_t& version) = 0;
     // For ordered API event queues. Runs under the tree lock in revision
     // order. Only enqueue a reference here. No I/O, exceptions or calls
     // into the store. The returned version is the subscription boundary.

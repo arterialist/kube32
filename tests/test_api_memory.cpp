@@ -704,7 +704,8 @@ static void test_list_under_memory_pressure(uint16_t port) {
         assert(call(port, "POST", "/api/v1/namespaces/default/pods", &body).status == 201);
     }
     size_t complete = 0, refused = 0;
-    for (size_t budget = 2048; budget <= 96 * 1024; budget += 2048) {
+    // Even the former minimum of 2 KiB now suffices for this list.
+    for (size_t budget = 128; budget <= 96 * 1024; budget += budget < 2048 ? 128 : 2048) {
         board::limit(budget / 4, budget - budget / 4);
         Reply r = call(port, "GET", "/api/v1/pods");
         board::unlimit();
@@ -719,6 +720,31 @@ static void test_list_under_memory_pressure(uint16_t port) {
     std::printf("  %zu budgets answered a list, %zu answered 503\n", complete, refused);
     assert(refused > 0 && complete > 0);
     assert(call(port, "GET", "/api/v1/pods").status == 200);
+
+    // Pin a full board's objects, release the store lock, then emit them
+    // to the socket. The writer only needs space for one row at a time.
+    for (int i = 16; i < 64; ++i) {
+        const auto name = "list-" + std::to_string(i);
+        assert(cp.store->put("/registry/pods/default/" + name, inline_pod(name, m), false).ok());
+    }
+    auto mark = board::mark();
+    const auto result = call(port, "GET", "/api/v1/pods");
+    const auto streamed = board::since(mark);
+    assert(result.status == 200 && result.bytes > 48 * 1024 && streamed.peak_total < 12 * 1024);
+    mark = board::mark();
+    const auto table = call(port, "GET", "/api/v1/pods", nullptr, "application/json", "application/json;as=Table;v=v1;g=meta.k8s.io");
+    const auto rendered = board::since(mark);
+    assert(table.status == 200 && std::strstr(table.start, "\"Table\""));
+    const auto frames = cp.server->watch_hub()->frames_sent();
+    mark = board::mark();
+    Watcher watcher(port);
+    cp.settle(frames, 64);
+    for (int i = 0; i < 400 && watcher.added() < 64; ++i) osal::Thread::sleep_ms(5);
+    const auto initial = board::since(mark);
+    std::printf("  64 Pods, %zu bytes on wire, peaks: streamed %zu, table %zu, watch %zu\n",
+                result.bytes, streamed.peak_total, rendered.peak_total, initial.peak_total);
+    assert(watcher.added() == 64 && !watcher.restarted());
+    assert(rendered.peak_total < 24 * 1024 && initial.peak_total < 24 * 1024);
     std::cout << "[PASS] test_list_under_memory_pressure" << std::endl;
 }
 
@@ -1199,9 +1225,9 @@ static void routing_memory() {
     reply = handler.handle_request(req, arena);
     const auto full = board::since(mark);
     assert(reply.status_code == 200 && reply.body.find("pod-63") != std::string::npos);
-    // One copy of the manifests and one buffered response. Reallocating
-    // the response must not briefly require a third copy on a TLS read.
-    assert(full.peak_total <= 2 * reply.body.size() + 16 * 1024);
+    // A buffered TLS response needs the output bytes and handles into
+    // the immutable store, even when it lists every Pod on the board.
+    assert(full.peak_total <= reply.body.size() + 12 * 1024);
     reply = {};
     req.query_string = "limit=1";
     mark = board::mark();

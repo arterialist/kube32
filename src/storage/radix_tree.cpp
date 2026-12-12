@@ -17,18 +17,22 @@ size_t RadixTree::common_prefix_len(const std::string& a, const std::string& b) 
 }
 
 bool RadixTree::put(const std::string& key, std::string value, uint64_t version, 
-                    bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous) {
+                    bool ephemeral, bool overwrite, bool* out_is_new) {
+    return put_shared(key, std::make_shared<const std::string>(std::move(value)), version, ephemeral, overwrite, out_is_new);
+}
+
+bool RadixTree::put_shared(const std::string& key, StoredValue value, uint64_t version,
+                           bool ephemeral, bool overwrite, bool* out_is_new) {
     if (key.empty()) return false;
-    return insert_recursive(root_.get(), key, value, version, ephemeral, overwrite, out_is_new, previous);
+    return insert_recursive(root_.get(), key, value, version, ephemeral, overwrite, out_is_new);
 }
 
 // Every allocation of an insert happens before the tree changes, so a
 // bad_alloc leaves it whole. The value is moved in, not copied.
 bool RadixTree::insert_recursive(RadixNode* current, const std::string& key, 
-                                 std::string& value, uint64_t version, 
-                                 bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous) {
+                                 StoredValue& value, uint64_t version,
+                                 bool ephemeral, bool overwrite, bool* out_is_new) {
     auto set_leaf = [&](RadixNode& node) {
-        if (previous && node.is_leaf) *previous = std::move(node.value);
         node.is_leaf = true;
         node.value = std::move(value);
         node.resource_version = version;
@@ -51,7 +55,7 @@ bool RadixTree::insert_recursive(RadixNode* current, const std::string& key,
                     return true;
                 } else {
                     return insert_recursive(child.get(), key.substr(cpl), value, 
-                                            version, ephemeral, overwrite, out_is_new, previous);
+                                            version, ephemeral, overwrite, out_is_new);
                 }
             } else {
                 // Split edge
@@ -72,7 +76,6 @@ bool RadixTree::insert_recursive(RadixNode* current, const std::string& key,
                 child->prefix = std::move(head);
                 child->is_leaf = false;
                 child->on_flash = false;
-                child->value.clear();
                 kids.push_back(std::move(split_node));
                 if (out_is_new) *out_is_new = true;
                 if (new_child) {
@@ -117,7 +120,7 @@ bool RadixTree::get(const std::string& key, std::string& out_value,
                     uint64_t* out_version, bool* out_is_ephemeral, bool* out_on_flash) const {
     const RadixNode* node = find_node(root_.get(), key);
     if (node && node->is_leaf) {
-        out_value = node->value;
+        out_value = value_text(node->value);
         if (out_version) *out_version = node->resource_version;
         if (out_is_ephemeral) *out_is_ephemeral = node->is_ephemeral;
         if (out_on_flash) *out_on_flash = node->on_flash;
@@ -133,14 +136,15 @@ const std::string* RadixTree::value_of(const std::string& key, uint64_t* out_ver
     if (out_version) *out_version = node->resource_version;
     if (out_is_ephemeral) *out_is_ephemeral = node->is_ephemeral;
     if (out_on_flash) *out_on_flash = node->on_flash;
-    return &node->value;
+    return &value_text(node->value);
 }
 
 bool RadixTree::stat(const std::string& key, size_t* out_value_bytes, uint64_t* out_version,
-                     bool* out_is_ephemeral, bool* out_on_flash) const {
+                     bool* out_is_ephemeral, bool* out_on_flash, StoredValue* retained) const {
     const RadixNode* node = find_node(root_.get(), key);
     if (!node || !node->is_leaf) return false;
-    if (out_value_bytes) *out_value_bytes = node->value.size();
+    if (out_value_bytes) *out_value_bytes = value_text(node->value).size();
+    if (retained) *retained = node->value;
     if (out_version) *out_version = node->resource_version;
     if (out_is_ephemeral) *out_is_ephemeral = node->is_ephemeral;
     if (out_on_flash) *out_on_flash = node->on_flash;
@@ -150,7 +154,7 @@ bool RadixTree::stat(const std::string& key, size_t* out_value_bytes, uint64_t* 
 bool RadixTree::release_value(const std::string& key, uint64_t version) {
     RadixNode* node = const_cast<RadixNode*>(find_node(root_.get(), key));
     if (!node || !node->is_leaf || node->resource_version != version) return false;
-    std::string().swap(node->value);
+    node->value.reset();
     node->on_flash = true;
     return true;
 }
@@ -160,7 +164,7 @@ void RadixTree::collect_all(const RadixNode* node, const std::string& current_pa
                             std::vector<std::string>* out_keys) const {
     std::string full_path = current_path + node->prefix;
     if (node->is_leaf) {
-        out_values.push_back(node->value);
+        out_values.push_back(value_text(node->value));
         if (out_keys) out_keys->push_back(full_path);
     }
     for (const auto& child : node->children) {
@@ -211,6 +215,13 @@ bool RadixTree::visit(const std::string& prefix,
 
 bool RadixTree::visit_versioned(const std::string& prefix,
                                 mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const {
+    return visit_shared(prefix, [&](const std::string& key, const StoredValue& value, uint64_t version) {
+        return fn(key, value_text(value), version);
+    });
+}
+
+bool RadixTree::visit_shared(const std::string& prefix,
+                             mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn) const {
     // One key buffer for the whole walk: no allocation per object
     std::string path;
     const RadixNode* current = root_.get();
@@ -238,7 +249,7 @@ bool RadixTree::visit_versioned(const std::string& prefix,
 }
 
 bool RadixTree::visit_all(const RadixNode* node, std::string& path,
-                          mem::FunctionRef<bool(const std::string&, const std::string&, uint64_t)> fn) const {
+                          mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn) const {
     const size_t len = path.size();
     path += node->prefix;
     bool more = !node->is_leaf || fn(path, node->value, node->resource_version);
@@ -253,7 +264,7 @@ void RadixTree::iterate_recursive(const RadixNode* current, const std::string& c
                                                            uint64_t, bool)>& fn) const {
     std::string full_path = current_path + current->prefix;
     if (current->is_leaf) {
-        fn(full_path, current->value, current->resource_version, current->is_ephemeral);
+        fn(full_path, value_text(current->value), current->resource_version, current->is_ephemeral);
     }
     for (const auto& child : current->children) {
         iterate_recursive(child.get(), full_path, fn);
@@ -282,11 +293,11 @@ bool RadixTree::remove_recursive(RadixNode* current, const std::string& key,
             if (cpl == child->prefix.size()) {
                 if (cpl == key.size()) {
                     if (!child->is_leaf) return false;
-                    if (out_val) *out_val = std::move(child->value);
+                    if (out_val) *out_val = value_text(child->value);
                     if (out_ver) *out_ver = child->resource_version;
                     child->is_leaf = false;
                     child->on_flash = false;
-                    child->value.clear();
+                    child->value.reset();
 
                     if (child->children.empty()) {
                         current->children.erase(current->children.begin() + i);

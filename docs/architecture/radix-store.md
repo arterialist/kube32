@@ -33,6 +33,10 @@ List requests run a prefix scan on the matching branch of the tree, such as `/re
 
 ## Versions and watches
 
+The tree, active reads and replay ring share one immutable JSON string per revision. A list captures handles to matching objects while holding the store lock, then releases that lock before writing to the client. Replacing or deleting an object leaves its old bytes alive until the last reader or replay event releases them. A reader holds no reference to earlier revisions of the same object.
+
+Initial watch events use the same snapshot and release each handle after its frame. An ordinary HTTP list streams one row at a time. A buffered response, including a TLS list, still needs room for the result. Use `kubectl get pods -A --chunk-size=10` to bound each page on a small control plane.
+
 Each write or delete increments a store-wide revision counter and injects the value into `metadata.resourceVersion`. A write or delete that runs out of memory changes nothing: the tree, the pending journal write and the watch event happen together or not at all. `put_extended` accepts an `expected_version` for compare-and-swap writes. A Pod or Node `PATCH` and the graceful deletion of a Pod write with the version they read, and when another write came first they apply their change again to the newer object, so concurrent updates keep every change. Other PUT and PATCH handlers omit the version, making their concurrent updates last-writer-wins.
 
 `WatchHub` in `include/api/watch_hub.hpp` subscribes to `/registry/` and manages up to 8 concurrent watch or log streams on PSRAM boards, 4 without PSRAM, and 16 on the simulator:
