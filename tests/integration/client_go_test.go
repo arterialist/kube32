@@ -12,6 +12,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -119,4 +120,39 @@ func TestPlacementOverProtobuf(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("Job", job.Spec.Template)
+}
+
+func TestIndexedJobOverProtobuf(t *testing.T) {
+	jobs := typedClient(t).BatchV1().Jobs("default")
+	ctx := context.Background()
+	mode, hold := batchv1.IndexedCompletion, true
+	var parallel, completions, retries, failed, backoff, ttl int32 = 2, 8, 1, 0, 6, 0
+	deadline := int64(120)
+	tmpl := placement()
+	tmpl.Spec.RestartPolicy = v1.RestartPolicyNever
+	j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "typed-indexed"}, Spec: batchv1.JobSpec{
+		Template: tmpl, Parallelism: &parallel, Completions: &completions, CompletionMode: &mode, Suspend: &hold,
+		ActiveDeadlineSeconds: &deadline, TTLSecondsAfterFinished: &ttl, BackoffLimit: &backoff,
+		BackoffLimitPerIndex: &retries, MaxFailedIndexes: &failed,
+	}}
+	dry := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
+	result, err := jobs.Create(ctx, j, dry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "batch.kubernetes.io/controller-uid"
+	if result.UID == "" || result.Spec.Selector == nil || result.Spec.Selector.MatchLabels[key] != string(result.UID) ||
+		result.Spec.Template.Labels[key] != string(result.UID) {
+		t.Fatal("missing UID selector or Pod label")
+	}
+	want := j.DeepCopy()
+	want.Spec.Selector = result.Spec.Selector
+	want.Spec.Template.Labels = result.Spec.Template.Labels
+	if !equality.Semantic.DeepEqual(want.Spec, result.Spec) {
+		t.Errorf("Job spec changed on the wire (-want +got)\n%s", diff.Diff(want.Spec, result.Spec))
+	}
+	j.Spec.SuccessPolicy = &batchv1.SuccessPolicy{Rules: []batchv1.SuccessPolicyRule{{SucceededCount: &parallel}}}
+	if _, err = jobs.Create(ctx, j, dry); !apierrors.IsInvalid(err) {
+		t.Fatalf("unsupported completion policy accepted or wrong error: %v", err)
+	}
 }

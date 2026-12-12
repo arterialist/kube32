@@ -56,6 +56,7 @@ set(KUBE32_APP_SRCS
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
     controller/workload_controller.cpp
+    controller/job_controller.cpp
     controller/disruption_budget.cpp
     controller/firmware_rollout_controller.cpp
     controller/device_controller.cpp
@@ -93,6 +94,7 @@ set(KUBE32_APP_SRCS
     models/availability.cpp
     models/service.cpp
     models/deployment.cpp
+    models/job.cpp
     models/json_patch.cpp
     models/label_selector.cpp
     models/peripherals.cpp

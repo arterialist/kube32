@@ -11,6 +11,7 @@
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
+#include "models/job.hpp"
 #include "models/kube_lease.hpp"
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
@@ -650,8 +651,13 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
                 match.category = RouteCategory::DaemonSetsNsCollection;
                 return match;
             } else if (rest.rfind("daemonsets/", 0) == 0) {
-                match.category = RouteCategory::DaemonSetItem;
-                match.resource_name = rest.substr(11);
+                const auto item = rest.substr(11);
+                const auto slash = item.find('/');
+                if (!valid_resource_segment(item.substr(0, slash)) || !valid_resource_segment(match.namespace_name, 63)) return match;
+                if (slash == std::string_view::npos) match.category = RouteCategory::DaemonSetItem;
+                else if (item.substr(slash) == "/status") match.category = RouteCategory::DaemonSetStatus;
+                else return match;
+                match.resource_name = item.substr(0, slash);
                 return match;
             } else if (rest.rfind("deployments/", 0) == 0) {
                 std::string_view dep_rest = rest.substr(12);
@@ -714,7 +720,7 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     if (path.rfind(kBatchNsPrefix, 0) == 0) {
         std::string_view sub = path.substr(kBatchNsPrefix.length());
         size_t slash1 = sub.find('/');
-        if (slash1 != std::string_view::npos) {
+        if (slash1 != std::string_view::npos && valid_resource_segment(sub.substr(0, slash1), 63)) {
             match.namespace_name = sub.substr(0, slash1);
             std::string_view rest = sub.substr(slash1 + 1);
 
@@ -724,11 +730,12 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             } else if (rest.rfind("jobs/", 0) == 0) {
                 std::string_view job_rest = rest.substr(5);
                 size_t slash2 = job_rest.find('/');
-                if (slash2 == std::string_view::npos) {
-                    match.category = RouteCategory::JobItem;
-                    match.resource_name = job_rest;
-                    return match;
-                }
+                if (!valid_resource_segment(job_rest.substr(0, slash2), 63)) return match;
+                if (slash2 == std::string_view::npos) match.category = RouteCategory::JobItem;
+                else if (job_rest.substr(slash2) == "/status") match.category = RouteCategory::JobStatus;
+                else return match;
+                match.resource_name = job_rest.substr(0, slash2);
+                return match;
             }
         }
     }
@@ -1251,16 +1258,15 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         // Stored like any object; the workload controller creates their pods
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
+        case RouteCategory::DaemonSetStatus:
         case RouteCategory::JobsNsCollection:
+        case RouteCategory::JobStatus:
         case RouteCategory::JobItem: {
             ResourceInfo info;
             resource_info(match.category, info);
-            if ((req.method == HttpMethod::Post || req.method == HttpMethod::Put) && !req.body.empty()) {
-                std::string why;
-                if (!workload_template_ok(match.category, req.body, why)) {
-                    return make_status(422, "Invalid", why);
-                }
-            }
+            if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus) &&
+                req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+                return make_status(405, "MethodNotAllowed", "The workload controller owns status");
             return handle_generic(req, match, info, client_sock);
         }
 
@@ -1410,6 +1416,7 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"deploy\"],\"categories\":[\"all\"]},"
                         "{\"name\":\"daemonsets\",\"singularName\":\"daemonset\",\"namespaced\":true,\"kind\":\"DaemonSet\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"ds\"],\"categories\":[\"all\"]},"
+                        R"({"name":"daemonsets/status","singularName":"","namespaced":true,"kind":"DaemonSet","verbs":["get"]},)"
                         "{\"name\":\"deployments/status\",\"singularName\":\"deployment\",\"namespaced\":true,\"kind\":\"Deployment\","
                         "\"verbs\":[\"get\",\"patch\",\"update\"]},"
                         "{\"name\":\"deployments/scale\",\"singularName\":\"deployment\",\"namespaced\":true,\"group\":\"autoscaling\",\"version\":\"v1\",\"kind\":\"Scale\","
@@ -1484,7 +1491,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
         case RouteCategory::DiscoveryApisBatchV1:
             resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"batch/v1\",\"resources\":["
                         "{\"name\":\"jobs\",\"singularName\":\"job\",\"namespaced\":true,\"kind\":\"Job\","
-                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"job\"],\"categories\":[\"all\"]}"
+                        "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"job\"],\"categories\":[\"all\"]},"
+                        R"({"name":"jobs/status","singularName":"","namespaced":true,"kind":"Job","verbs":["get"]})"
                         "]}";
             break;
 
@@ -2147,21 +2155,28 @@ HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& 
             return store_failure(storage::Status::VersionConflict(), "pods", name);
         const auto* spec = pdoc.get("spec");
         const auto node_name = spec ? spec->get_string("nodeName") : "";
-        const bool remove = !grace || node_name.empty() || node_name == "<none>" || now.empty();
+        const auto* status = pdoc.get("status");
+        const auto phase = status ? status->get_string("phase") : "";
+        const bool finished = phase == "Succeeded" || phase == "Failed";
+        // Even a zero-grace DELETE cannot erase a result the Job has yet
+        // to count. On a board without UTC the zero grace field carries
+        // the pending deletion until the controller releases the finalizer.
+        const bool tracking = finished && models::job_tracking(*meta);
+        const bool remove = !tracking && (finished || !grace || node_name.empty() || node_name == "<none>" || now.empty());
         uint64_t written = 0;
         std::string updated;
         storage::Status ps;
         if (remove) {
             ps = store_.remove(key, existing_version);
-        } else if (!meta->get_string("deletionTimestamp").empty()) {
+        } else if (!meta->get_string("deletionTimestamp").empty() || (tracking && meta->get("deletionGracePeriodSeconds"))) {
             // A retried graceful DELETE must not finalize a running Pod.
             HttpResponse resp;
             resp.status_code = 200;
             resp.body = std::move(existing_json);
             return resp;
         } else {
-            meta->set("deletionTimestamp", jstr(now));
-            meta->set("deletionGracePeriodSeconds", jnum(static_cast<double>(grace)));
+            if (!now.empty()) meta->set("deletionTimestamp", jstr(now));
+            meta->set("deletionGracePeriodSeconds", jnum(tracking ? 0 : static_cast<double>(grace)));
             updated = pdoc.to_string();
             ps = store_.put_extended(key, updated, true, true, existing_version, &written);
         }
@@ -2654,9 +2669,9 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Lease", "coordination.k8s.io/v1", "LeaseList", "leases", "/registry/leases/", true}; return true;
         case RouteCategory::ServicesNsCollection: case RouteCategory::ServiceItem:
             out = {"Service", "v1", "ServiceList", "services", "/registry/services/", true}; return true;
-        case RouteCategory::DaemonSetsNsCollection: case RouteCategory::DaemonSetItem:
+        case RouteCategory::DaemonSetsNsCollection: case RouteCategory::DaemonSetItem: case RouteCategory::DaemonSetStatus:
             out = {"DaemonSet", "apps/v1", "DaemonSetList", "daemonsets", "/registry/daemonsets/", true}; return true;
-        case RouteCategory::JobsNsCollection: case RouteCategory::JobItem:
+        case RouteCategory::JobsNsCollection: case RouteCategory::JobItem: case RouteCategory::JobStatus:
             out = {"Job", "batch/v1", "JobList", "jobs", "/registry/jobs/", true}; return true;
         case RouteCategory::EventsCollection: case RouteCategory::EventItem:
             out = {"Event", "v1", "EventList", "events", "/registry/events/", true}; return true;
@@ -2993,31 +3008,16 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
 // Generic store-backed resources: namespaces, configmaps, secrets, services,
 // ingresses, networkpolicies, daemonsets, jobs
 // =============================================================================
-// Pod templates of Jobs need restartPolicy Never or OnFailure, those of
-// DaemonSets Always (or none), as kube-apiserver validates them.
-bool RouteHandler::workload_template_ok(RouteCategory category, const std::string& body, std::string& out_why) const {
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(body, doc, err) || !doc.is_object()) return true;   // handle_generic reports the parse error
-    const models::JsonValue* meta = doc.get("metadata");
-    const std::string name = meta ? meta->get_string("name", "") : "";
-    const models::JsonValue* spec = doc.get("spec");
-    const models::JsonValue* tmpl = spec ? spec->get("template") : nullptr;
-    const models::JsonValue* tspec = tmpl ? tmpl->get("spec") : nullptr;
-    const std::string policy = tspec ? tspec->get_string("restartPolicy", "") : "";
-    const bool job = (category == RouteCategory::JobsNsCollection || category == RouteCategory::JobItem);
-    if (job && policy != "Never" && policy != "OnFailure") {
-        out_why = "Job.batch \"" + name + "\" is invalid: spec.template.spec.restartPolicy: " +
-                  (policy.empty() ? std::string("Required value") : "Unsupported value: \"" + policy + "\"") +
-                  ": supported values: \"OnFailure\", \"Never\"";
-        return false;
-    }
-    if (!job && !policy.empty() && policy != "Always") {
-        out_why = "DaemonSet.apps \"" + name + "\" is invalid: spec.template.spec.restartPolicy: Unsupported value: \"" + policy +
-                  "\": supported values: \"Always\"";
-        return false;
-    }
-    return true;
+// Validate the full result of a patch, including changes to restartPolicy.
+static std::string workload_error(models::JsonValue& doc, bool job, const models::JsonValue* old = nullptr) {
+    if (auto why = placement_error(doc, true); !why.empty()) return why;
+    if (job) return models::prepare_job(doc, old);
+    const auto* spec = doc.get("spec");
+    const auto* tmpl = spec ? spec->get("template") : nullptr;
+    const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
+    const auto policy = pod ? pod->get_string("restartPolicy") : "";
+    if (!policy.empty() && policy != "Always") return "DaemonSet spec.template.spec.restartPolicy must be Always";
+    return {};
 }
 
 // A Device's spec checked against the driver catalog (models/device.hpp),
@@ -3059,7 +3059,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::ConfigMapItem ||
                           match.category == RouteCategory::SecretItem ||
                           match.category == RouteCategory::DaemonSetItem ||
+                          match.category == RouteCategory::DaemonSetStatus ||
                           match.category == RouteCategory::JobItem ||
+                          match.category == RouteCategory::JobStatus ||
                           match.category == RouteCategory::ServiceItem ||
                           match.category == RouteCategory::IngressItem ||
                           match.category == RouteCategory::NetworkPolicyItem ||
@@ -3102,7 +3104,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
             if (match.category == RouteCategory::NamespacesCollection && !models::valid_namespace_name(name))
                 return make_status(422, "Invalid", "Invalid Namespace name");
-            if (match.category == RouteCategory::PodDisruptionBudgetsCollection || match.category == RouteCategory::FirmwareRolloutsCollection) {
+            if (match.category == RouteCategory::PodDisruptionBudgetsCollection || match.category == RouteCategory::FirmwareRolloutsCollection ||
+                match.category == RouteCategory::JobsNsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
                     return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
                 if (match.category == RouteCategory::FirmwareRolloutsCollection) {
@@ -3111,7 +3114,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                     if (!active_firmware_rollout(store_, active)) return make_status(500, "InternalError", "Cannot read FirmwareRollouts");
                     if (!active.empty() && active != name)
                         return make_status(409, "Conflict", "FirmwareRollout " + active + " is already in progress");
-                } else {
+                } else if (match.category == RouteCategory::PodDisruptionBudgetsCollection) {
                     models::DisruptionBudget budget;
                     if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
                 }
@@ -3129,7 +3132,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             stamp_new_object(doc, ns, info);
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection) {
-                if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
+                if (auto why = workload_error(doc, match.category == RouteCategory::JobsNsCollection); !why.empty())
+                    return make_status(422, "Invalid", why);
             }
             if (match.category == RouteCategory::DevicesCollection) {
                 std::string why;
@@ -3234,9 +3238,6 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             target = std::move(in);
             carry_server_fields(old_doc, target, true);
         }
-        if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
-            if (auto why = placement_error(target, true); !why.empty()) return make_status(422, "Invalid", why);
-        }
         if (match.category == RouteCategory::NamespaceItem) {
             auto* meta = target.get_mut("metadata");
             const auto* old_meta = old_doc.get("metadata");
@@ -3267,7 +3268,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             net::default_network_policy(target);
         }
-        if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem) {
+        if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem ||
+            match.category == RouteCategory::JobItem) {
             const auto* old_meta = old_doc.get("metadata");
             auto* meta = target.get_mut("metadata");
             if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
@@ -3276,7 +3278,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
             if (match.category == RouteCategory::FirmwareRolloutItem) {
                 if (auto why = models::validate_firmware_rollout(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
-            } else {
+            } else if (match.category == RouteCategory::PodDisruptionBudgetItem) {
                 models::DisruptionBudget budget;
                 if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
             }
@@ -3288,6 +3290,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             target.set("apiVersion", jstr(info.api_version));
             if (const auto* st = old_doc.get("status")) target.set("status", *st);
             else target.remove("status");
+        }
+        if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
+            if (auto why = workload_error(target, match.category == RouteCategory::JobItem, &old_doc); !why.empty())
+                return make_status(422, "Invalid", why);
         }
         std::string updated = target.to_string();
         uint64_t written = 0;

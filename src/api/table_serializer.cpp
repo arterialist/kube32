@@ -609,7 +609,68 @@ static std::string format_label_selector(const models::JsonValue* sel) {
 bool TableSerializer::has_generic_table(std::string_view kind) {
     return kind == "Event" || kind == "Namespace" || kind == "Service" || kind == "ConfigMap" || kind == "Secret" || kind == "Lease" ||
            kind == "Ingress" || kind == "NetworkPolicy" || kind == "Endpoints" || kind == "EndpointSlice" || kind == "FirmwareRollout" ||
-           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget";
+           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget" || kind == "Job" || kind == "DaemonSet";
+}
+
+static void workload_cells(std::vector<std::string>& cells, bool job, const models::JsonValue& doc,
+                           const std::string& name, const std::string& age) {
+    const auto* spec = doc.get("spec");
+    const auto* st = doc.get("status");
+    const auto* tmpl = spec ? spec->get("template") : nullptr;
+    const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
+    auto count = [&](const char* key) { return std::to_string(st ? st->get_int(key) : 0); };
+    if (job) {
+        std::string phase = spec && spec->get_bool("suspend") ? "Suspended" : "Running";
+        std::string end;
+        const auto* conditions = st ? st->get("conditions") : nullptr;
+        if (conditions) {
+            for (const auto& c : conditions->arr_val) {
+                if (c.get_string("status") != "True") continue;
+                const auto type = c.get_string("type");
+                if (type == "Complete" || type == "Failed") {
+                    phase = type;
+                    end = c.get_string("lastTransitionTime");
+                    break;
+                }
+                if (type == "FailureTarget" || type == "Suspended") phase = type;
+            }
+        }
+        const auto start = st ? st->get_string("startTime") : "";
+        std::string duration;
+        if (!start.empty()) {
+            if (phase == "Complete" || phase == "Failed") {
+                uint64_t a, b;
+                if (end.empty() && st) end = st->get_string("completionTime");
+                duration = models::parse_rfc3339(start, a) && models::parse_rfc3339(end, b) && b >= a ?
+                           TableSerializer::format_age((b - a) / 1000) : "<unknown>";
+            } else duration = TableSerializer::format_age(models::age_seconds_since(start));
+        }
+        const auto total = spec && spec->get("completions") ? std::to_string(spec->get_int("completions")) :
+                           spec && spec->get("parallelism") ? "1 of " + std::to_string(spec->get_int("parallelism")) : "1";
+        cells = {name, phase, count("succeeded") + "/" + total, duration, age};
+    } else {
+        std::string nodes;
+        if (const auto* selector = pod ? pod->get("nodeSelector") : nullptr) {
+            for (const auto& item : selector->obj_val) {
+                if (!nodes.empty()) nodes += ",";
+                nodes += item.first + "=" + item.second.str_val;
+            }
+        }
+        cells = {name, count("desiredNumberScheduled"), count("currentNumberScheduled"), count("numberReady"),
+                 count("updatedNumberScheduled"), count("numberAvailable"), nodes.empty() ? "<none>" : nodes, age};
+    }
+    std::string containers, images;
+    if (const auto* all = pod ? pod->get("containers") : nullptr) {
+        for (const auto& c : all->arr_val) {
+            if (!containers.empty()) containers += ",";
+            if (!images.empty()) images += ",";
+            containers += c.get_string("name");
+            images += c.get_string("image");
+        }
+    }
+    cells.push_back(std::move(containers));
+    cells.push_back(std::move(images));
+    cells.push_back(format_label_selector(spec ? spec->get("selector") : nullptr));
 }
 
 std::string TableSerializer::build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons, uint64_t resource_version) {
@@ -635,6 +696,14 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
                col("PORTS", 0) + "," + col("AGE", 0);
     } else if (kind == "NetworkPolicy") {
         out += col("NAME", 0) + "," + col("POD-SELECTOR", 0) + "," + col("AGE", 0);
+    } else if (kind == "Job" || kind == "DaemonSet") {
+        if (kind == "Job") {
+            out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("COMPLETIONS", 0) + "," + col("DURATION", 0) + "," + col("AGE", 0);
+        } else {
+            out += col("NAME", 0) + "," + col("DESIRED", 0) + "," + col("CURRENT", 0) + "," + col("READY", 0) + "," +
+                   col("UP-TO-DATE", 0) + "," + col("AVAILABLE", 0) + "," + col("NODE SELECTOR", 0) + "," + col("AGE", 0);
+        }
+        out += "," + col("CONTAINERS", 1) + "," + col("IMAGES", 1) + "," + col("SELECTOR", 1);
     } else if (kind == "PodDisruptionBudget") {
         out += col("NAME", 0) + "," + col("MIN AVAILABLE", 0) + "," + col("MAX UNAVAILABLE", 0) + "," +
                col("ALLOWED DISRUPTIONS", 0) + "," + col("AGE", 0);
@@ -761,6 +830,8 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
         } else if (kind == "NetworkPolicy") {
             const models::JsonValue* spec = doc.get("spec");
             cells = {name, format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
+        } else if (kind == "Job" || kind == "DaemonSet") {
+            workload_cells(cells, kind == "Job", doc, name, age);
         } else if (kind == "PodDisruptionBudget") {
             const auto* spec = doc.get("spec");
             const auto* st = doc.get("status");

@@ -592,13 +592,19 @@ void test_job_controller() {
     assert(created.status_code == 201);
     assert(parse_json(created.body, jdoc, err));
     const std::string fuid = jdoc.get("metadata")->get_string("uid", "");
-    for (int round = 0; round < 2; ++round) {
-        wc.reconcile();
-        for (const auto& p : owned_pods(*store, "Job", fuid).pods) {
-            if (p.get("status")->get_string("phase", "") == "Pending") set_pod_phase(*store, p, "Failed");
-        }
-    }
-    wc.reconcile();
+    wc.reconcile_at(1000, 0);
+    auto attempts = owned_pods(*store, "Job", fuid);
+    assert(attempts.count() == 1);
+    set_pod_phase(*store, attempts.pods.front(), "Failed");
+    wc.reconcile_at(2000, 0);
+    wc.reconcile_at(11999, 0);
+    assert(owned_pods(*store, "Job", fuid).count() == 1);
+    wc.reconcile_at(12000, 0);
+    attempts = owned_pods(*store, "Job", fuid);
+    assert(attempts.count() == 2);
+    for (const auto& p : attempts.pods)
+        if (p.get("status")->get_string("phase") == "Pending") set_pod_phase(*store, p, "Failed");
+    wc.reconcile_at(13000, 0);
     store->get("/registry/jobs/default/flaky", stored);
     assert(stored.find("\"type\":\"Failed\",\"status\":\"True\",\"reason\":\"BackoffLimitExceeded\"") != std::string::npos);
     assert(stored.find("\"failed\":2") != std::string::npos);
@@ -895,6 +901,11 @@ void test_eviction_after_toleration_seconds() {
     LostNode n;
     n.pod("web");                                // 300 s by default
     n.pod("short", unreachable_toleration(60));
+    const auto result = R"({"metadata":{"name":"result","namespace":"default","uid":"done",
+        "ownerReferences":[{"kind":"Job","uid":"sample","controller":true}],
+        "finalizers":["batch.kubernetes.io/job-tracking"],"deletionTimestamp":"2026-09-21T00:00:00Z"},
+        "spec":{"nodeName":"edge"},"status":{"phase":"Succeeded"}})";
+    assert(n.store->put("/registry/pods/default/result", result, true).ok());
     n.at(15000);
     n.at(30000);                                 // the taint goes on here
     n.at(30000 + 59000);
@@ -906,6 +917,7 @@ void test_eviction_after_toleration_seconds() {
     assert(n.bound("web"));
     n.at(30000 + 300000);
     assert(n.evicted("web"));
+    assert(n.bound("result"));  // the Job controller must account for it first
     JsonValue p = stored_pod(*n.store, "web");
     assert(p.get("status")->get_string("phase", "") == "Pending");
     assert(p.to_string().find("\"type\":\"DisruptionTarget\"") != std::string::npos);

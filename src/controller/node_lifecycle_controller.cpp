@@ -1,5 +1,6 @@
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/checkpoint_controller.hpp"
+#include "models/job.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
@@ -499,13 +500,14 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
             continue;
         }
 
+        // The Job controller still needs a protected result, including
+        // when a lost node cannot finish a pending delete.
+        if (terminal && (!deleting || models::job_tracking(*meta))) continue;
         // A pod already being deleted has no kubelet left to finalize it
         if (deleting) {
             store_.remove(pod_keys[i], version);
             continue;
         }
-        // Finished pods stay where they ran
-        if (terminal) continue;
 
         // Back to the scheduler: unbound, Pending, marked as evicted. A pod
         // with a periodic checkpoint is restored from the latest one.

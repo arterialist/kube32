@@ -12,14 +12,9 @@
 // gets its new pod once the old one has terminated. updateStrategy OnDelete
 // leaves the replacement to the user.
 //
-// Job: runs spec.template until spec.completions pods have Succeeded (default
-// 1), with at most spec.parallelism (default 1) at a time. Pods that end
-// Failed count against spec.backoffLimit (default 6); past it the Job fails
-// and its running pods are deleted. Pods that restart in place
-// (restartPolicy OnFailure) are not counted as failures.
-//
-// Status is computed from the pods that exist. Pods whose owner is gone are
-// deleted.
+// Jobs run fixed completions, an indexed set, or a work queue. The same
+// loop handles suspension, delayed retries, deadlines and TTL cleanup.
+// Pods whose owner is gone are deleted.
 //
 // start() runs a pass after a DaemonSet, a Job, a pod one of them owns or a
 // Node's labels or taints change, at most every reconcile_interval_ms, and every
@@ -32,6 +27,7 @@
 #include "osal/thread.hpp"
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,20 +53,53 @@ public:
 
     // One pass over every DaemonSet and Job (public for tests).
     void reconcile();
+    void reconcile_at(uint64_t now_ms, uint64_t unix_ms);   // explicit clocks for deterministic tests
     // Passes run so far
     uint64_t passes() const { return passes_.load(); }
 
 private:
-    struct PodView;
+    struct PodView {
+        std::string key;
+        uint64_t version{0};
+        std::string owner_kind;
+        std::string owner_uid;
+        std::string node;
+        std::string target_node;
+        std::string phase;
+        std::string revision;   // DaemonSet controller-revision-hash
+        std::string tracked_uid; // only while a Job result needs accounting
+        int32_t index{-1};      // Job completion index
+        int32_t index_failures{0};
+        int64_t restarts{0};
+        bool terminating{false};
+        bool ready{false};
+    };
+    struct JobClock {
+        // Anchor at first observation, carrying any time elapsed before
+        // reboot. Subsequent adjustments to the wall clock have no effect.
+        uint64_t anchor_ms{0};
+        uint64_t carried_ms{0};
+        bool anchored{false};
+        bool finished{false};
+        struct Retry {
+            int64_t failures{0};
+            int64_t streak{0};
+            uint64_t due_ms{0};
+        };
+        std::map<int32_t, Retry> retries;   // -1 for the whole Job
+    };
     static void task_entry(void* arg);
     void run_loop();
     void reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
                              const std::vector<PodView>& pods);
-    void reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version, const std::vector<PodView>& pods);
+    void reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version, const std::vector<PodView>& pods,
+                       uint64_t now_ms, uint64_t unix_ms);
+    bool release_job_result(const PodView& pod);
     std::string create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
-                           const std::string& owner_uid, const std::string& ns, const std::string& template_json,
-                           const std::string& pin_node, const std::string& revision);
+                           const std::string& owner_uid, const std::string& ns, const models::JsonValue& tmpl,
+                           const std::string& pin_node, const std::string& revision, int32_t index = -1, int32_t failures = -1);
     bool delete_pod(const PodView& pod);
+    bool remove_pod(const PodView& pod);
     void record(const std::string& kind, const std::string& api, const std::string& name, const std::string& ns,
                 const std::string& uid, const char* reason, const std::string& message, bool warning);
 
@@ -78,6 +107,7 @@ private:
     scheduler::Scheduler* scheduler_;
     WorkloadControllerConfig cfg_;
     api::EventRecorder events_;
+    std::map<std::string, JobClock> job_clocks_;
     std::atomic<bool> budgets_{false};
     ReconcileTrigger trigger_;
     std::unique_ptr<osal::Thread> thread_;

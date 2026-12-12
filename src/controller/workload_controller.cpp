@@ -1,12 +1,14 @@
 #include "controller/workload_controller.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
+#include "models/job.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
 #include "runtime/wasm_runtime.hpp"
+#include "runtime/pod_log.hpp"
 #include "osal/system.hpp"
 
 #include <algorithm>
@@ -35,19 +37,41 @@ static std::string template_revision(const std::string& template_json) {
     return out;
 }
 
-// One pod as the controllers need it, parsed once per pass.
-struct WorkloadController::PodView {
-    std::string key;
-    uint64_t version{0};
-    std::string owner_kind;
-    std::string owner_uid;
-    std::string node;          // spec.nodeName ("" while unbound)
-    std::string target_node;   // the node a DaemonSet pod is meant for
-    std::string phase;
-    std::string revision;      // controller-revision-hash label
-    bool terminating{false};
-    bool ready{false};
-};
+// Parse an index without a sign, a partial conversion or integer wrap.
+static int32_t index_annotation(const models::JsonValue* annotations, const char* key, int32_t missing) {
+    const auto* v = annotations ? annotations->get(key) : nullptr;
+    if (!v || !v->is_string() || v->str_val.empty()) return missing;
+    int64_t n = 0;
+    for (char c : v->str_val) {
+        if (c < '0' || c > '9') return missing;
+        n = n * 10 + c - '0';
+        if (n > INT32_MAX) return missing;
+    }
+    return static_cast<int32_t>(n);
+}
+
+static void expose_index(models::JsonValue& spec) {
+    for (const auto* field : {"containers", "initContainers"}) {
+        auto* containers = spec.get_mut(field);
+        if (!containers) continue;
+        for (auto& container : containers->arr_val) {
+            if (!container.get("env")) {
+                models::JsonValue env;
+                env.type = models::JsonType::Array;
+                container.set("env", std::move(env));
+            }
+            auto& env = container.get_mut("env")->arr_val;
+            if (std::any_of(env.begin(), env.end(), [](const auto& v) { return v.get_string("name") == "JOB_COMPLETION_INDEX"; })) continue;
+            auto ref = jobj(), from = jobj(), variable = jobj();
+            ref.set("apiVersion", jstr("v1"));
+            ref.set("fieldPath", jstr(std::string("metadata.annotations['") + models::kJobIndex + "']"));
+            from.set("fieldRef", std::move(ref));
+            variable.set("name", jstr("JOB_COMPLETION_INDEX"));
+            variable.set("valueFrom", std::move(from));
+            env.push_back(std::move(variable));
+        }
+    }
+}
 
 WorkloadController::WorkloadController(storage::Store& store, scheduler::Scheduler* scheduler, WorkloadControllerConfig cfg)
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
@@ -135,12 +159,18 @@ void WorkloadController::record(const std::string& kind, const std::string& api,
     events_.record(ev);
 }
 
+bool WorkloadController::remove_pod(const PodView& pod) {
+    if (!pod.version || !store_.remove(pod.key, pod.version).ok()) return false;
+    runtime::PodLogStore::apiserver().remove_persisted(pod.key.substr(sizeof("/registry/pods/") - 1));
+    return true;
+}
+
 bool WorkloadController::delete_pod(const PodView& pod) {
     // Never delete a replacement or overwrite a newer status update.
     if (!pod.version || pod.terminating) return false;
     const std::string now = models::now_rfc3339();
     if (pod.node.empty() || pod.node == "<none>" || pod.phase == "Succeeded" || pod.phase == "Failed" || now.empty())
-        return store_.remove(pod.key, pod.version).ok();
+        return remove_pod(pod);
 
     uint64_t version = 0;
     std::string json, err;
@@ -156,20 +186,20 @@ bool WorkloadController::delete_pod(const PodView& pod) {
 }
 
 std::string WorkloadController::create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
-                                           const std::string& owner_uid, const std::string& ns, const std::string& template_json,
-                                           const std::string& pin_node, const std::string& revision) {
-    models::JsonValue tmpl;
-    std::string err;
-    if (!models::parse_json(template_json, tmpl, err) || !tmpl.is_object()) return "";
+                                           const std::string& owner_uid, const std::string& ns, const models::JsonValue& tmpl,
+                                           const std::string& pin_node, const std::string& revision,
+                                           int32_t index, int32_t failures) {
+    if (!tmpl.is_object()) return "";
     models::JsonValue pod = jobj();
     pod.set("kind", jstr("Pod"));
     pod.set("apiVersion", jstr("v1"));
     models::JsonValue pmeta = jobj();
     const models::JsonValue* tmeta = tmpl.get("metadata");
     if (tmeta && tmeta->is_object()) pmeta = *tmeta;
-    const std::string pod_name = owner_name + "-" + models::generate_uid().substr(0, 5);
+    const std::string hostname = index < 0 ? owner_name : owner_name + "-" + std::to_string(index);
+    const std::string pod_name = hostname + "-" + models::generate_uid().substr(0, 5);
     pmeta.set("name", jstr(pod_name));
-    pmeta.set("generateName", jstr(owner_name + "-"));
+    pmeta.set("generateName", jstr(hostname + "-"));
     pmeta.set("namespace", jstr(ns));
     pmeta.set("uid", jstr(models::generate_uid()));
     std::string now = models::now_rfc3339();
@@ -180,11 +210,29 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
         labels->set(kRevisionLabel, jstr(revision));
     }
     if (owner_kind == "Job") {
+        auto* finalizers = pmeta.get_mut("finalizers");
+        if (!finalizers || !finalizers->is_array()) {
+            models::JsonValue list;
+            list.type = models::JsonType::Array;
+            pmeta.set("finalizers", std::move(list));
+            finalizers = pmeta.get_mut("finalizers");
+        }
+        if (std::none_of(finalizers->arr_val.begin(), finalizers->arr_val.end(),
+                         [](const auto& f) { return f.str_val == models::kJobTracking; }))
+            finalizers->arr_val.push_back(jstr(models::kJobTracking));
         models::JsonValue* labels = pmeta.get_mut("labels");
         if (!labels || !labels->is_object()) { pmeta.set("labels", jobj()); labels = pmeta.get_mut("labels"); }
         labels->set("job-name", jstr(owner_name));
         labels->set("batch.kubernetes.io/job-name", jstr(owner_name));
         labels->set("controller-uid", jstr(owner_uid));
+        labels->set("batch.kubernetes.io/controller-uid", jstr(owner_uid));
+        if (index >= 0) {
+            labels->set(models::kJobIndex, jstr(std::to_string(index)));
+            if (!pmeta.get("annotations") || !pmeta.get("annotations")->is_object()) pmeta.set("annotations", jobj());
+            auto* annotations = pmeta.get_mut("annotations");
+            annotations->set(models::kJobIndex, jstr(std::to_string(index)));
+            if (failures >= 0) annotations->set(models::kJobFailures, jstr(std::to_string(failures)));
+        }
     }
     models::JsonValue refs;
     refs.type = models::JsonType::Array;
@@ -203,6 +251,10 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     const models::JsonValue* tspec = tmpl.get("spec");
     if (tspec && tspec->is_object()) pspec = *tspec;
     pspec.remove("nodeName");
+    if (index >= 0) {
+        pspec.set("hostname", jstr(hostname));
+        expose_index(pspec);
+    }
     if (!pin_node.empty()) {
         // The scheduler binds a DaemonSet pod to its node, and only when the
         // node has room for it
@@ -233,6 +285,10 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
 }
 
 void WorkloadController::reconcile() {
+    reconcile_at(osal::System::get_uptime_ms(), osal::System::get_unix_time_ms());
+}
+
+void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     passes_.fetch_add(1);
     budgets_.store(reconcile_disruption_budgets(store_));
     // Pods a DaemonSet or a Job owns, read in place: only they are parsed and copied
@@ -248,6 +304,7 @@ void WorkloadController::reconcile() {
         if (!refs || !refs->is_array()) return true;
         PodView v;
         for (const auto& r : refs->arr_val) {
+            if (!r.get_bool("controller", true)) continue;
             std::string kind = r.get_string("kind", "");
             if (kind == "DaemonSet" || kind == "Job") { v.owner_kind = kind; v.owner_uid = r.get_string("uid", ""); break; }
         }
@@ -263,6 +320,21 @@ void WorkloadController::reconcile() {
         const models::JsonValue* st = p.get("status");
         v.phase = st ? st->get_string("phase", "") : "";
         v.ready = models::pod_ready_condition(p) != nullptr;
+        if (v.owner_kind == "Job") {
+            if ((v.phase == "Succeeded" || v.phase == "Failed") && models::job_tracking(*meta)) {
+                v.tracked_uid = meta->get_string("uid");
+                v.terminating = v.terminating || meta->get("deletionGracePeriodSeconds");
+            }
+            const auto* annotations = meta->get("annotations");
+            v.index = index_annotation(annotations, models::kJobIndex, -1);
+            v.index_failures = index_annotation(annotations, models::kJobFailures, 0);
+            for (const auto* field : {"containerStatuses", "initContainerStatuses"}) {
+                if (const auto* statuses = st ? st->get(field) : nullptr) {
+                    for (const auto& c : statuses->arr_val)
+                        v.restarts += std::clamp<int64_t>(c.get_int("restartCount"), 0, INT32_MAX);
+                }
+            }
+        }
         const models::JsonValue* plabels = meta->get("labels");
         v.revision = plabels ? plabels->get_string(kRevisionLabel, "") : "";
         pods.push_back(std::move(v));
@@ -289,12 +361,20 @@ void WorkloadController::reconcile() {
                 !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
             live.insert(obj.get("metadata")->get_string("uid"));
             if (daemon) reconcile_daemonset(key, obj, version, pods);
-            else reconcile_job(key, obj, version, pods);
+            else reconcile_job(key, obj, version, pods, now_ms, unix_ms);
         }
     }
 
+    for (auto it = job_clocks_.begin(); it != job_clocks_.end();) {
+        if (live.count(it->first)) ++it;
+        else it = job_clocks_.erase(it);
+    }
     for (const auto& p : pods) {
-        if (p.terminating || p.owner_uid.empty() || live.count(p.owner_uid)) continue;
+        if (p.owner_uid.empty() || live.count(p.owner_uid)) continue;
+        if (p.terminating && !p.tracked_uid.empty()) {
+            release_job_result(p);
+            continue;
+        }
         delete_pod(p);
     }
 }
@@ -346,7 +426,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
         auto it = by_node.find(node);
         if (it == by_node.end() || it->second.empty()) {
             // The replacement waits until the old pod has left the node
-            if (!draining.count(node)) create_pod("DaemonSet", "apps/v1", name, uid, ns, tmpl->to_string(), node, revision);
+            if (!draining.count(node)) create_pod("DaemonSet", "apps/v1", name, uid, ns, *tmpl, node, revision);
             ++unavailable;
             continue;
         }
@@ -410,111 +490,6 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
     if (!prev || prev->to_string() != status.to_string()) {
         ds.set("status", std::move(status));
         store_.put_extended(key, ds.to_string(), true, true, version);
-    }
-}
-
-void WorkloadController::reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version,
-                                       const std::vector<PodView>& pods) {
-    std::string err;
-    const models::JsonValue* meta = job.get("metadata");
-    const models::JsonValue* spec = job.get("spec");
-    const models::JsonValue* tmpl = spec ? spec->get("template") : nullptr;
-    if (!meta || !tmpl || !tmpl->is_object()) return;
-    const std::string name = meta->get_string("name", "");
-    const std::string ns = meta->get_string("namespace", "default");
-    const std::string uid = meta->get_string("uid", "");
-    if (name.empty() || uid.empty()) return;
-    int64_t completions = spec->get_int("completions", 1);
-    int64_t parallelism = spec->get_int("parallelism", 1);
-    int64_t backoff_limit = spec->get_int("backoffLimit", 6);
-    if (completions < 1) completions = 1;
-    if (parallelism < 0) parallelism = 0;
-
-    std::vector<const PodView*> active;
-    int64_t succeeded = 0, failed = 0, ready = 0;
-    for (const auto& p : pods) {
-        if (p.owner_kind != "Job" || p.owner_uid != uid) continue;
-        if (p.phase == "Succeeded") ++succeeded;
-        else if (p.phase == "Failed") ++failed;
-        else if (!p.terminating) {
-            active.push_back(&p);
-            if (p.ready) ++ready;
-        }
-    }
-
-    const models::JsonValue* prev = job.get("status");
-    models::JsonValue status = jobj();
-    if (prev && prev->is_object()) status = *prev;
-    auto finished_as = [&](const char* type) {
-        const models::JsonValue* conds = status.get("conditions");
-        if (!conds || !conds->is_array()) return false;
-        for (const auto& c : conds->arr_val) {
-            if (c.get_string("type", "") == type && c.get_string("status", "") == "True") return true;
-        }
-        return false;
-    };
-    const std::string now = models::now_rfc3339();
-    auto add_condition = [&](const char* type, const char* reason, const std::string& message) {
-        models::JsonValue conds;
-        conds.type = models::JsonType::Array;
-        const models::JsonValue* old = status.get("conditions");
-        if (old && old->is_array()) conds = *old;
-        models::JsonValue c = jobj();
-        c.set("type", jstr(type));
-        c.set("status", jstr("True"));
-        c.set("reason", jstr(reason));
-        c.set("message", jstr(message));
-        if (!now.empty()) { c.set("lastProbeTime", jstr(now)); c.set("lastTransitionTime", jstr(now)); }
-        conds.arr_val.push_back(std::move(c));
-        status.set("conditions", std::move(conds));
-    };
-
-    bool done = finished_as("Complete") || finished_as("Failed");
-    if (!done) {
-        if (!status.get("startTime") && !now.empty()) status.set("startTime", jstr(now));
-        if (succeeded >= completions) {
-            add_condition("Complete", "CompletionsReached", "Reached expected number of succeeded pods");
-            if (!now.empty()) status.set("completionTime", jstr(now));
-            record("Job", "batch/v1", name, ns, uid, "Completed", "Job completed", false);
-            done = true;
-        } else if (failed > backoff_limit) {
-            add_condition("Failed", "BackoffLimitExceeded", "Job has reached the specified backoff limit");
-            record("Job", "batch/v1", name, ns, uid, "BackoffLimitExceeded", "Job has reached the specified backoff limit", true);
-            for (const PodView* p : active) delete_pod(*p);
-            active.clear();
-            ready = 0;
-            done = true;
-        } else {
-            int64_t want = std::min(parallelism, completions - succeeded);
-            for (int64_t n = static_cast<int64_t>(active.size()); n < want; ++n) {
-                if (create_pod("Job", "batch/v1", name, uid, ns, tmpl->to_string(), "", "").empty()) break;
-            }
-        }
-    }
-
-    int64_t active_now = static_cast<int64_t>(active.size());
-    if (!done) {
-        // Pods created above are active too
-        active_now = 0;
-        store_.visit("/registry/pods/" + ns + "/", [&](const std::string&, const std::string& pj) {
-            if (pj.find(uid) == std::string::npos) return true;
-            models::JsonValue p;
-            if (!models::parse_json(pj, p, err) || !p.is_object() || !models::has_owner(p, "Job", uid)) return true;
-            const models::JsonValue* st = p.get("status");
-            std::string phase = st ? st->get_string("phase", "") : "";
-            const models::JsonValue* pm = p.get("metadata");
-            bool terminating = pm && !pm->get_string("deletionTimestamp", "").empty();
-            if (phase != "Succeeded" && phase != "Failed" && !terminating) ++active_now;
-            return true;
-        });
-    }
-    status.set("active", jnum(static_cast<double>(active_now)));
-    status.set("ready", jnum(static_cast<double>(ready)));
-    status.set("succeeded", jnum(static_cast<double>(succeeded)));
-    status.set("failed", jnum(static_cast<double>(failed)));
-    if (!prev || prev->to_string() != status.to_string()) {
-        job.set("status", std::move(status));
-        store_.put_extended(key, job.to_string(), true, true, version);
     }
 }
 

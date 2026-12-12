@@ -322,11 +322,16 @@ constexpr Field deployment_spec[] = {
     {4, "strategy", F::Message, strategy}, {5, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int},
     {7, "paused", F::TrueOnly}, {9, "progressDeadlineSeconds", F::Int}, {}
 };
+// Preserve the presence of policies the controller cannot honor. Job
+// admission rejects them just as it does on the JSON path.
+constexpr Field presence_only[] = {{}};
 constexpr Field job_spec[] = {
     {1, "parallelism", F::Int}, {2, "completions", F::Int}, {3, "activeDeadlineSeconds", F::Int},
     {4, "selector", F::Message, selector}, {5, "manualSelector", F::Bool}, {6, "template", F::Message, pod_template},
     {7, "backoffLimit", F::Int}, {8, "ttlSecondsAfterFinished", F::Int}, {9, "completionMode", F::Text},
-    {10, "suspend", F::Bool}, {}
+    {10, "suspend", F::Bool}, {11, "podFailurePolicy", F::Message, presence_only},
+    {12, "backoffLimitPerIndex", F::Int}, {13, "maxFailedIndexes", F::Int}, {14, "podReplacementPolicy", F::Text},
+    {15, "managedBy", F::Text}, {16, "successPolicy", F::Message, presence_only}, {17, "scheduling", F::Message, presence_only}, {}
 };
 constexpr Field budget_spec[] = {
     {1, "minAvailable", F::IntOrString}, {2, "selector", F::Message, selector},
