@@ -30,7 +30,9 @@ bool NodeLifecycleController::start() {
     osal::Thread::Config cfg;
     cfg.name = "node_lifecycle";
     cfg.stack_size = 8192;
-    return thread_->start(task_entry, this, cfg);
+    if (thread_->start(task_entry, this, cfg)) return true;
+    running_.store(false);
+    return false;
 }
 
 void NodeLifecycleController::stop() {
@@ -129,40 +131,53 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
                                         ? config_.eviction_threshold_ms - config_.not_ready_threshold_ms : 0;
     const uint64_t wall = wall_clock_ms();
 
-    std::vector<std::string> node_jsons;
-    store_.list("/registry/nodes/", node_jsons);
-    std::vector<std::string> lease_jsons, lease_keys;
-    store_.list_extended(kLeasePrefix, lease_jsons, &lease_keys);
-    std::map<std::string, models::JsonValue> leases;
-    for (size_t i = 0; i < lease_jsons.size(); ++i) {
-        models::JsonValue l;
-        std::string err;
-        if (models::parse_json(lease_jsons[i], l, err) && l.is_object()) {
-            leases[lease_keys[i].substr(std::string(kLeasePrefix).size())] = std::move(l);
-        }
-    }
-
+    // Keep only keys across the pass. A single heartbeat can carry
+    // kilobytes of node inventory, and the lease controller runs each second.
+    std::vector<std::string> keys;
+    if (!store_.visit("/registry/nodes/", [&](const std::string& key, const std::string&) {
+        keys.push_back(key);
+        return true;
+    }).ok()) return;
     std::vector<std::string> seen;
-    std::map<std::string, uint64_t> tainted;   // node -> how long it has had the NoExecute taint
-    for (const auto& nj : node_jsons) {
+    std::map<std::string, uint64_t> tainted;
+    Taints custom;
+    bool complete = true;
+    for (const auto& key : keys) {
         osal::Thread::yield();
         models::JsonValue doc;
-        std::string err;
-        if (!models::parse_json(nj, doc, err) || !doc.is_object()) continue;
+        std::string err, nj;
+        if (!store_.get(key, nj).ok() || !models::parse_json(nj, doc, err) || !doc.is_object()) {
+            complete = false;
+            continue;
+        }
         const models::JsonValue* meta = doc.get("metadata");
         const std::string name = meta ? meta->get_string("name", "") : "";
         if (name.empty()) continue;
         seen.push_back(name);
+        bool unreachable_schedule = false;
+        const auto* node_spec = doc.get("spec");
+        if (const auto* list = node_spec ? node_spec->get("taints") : nullptr) {
+            for (const auto& t : list->arr_val) {
+                if (t.get_string("effect") == "NoSchedule" && t.get_string("key") == kUnreachableTaint)
+                    unreachable_schedule = true;
+                if (t.get_string("effect") == "NoExecute" && t.get_string("key") != kUnreachableTaint)
+                    custom[name].push_back(t);
+            }
+        }
 
         // What the Lease says
         bool has_lease = false;
         std::string marker;
         uint64_t grace = config_.not_ready_threshold_ms;
-        auto lit = leases.find(name);
-        if (lit != leases.end()) {
+        models::JsonValue lease;
+        std::string lease_json;
+        const auto read = store_.get(kLeasePrefix + name, lease_json);
+        if (!read.ok() && read.code != storage::StatusCode::NotFound) continue;
+        if (read.ok()) {
+            if (!models::parse_json(lease_json, lease, err) || !lease.is_object()) continue;
             has_lease = true;
-            const models::JsonValue* spec = lit->second.get("spec");
-            const models::JsonValue* lmeta = lit->second.get("metadata");
+            const models::JsonValue* spec = lease.get("spec");
+            const models::JsonValue* lmeta = lease.get("metadata");
             marker = spec ? spec->get_string("renewTime", "") : "";
             if (marker.empty() && lmeta) marker = "rv:" + lmeta->get_string("resourceVersion", "");
             int64_t duration_s = spec ? spec->get_int("leaseDurationSeconds", 0) : 0;
@@ -172,14 +187,13 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
         const models::JsonValue* stored_taint = unreachable_no_execute(doc);
         const std::string taint_added = stored_taint ? stored_taint->get_string("timeAdded", "") : "";
 
-        bool first_sight = false, renewed = false, add_no_execute = false, no_execute = false;
+        bool renewed = false, add_no_execute = false, no_execute = false, not_ready = false;
         uint64_t not_ready_since = 0, no_execute_for = 0;
         bool become_not_ready = false;
         {
             osal::LockGuard guard(mutex_);
             auto it = nodes_.find(name);
             if (it == nodes_.end()) {
-                first_sight = true;
                 NodeHealth h;
                 h.grace_ms = grace;
                 std::string status, reason, since;
@@ -228,23 +242,28 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
                 add_no_execute = true;
             }
             not_ready_since = h.not_ready_since_ms;
+            not_ready = h.not_ready;
             no_execute = h.no_execute;
             no_execute_for = (now > h.no_execute_seen_ms ? now - h.no_execute_seen_ms : 0) + h.no_execute_age_ms;
         }
-        (void)first_sight;
 
-        if (renewed) mark_recovered(name);
-        if (become_not_ready) mark_not_ready(name, not_ready_since);
+        // Retry a lost compare-and-swap on the next pass.
+        if (renewed || (!not_ready && has_lease && (unreachable_schedule || stored_taint))) mark_recovered(name);
+        if (become_not_ready || (not_ready && !no_execute && !unreachable_schedule))
+            mark_not_ready(name, not_ready_since);
         if (no_execute) {
             // Written when added, when removed from the node by hand, and when
             // timeAdded is missing (no wall clock then) and can be set now
-            if (add_no_execute || !stored_taint || (taint_added.empty() && wall > 0)) update_node(name, true, true, no_execute_for);
+            if ((add_no_execute || !stored_taint || !unreachable_schedule || (taint_added.empty() && wall > 0)) &&
+                !update_node(name, true, true, no_execute_for) && !stored_taint) continue;
             tainted[name] = no_execute_for;
         }
     }
-    if (!tainted.empty()) evict_pods(tainted);
+    if (!tainted.empty() || !custom.empty()) evict_pods(tainted, custom, now);
+    else tolerated_since_.clear();
 
     // Forget nodes that were deleted
+    if (!complete) return;
     osal::LockGuard guard(mutex_);
     for (auto it = nodes_.begin(); it != nodes_.end();) {
         bool present = false;
@@ -261,7 +280,8 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
 bool NodeLifecycleController::update_node(const std::string& node_name, bool not_ready, bool no_execute, uint64_t no_execute_for_ms) {
     const std::string key = "/registry/nodes/" + node_name;
     std::string json;
-    if (!store_.get(key, json).ok()) return false;
+    uint64_t version = 0;
+    if (!store_.get_extended(key, json, &version).ok()) return false;
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
@@ -343,18 +363,17 @@ bool NodeLifecycleController::update_node(const std::string& node_name, bool not
 
     const std::string updated = doc.to_string();
     if (updated == json) return false;
-    store_.put(key, updated, true);
-    return true;
+    return store_.put_extended(key, updated, true, true, version).ok();
 }
 
 void NodeLifecycleController::mark_not_ready(const std::string& node_name, uint64_t since_ms) {
     (void)since_ms;
-    update_node(node_name, true, false);
+    if (!update_node(node_name, true, false)) return;
     record_node_event(node_name, "NodeNotReady", "Node " + node_name + " status is now: NodeNotReady (lease not renewed)", true);
 }
 
 void NodeLifecycleController::mark_recovered(const std::string& node_name) {
-    update_node(node_name, false, false);
+    if (!update_node(node_name, false, false)) return;
     record_node_event(node_name, "NodeReady", "Node " + node_name + " status is now: NodeReady", false);
 }
 
@@ -362,7 +381,8 @@ void NodeLifecycleController::mark_recovered(const std::string& node_name) {
 // node when no toleration of it matches the unreachable NoExecute taint, or
 // when the node has had the taint for the matching toleration's
 // tolerationSeconds; a toleration without tolerationSeconds keeps it there.
-void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& tainted) {
+void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& tainted, const Taints& custom, uint64_t now) {
+    std::map<Timer, uint64_t> timers;
     models::JsonValue taint;
     taint.type = models::JsonType::Object;
     taint.set("key", jstr(kUnreachableTaint));
@@ -372,6 +392,7 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
     // parsed on its own below
     std::vector<std::string> needles;
     for (const auto& kv : tainted) needles.push_back("\"" + kv.first + "\"");
+    for (const auto& kv : custom) needles.push_back("\"" + kv.first + "\"");
     std::vector<std::string> pod_keys;
     store_.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
         for (const auto& n : needles) {
@@ -386,35 +407,83 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
     for (size_t i = 0; i < pod_keys.size(); ++i) {
         osal::Thread::yield();
         std::string pod_json;
-        if (!store_.get(pod_keys[i], pod_json).ok()) continue;
+        uint64_t version = 0;
+        if (!store_.get_extended(pod_keys[i], pod_json, &version).ok()) continue;
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(pod_json, doc, err) || !doc.is_object()) continue;
 
         const models::JsonValue* spec = doc.get("spec");
         const std::string node_name = spec ? spec->get_string("nodeName", "") : "";
+        if (node_name.empty()) continue;
+        auto* meta = doc.get_mut("metadata");
+        const auto* st = doc.get("status");
+        const auto phase = st ? st->get_string("phase") : "";
+        const bool terminal = phase == "Succeeded" || phase == "Failed";
+        const bool deleting = meta && !meta->get_string("deletionTimestamp").empty();
+
+        // A live node must get a chance to stop the old instance. Use
+        // ordinary deletion, leaving replacement to the workload owner.
+        auto policy = custom.find(node_name);
+        if (policy != custom.end() && meta && !terminal && !deleting) {
+            const auto uid = meta->get_string("uid", pod_keys[i]);
+            std::string expired;
+            for (const auto& t : policy->second) {
+                const auto seconds = models::no_execute_toleration_seconds(spec->get("tolerations"), t);
+                if (seconds == models::kTolerateForever) continue;
+                const auto key = t.get_string("key");
+                if (seconds > 0) {
+                    Timer timer{uid, node_name, key, t.get_string("value")};
+                    const auto old = tolerated_since_.find(timer);
+                    const uint64_t start = old == tolerated_since_.end() ? now : old->second;
+                    timers.emplace(std::move(timer), start);
+                    if (now < start || (now - start) / 1000 < static_cast<uint64_t>(seconds)) continue;
+                }
+                expired = key;
+                break;
+            }
+            if (!expired.empty()) {
+                const auto wall = wall_clock_ms();
+                api::EventSpec ev;
+                ev.involved.kind = "Pod";
+                ev.involved.name = meta->get_string("name");
+                ev.involved.namespace_name = meta->get_string("namespace", "default");
+                ev.involved.uid = meta->get_string("uid");
+                ev.reason = "TaintManagerEviction";
+                ev.message = "Removing Pod from " + node_name + " due to " + expired + ":NoExecute";
+                ev.component = "taint-eviction-controller";
+                ev.warning = true;
+                if (wall) {
+                    meta->set("deletionTimestamp", jstr(models::format_rfc3339(wall)));
+                    models::JsonValue grace;
+                    grace.type = models::JsonType::Number;
+                    grace.num_val = spec->get_int("terminationGracePeriodSeconds", 30);
+                    meta->set("deletionGracePeriodSeconds", std::move(grace));
+                }
+                auto result = wall ? store_.put_extended(pod_keys[i], doc.to_string(), true, true, version)
+                                   : store_.remove(pod_keys[i], version);
+                if (result.ok()) events_.record(ev);
+                continue;
+            }
+        }
         auto node = tainted.find(node_name);
         if (node == tainted.end()) continue;
-
-        // DaemonSet pods stay with their node, as in Kubernetes
-        const models::JsonValue* meta = doc.get("metadata");
+        // DaemonSet pods tolerate a lost lease indefinitely.
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         if (models::has_owner(doc, "DaemonSet") || (labels && labels->get_string("kube32.io/daemonset", "") == "true")) {
             continue;
         }
         const int64_t tolerated_s = models::no_execute_toleration_seconds(spec->get("tolerations"), taint);
         if (tolerated_s == models::kTolerateForever) continue;
-        if (node->second < static_cast<uint64_t>(tolerated_s) * 1000ULL) continue;
+        if (node->second / 1000 < static_cast<uint64_t>(tolerated_s)) continue;
 
         // A pod already being deleted has no kubelet left to finalize it
-        if (meta && !meta->get_string("deletionTimestamp", "").empty()) {
-            store_.remove(pod_keys[i]);
+        if (deleting) {
+            store_.remove(pod_keys[i], version);
             continue;
         }
         // Finished pods stay where they ran
-        const models::JsonValue* st = doc.get("status");
-        const std::string phase = st ? st->get_string("phase", "") : "";
-        if (phase == "Succeeded" || phase == "Failed") continue;
+        if (terminal) continue;
 
         // Back to the scheduler: unbound, Pending, marked as evicted. A pod
         // with a periodic checkpoint is restored from the latest one.
@@ -456,7 +525,8 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
         conds.arr_val.push_back(std::move(disrupt));
         mutable_status->set("conditions", std::move(conds));
 
-        store_.put(pod_keys[i], doc.to_string(), true);
+        if (!store_.put_extended(pod_keys[i], doc.to_string(), true, true, version).ok()) continue;
+        meta = doc.get_mut("metadata");
 
         api::EventSpec ev;
         ev.involved.kind = "Pod";
@@ -472,6 +542,7 @@ void NodeLifecycleController::evict_pods(const std::map<std::string, uint64_t>& 
         ev.component = "node-controller";
         events_.record(ev);
     }
+    tolerated_since_.swap(timers);
 }
 
 } // namespace kube32::controller

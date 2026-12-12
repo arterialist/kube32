@@ -148,6 +148,7 @@ else()
         src/models/deployment.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp
+        src/models/placement.cpp
         src/models/tolerations.cpp
         src/models/device.cpp
         src/models/migration.cpp

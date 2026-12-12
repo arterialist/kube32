@@ -24,6 +24,7 @@ constexpr int64_t kTolerateForever = -1;
 // (all keys); operator Exists matches any value, Equal (also when empty) the
 // taint's value. Other operators match nothing.
 bool tolerates_taint(const JsonValue& toleration, const JsonValue& taint);
+bool tolerates_taint(const JsonValue& toleration, std::string_view key, std::string_view value, std::string_view effect);
 
 // How long a pod with these spec.tolerations (null: none) stays on a node
 // with the NoExecute `taint`, as the Kubernetes taint manager reads it: the
@@ -39,7 +40,8 @@ int64_t no_execute_toleration_seconds(const JsonValue* tolerations, const JsonVa
 // or effect counts as one for these taints.
 void add_default_tolerations(JsonValue& pod_spec);
 
-// DaemonSet pods tolerate node.kubernetes.io/not-ready:NoExecute and
+// DaemonSet pods tolerate pressure and cordon NoSchedule taints, and
+// node.kubernetes.io/not-ready:NoExecute and
 // node.kubernetes.io/unreachable:NoExecute without tolerationSeconds, so
 // those taints never evict them: the tolerations replace equal ones (same
 // key, operator Exists, no value, effect NoExecute) or are added, as the

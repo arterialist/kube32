@@ -32,9 +32,9 @@ Each decision keeps just the name, revision and allocation counters for each Nod
 Candidate nodes must pass each filter in order:
 
 1. Excluded source node check (when selecting a migration target).
-2. `spec.unschedulable` is unset, status is present, and `Ready` is `True`.
+2. The Node is `Ready`. A cordoned board requires a toleration for `node.kubernetes.io/unschedulable:NoSchedule`.
 3. `nodeName` matches if specified.
-4. `nodeSelector` labels match the node labels.
+4. The Node matches `nodeSelector` and required node affinity. The Pod tolerates any `NoSchedule` and `NoExecute` taints.
 5. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
 6. `requests.memory`, or `limits.memory` if requests are omitted, plus the pod's `spec.overhead.memory` fits within allocatable `memory` less what the pods bound to the node take. A pod without a memory declaration counts as 64 KiB, the one page of linear memory the kubelet gives it.
 7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
@@ -54,11 +54,39 @@ As kube-scheduler does, the scheduler subtracts the requests and Pod Overhead of
 
 Pin, bus and channel counts are what the kubelet reports unclaimed, so running pods are already included in them. For these, the scheduler subtracts only bound pods the report does not include yet: `Pending` pods, containers waiting to restart, and pods modified after the node's last status write.
 
-Except for hardware-following pods (`kube32.io/placement: hardware` + `kube32.io/needs`, whose required `hardware.kube32.io/*` devices are checked by filter #9), the scheduler ignores `hardware.kube32.io/*` resources, `esp32.io/gpio-<N>` pin claims, taints, affinity, and topology. The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission.
+The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission. Outside the hardware-following case, the scheduler leaves individual `hardware.kube32.io/*` devices and `esp32.io/gpio-<N>` pin claims to the kubelet. Inter-pod affinity and topology spread are unsupported.
+
+### Reserve a board
+
+Use a spare board for this example. The [sample Deployment](https://github.com/arterialist/kube32/blob/main/examples/reserved-board.yaml) runs an embedded echo probe. The label selects the production line. The taint reserves capacity for Pods with a matching toleration. If several boards match, the probe prefers a worker.
+
+```sh
+kubectl get nodes
+board=esp32-000003  # replace with your spare board's name
+kubectl label node "$board" example.com/line=west
+kubectl taint node "$board" example.com/reserved=probe:NoSchedule
+kubectl apply -f examples/reserved-board.yaml
+kubectl rollout status deployment/line-probe --timeout=90s
+kubectl get pods -l app=line-probe -o wide
+```
+
+Clean up the probe and both placement rules when finished.
+
+```sh
+kubectl delete -f examples/reserved-board.yaml
+kubectl taint node "$board" example.com/reserved:NoSchedule-
+kubectl label node "$board" example.com/line-
+```
+
+The scheduler implements [node affinity](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity) under `spec.affinity.nodeAffinity`. Required rules use `requiredDuringSchedulingIgnoredDuringExecution`. Any one `nodeSelectorTerms` entry can match. Within each entry all expressions and fields must match. An empty term matches no boards. Label expressions support `In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt` and `Lt`. Numeric comparisons take one integer string. Use `matchFields` with `metadata.name` and a single `In` or `NotIn` value to target a board by name. Changing labels leaves bound ordinary Pods in place.
+
+[Taints and tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) support `Equal` (default) and `Exists`. An omitted effect matches all effects. An empty key with `Exists` matches every key. `NoSchedule` blocks new reservations and leaves running Pods alone. `PreferNoSchedule` affects scoring. A custom `NoExecute` taint also deletes bound Pods that do not tolerate it. The kubelet handles graceful termination when the control plane has a wall clock. A workload controller can replace a deleted Pod. A standalone Pod has no owner to recreate it.
+
+For custom `NoExecute` taints, a finite `tolerationSeconds` starts when the controller observes that Pod and taint together. The timer uses uptime and restarts after a control-plane reboot. Removing the taint before expiry cancels the timer once the controller observes the removal. Omitting the duration tolerates the taint indefinitely. The controller handles a lost lease separately below.
 
 ### Scoring
 
-Passing nodes receive a score (`LeastAllocated`, the default; `BestFit` is also implemented) equal to the mean of two percentages: free memory after binding the pod and free GPIO count after binding the pod (0–100). If the pod sets `kube32.io/prefer-nodes`, matching nodes receive a preference bonus of `1000 * (64 - min(rank, 63))`, dominating resource balance. The highest score wins; ties break by alphabetically first node name.
+The default `LeastAllocated` score averages the percentages of free memory and GPIO after placement. Each matching `preferredDuringSchedulingIgnoredDuringExecution` term adds its weight (1–100). Each unmatched `PreferNoSchedule` taint subtracts 100 points. An explicit `kube32.io/prefer-nodes` ranking takes precedence over the resulting score among eligible boards. An alphabetical comparison of node names breaks ties.
 
 ### Unschedulable pods
 
@@ -93,7 +121,7 @@ The kubelet posts `Ready`, `MemoryPressure` and, on nodes that update their firm
 
 Pod admission and the Deployment and Job controllers add default `node.kubernetes.io/not-ready:NoExecute` and `node.kubernetes.io/unreachable:NoExecute` tolerations (`operator: Exists`, `tolerationSeconds: 300`) unless the pod already tolerates those taints. A pod is evicted when it has no matching toleration or when `tolerationSeconds` has elapsed since `timeAdded` (`<= 0` evicts immediately; omitting `tolerationSeconds` tolerates indefinitely). DaemonSet pods receive both tolerations without `tolerationSeconds` and are never evicted for these taints.
 
-Eviction clears `spec.nodeName`, sets phase to `Pending` with reason `Evicted`, adds a `DisruptionTarget` condition, and records an `Evicted` event so the scheduler can rebind the pod. The controller removes terminating pods from the store when their toleration expires, and leaves `Succeeded`, `Failed`, and DaemonSet pods on the node.
+Eviction after lease loss clears `spec.nodeName`, sets phase to `Pending` with reason `Evicted`, adds a `DisruptionTarget` condition, and records an `Evicted` event so the scheduler can rebind the pod. The controller removes terminating pods from the store when their toleration expires, and leaves `Succeeded`, `Failed`, and DaemonSet pods on the node.
 
 ## Deployment controller
 
@@ -109,12 +137,12 @@ See [Deployments](../deployments.md) for an example, pausing, and recovery.
 
 ## DaemonSet and Job controller
 
-One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets and Jobs after a DaemonSet, a Job, a pod that they own, or the labels of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
+One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets and Jobs after a DaemonSet, a Job, a pod that they own, or the labels or taints of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
 
 ### DaemonSet
 
-- Places one pod per node matching the template's `nodeSelector` by setting a `kubernetes.io/hostname` node selector and `controller-revision-hash` label.
-- Deletes pods on nodes that leave or no longer match. DaemonSet pods stay on unreachable nodes.
+- Places one pod per node eligible under the template's selector, node affinity and tolerations by setting a `kubernetes.io/hostname` node selector and `controller-revision-hash` label.
+- Deletes pods on nodes that leave or no longer match. DaemonSet pods stay on unreachable nodes. They tolerate cordons and the disk, memory and PID pressure `NoSchedule` taints.
 - Performs node-by-node rolling updates on template changes under `RollingUpdate`, with `maxUnavailable` defaulting to 1. The controller replaces not-ready pods first and waits for terminating pods to leave the node before creating replacements. `OnDelete` leaves updates to the user.
 - Rejects DaemonSets whose pod template sets `restartPolicy` to anything other than `Always`.
 

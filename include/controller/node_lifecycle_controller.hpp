@@ -18,8 +18,8 @@
 // evicted. An evicted pod with a Saved periodic checkpoint gets the
 // annotation kube32.io/restore-from naming the latest one, so the node it is
 // bound to next restores it (controller/checkpoint_controller.hpp). A renewal clears both taints and the pods that are still bound
-// stay; the kubelet's next status update restores Ready. Other NoExecute
-// taints are not acted on: the scheduler does not filter on taints.
+// stay. The kubelet's next status update restores Ready. Other NoExecute
+// taints trigger normal Pod deletion so a live kubelet can terminate it.
 //
 // Leases are not persisted. After a control-plane restart a node whose
 // stored Ready condition was True gets a full lease duration from the moment
@@ -35,6 +35,8 @@
 #include "osal/mutex.hpp"
 
 #include <string>
+#include <tuple>
+#include "models/kube_models.hpp"
 #include <map>
 #include <atomic>
 #include <functional>
@@ -90,7 +92,10 @@ private:
     void mark_not_ready(const std::string& node_name, uint64_t since_ms);
     void mark_recovered(const std::string& node_name);
     // `tainted`: nodes with the NoExecute taint, and how long they have had it
-    void evict_pods(const std::map<std::string, uint64_t>& tainted);
+    using Taints = std::map<std::string, std::vector<models::JsonValue>>;
+    using Timer = std::tuple<std::string, std::string, std::string, std::string>; // Pod UID, node, taint key, value
+    std::map<Timer, uint64_t> tolerated_since_;
+    void evict_pods(const std::map<std::string, uint64_t>& tainted, const Taints& custom, uint64_t now);
     bool update_node(const std::string& node_name, bool not_ready, bool no_execute, uint64_t no_execute_for_ms = 0);
     uint64_t wall_clock_ms() const;
     void record_node_event(const std::string& node_name, const char* reason, const std::string& message, bool warning);

@@ -11,6 +11,7 @@
 #include "models/kube_lease.hpp"
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
+#include "models/placement.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "net/network_policy.hpp"
 #include "runtime/pod_log.hpp"
@@ -61,7 +62,7 @@ bool valid_resource_segment(std::string_view name, size_t limit = 253) {
 }
 
 // The same fields can occur on the object or in DeleteOptions.preconditions.
-bool pod_matches(const models::JsonValue* conditions, const std::string& uid, uint64_t version) {
+bool identity_matches(const models::JsonValue* conditions, const std::string& uid, uint64_t version) {
     if (!conditions || conditions->is_null()) return true;
     if (!conditions->is_object()) return false;
     const auto* id = conditions->get("uid");
@@ -128,10 +129,6 @@ bool page_truncated() { return t_request && !t_request->continue_token.empty(); 
 // reads and modifies the newer object again, as kube-apiserver retries an
 // update on a conflict. Neither change is lost.
 constexpr int kUpdateAttempts = 64;
-
-storage::Status put_if_unchanged(storage::Store& store, const std::string& key, const std::string& json, uint64_t version) {
-    return store.put_extended(key, json, true, storage::persist_class(key) != storage::PersistClass::Ephemeral, version, nullptr);
-}
 
 bool retry_update(const storage::Status& s, int attempt) {
     if (s.code != storage::StatusCode::VersionConflict || attempt + 1 >= kUpdateAttempts) return false;
@@ -1484,6 +1481,23 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
     return resp;
 }
 
+static std::string placement_error(const models::JsonValue& object, bool is_template = false) {
+    const auto* spec = object.get("spec");
+    if (spec && is_template) {
+        const auto* tmpl = spec->get("template");
+        spec = tmpl ? tmpl->get("spec") : nullptr;
+    }
+    if (!spec) return {};
+    auto why = models::validate_pod_placement(*spec);
+    if (why.empty()) return {};
+    return (is_template ? "spec.template.spec." : "spec.") + why;
+}
+
+static std::string node_placement_error(const models::JsonValue& node) {
+    const auto* spec = node.get("spec");
+    return spec ? models::validate_node_placement(*spec) : std::string{};
+}
+
 HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
     (void)arena;
     std::string name(match.resource_name);
@@ -1541,6 +1555,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             }
 
             if (!valid_resource_segment(node_name)) return make_status(422, "Invalid", "Invalid Node metadata.name");
+            if (auto why = node_placement_error(doc); !why.empty()) return make_status(422, "Invalid", "spec." + why);
             const std::string key = "/registry/nodes/" + node_name;
 
             std::string existing;
@@ -1597,21 +1612,37 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
         }
         std::string existing_json;
-        if (!store_.get(key, existing_json).ok()) {
+        uint64_t version = 0;
+        if (!store_.get_extended(key, existing_json, &version).ok()) {
             return make_status(404, "NotFound", "nodes \"" + name + "\" not found", name, "nodes");
         }
         models::JsonValue old_doc;
-        if (models::parse_json(existing_json, old_doc, err)) carry_server_fields(old_doc, doc, true);
+        if (!models::parse_json(existing_json, old_doc, err) || !old_doc.get("metadata"))
+            return make_status(500, "InternalError", "Failed to parse existing Node");
+        if (!identity_matches(doc.get("metadata"), old_doc.get("metadata")->get_string("uid"), version))
+            return store_failure(storage::Status::VersionConflict(), "nodes", name);
+        if (match.category == RouteCategory::NodeStatus) {
+            const auto* sent = doc.get("status");
+            models::JsonValue status = sent ? *sent : models::JsonValue{};
+            doc = old_doc;
+            if (status.is_null()) doc.remove("status");
+            else doc.set("status", std::move(status));
+        } else {
+            carry_server_fields(old_doc, doc, true);
+            if (doc.get("metadata")->get_string("name") != name) return make_status(422, "Invalid", "Node name is immutable");
+        }
+        if (auto why = node_placement_error(doc); !why.empty()) return make_status(422, "Invalid", "spec." + why);
         if (const models::JsonValue* sent = models::node_conditions(doc)) {
             const models::JsonValue conditions = *sent;
             models::settle_node_condition_times(doc, models::node_conditions(old_doc), &conditions, osal::System::get_unix_time_ms());
         }
         const std::string updated = doc.to_string();
-        if (storage::Status ps = store_.put(key, updated, true); !ps.ok()) return store_failure(ps, "nodes", name);
+        uint64_t written = 0;
+        if (storage::Status ps = store_.put_extended(key, updated, true, true, version, &written); !ps.ok()) return store_failure(ps, "nodes", name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = updated;
+        resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
         return resp;
     } else if (req.method == HttpMethod::Patch) {
         if (req.body.empty()) {
@@ -1635,15 +1666,32 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             if (!models::parse_json(existing_json, target_doc, err)) {
                 return make_status(500, "InternalError", "Failed to parse existing resource");
             }
+            const auto* meta = target_doc.get("metadata");
+            const auto uid = meta ? meta->get_string("uid") : "";
+            const bool status_only = match.category == RouteCategory::NodeStatus;
+            models::JsonValue saved;
+            if (status_only) saved = target_doc;
             const models::JsonValue* stored = models::node_conditions(target_doc);
             const models::JsonValue stored_conditions = stored ? *stored : models::JsonValue{};
             if (int code = models::apply_patch(target_doc, patch_doc, req.content_type, &err)) return patch_failure(code, err);
+            const auto* updated_meta = target_doc.get("metadata");
+            if (!updated_meta || updated_meta->get_string("name") != name || updated_meta->get_string("uid") != uid)
+                return make_status(422, "Invalid", "Node name and UID are immutable");
+            if (!identity_matches(updated_meta, uid, version)) return store_failure(storage::Status::VersionConflict(), "nodes", name);
+            if (status_only) {
+                if (const auto* status = target_doc.get("status")) saved.set("status", *status);
+                else saved.remove("status");
+                target_doc = std::move(saved);
+            }
+            if (auto why = node_placement_error(target_doc); !why.empty()) return make_status(422, "Invalid", "spec." + why);
             models::settle_node_condition_times(target_doc, stored ? &stored_conditions : nullptr, models::node_conditions(patch_doc),
                                                 osal::System::get_unix_time_ms());
             updated_json = target_doc.to_string();
-            storage::Status ps = put_if_unchanged(store_, key, updated_json, version);
+            uint64_t written = 0;
+            storage::Status ps = store_.put_extended(key, updated_json, true, true, version, &written);
             if (turn.retry(ps, attempt)) continue;
             if (!ps.ok()) return store_failure(ps, "nodes", name);
+            if (!dry_run()) updated_json = storage::inject_resource_version(updated_json, written);
             break;
         }
 
@@ -1816,6 +1864,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return make_status(400, "BadRequest", "Pod is invalid: spec.containers: Required value");
             }
 
+            if (auto why = placement_error(doc); !why.empty()) return make_status(422, "Invalid", why);
             if (!valid_resource_segment(pod_name) ||
                 (!meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
                 return make_status(422, "Invalid", "Pod metadata must match the request path");
@@ -1900,7 +1949,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             const auto* meta = target.get("metadata");
             const std::string uid = meta ? meta->get_string("uid") : "";
             if (!attempt) original_uid = uid;
-            if (original_uid != uid || !pod_matches(input.get("metadata"), uid, version) ||
+            if (original_uid != uid || !identity_matches(input.get("metadata"), uid, version) ||
                 (status_only && !matches_node(req, target))) {
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             }
@@ -1931,9 +1980,10 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 updated_meta->get_string("deletionTimestamp") != deleting) {
                 return make_status(422, "Invalid", "Pod name, namespace and deletion timestamp are immutable");
             }
-            if (updated_meta->get_string("uid") != uid || !pod_matches(updated_meta, uid, version))
+            if (updated_meta->get_string("uid") != uid || !identity_matches(updated_meta, uid, version))
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             if (!status_only) {
+                if (auto why = placement_error(target); !why.empty()) return make_status(422, "Invalid", why);
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 runtime::set_pod_overhead(target);
             }
@@ -2015,7 +2065,7 @@ HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& 
         auto* meta = pdoc.get_mut("metadata");
         const auto uid = meta->get_string("uid");
         if (attempt == 0) original_uid = uid;
-        if (uid != original_uid || !pod_matches(preconditions, uid, existing_version))
+        if (uid != original_uid || !identity_matches(preconditions, uid, existing_version))
             return store_failure(storage::Status::VersionConflict(), "pods", name);
         const auto* spec = pdoc.get("spec");
         const auto node_name = spec ? spec->get_string("nodeName") : "";
@@ -2123,6 +2173,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
                 (meta->get("namespace") && !meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
                 return make_status(422, "Invalid", "Deployment metadata must match the request path");
 
+            if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
             const std::string key = "/registry/deployments/" + ns + "/" + dep_name;
@@ -2275,6 +2326,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             if (const auto* status = doc.get("status")) old_doc.set("status", *status);
             doc = std::move(old_doc);
         } else {
+            if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
             models::DeploymentPolicy policy;
             if (auto why = models::deployment_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
             carry_server_fields(old_doc, doc, true);
@@ -2969,6 +3021,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             }
             stamp_new_object(doc, ns, info);
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
+            if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection) {
+                if (auto why = placement_error(doc, true); !why.empty()) return make_status(422, "Invalid", why);
+            }
             if (match.category == RouteCategory::DevicesCollection) {
                 std::string why;
                 if (!device_ok(doc, why)) return make_status(422, "Invalid", "Device.kube32.io \"" + name + "\" is invalid: " + why);
@@ -3055,6 +3110,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         } else {
             target = std::move(in);
             carry_server_fields(old_doc, target, true);
+        }
+        if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
+            if (auto why = placement_error(target, true); !why.empty()) return make_status(422, "Invalid", why);
         }
         if (match.category == RouteCategory::ServiceItem) default_service(target);
         // The status subresource writes status alone, the object everything
@@ -3688,7 +3746,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
         return make_status(400, "BadRequest", "Expected an Eviction object");
     const auto* opts = eviction.get("deleteOptions");
     const auto* preconditions = opts ? opts->get("preconditions") : nullptr;
-    if (!pod_matches(preconditions, meta ? meta->get_string("uid") : "", version))
+    if (!identity_matches(preconditions, meta ? meta->get_string("uid") : "", version))
         return store_failure(storage::Status::VersionConflict(), "pods", name);
     const models::JsonValue* st = pod.get("status");
     const models::JsonValue* spec = pod.get("spec");

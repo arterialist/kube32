@@ -762,7 +762,12 @@ void test_default_tolerations_on_create() {
             assert_toleration(p, kUnreachableKey, 300);
             ++checked;
         } else if (has_owner(p, "DaemonSet")) {
-            assert(toleration_count(p) == 2);
+            assert(toleration_count(p) == 6);
+            for (const char* key : {"node.kubernetes.io/disk-pressure", "node.kubernetes.io/memory-pressure",
+                                    "node.kubernetes.io/pid-pressure", "node.kubernetes.io/unschedulable"}) {
+                const auto* t = toleration_for(p, key, "NoSchedule");
+                assert(t && t->get_string("operator") == "Exists");
+            }
             assert_toleration(p, kNotReadyKey, -1);
             assert_toleration(p, kUnreachableKey, -1);
             ++checked;
@@ -976,11 +981,117 @@ void test_no_execute_time_added_over_restart() {
     std::cout << "[PASS] test_no_execute_time_added_over_restart" << std::endl;
 }
 
+void test_board_placement() {
+    StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = create_radix_store(opts);
+    auto scheduler = kube32::scheduler::create_scheduler(*store);
+    RouteHandler api(*store, scheduler.get());
+    for (const auto& board : {"a", "b"}) {
+        const auto node = ready_node_json(board, board == std::string("a") ? "devkit" : "cardputer");
+        assert(store->put(std::string("/registry/nodes/") + board, node, false).ok());
+    }
+    auto patch = [&](const std::string& suffix, const std::string& patch) {
+        return api_call(api, HttpMethod::Patch, "/api/v1/nodes/" + suffix, patch);
+    };
+    auto pick = [&](const std::string& spec) {
+        return scheduler->pick_node(R"({"metadata":{"name":"test"},"spec":)" + spec + "}", "");
+    };
+    const std::string required = R"({"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{
+        "nodeSelectorTerms":[{"matchExpressions":[{"key":"x","operator":"Exists"}]},
+        {"matchFields":[{"key":"metadata.name","operator":"In","values":["b"]}],
+         "matchExpressions":[{"key":"board","operator":"In","values":["cardputer","s31"]},
+            {"key":"capacity","operator":"Gt","values":["4"]},{"key":"capacity","operator":"Lt","values":["10"]},
+            {"key":"missing","operator":"NotIn","values":["a"]},{"key":"bad","operator":"DoesNotExist"},
+            {"key":"board","operator":"Exists"}]}]}}}})";
+    assert(!pick(required).scheduled);
+    assert(patch("b", R"({"metadata":{"labels":{"capacity":"8"}}})").status_code == 200);
+    assert(pick(required).target_node == "b");
+    assert(!pick(R"({"nodeSelector":{"board":"devkit"},)" + required.substr(1)).scheduled);
+    assert(!pick(R"({"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{}]}}}})").scheduled);
+    assert(pick(R"({"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[
+      {"weight":80,"preference":{"matchExpressions":[{"key":"board","operator":"In","values":["devkit"]}]}},
+      {"weight":50,"preference":{"matchFields":[{"key":"metadata.name","operator":"NotIn","values":["a"]}]}},
+      {"weight":40,"preference":{"matchExpressions":[{"key":"capacity","operator":"Exists"}]}}]}}})").target_node == "b");
+
+    assert(pick("{}").target_node == "a");
+    assert(patch("a", R"({"spec":{"taints":[{"key":"hot","effect":"PreferNoSchedule"}]}})").status_code == 200);
+    assert(pick("{}").target_node == "b");
+    assert(pick(R"({"tolerations":[{"operator":"Exists"}]})").target_node == "a");
+    assert(patch("b", R"({"spec":{"taints":[{"key":"work","value":"sensor","effect":"NoSchedule"}]}})").status_code == 200);
+    assert(pick("{}").target_node == "a");
+    assert(!pick(required).scheduled);
+    assert(patch("b/status", R"({"spec":{"taints":null},"status":{"phase":"Running"}})").status_code == 200);
+    assert(pick(required).failure_reason.find("untolerated taint {work: sensor}") != std::string::npos);
+    assert(pick(R"({"tolerations":[{"key":"work","value":"sensor"}]})").target_node == "b");
+    assert(patch("b", R"({"spec":{"taints":[{"key":"work","effect":"NoExecute"}]}})").status_code == 200);
+    assert(!pick(required).scheduled);
+    assert(pick(R"({"tolerations":[{"key":"work","operator":"Exists","effect":"NoSchedule"}]})").target_node == "a");
+    assert(patch("a", R"({"spec":{"taints":[{"key":"x","effect":"Unknown"}]}})").status_code == 422);
+    assert(patch("a", R"({"metadata":{"resourceVersion":"1","labels":{"oops":"true"}}})").status_code == 409);
+
+    const std::string invalid = R"({"containers":[{"name":"c","image":"wasm://embedded/echo:v1"}],
+        "affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":101,"preference":{}}]}}})";
+    assert(api_call(api, HttpMethod::Post, "/api/v1/namespaces/default/pods",
+                    R"({"metadata":{"name":"bad"},"spec":)" + invalid + "}").status_code == 422);
+    for (const auto& path : {"deployments","daemonsets"}) {
+        assert(api_call(api, HttpMethod::Post, std::string("/apis/apps/v1/namespaces/default/") + path,
+                        R"({"metadata":{"name":"bad"},"spec":{"template":{"spec":)" + invalid + "}}}").status_code == 422);
+    }
+    // A cordoned board can run a daemon. The reserved one cannot.
+    assert(patch("a", R"({"spec":{"unschedulable":true}})").status_code == 200);
+    assert(!pick("{}").scheduled);
+    const std::string ds = R"({"metadata":{"name":"agent"},"spec":{"template":{"spec":{"containers":[{"name":"c","image":"wasm://embedded/echo:v1"}]}}}})";
+    auto result = api_call(api, HttpMethod::Post, "/apis/apps/v1/namespaces/default/daemonsets", ds);
+    assert(result.status_code == 201);
+    JsonValue doc;
+    std::string err;
+    assert(parse_json(result.body, doc, err));
+    const auto uid = doc.get("metadata")->get_string("uid");
+    WorkloadController wc(*store, scheduler.get());
+    wc.reconcile();
+    auto pods = owned_pods(*store, "DaemonSet", uid);
+    assert(pods.count() == 1 && pods.pods.front().get("spec")->get_string("nodeName") == "a");
+    assert(patch("a", R"({"spec":{"taints":[{"key":"work","effect":"NoSchedule"}]}})").status_code == 200);
+    wc.reconcile();
+    pods = owned_pods(*store, "DaemonSet", uid);
+    assert(pods.count() == 1 && !pods.pods.front().get("metadata")->get("deletionTimestamp"));
+}
+
+void test_custom_taint_eviction() {
+    LostNode n;
+    auto taint = [&](bool remove) {
+        const auto patch = remove ? R"({"spec":{"taints":null}})" :
+            R"({"spec":{"taints":[{"key":"service","value":"repair","effect":"NoExecute"}]}})";
+        assert(api_call(*n.api, HttpMethod::Patch, "/api/v1/nodes/edge", patch).status_code == 200);
+    };
+    auto deleting = [&](const char* name) {
+        return !stored_pod(*n.store, name).get("metadata")->get_string("deletionTimestamp").empty();
+    };
+    n.pod("remove");
+    n.pod("stay", R"([{"key":"service","operator":"Exists"}])");
+    n.pod("timed", R"([{"key":"service","value":"repair","effect":"NoExecute","tolerationSeconds":3}])");
+    taint(false);
+    n.at(100);
+    assert(deleting("remove") && !deleting("stay") && !deleting("timed"));
+    taint(true);
+    n.at(2000);
+    taint(false);
+    n.at(3000);
+    n.at(5999);
+    assert(!deleting("timed"));
+    n.at(6000);
+    assert(deleting("timed") && !deleting("stay"));
+    assert(n.bound("timed"));  // kubelet finalizes deletion on a live Node
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << " Running Node Lease & Controller Tests  " << std::endl;
     std::cout << "========================================" << std::endl;
 
+    test_board_placement();
+    test_custom_taint_eviction();
     test_kube_lease_serialization();
     test_lease_api_rest_endpoints();
     test_node_lifecycle_thresholds_and_eviction();

@@ -91,6 +91,7 @@ set(KUBE32_APP_SRCS
     models/kube_models.cpp
     models/deployment.cpp
     models/json_patch.cpp
+    models/placement.cpp
     models/tolerations.cpp
     models/device.cpp
     models/migration.cpp

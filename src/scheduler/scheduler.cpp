@@ -3,6 +3,7 @@
 #include "controller/reconcile_trigger.hpp"
 #include "models/kube_models.hpp"
 #include "models/migration.hpp"
+#include "models/placement.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
@@ -266,9 +267,9 @@ ResourceSpec calculate_node_allocated_resources(storage::Store& store, const std
 // Standard Predicates Implementations
 // =============================================================================
 
-static bool schedulable(const models::JsonValue& doc, std::string& failure_reason) {
+static bool schedulable(const models::JsonValue& doc, const models::JsonValue* pod_spec, std::string& failure_reason) {
     const models::JsonValue* spec = doc.get("spec");
-    if (spec && spec->is_object() && spec->get_bool("unschedulable", false)) {
+    if (spec && spec->get_bool("unschedulable", false) && (!pod_spec || !models::tolerates_cordon(*pod_spec))) {
         failure_reason = "node(s) were unschedulable";
         return false;
     }
@@ -302,7 +303,7 @@ static bool schedulable(const models::JsonValue& doc, std::string& failure_reaso
     return true;
 }
 
-bool NodeSchedulablePredicate::evaluate(const std::string&,
+bool NodeSchedulablePredicate::evaluate(const std::string& pod_json,
                                        const std::string& node_json,
                                        const ResourceSpec&,
                                        const ResourceSpec&,
@@ -314,7 +315,9 @@ bool NodeSchedulablePredicate::evaluate(const std::string&,
         failure_reason = "node(s) could not be read";
         return false;
     }
-    return schedulable(doc, failure_reason);
+    models::JsonValue pod;
+    models::parse_json(pod_json, pod, err);
+    return schedulable(doc, pod.get("spec"), failure_reason);
 }
 
 bool NodeMemoryPredicate::evaluate(const std::string&,
@@ -411,27 +414,10 @@ bool NodePodCountPredicate::evaluate(const std::string&,
 }
 
 static bool matches_selector(const models::JsonValue& pod_doc, const models::JsonValue& node_doc, std::string& failure_reason) {
-    const models::JsonValue* spec = pod_doc.get("spec");
-    if (!spec || !spec->is_object()) return true;
-
-    const models::JsonValue* sel = spec->get("nodeSelector");
-    if (!sel || !sel->is_object() || sel->obj_val.empty()) return true;
-
-    const models::JsonValue* meta = node_doc.get("metadata");
-    const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
-
-    for (const auto& kv : sel->obj_val) {
-        std::string req_val = kv.second.is_string() ? kv.second.str_val : "";
-        // The label must exist: "node-role.kubernetes.io/control-plane: ''"
-        // selects nodes that carry it with an empty value, not every node
-        const bool present = labels && labels->get(kv.first);
-        std::string node_val = present ? labels->get_string(kv.first, "") : "";
-        if (!present || node_val != req_val) {
-            failure_reason = "node(s) didn't match Pod's node affinity/selector";
-            return false;
-        }
-    }
-    return true;
+    const auto* spec = pod_doc.get("spec");
+    if (!spec || models::matches_node_selector(*spec, node_doc)) return true;
+    failure_reason = "node(s) didn't match Pod's node affinity/selector";
+    return false;
 }
 
 bool NodeSelectorPredicate::evaluate(const std::string& pod_json,
@@ -845,6 +831,8 @@ private:
         // Score one node at a time outside the store lock. Reuse its parsed
         // fields for all built-in filters. Map order breaks ties by name.
         std::string winner;
+        const auto* pod_spec = pod_doc.get("spec");
+        int best_rank = 0;
         int64_t best_score = 0;
         std::map<std::string, size_t> reasons;
         for (const auto& [name, usage] : nodes) {
@@ -857,8 +845,13 @@ private:
                 continue;
             }
             std::string reason;
-            if (!schedulable(n_doc, reason) || !matches_pin(pod_doc, name, reason) || !matches_selector(pod_doc, n_doc, reason)) {
+            if (!schedulable(n_doc, pod_spec, reason) || !matches_pin(pod_doc, name, reason) || !matches_selector(pod_doc, n_doc, reason)) {
                 ++reasons[reason];
+                continue;
+            }
+            const auto taints = pod_spec ? models::match_taints(*pod_spec, n_doc) : models::TaintMatch{};
+            if (const auto* t = taints.blocking) {
+                ++reasons["node(s) had untolerated taint {" + t->get_string("key") + ": " + t->get_string("value") + "}"];
                 continue;
             }
             const ResourceSpec node_alloc = node_allocatable(n_doc);
@@ -878,11 +871,15 @@ private:
             }
 
             const int rank = prefers ? models::preferred_rank(pod_doc, n_doc) : -1;
-            int64_t score = rank < 0 ? 0 : 1000 * (64 - std::min(rank, 63));
+            // Keep an explicit board preference ahead of the sum of any
+            // number of soft affinity and taint rules.
+            const int priority = rank < 0 ? 0 : 64 - std::min(rank, 63);
+            int64_t score = (pod_spec ? models::node_affinity_score(*pod_spec, n_doc) : 0) - 100LL * taints.avoid;
             for (const auto& [scorer, weight] : scorers_) {
                 score += static_cast<int64_t>(scorer->score(in_out_pod_json, n_json, pod_req, node_alloc, node_used) * weight);
             }
-            if (winner.empty() || score > best_score) {
+            if (winner.empty() || priority > best_rank || (priority == best_rank && score > best_score)) {
+                best_rank = priority;
                 winner = name;
                 best_score = score;
             }

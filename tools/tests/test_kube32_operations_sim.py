@@ -104,6 +104,38 @@ class Operations(unittest.TestCase):
         self.assertEqual(metrics["kube32_journal_enabled"], 0)
         self.assertNotIn("kube32_journal_capacity_bytes", metrics)
 
+    def test_board_placement(self):
+        self.kubectl("wait", "--for=condition=Ready", "nodes", "--all", "--timeout=20s")
+        node = json.loads(self.kubectl("get", "nodes", "-o", "json"))["items"][0]["metadata"]["name"]
+        self.kubectl("label", "node", node, "example.com/line=west")
+        self.kubectl("taint", "node", node, "example.com/reserved=room:NoSchedule")
+        term = {"matchExpressions": [{"key": "example.com/line", "operator": "In", "values": ["west"]}]}
+        pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "waiting"},
+               "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1"}],
+                        "terminationGracePeriodSeconds": 1,
+                        "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [term]}}}}}
+        created = json.loads(self.kubectl("create", "-f", "-", "-o", "json", body=pod))
+        self.assertFalse(created["spec"].get("nodeName"))
+        self.assertIn("untolerated taint", str(created["status"]["conditions"]))
+        pod["metadata"]["name"] = "allowed"
+        pod["spec"]["tolerations"] = [{"key": "example.com/reserved", "operator": "Equal",
+                                       "value": "room", "effect": "NoSchedule"}]
+        self.kubectl("create", "-f", "-", body=pod)
+        self.kubectl("wait", "--for=condition=Ready", "pod/allowed", "--timeout=20s")
+        self.kubectl("cordon", node)
+        self.kubectl("taint", "nodes", node, "example.com/reserved:NoSchedule-")
+        self.assertFalse(json.loads(self.kubectl("get", "pod/waiting", "-o", "json"))["spec"].get("nodeName"))
+        self.kubectl("uncordon", node)
+        self.kubectl("wait", "--for=condition=Ready", "pod/waiting", "--timeout=20s")
+        self.kubectl("label", "node", node, "example.com/line=east", "--overwrite")
+        self.kubectl("taint", "node", node, "example.com/reserved=room:NoSchedule")
+        waiting = json.loads(self.kubectl("get", "pod/waiting", "-o", "json"))
+        self.assertEqual(waiting["metadata"]["uid"], created["metadata"]["uid"])
+        self.assertEqual(waiting["spec"]["nodeName"], node)
+        self.assertEqual(waiting["status"]["phase"], "Running")
+        self.assertNotIn("deletionTimestamp", waiting["metadata"])
+
     def test_stalled_revision_and_recovery(self):
         image = "wasm://embedded/echo:v1"
         app = "deployment/rolling"

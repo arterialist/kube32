@@ -7,16 +7,24 @@ static JsonValue jnum(double v) { return JsonValue{JsonType::Number, false, v, "
 
 static const char* const kNoExecute = "NoExecute";
 
-bool tolerates_taint(const JsonValue& toleration, const JsonValue& taint) {
-    if (!toleration.is_object() || !taint.is_object()) return false;
-    const std::string effect = toleration.get_string("effect", "");
-    if (!effect.empty() && effect != taint.get_string("effect", "")) return false;
-    const std::string key = toleration.get_string("key", "");
-    if (!key.empty() && key != taint.get_string("key", "")) return false;
-    const std::string op = toleration.get_string("operator", "");
+static std::string_view text(const JsonValue& obj, const char* key) {
+    const auto* value = obj.get(key);
+    return value && value->is_string() ? std::string_view(value->str_val) : std::string_view{};
+}
+
+bool tolerates_taint(const JsonValue& t, std::string_view key, std::string_view value, std::string_view effect) {
+    if (!t.is_object()) return false;
+    const auto e = text(t, "effect");
+    if (!e.empty() && e != effect) return false;
+    const auto k = text(t, "key");
+    if (!k.empty() && k != key) return false;
+    const auto op = text(t, "operator");
     if (op == "Exists") return true;
-    if (op.empty() || op == "Equal") return toleration.get_string("value", "") == taint.get_string("value", "");
-    return false;
+    return !k.empty() && (op.empty() || op == "Equal") && text(t, "value") == value;
+}
+
+bool tolerates_taint(const JsonValue& t, const JsonValue& taint) {
+    return taint.is_object() && tolerates_taint(t, text(taint, "key"), text(taint, "value"), text(taint, "effect"));
 }
 
 int64_t no_execute_toleration_seconds(const JsonValue* tolerations, const JsonValue& taint) {
@@ -25,7 +33,9 @@ int64_t no_execute_toleration_seconds(const JsonValue* tolerations, const JsonVa
         if (!tolerates_taint(t, taint)) continue;
         const JsonValue* seconds = t.get("tolerationSeconds");
         if (!seconds || !seconds->is_number()) return kTolerateForever;
-        return seconds->num_val > 0 ? static_cast<int64_t>(seconds->num_val) : 0;
+        if (!(seconds->num_val > 0)) return 0;
+        if (seconds->num_val > 9007199254740991.0) return kTolerateForever;
+        return static_cast<int64_t>(seconds->num_val);
     }
     return 0;
 }
@@ -73,6 +83,18 @@ void add_default_tolerations(JsonValue& pod_spec) {
 void add_daemon_pod_tolerations(JsonValue& pod_spec) {
     if (!pod_spec.is_object()) return;
     JsonValue* tolerations = tolerations_of(pod_spec);
+    for (const char* key : {"node.kubernetes.io/disk-pressure", "node.kubernetes.io/memory-pressure",
+                            "node.kubernetes.io/pid-pressure", "node.kubernetes.io/unschedulable"}) {
+        bool covered = false;
+        for (const auto& t : tolerations->arr_val) {
+            if (tolerates_taint(t, key, "", "NoSchedule")) { covered = true; break; }
+        }
+        if (!covered) {
+            auto t = exists_toleration(key, kTolerateForever);
+            t.set("effect", jstr("NoSchedule"));
+            tolerations->arr_val.push_back(std::move(t));
+        }
+    }
     for (const char* key : {kTaintNodeNotReady, kTaintNodeUnreachable}) {
         JsonValue wanted = exists_toleration(key, kTolerateForever);
         bool replaced = false;

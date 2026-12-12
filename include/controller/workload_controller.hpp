@@ -2,7 +2,7 @@
 
 // DaemonSet (apps/v1) and Job (batch/v1) reconciliation on the control plane.
 //
-// DaemonSet: one pod per node whose labels match the template's nodeSelector.
+// DaemonSet: one pod per node eligible by selector, node affinity and taints.
 // Each pod carries a nodeSelector on kubernetes.io/hostname, so the scheduler
 // binds it to its node and checks that the node has room. Pods on nodes that
 // left (or stopped matching) are deleted. Pods carry the template's revision
@@ -22,7 +22,7 @@
 // deleted.
 //
 // start() runs a pass after a DaemonSet, a Job, a pod one of them owns or a
-// Node's labels change, at most every reconcile_interval_ms, and every
+// Node's labels or taints change, at most every reconcile_interval_ms, and every
 // resync_interval_ms without a change.
 
 #include "storage/store.hpp"
@@ -64,13 +64,13 @@ private:
     struct PodView;
     static void task_entry(void* arg);
     void run_loop();
-    void reconcile_daemonset(const std::string& key, const std::string& json, const std::vector<std::string>& node_jsons,
+    void reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
                              const std::vector<PodView>& pods);
-    void reconcile_job(const std::string& key, const std::string& json, const std::vector<PodView>& pods);
+    void reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version, const std::vector<PodView>& pods);
     std::string create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
                            const std::string& owner_uid, const std::string& ns, const std::string& template_json,
                            const std::string& pin_node, const std::string& revision);
-    void delete_pod(const std::string& pod_key, const std::string& pod_json);
+    bool delete_pod(const PodView& pod);
     void record(const std::string& kind, const std::string& api, const std::string& name, const std::string& ns,
                 const std::string& uid, const char* reason, const std::string& message, bool warning);
 

@@ -134,11 +134,15 @@ def exercise(control, worker):
     print("Registered", node, flush=True)
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
         raise RuntimeError("The C3 exposed its running partition as blob storage")
+    worker_path = "/api/v1/nodes/" + node
+    taint = {"key": "example.com/reserved", "value": "probe", "effect": "NoSchedule"}
+    request(worker_path, "PATCH", {"spec": {"taints": [taint]}})
+    term = {"matchExpressions": [{"key": "kubernetes.io/arch", "operator": "In", "values": ["riscv32"]}]}
     resources = {"memory": "32Ki"}
     template = {
         "metadata": {"labels": {"app": "probe"}},
         "spec": {
-            "nodeSelector": {"kubernetes.io/hostname": node},
+            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [term]}}},
             "terminationGracePeriodSeconds": 1,
             "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
                             "resources": {"requests": resources, "limits": resources}}],
@@ -149,6 +153,18 @@ def exercise(control, worker):
         "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "probe"}},
                  "strategy": {"type": "Recreate"}, "template": template},
     })
+
+    def pending():
+        pods = request(PODS)["items"]
+        if not pods:
+            return None
+        if len(pods) != 1 or pods[0]["spec"].get("nodeName"):
+            raise RuntimeError("The scheduler bypassed the required architecture or the C3 reservation")
+        return any(c.get("reason") == "Unschedulable" and "untolerated taint" in c.get("message", "")
+                   for c in pods[0]["status"].get("conditions", []))
+
+    wait_for("Pending while the only RISC-V board is reserved", pending, control, worker)
+    request(worker_path, "PATCH", {"spec": {"taints": None}})
 
     def running():
         pods = request(PODS)["items"]
@@ -165,8 +181,10 @@ def exercise(control, worker):
     previous = None
     for revision in (1, 2):
         if previous:
+            request(worker_path, "PATCH", {"spec": {"taints": [taint]}})
             request(DEPLOYMENTS + "/probe", "PATCH", {
-                "spec": {"template": {"metadata": {"labels": {"revision": str(revision)}}}},
+                "spec": {"template": {"metadata": {"labels": {"revision": str(revision)}},
+                                      "spec": {"tolerations": [dict(taint, operator="Equal")]}}},
             })
         name = wait_for(f"pod revision {revision} to become Ready", running, control, worker)
         for count in (1, 2):
@@ -177,6 +195,16 @@ def exercise(control, worker):
             print(name, "served", path, flush=True)
         previous = name
 
+    # A NoSchedule toleration cannot keep a Pod on a NoExecute node.
+    request(worker_path, "PATCH", {"spec": {"taints": [dict(taint, effect="NoExecute")]}})
+
+    def replaced():
+        pods = request(PODS)["items"]
+        if not pods or any(p["metadata"]["name"] == previous for p in pods):
+            return False
+        return pending()
+
+    wait_for("NoExecute eviction and a Pending replacement", replaced, control, worker)
     request(DEPLOYMENTS + "/probe", "DELETE")
     wait_for("the worker to release the last pod", lambda: not request(PODS)["items"], control, worker)
 

@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: line-probe
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: line-probe
+  template:
+    metadata:
+      labels:
+        app: line-probe
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: example.com/line
+                    operator: In
+                    values: [west]
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              preference:
+                matchExpressions:
+                  - key: node-role.kubernetes.io/worker
+                    operator: Exists
+      tolerations:
+        - key: example.com/reserved
+          operator: Equal
+          value: probe
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: echo
+          image: wasm://embedded/echo:v1
+          resources:
+            requests:
+              memory: 32Ki
+            limits:
+              memory: 32Ki

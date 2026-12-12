@@ -1,6 +1,7 @@
 #include "controller/workload_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
+#include "models/placement.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "osal/system.hpp"
 
@@ -33,8 +34,7 @@ static std::string template_revision(const std::string& template_json) {
 // One pod as the controllers need it, parsed once per pass.
 struct WorkloadController::PodView {
     std::string key;
-    std::string json;
-    std::string ns;
+    uint64_t version{0};
     std::string owner_kind;
     std::string owner_uid;
     std::string node;          // spec.nodeName ("" while unbound)
@@ -57,16 +57,6 @@ static bool pod_ready(const models::JsonValue& pod) {
     return false;
 }
 
-static bool labels_match(const models::JsonValue* selector, const models::JsonValue* labels) {
-    if (!selector || !selector->is_object()) return true;
-    for (const auto& kv : selector->obj_val) {
-        std::string want = kv.second.is_string() ? kv.second.str_val : "";
-        std::string have = labels ? labels->get_string(kv.first, "") : "";
-        if (!labels || !labels->get(kv.first) || have != want) return false;
-    }
-    return true;
-}
-
 WorkloadController::WorkloadController(storage::Store& store, scheduler::Scheduler* scheduler, WorkloadControllerConfig cfg)
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
@@ -75,11 +65,13 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     trigger_.watch("/registry/pods/", [](const storage::WatchEvent& ev) {
         return ev.json.find("\"DaemonSet\"") != std::string::npos || ev.json.find("\"Job\"") != std::string::npos;
     });
-    // Which nodes a DaemonSet runs on: their names and labels
+    // Which nodes a DaemonSet runs on: their names, labels and taints
     trigger_.watch_fields("/registry/nodes/", [](const models::JsonValue& node) {
         const models::JsonValue* meta = node.get("metadata");
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
-        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string()});
+        const auto* spec = node.get("spec");
+        const auto* taints = spec ? spec->get("taints") : nullptr;
+        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), taints ? taints->to_string() : std::string()});
     });
 }
 
@@ -145,24 +137,24 @@ void WorkloadController::record(const std::string& kind, const std::string& api,
     events_.record(ev);
 }
 
-void WorkloadController::delete_pod(const std::string& pod_key, const std::string& pod_json) {
-    // Same semantics as the API's DELETE: graceful when a kubelet owns it
+bool WorkloadController::delete_pod(const PodView& pod) {
+    // Never delete a replacement or overwrite a newer status update.
+    if (!pod.version || pod.terminating) return false;
+    const std::string now = models::now_rfc3339();
+    if (pod.node.empty() || pod.node == "<none>" || pod.phase == "Succeeded" || pod.phase == "Failed" || now.empty())
+        return store_.remove(pod.key, pod.version).ok();
+
+    uint64_t version = 0;
+    std::string json, err;
     models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(pod_json, doc, err) || !doc.is_object()) { store_.remove(pod_key); return; }
-    const models::JsonValue* spec = doc.get("spec");
-    std::string node = spec ? spec->get_string("nodeName", "") : "";
-    models::JsonValue* meta = doc.get_mut("metadata");
-    std::string now = models::now_rfc3339();
-    if (!node.empty() && node != "<none>" && meta && meta->get_string("deletionTimestamp", "").empty() && !now.empty()) {
-        meta->set("deletionTimestamp", jstr(now));
-        meta->set("deletionGracePeriodSeconds", jnum(30));
-        store_.put(pod_key, doc.to_string(), true);
-    } else if (meta && !meta->get_string("deletionTimestamp", "").empty()) {
-        // already terminating; the kubelet finalizes it
-    } else {
-        store_.remove(pod_key);
-    }
+    if (!store_.get_extended(pod.key, json, &version).ok() || version != pod.version ||
+        !models::parse_json(json, doc, err)) return false;
+    auto* meta = doc.get_mut("metadata");
+    const auto* spec = doc.get("spec");
+    if (!meta || !spec) return false;
+    meta->set("deletionTimestamp", jstr(now));
+    meta->set("deletionGracePeriodSeconds", jnum(spec->get_int("terminationGracePeriodSeconds", 30)));
+    return store_.put_extended(pod.key, doc.to_string(), true, true, version).ok();
 }
 
 std::string WorkloadController::create_pod(const std::string& owner_kind, const std::string& owner_api, const std::string& owner_name,
@@ -246,11 +238,12 @@ void WorkloadController::reconcile() {
     passes_.fetch_add(1);
     // Pods a DaemonSet or a Job owns, read in place: only they are parsed and copied
     std::vector<PodView> pods;
-    store_.visit("/registry/pods/", [&pods](const std::string& key, const std::string& json) {
+    bool complete = true;
+    auto read = store_.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
         if (json.find("\"DaemonSet\"") == std::string::npos && json.find("\"Job\"") == std::string::npos) return true;
         models::JsonValue p;
         std::string err;
-        if (!models::parse_json(json, p, err) || !p.is_object()) return true;
+        if (!models::parse_json(json, p, err) || !p.is_object()) { complete = false; return false; }
         const models::JsonValue* meta = p.get("metadata");
         const models::JsonValue* refs = meta ? meta->get("ownerReferences") : nullptr;
         if (!refs || !refs->is_array()) return true;
@@ -261,8 +254,7 @@ void WorkloadController::reconcile() {
         }
         if (v.owner_kind.empty()) return true;
         v.key = key;
-        v.json = json;
-        v.ns = meta->get_string("namespace", "default");
+        v.version = version ? version : std::strtoull(meta->get_string("resourceVersion").c_str(), nullptr, 10);
         v.terminating = !meta->get_string("deletionTimestamp", "").empty();
         const models::JsonValue* spec = p.get("spec");
         v.node = spec ? spec->get_string("nodeName", "") : "";
@@ -278,46 +270,39 @@ void WorkloadController::reconcile() {
         return true;
     });
 
+    if (!read.ok() || !complete) return;
+
+    // Keep only keys between visits. Read one workload at a time, outside
+    // the store lock, and skip garbage collection after an incomplete pass.
     std::set<std::string> live;
-    std::vector<std::string> jsons, keys;
-    store_.list_extended("/registry/daemonsets/", jsons, &keys);
-    // The nodes, for DaemonSets only
-    std::vector<std::string> node_jsons;
-    if (!jsons.empty()) store_.list("/registry/nodes/", node_jsons);
-    for (size_t i = 0; i < jsons.size(); ++i) {
-        osal::Thread::yield();
-        models::JsonValue d;
-        std::string err;
-        if (!models::parse_json(jsons[i], d, err) || !d.is_object()) continue;
-        const models::JsonValue* meta = d.get("metadata");
-        if (meta) live.insert(meta->get_string("uid", ""));
-        reconcile_daemonset(keys[i], jsons[i], node_jsons, pods);
-    }
-    jsons.clear();
-    keys.clear();
-    store_.list_extended("/registry/jobs/", jsons, &keys);
-    for (size_t i = 0; i < jsons.size(); ++i) {
-        osal::Thread::yield();
-        models::JsonValue j;
-        std::string err;
-        if (!models::parse_json(jsons[i], j, err) || !j.is_object()) continue;
-        const models::JsonValue* meta = j.get("metadata");
-        if (meta) live.insert(meta->get_string("uid", ""));
-        reconcile_job(keys[i], jsons[i], pods);
+    for (bool daemon : {true, false}) {
+        std::vector<std::string> keys;
+        if (!store_.visit(daemon ? "/registry/daemonsets/" : "/registry/jobs/", [&](const std::string& key, const std::string&) {
+            keys.push_back(key);
+            return true;
+        }).ok()) return;
+        for (const auto& key : keys) {
+            osal::Thread::yield();
+            std::string json, err;
+            uint64_t version = 0;
+            models::JsonValue obj;
+            if (!store_.get_extended(key, json, &version).ok() || !version ||
+                !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
+            live.insert(obj.get("metadata")->get_string("uid"));
+            if (daemon) reconcile_daemonset(key, obj, version, pods);
+            else reconcile_job(key, obj, version, pods);
+        }
     }
 
-    // Pods whose DaemonSet or Job is gone go with it
     for (const auto& p : pods) {
         if (p.terminating || p.owner_uid.empty() || live.count(p.owner_uid)) continue;
-        delete_pod(p.key, p.json);
+        delete_pod(p);
     }
 }
 
-void WorkloadController::reconcile_daemonset(const std::string& key, const std::string& json, const std::vector<std::string>& node_jsons,
+void WorkloadController::reconcile_daemonset(const std::string& key, models::JsonValue& ds, uint64_t version,
                                              const std::vector<PodView>& pods) {
-    models::JsonValue ds;
     std::string err;
-    if (!models::parse_json(json, ds, err) || !ds.is_object()) return;
     const models::JsonValue* meta = ds.get("metadata");
     const models::JsonValue* spec = ds.get("spec");
     const models::JsonValue* tmpl = spec ? spec->get("template") : nullptr;
@@ -327,18 +312,25 @@ void WorkloadController::reconcile_daemonset(const std::string& key, const std::
     const std::string uid = meta->get_string("uid", "");
     if (name.empty() || uid.empty()) return;
     const models::JsonValue* tspec = tmpl->get("spec");
-    const models::JsonValue* selector = tspec ? tspec->get("nodeSelector") : nullptr;
+    if (!tspec) return;
+    models::JsonValue effective = jobj();
+    if (const auto* t = tspec->get("tolerations")) effective.set("tolerations", *t);
+    models::add_daemon_pod_tolerations(effective);
 
-    // Nodes this DaemonSet should run on
-    std::set<std::string> eligible;
-    for (const auto& nj : node_jsons) {
+    std::set<std::string> eligible, keep_existing;
+    bool complete = true;
+    const auto read = store_.visit("/registry/nodes/", [&](const std::string&, const std::string& json) {
         models::JsonValue n;
-        if (!models::parse_json(nj, n, err) || !n.is_object()) continue;
-        const models::JsonValue* nmeta = n.get("metadata");
-        std::string nname = nmeta ? nmeta->get_string("name", "") : "";
-        if (nname.empty()) continue;
-        if (labels_match(selector, nmeta->get("labels"))) eligible.insert(nname);
-    }
+        if (!models::parse_json(json, n, err) || !n.is_object()) { complete = false; return false; }
+        const auto* nmeta = n.get("metadata");
+        const auto nname = nmeta ? nmeta->get_string("name") : "";
+        if (nname.empty() || !models::matches_node_selector(*tspec, n)) return true;
+        const auto* taint = models::match_taints(effective, n).blocking;
+        if (!taint) eligible.insert(nname);
+        else if (taint->get_string("effect") == "NoSchedule") keep_existing.insert(nname);
+        return true;
+    });
+    if (!read.ok() || !complete) return;
 
     const std::string revision = template_revision(tmpl->to_string());
     std::map<std::string, std::vector<const PodView*>> by_node;
@@ -361,7 +353,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, const std::
         }
         // One pod per node: keep the first, remove duplicates
         for (size_t k = 1; k < it->second.size(); ++k) {
-            delete_pod(it->second[k]->key, it->second[k]->json);
+            if (!delete_pod(*it->second[k])) continue;
             record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete", "Deleted pod: " + it->second[k]->key.substr(it->second[k]->key.rfind('/') + 1), false);
         }
         const PodView* p = it->second.front();
@@ -373,7 +365,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, const std::
         if (eligible.count(entry.first)) continue;
         for (const PodView* p : entry.second) {
             if (!p->node.empty()) ++misscheduled;
-            delete_pod(p->key, p->json);
+            if (keep_existing.count(entry.first) || !delete_pod(*p)) continue;
             record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete", "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1), false);
         }
     }
@@ -398,7 +390,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, const std::
         std::stable_sort(stale.begin(), stale.end(), [](const PodView* a, const PodView* b) { return !a->ready && b->ready; });
         for (const PodView* p : stale) {
             if (p->ready && unavailable >= max_unavailable) break;
-            delete_pod(p->key, p->json);
+            if (!delete_pod(*p)) break;
             record("DaemonSet", "apps/v1", name, ns, uid, "SuccessfulDelete",
                    "Deleted pod: " + p->key.substr(p->key.rfind('/') + 1) + " (template updated)", false);
             if (p->ready) ++unavailable;
@@ -418,14 +410,13 @@ void WorkloadController::reconcile_daemonset(const std::string& key, const std::
     const models::JsonValue* prev = ds.get("status");
     if (!prev || prev->to_string() != status.to_string()) {
         ds.set("status", std::move(status));
-        store_.put(key, ds.to_string(), true);
+        store_.put_extended(key, ds.to_string(), true, true, version);
     }
 }
 
-void WorkloadController::reconcile_job(const std::string& key, const std::string& json, const std::vector<PodView>& pods) {
-    models::JsonValue job;
+void WorkloadController::reconcile_job(const std::string& key, models::JsonValue& job, uint64_t version,
+                                       const std::vector<PodView>& pods) {
     std::string err;
-    if (!models::parse_json(json, job, err) || !job.is_object()) return;
     const models::JsonValue* meta = job.get("metadata");
     const models::JsonValue* spec = job.get("spec");
     const models::JsonValue* tmpl = spec ? spec->get("template") : nullptr;
@@ -490,7 +481,7 @@ void WorkloadController::reconcile_job(const std::string& key, const std::string
         } else if (failed > backoff_limit) {
             add_condition("Failed", "BackoffLimitExceeded", "Job has reached the specified backoff limit");
             record("Job", "batch/v1", name, ns, uid, "BackoffLimitExceeded", "Job has reached the specified backoff limit", true);
-            for (const PodView* p : active) delete_pod(p->key, p->json);
+            for (const PodView* p : active) delete_pod(*p);
             active.clear();
             ready = 0;
             done = true;
@@ -524,7 +515,7 @@ void WorkloadController::reconcile_job(const std::string& key, const std::string
     status.set("failed", jnum(static_cast<double>(failed)));
     if (!prev || prev->to_string() != status.to_string()) {
         job.set("status", std::move(status));
-        store_.put(key, job.to_string(), true);
+        store_.put_extended(key, job.to_string(), true, true, version);
     }
 }
 
