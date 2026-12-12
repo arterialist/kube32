@@ -7,29 +7,116 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
-#include <algorithm>
+#include <initializer_list>
 
 namespace kube32::api {
 
 namespace {
-// The labels of a row's object, as kubectl reads them for --show-labels and
-// -L: ,"labels":{...} inside the PartialObjectMetadata's metadata
-bool write_labels(ChunkedStreamWriter& w, const std::map<std::string, std::string>& labels) {
-    if (labels.empty()) return true;
-    if (!w.write(",\"labels\":{")) return false;
-    bool first = true;
-    for (const auto& kv : labels) {
-        if (!w.write(first ? "\"" : ",\"") || !w.write_escaped_json(kv.first.c_str()) || !w.write("\":\"") ||
-            !w.write_escaped_json(kv.second.c_str()) || !w.write("\"")) {
-            return false;
-        }
-        first = false;
-    }
+// Keep column definitions as data in flash. Both the buffered (TLS, pages,
+// watches) and socket paths use this table and the same row printers.
+struct Column {
+    const char* name;
+    bool wide;
+    constexpr Column(const char* n = nullptr, bool w = false) : name(n), wide(w) {}
+};
+
+struct Table {
+    std::string_view kind;
+    Column columns[11];
+};
+
+constexpr Table kNodes{"Node", {"NAME", "STATUS", "ROLES", "AGE", "VERSION", {"INTERNAL-IP", true}, {"EXTERNAL-IP", true},
+                                 {"OS-IMAGE", true}, {"KERNEL-VERSION", true}, {"CONTAINER-RUNTIME", true}}};
+constexpr Table kPods{"Pod", {"NAME", "READY", "STATUS", "RESTARTS", "AGE", {"IP", true}, {"NODE", true},
+                               {"NOMINATED NODE", true}, {"READINESS GATES", true}}};
+constexpr Table kDeployments{"Deployment", {"NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE", {"CONTAINERS", true},
+                                             {"IMAGES", true}, {"SELECTOR", true}}};
+
+constexpr Table kGeneric[] = {
+    {"Event", {"LAST SEEN", "TYPE", "REASON", "OBJECT", {"SUBOBJECT", true}, {"SOURCE", true}, "MESSAGE", {"FIRST SEEN", true}, {"COUNT", true}, {"NAME", true}}},
+    {"Namespace", {"NAME", "STATUS", "AGE"}},
+    {"Service", {"NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE", {"SELECTOR", true}}},
+    {"ConfigMap", {"NAME", "DATA", "AGE"}},
+    {"Secret", {"NAME", "TYPE", "DATA", "AGE"}},
+    {"Lease", {"NAME", "HOLDER", "AGE"}},
+    {"Ingress", {"NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"}},
+    {"NetworkPolicy", {"NAME", "POD-SELECTOR", "AGE"}},
+    {"Endpoints", {"NAME", "ENDPOINTS", "AGE"}},
+    {"EndpointSlice", {"NAME", "ADDRESSTYPE", "PORTS", "ENDPOINTS", "AGE"}},
+    {"FirmwareRollout", {"NAME", "VERSION", "IMAGE", "PHASE", "NODE", "UPDATED", "AGE", {"MESSAGE", true}}},
+    {"Device", {"NAME", "DRIVER", "NODE", "ADDRESS", "PHASE", "AGE", {"CHIP", true}, {"POD", true}, {"ACTIVATION", true}, {"MESSAGE", true}}},
+    {"Checkpoint", {"NAME", "POD", "ACTION", "PHASE", "NODE", "SIZE", "AGE", {"TARGET", true}, {"NEW POD", true}, {"MESSAGE", true}}},
+    {"PodDisruptionBudget", {"NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"}},
+    {"Job", {"NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
+    {"DaemonSet", {"NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "NODE SELECTOR", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
+    {"PersistentVolumeClaim", {"NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "AGE", {"NODE", true}}},
+    {"CronJob", {"NAME", "SCHEDULE", "TIMEZONE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
+};
+
+const Table* generic_table(std::string_view kind) {
+    for (const auto& table : kGeneric) if (kind == table.kind) return &table;
+    return nullptr;
+}
+
+bool write_metadata(ChunkedStreamWriter& w, const ListMetadata& meta) {
+    if (!w.write("\"metadata\":{\"resourceVersion\":\"") || !w.write_uint(meta.version) || !w.write("\"")) return false;
+    if (!meta.continue_token.empty() && (!w.write(",\"continue\":\"") || !w.write_escaped_json(meta.continue_token) ||
+        !w.write("\",\"remainingItemCount\":") || !w.write_uint(meta.remaining))) return false;
     return w.write("}");
 }
-} // namespace
 
-static std::string labels_field(const std::map<std::string, std::string>& labels);
+bool write_header(ChunkedStreamWriter& w, const Table& table, const ListMetadata& rv) {
+    if (!w.write("{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",") ||
+        !write_metadata(w, rv) || !w.write(",\"columnDefinitions\":[")) return false;
+    bool first = true;
+    for (const auto& col : table.columns) {
+        if (!col.name) break;
+        if ((!first && !w.write(",")) || !w.write("{\"name\":\"") || !w.write(col.name) ||
+            !w.write("\",\"type\":\"string\",\"priority\":") || !w.write(col.wide ? "1}" : "0}")) return false;
+        first = false;
+    }
+    return w.write("],\"rows\":[");
+}
+
+bool quoted(ChunkedStreamWriter& w, std::string_view value) {
+    return w.write("\"") && w.write_escaped_json(value) && w.write("\"");
+}
+
+template<class Cells>
+bool write_cells(ChunkedStreamWriter& w, bool first, const Cells& cells, std::string_view name, std::string_view ns) {
+    if ((!first && !w.write(",")) || !w.write("{\"cells\":[")) return false;
+    bool first_cell = true;
+    for (const auto& cell : cells) {
+        if ((!first_cell && !w.write(",")) || !quoted(w, cell)) return false;
+        first_cell = false;
+    }
+    if (!w.write("],\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":") ||
+        !quoted(w, name)) return false;
+    return ns.empty() || (w.write(",\"namespace\":") && quoted(w, ns));
+}
+
+bool write_row(ChunkedStreamWriter& w, bool first, std::initializer_list<std::string_view> cells,
+               std::string_view name, std::string_view ns, const std::map<std::string, std::string>& labels) {
+    if (!write_cells(w, first, cells, name, ns)) return false;
+    if (!labels.empty()) {
+        if (!w.write(",\"labels\":{")) return false;
+        bool first_label = true;
+        for (const auto& kv : labels) {
+            if ((!first_label && !w.write(",")) || !quoted(w, kv.first) ||
+                !w.write(":") || !quoted(w, kv.second)) return false;
+            first_label = false;
+        }
+        if (!w.write("}")) return false;
+    }
+    osal::Thread::yield();
+    return w.write("}}}");
+}
+
+std::string_view shown(const std::string& value, std::string_view fallback = "<none>") {
+    return value.empty() ? fallback : std::string_view(value);
+}
+
+} // namespace
 
 void TableSerializer::format_age(uint64_t duration_sec, char* out_buf, size_t out_buf_len) {
     if (out_buf_len == 0) return;
@@ -46,207 +133,44 @@ void TableSerializer::format_age(uint64_t duration_sec, char* out_buf, size_t ou
     }
 }
 
-bool TableSerializer::write_table_header(ChunkedStreamWriter& writer, ResourceKind kind, uint64_t resource_version) {
-    if (!writer.write("{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"")) return false;
-    if (!writer.write_uint(resource_version)) return false;
-    if (!writer.write("\"},\"columnDefinitions\":[")) return false;
-
+bool TableSerializer::write_table_header(ChunkedStreamWriter& writer, ResourceKind kind, const ListMetadata& resource_version) {
     switch (kind) {
-        case ResourceKind::Node:
-            if (!writer.write(
-                "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"STATUS\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"ROLES\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"VERSION\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"INTERNAL-IP\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"EXTERNAL-IP\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"OS-IMAGE\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"KERNEL-VERSION\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"CONTAINER-RUNTIME\",\"type\":\"string\",\"priority\":1}"
-            )) return false;
-            break;
-
-        case ResourceKind::Pod:
-            if (!writer.write(
-                "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"READY\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"STATUS\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"RESTARTS\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"IP\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"NODE\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"NOMINATED NODE\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"READINESS GATES\",\"type\":\"string\",\"priority\":1}"
-            )) return false;
-            break;
-
-        case ResourceKind::Deployment:
-            if (!writer.write(
-                "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"READY\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"UP-TO-DATE\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"AVAILABLE\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                "{\"name\":\"CONTAINERS\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"IMAGES\",\"type\":\"string\",\"priority\":1},"
-                "{\"name\":\"SELECTOR\",\"type\":\"string\",\"priority\":1}"
-            )) return false;
-            break;
+        case ResourceKind::Node: return write_header(writer, kNodes, resource_version);
+        case ResourceKind::Pod: return write_header(writer, kPods, resource_version);
+        case ResourceKind::Deployment: return write_header(writer, kDeployments, resource_version);
     }
-
-    if (!writer.write("],\"rows\":[")) return false;
-    return true;
+    return false;
 }
 
 bool TableSerializer::write_node_row(ChunkedStreamWriter& writer, const models::KubeNode& node, bool is_first) {
-    if (!is_first && !writer.write(",")) return false;
-
-    if (!writer.write("{\"cells\":[\"")) return false;
-    // 0: NAME
-    if (!writer.write_escaped_json(node.name.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 1: STATUS
-    if (!writer.write(node.is_ready ? "Ready" : "NotReady")) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 2: ROLES
-    if (!writer.write(node.roles.empty() ? "<none>" : node.roles.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 3: AGE
-    char age_buf[16];
-    format_age(node.age_seconds, age_buf, sizeof(age_buf));
-    if (!writer.write(age_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 4: VERSION
-    if (!writer.write(node.version.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 5: INTERNAL-IP
-    if (!writer.write(node.internal_ip.empty() ? "<none>" : node.internal_ip.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 6: EXTERNAL-IP
-    if (!writer.write(node.external_ip.empty() ? "<none>" : node.external_ip.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 7: OS-IMAGE
-    if (!writer.write(node.os_image.empty() ? "<unknown>" : node.os_image.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 8: KERNEL-VERSION
-    if (!writer.write(node.kernel_version.empty() ? "<unknown>" : node.kernel_version.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 9: CONTAINER-RUNTIME
-    if (!writer.write(node.container_runtime.empty() ? "<unknown>" : node.container_runtime.c_str())) return false;
-    if (!writer.write("\"],\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"")) return false;
-    if (!writer.write_escaped_json(node.name.c_str())) return false;
-    if (!writer.write("\"") || !write_labels(writer, node.labels) || !writer.write("}}}")) return false;
-
-    osal::Thread::yield();
-    return true;
+    char age[16];
+    format_age(node.age_seconds, age, sizeof(age));
+    return write_row(writer, is_first,
+                     {node.name, node.is_ready ? "Ready" : "NotReady", shown(node.roles), age, node.version,
+                      shown(node.internal_ip), shown(node.external_ip), shown(node.os_image, "<unknown>"),
+                      shown(node.kernel_version, "<unknown>"), shown(node.container_runtime, "<unknown>")},
+                     node.name, {}, node.labels);
 }
 
 bool TableSerializer::write_pod_row(ChunkedStreamWriter& writer, const models::KubePod& pod, bool is_first) {
-    if (!is_first && !writer.write(",")) return false;
-
-    if (!writer.write("{\"cells\":[\"")) return false;
-    // 0: NAME
-    if (!writer.write_escaped_json(pod.name.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 1: READY
-    char ready_buf[22];
-    snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, pod.ready_containers, pod.total_containers);
-    if (!writer.write(ready_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 2: STATUS
-    if (!writer.write(pod.status.empty() ? "Pending" : pod.status.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 3: RESTARTS
-    char restart_buf[16];
-    snprintf(restart_buf, sizeof(restart_buf), "%" PRIu32, pod.restart_count);
-    if (!writer.write(restart_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 4: AGE
-    char age_buf[16];
-    format_age(pod.age_seconds, age_buf, sizeof(age_buf));
-    if (!writer.write(age_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 5: IP
-    if (!writer.write(pod.ip.empty() ? "<none>" : pod.ip.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 6: NODE
-    if (!writer.write(pod.node_name.empty() ? "<none>" : pod.node_name.c_str())) return false;
-    if (!writer.write("\",\"<none>\",\"<none>\"],\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"")) return false;
-    if (!writer.write_escaped_json(pod.name.c_str())) return false;
-    if (!writer.write("\",\"namespace\":\"")) return false;
-    if (!writer.write_escaped_json(pod.namespace_name.c_str())) return false;
-    if (!writer.write("\"") || !write_labels(writer, pod.labels) || !writer.write("}}}")) return false;
-
-    osal::Thread::yield();
-    return true;
+    char age[16], ready[22], restarts[16];
+    format_age(pod.age_seconds, age, sizeof(age));
+    snprintf(ready, sizeof(ready), "%" PRIu32 "/%" PRIu32, pod.ready_containers, pod.total_containers);
+    snprintf(restarts, sizeof(restarts), "%" PRIu32, pod.restart_count);
+    return write_row(writer, is_first,
+                     {pod.name, ready, shown(pod.status, "Pending"), restarts, age, shown(pod.ip), shown(pod.node_name),
+                      "<none>", "<none>"}, pod.name, pod.namespace_name, pod.labels);
 }
 
 bool TableSerializer::write_deployment_row(ChunkedStreamWriter& writer, const models::KubeDeployment& deploy, bool is_first) {
-    if (!is_first && !writer.write(",")) return false;
-
-    if (!writer.write("{\"cells\":[\"")) return false;
-    // 0: NAME
-    if (!writer.write_escaped_json(deploy.name.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 1: READY
-    char ready_buf[22];
-    snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, deploy.ready_replicas, deploy.replicas);
-    if (!writer.write(ready_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 2: UP-TO-DATE
-    char uptodate_buf[16];
-    snprintf(uptodate_buf, sizeof(uptodate_buf), "%" PRIu32, deploy.updated_replicas);
-    if (!writer.write(uptodate_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 3: AVAILABLE
-    char avail_buf[16];
-    snprintf(avail_buf, sizeof(avail_buf), "%" PRIu32, deploy.available_replicas);
-    if (!writer.write(avail_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 4: AGE
-    char age_buf[16];
-    format_age(deploy.age_seconds, age_buf, sizeof(age_buf));
-    if (!writer.write(age_buf)) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 5: CONTAINERS
-    if (!writer.write(deploy.containers.empty() ? "app" : deploy.containers.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 6: IMAGES
-    if (!writer.write(deploy.images.empty() ? "wasm://app" : deploy.images.c_str())) return false;
-    if (!writer.write("\",\"")) return false;
-
-    // 7: SELECTOR
-    if (!writer.write(deploy.selector.empty() ? "app=test" : deploy.selector.c_str())) return false;
-    if (!writer.write("\"],\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"")) return false;
-    if (!writer.write_escaped_json(deploy.name.c_str())) return false;
-    if (!writer.write("\",\"namespace\":\"")) return false;
-    if (!writer.write_escaped_json(deploy.namespace_name.c_str())) return false;
-    if (!writer.write("\"}}}")) return false;
-
-    osal::Thread::yield();
-    return true;
+    char age[16], ready[22], updated[16], available[16];
+    format_age(deploy.age_seconds, age, sizeof(age));
+    snprintf(ready, sizeof(ready), "%" PRIu32 "/%" PRIu32, deploy.ready_replicas, deploy.replicas);
+    snprintf(updated, sizeof(updated), "%" PRIu32, deploy.updated_replicas);
+    snprintf(available, sizeof(available), "%" PRIu32, deploy.available_replicas);
+    return write_row(writer, is_first,
+                     {deploy.name, ready, updated, available, age, shown(deploy.containers), shown(deploy.images),
+                      shown(deploy.selector)}, deploy.name, deploy.namespace_name, deploy.labels);
 }
 
 bool TableSerializer::write_table_footer(ChunkedStreamWriter& writer) {
@@ -256,7 +180,7 @@ bool TableSerializer::write_table_footer(ChunkedStreamWriter& writer) {
 
 bool TableSerializer::serialize_nodes_table(ChunkedStreamWriter& writer,
                                            const std::vector<models::KubeNode>& nodes,
-                                           uint64_t resource_version) {
+                                           const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Node, resource_version)) return false;
 
@@ -269,7 +193,7 @@ bool TableSerializer::serialize_nodes_table(ChunkedStreamWriter& writer,
 
 bool TableSerializer::serialize_pods_table(ChunkedStreamWriter& writer,
                                           const std::vector<models::KubePod>& pods,
-                                          uint64_t resource_version) {
+                                          const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Pod, resource_version)) return false;
 
@@ -282,7 +206,7 @@ bool TableSerializer::serialize_pods_table(ChunkedStreamWriter& writer,
 
 bool TableSerializer::serialize_deployments_table(ChunkedStreamWriter& writer,
                                                  const std::vector<models::KubeDeployment>& deployments,
-                                                 uint64_t resource_version) {
+                                                 const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Deployment, resource_version)) return false;
 
@@ -295,7 +219,7 @@ bool TableSerializer::serialize_deployments_table(ChunkedStreamWriter& writer,
 
 bool TableSerializer::serialize_nodes_table_from_json(ChunkedStreamWriter& writer,
                                                      const std::vector<std::string>& node_jsons,
-                                                     uint64_t resource_version) {
+                                                     const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Node, resource_version)) return false;
 
@@ -309,7 +233,7 @@ bool TableSerializer::serialize_nodes_table_from_json(ChunkedStreamWriter& write
 
 bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer,
                                                     const std::vector<std::string>& pod_jsons,
-                                                    uint64_t resource_version) {
+                                                    const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Pod, resource_version)) return false;
 
@@ -323,7 +247,7 @@ bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer
 
 bool TableSerializer::serialize_deployments_table_from_json(ChunkedStreamWriter& writer,
                                                            const std::vector<std::string>& deployment_jsons,
-                                                           uint64_t resource_version) {
+                                                           const ListMetadata& resource_version) {
     if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io")) return false;
     if (!write_table_header(writer, ResourceKind::Deployment, resource_version)) return false;
 
@@ -335,283 +259,85 @@ bool TableSerializer::serialize_deployments_table_from_json(ChunkedStreamWriter&
     return write_table_footer(writer);
 }
 
-bool TableSerializer::serialize_nodes_list_from_json(ChunkedStreamWriter& writer,
-                                                    const std::vector<std::string>& node_jsons,
-                                                    uint64_t resource_version) {
-    if (!writer.send_headers("application/json")) return false;
-    if (!writer.write("{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"")) return false;
-    if (!writer.write_uint(resource_version)) return false;
-    if (!writer.write("\"},\"items\":[")) return false;
-
-    for (size_t i = 0; i < node_jsons.size(); ++i) {
-        if (i > 0 && !writer.write(",")) return false;
-        if (!writer.write(node_jsons[i].c_str(), node_jsons[i].size())) return false;
+bool TableSerializer::serialize_list(ChunkedStreamWriter& writer, std::string_view list_kind, std::string_view api_version,
+                                     const std::vector<std::string>& jsons, const ListMetadata& meta) {
+    if (!writer.send_headers("application/json") || !writer.write("{\"kind\":") || !quoted(writer, list_kind) ||
+        !writer.write(",\"apiVersion\":") || !quoted(writer, api_version) || !writer.write(",") ||
+        !write_metadata(writer, meta) || !writer.write(",\"items\":[")) return false;
+    bool first = true;
+    for (const auto& json : jsons) {
+        if ((!first && !writer.write(",")) || !writer.write(json)) return false;
+        first = false;
         osal::Thread::yield();
     }
-
-    if (!writer.write("]}")) return false;
-    return writer.finish();
+    return writer.write("]}") && writer.finish();
 }
 
-bool TableSerializer::serialize_pods_list_from_json(ChunkedStreamWriter& writer,
-                                                   const std::vector<std::string>& pod_jsons,
-                                                   uint64_t resource_version) {
-    if (!writer.send_headers("application/json")) return false;
-    if (!writer.write("{\"kind\":\"PodList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"")) return false;
-    if (!writer.write_uint(resource_version)) return false;
-    if (!writer.write("\"},\"items\":[")) return false;
-
-    for (size_t i = 0; i < pod_jsons.size(); ++i) {
-        if (i > 0 && !writer.write(",")) return false;
-        if (!writer.write(pod_jsons[i].c_str(), pod_jsons[i].size())) return false;
-        osal::Thread::yield();
-    }
-
-    if (!writer.write("]}")) return false;
-    return writer.finish();
+bool TableSerializer::serialize_nodes_list_from_json(ChunkedStreamWriter& writer, const std::vector<std::string>& jsons,
+                                                            const ListMetadata& rv) {
+    return serialize_list(writer, "NodeList", "v1", jsons, rv);
 }
 
-bool TableSerializer::serialize_deployments_list_from_json(ChunkedStreamWriter& writer,
-                                                          const std::vector<std::string>& deployment_jsons,
-                                                          uint64_t resource_version) {
-    if (!writer.send_headers("application/json")) return false;
-    if (!writer.write("{\"kind\":\"DeploymentList\",\"apiVersion\":\"apps/v1\",\"metadata\":{\"resourceVersion\":\"")) return false;
-    if (!writer.write_uint(resource_version)) return false;
-    if (!writer.write("\"},\"items\":[")) return false;
-
-    for (size_t i = 0; i < deployment_jsons.size(); ++i) {
-        if (i > 0 && !writer.write(",")) return false;
-        if (!writer.write(deployment_jsons[i].c_str(), deployment_jsons[i].size())) return false;
-        osal::Thread::yield();
-    }
-
-    if (!writer.write("]}")) return false;
-    return writer.finish();
+bool TableSerializer::serialize_pods_list_from_json(ChunkedStreamWriter& writer, const std::vector<std::string>& jsons,
+                                                            const ListMetadata& rv) {
+    return serialize_list(writer, "PodList", "v1", jsons, rv);
 }
 
-// In-memory string sinks for synchronous responses
-class StringSink : public ISink {
-public:
-    explicit StringSink(std::string& str) : str_(str) {}
-    bool write(const void* data, size_t len) override {
-        str_.append(static_cast<const char*>(data), len);
-        return true;
-    }
-private:
-    std::string& str_;
-};
-
-std::string TableSerializer::build_nodes_table_json(const std::vector<std::string>& node_jsons, uint64_t resource_version) {
-    std::string clean = "{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"" + 
-                        std::to_string(resource_version) + "\"},\"columnDefinitions\":["
-                        "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"STATUS\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"ROLES\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"VERSION\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"INTERNAL-IP\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"EXTERNAL-IP\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"OS-IMAGE\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"KERNEL-VERSION\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"CONTAINER-RUNTIME\",\"type\":\"string\",\"priority\":1}"
-                        "],\"rows\":[";
-    for (size_t i = 0; i < node_jsons.size(); ++i) {
-        if (i > 0) clean += ",";
-        models::KubeNode node = models::parse_node_manifest(node_jsons[i]);
-        char age_buf[16];
-        format_age(node.age_seconds, age_buf, sizeof(age_buf));
-        clean += "{\"cells\":[\"" + node.name + "\",\"" + (node.is_ready ? "Ready" : "NotReady") + "\",\"" +
-                 (node.roles.empty() ? "worker" : node.roles) + "\",\"" + age_buf + "\",\"" +
-                 node.version + "\",\"" +
-                 (node.internal_ip.empty() ? "<none>" : node.internal_ip) + "\",\"" +
-                 (node.external_ip.empty() ? "<none>" : node.external_ip) + "\",\"" +
-                 (node.os_image.empty() ? "<unknown>" : node.os_image) + "\",\"" +
-                 (node.kernel_version.empty() ? "<unknown>" : node.kernel_version) + "\",\"" +
-                 (node.container_runtime.empty() ? "<unknown>" : node.container_runtime) + "\"],"
-                 "\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"" +
-                 node.name + "\"" + labels_field(node.labels) + "}}}";
-    }
-    clean += "]}";
-    return clean;
+bool TableSerializer::serialize_deployments_list_from_json(ChunkedStreamWriter& writer, const std::vector<std::string>& jsons,
+                                                            const ListMetadata& rv) {
+    return serialize_list(writer, "DeploymentList", "apps/v1", jsons, rv);
 }
 
-std::string TableSerializer::build_pods_table_json(const std::vector<std::string>& pod_jsons, uint64_t resource_version) {
-    std::string clean = "{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"" +
-                        std::to_string(resource_version) + "\"},\"columnDefinitions\":["
-                        "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"READY\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"STATUS\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"RESTARTS\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"IP\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"NODE\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"NOMINATED NODE\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"READINESS GATES\",\"type\":\"string\",\"priority\":1}"
-                        "],\"rows\":[";
-    for (size_t i = 0; i < pod_jsons.size(); ++i) {
-        if (i > 0) clean += ",";
-        models::KubePod pod = models::parse_pod_manifest(pod_jsons[i]);
-        char age_buf[16];
-        format_age(pod.age_seconds, age_buf, sizeof(age_buf));
-        char ready_buf[22];
-        snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, pod.ready_containers, pod.total_containers);
-        clean += "{\"cells\":[\"" + pod.name + "\",\"" + ready_buf + "\",\"" +
-                 pod.status + "\",\"" + std::to_string(pod.restart_count) + "\",\"" +
-                 age_buf + "\",\"" + (pod.ip.empty() ? "<none>" : pod.ip) + "\",\"" +
-                 (pod.node_name.empty() ? "<none>" : pod.node_name) + "\",\"<none>\",\"<none>\"],"
-                 "\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"" +
-                 pod.name + "\",\"namespace\":\"" + pod.namespace_name + "\"" + labels_field(pod.labels) + "}}}";
-    }
-    clean += "]}";
-    return clean;
-}
-
-std::string TableSerializer::build_deployments_table_json(const std::vector<std::string>& deployment_jsons, uint64_t resource_version) {
-    std::string clean = "{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"" +
-                        std::to_string(resource_version) + "\"},\"columnDefinitions\":["
-                        "{\"name\":\"NAME\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"READY\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"UP-TO-DATE\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"AVAILABLE\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"AGE\",\"type\":\"string\",\"priority\":0},"
-                        "{\"name\":\"CONTAINERS\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"IMAGES\",\"type\":\"string\",\"priority\":1},"
-                        "{\"name\":\"SELECTOR\",\"type\":\"string\",\"priority\":1}"
-                        "],\"rows\":[";
-    for (size_t i = 0; i < deployment_jsons.size(); ++i) {
-        if (i > 0) clean += ",";
-        models::KubeDeployment deploy = models::parse_deployment_manifest(deployment_jsons[i]);
-        char age_buf[16];
-        format_age(deploy.age_seconds, age_buf, sizeof(age_buf));
-        char ready_buf[22];
-        snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, deploy.ready_replicas, deploy.replicas);
-        clean += "{\"cells\":[\"" + deploy.name + "\",\"" + ready_buf + "\",\"" +
-                 std::to_string(deploy.updated_replicas) + "\",\"" +
-                 std::to_string(deploy.available_replicas) + "\",\"" +
-                 age_buf + "\",\"" + deploy.containers + "\",\"" +
-                 deploy.images + "\",\"" + deploy.selector + "\"],"
-                 "\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":\"" +
-                 deploy.name + "\",\"namespace\":\"" + deploy.namespace_name + "\"}}}";
-    }
-    clean += "]}";
-    return clean;
-}
-
-std::string TableSerializer::build_nodes_list_json(const std::vector<std::string>& node_jsons, uint64_t resource_version) {
-    std::string out = "{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"" +
-                      std::to_string(resource_version) + "\"},\"items\":[";
-    for (size_t i = 0; i < node_jsons.size(); ++i) {
-        if (i > 0) out += ",";
-        out += node_jsons[i];
-    }
-    out += "]}";
+std::string TableSerializer::build_nodes_table_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_nodes_table_from_json(writer, jsons, rv);
     return out;
 }
 
-std::string TableSerializer::build_pods_list_json(const std::vector<std::string>& pod_jsons, uint64_t resource_version) {
-    std::string out = "{\"kind\":\"PodList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"" +
-                      std::to_string(resource_version) + "\"},\"items\":[";
-    for (size_t i = 0; i < pod_jsons.size(); ++i) {
-        if (i > 0) out += ",";
-        out += pod_jsons[i];
-    }
-    out += "]}";
+std::string TableSerializer::build_pods_table_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_pods_table_from_json(writer, jsons, rv);
     return out;
 }
 
-std::string TableSerializer::build_deployments_list_json(const std::vector<std::string>& deployment_jsons, uint64_t resource_version) {
-    std::string out = "{\"kind\":\"DeploymentList\",\"apiVersion\":\"apps/v1\",\"metadata\":{\"resourceVersion\":\"" +
-                      std::to_string(resource_version) + "\"},\"items\":[";
-    for (size_t i = 0; i < deployment_jsons.size(); ++i) {
-        if (i > 0) out += ",";
-        out += deployment_jsons[i];
-    }
-    out += "]}";
+std::string TableSerializer::build_deployments_table_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_deployments_table_from_json(writer, jsons, rv);
     return out;
 }
 
+std::string TableSerializer::build_nodes_list_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_nodes_list_from_json(writer, jsons, rv);
+    return out;
+}
 
-// =============================================================================
-// Generic Tables (Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy)
-// =============================================================================
+std::string TableSerializer::build_pods_list_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_pods_list_from_json(writer, jsons, rv);
+    return out;
+}
+
+std::string TableSerializer::build_deployments_list_json(const std::vector<std::string>& jsons, const ListMetadata& rv) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_deployments_list_from_json(writer, jsons, rv);
+    return out;
+}
+
 std::string TableSerializer::format_age(uint64_t duration_sec) {
     char buf[16];
     format_age(duration_sec, buf, sizeof(buf));
     return buf;
 }
 
-static std::string json_cell(const std::string& v) {
-    std::string out = "\"";
-    for (char c : v) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", static_cast<unsigned char>(c)); out += b; }
-                else out += c;
-        }
-    }
-    out += "\"";
-    return out;
-}
-
-// ,"labels":{...} for a row's PartialObjectMetadata (kubectl --show-labels, -L)
-static std::string labels_field(const std::map<std::string, std::string>& labels) {
-    if (labels.empty()) return std::string();
-    std::string out = ",\"labels\":{";
-    bool first = true;
-    for (const auto& kv : labels) {
-        if (!first) out += ",";
-        first = false;
-        out += json_cell(kv.first) + ":" + json_cell(kv.second);
-    }
-    return out + "}";
-}
-
-static std::string col(const char* name, int priority) {
-    return std::string("{\"name\":\"") + name + "\",\"type\":\"string\",\"priority\":" + std::to_string(priority) + "}";
-}
-
-// A LabelSelector as kubectl prints it (metav1.FormatLabelSelector):
-// requirements sorted by key, "k=v", "k in (a,b)", "k notin (a,b)", "k", "!k"
-static std::string format_label_selector(const models::JsonValue* sel) {
-    std::vector<std::pair<std::string, std::string>> parts;
-    if (sel && sel->is_object()) {
-        if (const models::JsonValue* ml = sel->get("matchLabels"); ml && ml->is_object()) {
-            for (const auto& kv : ml->obj_val) parts.emplace_back(kv.first, kv.first + "=" + (kv.second.is_string() ? kv.second.str_val : ""));
-        }
-        if (const models::JsonValue* me = sel->get("matchExpressions"); me && me->is_array()) {
-            for (const auto& e : me->arr_val) {
-                const std::string key = e.get_string("key", "");
-                const std::string op = e.get_string("operator", "");
-                std::vector<std::string> values;
-                if (const models::JsonValue* v = e.get("values"); v && v->is_array()) {
-                    for (const auto& s : v->arr_val) if (s.is_string()) values.push_back(s.str_val);
-                }
-                std::sort(values.begin(), values.end());
-                std::string list;
-                for (const auto& v : values) list += (list.empty() ? "" : ",") + v;
-                if (op == "In") parts.emplace_back(key, key + " in (" + list + ")");
-                else if (op == "NotIn") parts.emplace_back(key, key + " notin (" + list + ")");
-                else if (op == "Exists") parts.emplace_back(key, key);
-                else if (op == "DoesNotExist") parts.emplace_back(key, "!" + key);
-            }
-        }
-    }
-    std::stable_sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::string out;
-    for (const auto& p : parts) out += (out.empty() ? "" : ",") + p.second;
-    return out.empty() ? "<none>" : out;
-}
-
 bool TableSerializer::has_generic_table(std::string_view kind) {
-    return kind == "Event" || kind == "Namespace" || kind == "Service" || kind == "ConfigMap" || kind == "Secret" || kind == "Lease" ||
-           kind == "Ingress" || kind == "NetworkPolicy" || kind == "Endpoints" || kind == "EndpointSlice" || kind == "FirmwareRollout" ||
-           kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget" || kind == "Job" || kind == "DaemonSet" ||
-           kind == "PersistentVolumeClaim" || kind == "CronJob";
+    return generic_table(kind) != nullptr;
 }
 
 static void workload_cells(std::vector<std::string>& cells, std::string_view kind, const models::JsonValue& doc,
@@ -680,72 +406,28 @@ static void workload_cells(std::vector<std::string>& cells, std::string_view kin
     }
     cells.push_back(std::move(containers));
     cells.push_back(std::move(images));
-    cells.push_back(format_label_selector(workload ? workload->get("selector") : nullptr));
+    cells.push_back(models::format_label_selector(workload ? workload->get("selector") : nullptr));
 }
 
-std::string TableSerializer::build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons, uint64_t resource_version) {
-    std::string out = "{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"" +
-                      std::to_string(resource_version) + "\"},\"columnDefinitions\":[";
-    if (kind == "Event") {
-        out += col("LAST SEEN", 0) + "," + col("TYPE", 0) + "," + col("REASON", 0) + "," + col("OBJECT", 0) + "," +
-               col("SUBOBJECT", 1) + "," + col("SOURCE", 1) + "," + col("MESSAGE", 0) + "," + col("FIRST SEEN", 1) + "," +
-               col("COUNT", 1) + "," + col("NAME", 1);
-    } else if (kind == "Namespace") {
-        out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("AGE", 0);
-    } else if (kind == "Service") {
-        out += col("NAME", 0) + "," + col("TYPE", 0) + "," + col("CLUSTER-IP", 0) + "," + col("EXTERNAL-IP", 0) + "," +
-               col("PORT(S)", 0) + "," + col("AGE", 0) + "," + col("SELECTOR", 1);
-    } else if (kind == "ConfigMap") {
-        out += col("NAME", 0) + "," + col("DATA", 0) + "," + col("AGE", 0);
-    } else if (kind == "PersistentVolumeClaim") {
-        out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("VOLUME", 0) + "," + col("CAPACITY", 0) + "," +
-               col("ACCESS MODES", 0) + "," + col("STORAGECLASS", 0) + "," + col("AGE", 0) + "," + col("NODE", 1);
-    } else if (kind == "Secret") {
-        out += col("NAME", 0) + "," + col("TYPE", 0) + "," + col("DATA", 0) + "," + col("AGE", 0);
-    } else if (kind == "Lease") {
-        out += col("NAME", 0) + "," + col("HOLDER", 0) + "," + col("AGE", 0);
-    } else if (kind == "Ingress") {
-        out += col("NAME", 0) + "," + col("CLASS", 0) + "," + col("HOSTS", 0) + "," + col("ADDRESS", 0) + "," +
-               col("PORTS", 0) + "," + col("AGE", 0);
-    } else if (kind == "NetworkPolicy") {
-        out += col("NAME", 0) + "," + col("POD-SELECTOR", 0) + "," + col("AGE", 0);
-    } else if (kind == "Job" || kind == "DaemonSet" || kind == "CronJob") {
-        if (kind == "CronJob") {
-            out += col("NAME", 0) + "," + col("SCHEDULE", 0) + "," + col("TIMEZONE", 0) + "," + col("SUSPEND", 0) + "," +
-                   col("ACTIVE", 0) + "," + col("LAST SCHEDULE", 0) + "," + col("AGE", 0);
-        } else if (kind == "Job") {
-            out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("COMPLETIONS", 0) + "," + col("DURATION", 0) + "," + col("AGE", 0);
-        } else {
-            out += col("NAME", 0) + "," + col("DESIRED", 0) + "," + col("CURRENT", 0) + "," + col("READY", 0) + "," +
-                   col("UP-TO-DATE", 0) + "," + col("AVAILABLE", 0) + "," + col("NODE SELECTOR", 0) + "," + col("AGE", 0);
-        }
-        out += "," + col("CONTAINERS", 1) + "," + col("IMAGES", 1) + "," + col("SELECTOR", 1);
-    } else if (kind == "PodDisruptionBudget") {
-        out += col("NAME", 0) + "," + col("MIN AVAILABLE", 0) + "," + col("MAX UNAVAILABLE", 0) + "," +
-               col("ALLOWED DISRUPTIONS", 0) + "," + col("AGE", 0);
-    } else if (kind == "Endpoints") {
-        out += col("NAME", 0) + "," + col("ENDPOINTS", 0) + "," + col("AGE", 0);
-    } else if (kind == "EndpointSlice") {
-        out += col("NAME", 0) + "," + col("ADDRESSTYPE", 0) + "," + col("PORTS", 0) + "," + col("ENDPOINTS", 0) + "," + col("AGE", 0);
-    } else if (kind == "FirmwareRollout") {
-        out += col("NAME", 0) + "," + col("VERSION", 0) + "," + col("IMAGE", 0) + "," + col("PHASE", 0) + "," + col("NODE", 0) + "," +
-               col("UPDATED", 0) + "," + col("AGE", 0) + "," + col("MESSAGE", 1);
-    } else if (kind == "Device") {
-        out += col("NAME", 0) + "," + col("DRIVER", 0) + "," + col("NODE", 0) + "," + col("ADDRESS", 0) + "," + col("PHASE", 0) + "," +
-               col("AGE", 0) + "," + col("CHIP", 1) + "," + col("POD", 1) + "," + col("ACTIVATION", 1) + "," + col("MESSAGE", 1);
-    } else if (kind == "Checkpoint") {
-        out += col("NAME", 0) + "," + col("POD", 0) + "," + col("ACTION", 0) + "," + col("PHASE", 0) + "," + col("NODE", 0) + "," +
-               col("SIZE", 0) + "," + col("AGE", 0) + "," + col("TARGET", 1) + "," + col("NEW POD", 1) + "," + col("MESSAGE", 1);
-    } else {
-        out += col("NAME", 0) + "," + col("AGE", 0);
-    }
-    out += "],\"rows\":[";
+std::string TableSerializer::build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons,
+                                                      const ListMetadata& resource_version) {
+    std::string out;
+    ChunkedStreamWriter writer(out);
+    serialize_generic_table(writer, kind, jsons, resource_version);
+    return out;
+}
 
-    for (size_t i = 0; i < jsons.size(); ++i) {
+bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::string_view kind,
+                                              const std::vector<std::string>& jsons, const ListMetadata& resource_version) {
+    static constexpr Table fallback{"", {"NAME", "AGE"}};
+    const auto* table = generic_table(kind);
+    if (!writer.send_headers("application/json;as=Table;v=v1;g=meta.k8s.io") ||
+        !write_header(writer, table ? *table : fallback, resource_version)) return false;
+    bool first_row = true;
+    for (const auto& json : jsons) {
         models::JsonValue doc;
         std::string err;
-        if (!models::parse_json(jsons[i], doc, err) || !doc.is_object()) continue;
-        if (i > 0) out += ",";
+        if (!models::parse_json(json, doc, err) || !doc.is_object()) continue;
         const models::JsonValue* meta = doc.get("metadata");
         std::string name = meta ? meta->get_string("name", "") : "";
         std::string ns = meta ? meta->get_string("namespace", "") : "";
@@ -855,7 +537,7 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
             cells = {name, cls.empty() ? "<none>" : cls, hosts.empty() ? "*" : hosts, address, tls ? "80, 443" : "80", age};
         } else if (kind == "NetworkPolicy") {
             const models::JsonValue* spec = doc.get("spec");
-            cells = {name, format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
+            cells = {name, models::format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
         } else if (kind == "Job" || kind == "DaemonSet" || kind == "CronJob") {
             workload_cells(cells, kind, doc, name, age);
         } else if (kind == "PodDisruptionBudget") {
@@ -958,20 +640,15 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
             cells = {name, age};
         }
 
-        out += "{\"cells\":[";
-        for (size_t c = 0; c < cells.size(); ++c) {
-            if (c) out += ",";
-            out += json_cell(cells[c]);
+        if (!write_cells(writer, first_row, cells, name, ns)) return false;
+        if (const auto* labels = meta ? meta->get("labels") : nullptr; labels && labels->is_object() && !labels->obj_val.empty()) {
+            if (!writer.write(",\"labels\":") || !writer.write(labels->to_string())) return false;
         }
-        out += "],\"object\":{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"meta.k8s.io/v1\",\"metadata\":{\"name\":" + json_cell(name);
-        if (!ns.empty()) out += ",\"namespace\":" + json_cell(ns);
-        if (const models::JsonValue* labels = meta ? meta->get("labels") : nullptr; labels && labels->is_object() && !labels->obj_val.empty()) {
-            out += ",\"labels\":" + labels->to_string();
-        }
-        out += "}}}";
+        if (!writer.write("}}}")) return false;
+        first_row = false;
+        osal::Thread::yield();
     }
-    out += "]}";
-    return out;
+    return write_table_footer(writer);
 }
 
 } // namespace kube32::api

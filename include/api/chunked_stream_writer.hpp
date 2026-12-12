@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 #include <exception>
+#include <string>
 #include <string_view>
 
 namespace kube32::api {
@@ -50,12 +51,16 @@ public:
     explicit ChunkedStreamWriter(ISink& sink)
         : socket_sink_(nullptr), sink_(&sink), pos_(0), finished_(false), has_error_(false) {}
 
+    // Reuse the same serializers for buffered TLS responses, pages and
+    // watch events. Only the payload belongs in these bodies.
+    explicit ChunkedStreamWriter(std::string& body) : body_(&body) {}
+
     ~ChunkedStreamWriter() {
         // A response cut short by an exception (out of memory while it is
         // built) does not end with the terminating chunk: that would present
         // a truncated body as complete, and before the headers it would put
         // a stray chunk ahead of the error response the server sends
-        if (!finished_ && !has_error_ && std::uncaught_exceptions() == 0) {
+        if (!body_ && !finished_ && !has_error_ && std::uncaught_exceptions() == 0) {
             finish();
         }
     }
@@ -71,6 +76,7 @@ public:
      */
     bool send_headers(const char* content_type = "application/json", int status_code = 200) {
         if (has_error_) return false;
+        if (body_) return true;
         char header_buf[256];
         const char* status_text = http_reason_phrase(status_code);
         int len = snprintf(header_buf, sizeof(header_buf),
@@ -145,10 +151,13 @@ public:
     /**
      * @brief Write a string formatted and JSON-escaped (handling quotes, backslashes, controls).
      */
-    bool write_escaped_json(const char* str) {
-        if (!str) return true;
-        while (*str) {
-            switch (*str) {
+    bool write_escaped_json(std::string_view str) {
+        size_t start = 0;
+        for (size_t i = 0; i < str.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(str[i]);
+            if (c >= 0x20 && c != '"' && c != '\\') continue;
+            if (!write(str.substr(start, i - start))) return false;
+            switch (c) {
                 case '"':  if (!write("\\\"", 2)) return false; break;
                 case '\\': if (!write("\\\\", 2)) return false; break;
                 case '\b': if (!write("\\b", 2)) return false; break;
@@ -157,21 +166,18 @@ public:
                 case '\r': if (!write("\\r", 2)) return false; break;
                 case '\t': if (!write("\\t", 2)) return false; break;
                 default: {
-                    unsigned char uc = static_cast<unsigned char>(*str);
-                    if (uc < 0x20) {
-                        char ubuf[8];
-                        snprintf(ubuf, sizeof(ubuf), "\\u%04x", uc);
-                        if (!write(ubuf, 6)) return false;
-                    } else {
-                        if (!write_char(*str)) return false;
-                    }
+                    char ubuf[8];
+                    snprintf(ubuf, sizeof(ubuf), "\\u%04x", static_cast<unsigned>(c));
+                    if (!write(ubuf, 6)) return false;
                     break;
                 }
             }
-            str++;
+            start = i + 1;
         }
-        return true;
+        return write(str.substr(start));
     }
+
+    bool write_escaped_json(const char* str) { return !str || write_escaped_json(std::string_view(str)); }
 
     bool flush_chunk() {
         if (has_error_) return false;
@@ -197,6 +203,11 @@ private:
 
     bool send_frame(bool last) {
         char* begin = buffer_ + kPrefix;
+        if (body_) {
+            body_->append(begin, pos_);
+            pos_ = 0;
+            return true;
+        }
         char* end = begin + pos_;
         if (pos_) {
             *--begin = '\n';
@@ -220,6 +231,7 @@ private:
 
     SocketSink socket_sink_;
     ISink* sink_{nullptr};
+    std::string* body_{nullptr};
     size_t pos_{0};
     bool finished_{false};
     bool has_error_{false};

@@ -363,6 +363,76 @@ void test_table_serialization_columns() {
     std::cout << "[PASS] test_table_serialization_columns" << std::endl;
 }
 
+// Decode the frames a plain HTTP connection receives, excluding the headers
+// and terminating chunk. TLS, single-object GETs and watches use buffered JSON.
+static std::string decode_table(const TestBufferSink& sink) {
+    assert(!sink.chunks.empty() && sink.chunks.front().find("as=Table") != std::string::npos);
+    std::string body;
+    for (size_t i = 1; i < sink.chunks.size(); ++i) {
+        const auto& frame = sink.chunks[i];
+        const auto offset = frame.find("\r\n") + 2;
+        const size_t bytes = std::stoul(frame, nullptr, 16);
+        assert(bytes <= ChunkedStreamWriter::CHUNK_CAPACITY);
+        body.append(frame, offset, bytes);
+    }
+    assert(sink.data.substr(sink.data.size() - 5) == "0\r\n\r\n");
+    return body;
+}
+
+static void test_table_transports() {
+    ListMetadata page(9007199254740993ULL);
+    page.continue_token = "first-page";
+    page.remaining = 2;
+    std::vector<std::string> deps{R"({
+        "metadata":{"name":"thermostat","namespace":"west","labels":{"room":"12"}},
+        "spec":{"replicas":3,"selector":{"matchLabels":{"room":"12","class":"sensor"}},
+                "template":{"spec":{"containers":[{"name":"read","image":"wasm://embedded/echo"}]}}}
+    })"};
+    auto buffered = TableSerializer::build_deployments_table_json(deps, page);
+    TestBufferSink sink;
+    ChunkedStreamWriter writer(sink);
+    assert(TableSerializer::serialize_deployments_table_from_json(writer, deps, page));
+    assert(buffered == decode_table(sink));
+    models::JsonValue doc;
+    std::string error;
+    assert(models::parse_json(buffered, doc, error));
+    const auto& row = doc.get("rows")->arr_val.at(0);
+    const auto& cells = row.get("cells")->arr_val;
+    assert(cells.at(1).str_val == "0/3" && cells.at(2).str_val == "0" && cells.at(3).str_val == "0");
+    assert(cells.at(7).str_val == "class=sensor,room=12");
+    assert(row.get("object")->get("metadata")->get("labels")->get_string("room") == "12");
+    assert(doc.get("metadata")->get_string("resourceVersion") == "9007199254740993");
+    assert(doc.get("metadata")->get_string("continue") == page.continue_token);
+    assert(doc.get("metadata")->get_int("remainingItemCount") == 2);
+    const auto nodes = TableSerializer::build_nodes_table_json({
+        R"({"metadata":{"name":"a"},"status":{"nodeInfo":{"osImage":"ESP \"S3\"\nrelease\\1"}}})"});
+    assert(models::parse_json(nodes, doc, error));
+    assert(doc.get("rows")->arr_val.at(0).get("cells")->arr_val.at(7).str_val == "ESP \"S3\"\nrelease\\1");
+
+    const std::vector<std::string> objects{
+        "not JSON", R"({"metadata":{"name":"sample","namespace":"west"},"message":"one\u0000two"})"};
+    for (const char* kind : {"Event", "Namespace", "Service", "ConfigMap", "Secret", "Lease", "Ingress", "NetworkPolicy",
+                             "Endpoints", "EndpointSlice", "FirmwareRollout", "Device", "Checkpoint", "PodDisruptionBudget",
+                             "Job", "DaemonSet", "PersistentVolumeClaim", "CronJob"}) {
+        assert(TableSerializer::has_generic_table(kind));
+        TestBufferSink stream;
+        ChunkedStreamWriter output(stream);
+        assert(TableSerializer::serialize_generic_table(output, kind, objects, page));
+        buffered = TableSerializer::build_generic_table_json(kind, objects, page);
+        assert(buffered == decode_table(stream));
+        assert(models::parse_json(buffered, doc, error));
+        assert(doc.get("metadata")->get_string("continue") == page.continue_token);
+        assert(doc.get("rows")->arr_val.size() == 1);
+        const auto& values = doc.get("rows")->arr_val.at(0).get("cells")->arr_val;
+        const auto& columns = doc.get("columnDefinitions")->arr_val;
+        assert(values.size() == columns.size());
+        if (std::string_view(kind) == "Event") {
+            assert(values.at(6).str_val == std::string("one\0two", 7));
+            assert(columns.at(5).get_int("priority") == 1 && columns.at(6).get_int("priority") == 0);
+        }
+    }
+}
+
 void test_json_recursion_depth_limit() {
     std::cout << "[RUN] test_json_recursion_depth_limit" << std::endl;
 
@@ -477,6 +547,7 @@ int main() {
     test_chunked_stream_writer_framing();
     test_chunked_stream_writer_unwinding();
     test_table_serialization_columns();
+    test_table_transports();
     test_json_recursion_depth_limit();
     test_concurrent_updates_keep_every_change();
     std::cout << "=== All API Server Tests Passed Successfully ===" << std::endl;

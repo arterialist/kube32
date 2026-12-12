@@ -48,11 +48,9 @@ static models::JsonValue jnum(double v) { return models::JsonValue{models::JsonT
 namespace {
 
 // Per-request state shared by the handlers of one request on one worker
-// thread: the dry-run switch and the continue token a paginated list sets.
+// thread. Nested requests restore the previous dry-run setting.
 struct RequestState {
     bool dry_run{false};
-    std::string continue_token;
-    uint64_t remaining{0};
 };
 thread_local RequestState* t_request = nullptr;
 
@@ -138,7 +136,6 @@ void carry_server_fields(const models::JsonValue& old_doc, models::JsonValue& do
         if (const models::JsonValue* st = old_doc.get("status")) doc.set("status", *st);
     }
 }
-bool page_truncated() { return t_request && !t_request->continue_token.empty(); }
 
 // A read-modify-write of a stored object writes only if the object is still
 // at the version it read: when another write came between (the kubelet's
@@ -307,11 +304,6 @@ const char* status_reason(int code) {
 // 422 for an operation that fails
 HttpResponse patch_failure(int status, const std::string& message) { return RouteHandler::make_status(status, status_reason(status), message); }
 
-// Lists are streamed straight to the socket (no full copy in RAM) on plain
-// connections when the page is complete. A TLS connection is kept alive
-// between requests, so it gets a Content-Length response instead.
-bool stream_list(osal::Socket* sock) { return sock && !sock->is_tls() && !page_truncated(); }
-
 // The store as the handlers see it. With ?dryRun=All a write is checked
 // (existence, resourceVersion preconditions) and then dropped: nothing is
 // stored, no watch event fires, nothing reaches flash.
@@ -378,9 +370,8 @@ private:
     }
 };
 
-// Continue tokens are opaque to clients: base64url (no padding) of
-// {"rv":<list resourceVersion>,"start":"<namespace>/<name>"}. A continued list
-// starts after `start` in the current state of the store.
+// ListWindow encodes the snapshot revision, selector scope and last key
+// in an opaque, unpadded base64url token.
 const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 std::string base64url_encode(const std::string& in) {
@@ -1091,8 +1082,49 @@ static std::string scale_json(const std::string& name, const std::string& ns, co
            "\"status\":{\"replicas\":" + std::to_string(observed) + "}}";
 }
 
+// Plain connections can send one chunk at a time. TLS keeps the session
+// alive between requests, so it gets a Content-Length response.
 static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& info, const std::vector<std::string>& jsons,
-                                  const std::string& plain_list_json, uint64_t rv);
+                                  const ListMetadata& meta, osal::Socket* sock = nullptr) {
+    const std::string_view kind(info.kind);
+    const bool table = req.as_table && (kind == "Node" || kind == "Pod" || kind == "Deployment" ||
+                                        TableSerializer::has_generic_table(kind));
+    HttpResponse resp;
+    resp.status_code = 200;
+    resp.content_type = table ? "application/json;as=Table;v=v1;g=meta.k8s.io" : "application/json";
+    if (req.method == HttpMethod::Head) return resp;
+
+    auto write = [&](ChunkedStreamWriter& writer) {
+        if (!table) return TableSerializer::serialize_list(writer, info.list_kind, info.api_version, jsons, meta);
+        if (kind == "Node") return TableSerializer::serialize_nodes_table_from_json(writer, jsons, meta);
+        if (kind == "Pod") return TableSerializer::serialize_pods_table_from_json(writer, jsons, meta);
+        if (kind == "Deployment") return TableSerializer::serialize_deployments_table_from_json(writer, jsons, meta);
+        return TableSerializer::serialize_generic_table(writer, kind, jsons, meta);
+    };
+    if (sock && !sock->is_tls()) {
+        resp.is_chunked = true;
+        try {
+            ChunkedStreamWriter writer(*sock);
+            if (!write(writer)) resp.status_code = 503;
+        } catch (const std::bad_alloc&) {
+            // Every serializer writes its headers before parsing any rows.
+            // Close an incomplete chunked response without a second status line.
+            resp.status_code = 503;
+        }
+    } else {
+        // The exact payload lengths are known for a plain list. Reserve the
+        // body once so growing it never needs two large contiguous blocks.
+        if (!table) {
+            size_t bytes = 96 + std::strlen(info.list_kind) + std::strlen(info.api_version) + jsons.size();
+            if (!meta.continue_token.empty()) bytes += 64 + meta.continue_token.size();
+            for (const auto& json : jsons) bytes += json.size();
+            resp.body.reserve(bytes);
+        }
+        ChunkedStreamWriter writer(resp.body);
+        if (!write(writer)) return RouteHandler::make_status(503, "ServiceUnavailable", "Cannot serialize collection");
+    }
+    return resp;
+}
 
 HttpResponse RouteHandler::make_status(int status_code, 
                                       std::string_view reason, 
@@ -1234,17 +1266,6 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
         if (req.method == HttpMethod::Delete && carries_pod_template(match.category)) images_->collect_garbage();
     }
 
-    // A list cut short by ?limit carries the token for the next page
-    if (!scope.state.continue_token.empty() && resp.status_code == 200 && !resp.is_chunked && !resp.socket_taken) {
-        size_t meta = resp.body.find("\"metadata\":{");
-        if (meta != std::string::npos) {
-            size_t at = meta + 12;
-            std::string field = "\"continue\":\"" + scope.state.continue_token + "\",\"remainingItemCount\":" +
-                                std::to_string(scope.state.remaining);
-            if (at < resp.body.size() && resp.body[at] != '}') field += ",";
-            resp.body.insert(at, field);
-        }
-    }
     return resp;
 }
 
@@ -1444,7 +1465,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::EndpointsItem:
         case RouteCategory::EndpointSlicesCollection:
         case RouteCategory::EndpointSliceItem:
-            return handle_endpoints(req, match);
+            return handle_endpoints(req, match, client_sock);
 
         case RouteCategory::WasmImage:
             return handle_image(req, match, client_sock);
@@ -1753,32 +1774,11 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> node_jsons;
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, "/registry/nodes/", node_jsons, rv, sel_err)) return sel_err;
-            if (stream_list(client_sock)) {
-                ChunkedStreamWriter writer(*client_sock);
-                if (req.as_table) {
-                    TableSerializer::serialize_nodes_table_from_json(writer, node_jsons, rv);
-                } else {
-                    TableSerializer::serialize_nodes_list_from_json(writer, node_jsons, rv);
-                }
-                HttpResponse resp;
-                resp.status_code = 200;
-                resp.is_chunked = true;
-                return resp;
-            } else {
-                HttpResponse resp;
-                resp.status_code = 200;
-                if (req.as_table) {
-                    resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-                    resp.body = TableSerializer::build_nodes_table_json(node_jsons, rv);
-                } else {
-                    resp.content_type = "application/json";
-                    resp.body = TableSerializer::build_nodes_list_json(node_jsons, rv);
-                }
-                resp.is_chunked = false;
-                return resp;
-            }
+            ResourceInfo info;
+            resource_info(match.category, info);
+            return list_response(req, info, node_jsons, rv, client_sock);
         } else if (req.method == HttpMethod::Post) {
             if (req.body.empty()) {
                 return make_status(400, "BadRequest", "Failed to parse request body: empty body");
@@ -2096,33 +2096,12 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             std::vector<std::string> pod_jsons;
             // fieldSelector (kubelets: spec.nodeName=<node>) and labelSelector
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, "/registry/pods/", pod_jsons, rv, sel_err)) return sel_err;
             omit_inline_images(req, pod_jsons);
-            if (stream_list(client_sock)) {
-                ChunkedStreamWriter writer(*client_sock);
-                if (req.as_table) {
-                    TableSerializer::serialize_pods_table_from_json(writer, pod_jsons, rv);
-                } else {
-                    TableSerializer::serialize_pods_list_from_json(writer, pod_jsons, rv);
-                }
-                HttpResponse resp;
-                resp.status_code = 200;
-                resp.is_chunked = true;
-                return resp;
-            } else {
-                HttpResponse resp;
-                resp.status_code = 200;
-                if (req.as_table) {
-                    resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-                    resp.body = TableSerializer::build_pods_table_json(pod_jsons, rv);
-                } else {
-                    resp.content_type = "application/json";
-                    resp.body = TableSerializer::build_pods_list_json(pod_jsons, rv);
-                }
-                resp.is_chunked = false;
-                return resp;
-            }
+            ResourceInfo info;
+            resource_info(match.category, info);
+            return list_response(req, info, pod_jsons, rv, client_sock);
         } else {
             return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on collection endpoint " + req.path);
         }
@@ -2142,33 +2121,12 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> pod_jsons;
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, "/registry/pods/" + ns + "/", pod_jsons, rv, sel_err)) return sel_err;
             omit_inline_images(req, pod_jsons);
-            if (stream_list(client_sock)) {
-                ChunkedStreamWriter writer(*client_sock);
-                if (req.as_table) {
-                    TableSerializer::serialize_pods_table_from_json(writer, pod_jsons, rv);
-                } else {
-                    TableSerializer::serialize_pods_list_from_json(writer, pod_jsons, rv);
-                }
-                HttpResponse resp;
-                resp.status_code = 200;
-                resp.is_chunked = true;
-                return resp;
-            } else {
-                HttpResponse resp;
-                resp.status_code = 200;
-                if (req.as_table) {
-                    resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-                    resp.body = TableSerializer::build_pods_table_json(pod_jsons, rv);
-                } else {
-                    resp.content_type = "application/json";
-                    resp.body = TableSerializer::build_pods_list_json(pod_jsons, rv);
-                }
-                resp.is_chunked = false;
-                return resp;
-            }
+            ResourceInfo info;
+            resource_info(match.category, info);
+            return list_response(req, info, pod_jsons, rv, client_sock);
         } else if (req.method == HttpMethod::Post) {
             if (req.body.empty()) {
                 return make_status(400, "BadRequest", "Failed to parse request body: empty body");
@@ -2482,34 +2440,13 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> dep_jsons;
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, cluster_wide ? std::string("/registry/deployments/") : "/registry/deployments/" + ns + "/", dep_jsons, rv, sel_err)) {
                 return sel_err;
             }
-            if (stream_list(client_sock)) {
-                ChunkedStreamWriter writer(*client_sock);
-                if (req.as_table) {
-                    TableSerializer::serialize_deployments_table_from_json(writer, dep_jsons, rv);
-                } else {
-                    TableSerializer::serialize_deployments_list_from_json(writer, dep_jsons, rv);
-                }
-                HttpResponse resp;
-                resp.status_code = 200;
-                resp.is_chunked = true;
-                return resp;
-            } else {
-                HttpResponse resp;
-                resp.status_code = 200;
-                if (req.as_table) {
-                    resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-                    resp.body = TableSerializer::build_deployments_table_json(dep_jsons, rv);
-                } else {
-                    resp.content_type = "application/json";
-                    resp.body = TableSerializer::build_deployments_list_json(dep_jsons, rv);
-                }
-                resp.is_chunked = false;
-                return resp;
-            }
+            ResourceInfo info;
+            resource_info(match.category, info);
+            return list_response(req, info, dep_jsons, rv, client_sock);
         } else if (req.method == HttpMethod::Post) {
             if (req.body.empty()) {
                 return make_status(400, "BadRequest", "Failed to parse request body: empty body");
@@ -2742,7 +2679,6 @@ static void fill_renew_time(models::JsonValue& lease) {
 
 HttpResponse RouteHandler::handle_leases(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
     (void)arena;
-    (void)client_sock;
     const bool cluster_wide = match.namespace_name.empty() && match.category == RouteCategory::LeasesNsCollection;
     std::string ns = match.namespace_name.empty() ? "kube-node-lease" : std::string(match.namespace_name);
     std::string name(match.resource_name);
@@ -2752,12 +2688,12 @@ HttpResponse RouteHandler::handle_leases(const HttpRequest& req, const RouteMatc
             std::vector<std::string> lease_jsons;
             std::string prefix = cluster_wide ? std::string("/registry/leases/") : "/registry/leases/" + ns + "/";
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, prefix, lease_jsons, rv, sel_err)) return sel_err;
 
             ResourceInfo linfo;
             resource_info(RouteCategory::LeasesNsCollection, linfo);
-            return list_response(req, linfo, lease_jsons, list_json(linfo, lease_jsons, rv), rv);
+            return list_response(req, linfo, lease_jsons, rv, client_sock);
         } else if (req.method == HttpMethod::Post) {
             if (req.body.empty()) {
                 return make_status(400, "BadRequest", "Empty body");
@@ -2873,40 +2809,6 @@ HttpResponse RouteHandler::handle_leases(const HttpRequest& req, const RouteMatc
     }
 
     return make_status(404, "NotFound", "Not found");
-}
-
-// List response honouring Accept: as=Table for kinds with a server-side table.
-static HttpResponse list_response(const HttpRequest& req, const ResourceInfo& info, const std::vector<std::string>& jsons,
-                                  const std::string& plain_list_json, uint64_t rv) {
-    HttpResponse resp;
-    resp.status_code = 200;
-    if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
-        resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-        resp.body = TableSerializer::build_generic_table_json(info.kind, jsons, rv);
-    } else {
-        resp.content_type = "application/json";
-        resp.body = plain_list_json;
-    }
-    if (req.method == HttpMethod::Head) resp.body = "";
-    return resp;
-}
-
-// A plain list written to the socket object by object, as list_json() lays
-// it out, with no copy of the whole body
-static HttpResponse stream_plain_list(osal::Socket& sock, const ResourceInfo& info, const std::vector<std::string>& jsons, uint64_t rv) {
-    ChunkedStreamWriter writer(sock);
-    bool ok = writer.send_headers("application/json") && writer.write("{\"kind\":\"") && writer.write(info.list_kind) &&
-              writer.write("\",\"apiVersion\":\"") && writer.write(info.api_version) &&
-              writer.write("\",\"metadata\":{\"resourceVersion\":\"") && writer.write_uint(rv) && writer.write("\"},\"items\":[");
-    for (size_t i = 0; ok && i < jsons.size(); ++i) {
-        ok = (i == 0 || writer.write(",")) && writer.write(jsons[i].data(), jsons[i].size());
-        osal::Thread::yield();
-    }
-    if (ok && writer.write("]}")) writer.finish();
-    HttpResponse resp;
-    resp.status_code = 200;
-    resp.is_chunked = true;
-    return resp;
 }
 
 // =============================================================================
@@ -3096,20 +2998,6 @@ void RouteHandler::seed_namespaces() {
     }
 }
 
-std::string RouteHandler::list_json(const ResourceInfo& info, const std::vector<std::string>& jsons, uint64_t version) const {
-    std::string out = "{\"kind\":\"";
-    out += info.list_kind;
-    out += "\",\"apiVersion\":\"";
-    out += info.api_version;
-    out += "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(version) + "\"},\"items\":[";
-    for (size_t i = 0; i < jsons.size(); ++i) {
-        if (i > 0) out += ",";
-        out += jsons[i];
-    }
-    out += "]}";
-    return out;
-}
-
 namespace {
 
 // A continuation carries the first page's revision, scope and last key.
@@ -3167,12 +3055,13 @@ struct ListWindow {
         page.emplace(key, json);
     }
 
-    void finish(const HttpRequest& req, uint64_t version, std::vector<std::string>& out) {
-        if (matches > page.size() && t_request) {
+    void finish(const HttpRequest& req, ListMetadata& meta, std::vector<std::string>& out) {
+        if (matches > page.size()) {
+            const uint64_t version = meta.version;
             const std::string raw = "{\"rv\":\"" + std::to_string(version) + "\",\"scope\":\"" +
                 escape_json(scope(req)) + "\",\"start\":\"" + escape_json(page.rbegin()->first) + "\"}";
-            t_request->continue_token = base64url_encode(raw);
-            t_request->remaining = matches - page.size();
+            meta.continue_token = base64url_encode(raw);
+            meta.remaining = matches - page.size();
         }
         out.reserve(page.size());
         for (auto& item : page) out.push_back(std::move(item.second));
@@ -3188,7 +3077,8 @@ HttpResponse missing_revision(uint64_t requested, uint64_t current) {
 } // namespace
 
 bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
-                               uint64_t& version, HttpResponse& err_out) const {
+                               ListMetadata& meta, HttpResponse& err_out) const {
+    uint64_t& version = meta.version;
     ListSelector sel;
     ListWindow window;
     auto err = window.parse(req);
@@ -3236,7 +3126,7 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
     }
     for (const auto& [key, value] : before) if (value) emit(std::string(key), *value);
     if (window.exact) version = window.requested;
-    if (window.paged()) window.finish(req, version, jsons);
+    if (window.paged()) window.finish(req, meta, jsons);
     return true;
 }
 
@@ -3433,13 +3323,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
             std::vector<std::string> jsons;
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
-            const bool table = req.as_table && TableSerializer::has_generic_table(info.kind);
-            if (req.method == HttpMethod::Get && !table && stream_list(client_sock)) {
-                return stream_plain_list(*client_sock, info, jsons, rv);
-            }
-            return list_response(req, info, jsons, table ? std::string() : list_json(info, jsons, rv), rv);
+            return list_response(req, info, jsons, rv, client_sock);
         }
         if (req.method == HttpMethod::Post) {
             if (info.namespaced && ns.empty()) {
@@ -3548,7 +3434,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (!lookup.ok()) return store_failure(lookup, plural, name);
         if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
             // kubectl get <kind> <name> prints the same columns as a list
-            return list_response(req, info, {existing}, std::string(), store_.current_version());
+            return list_response(req, info, {existing}, store_.current_version());
         }
         HttpResponse resp;
         resp.status_code = 200;
@@ -3712,22 +3598,11 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
             std::vector<std::string> jsons;
             HttpResponse sel_err;
-            uint64_t rv = 0;
+            ListMetadata rv;
             if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
-            if (req.as_table) {
-                // Table cells read core fields; the projection only changes the plain list
-                const bool table = TableSerializer::has_generic_table(info.kind);
-                return list_response(req, info, jsons, table ? std::string() : list_json(out_info, jsons, rv), rv);
-            }
-            if (projection) for (auto& j : jsons) j = EventRecorder::to_events_v1(j);
-            if (req.method == HttpMethod::Get && stream_list(client_sock)) {
-                return stream_plain_list(*client_sock, out_info, jsons, rv);
-            }
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            resp.body = (req.method == HttpMethod::Head) ? "" : list_json(out_info, jsons, rv);
-            return resp;
+            // Table cells read core fields. Only plain lists need projection.
+            if (projection && !req.as_table) for (auto& j : jsons) j = EventRecorder::to_events_v1(j);
+            return list_response(req, out_info, jsons, rv, client_sock);
         }
         if (req.method == HttpMethod::Post) {
             if (req.body.empty()) return make_status(400, "BadRequest", "Failed to parse request body: empty body");
@@ -4226,7 +4101,7 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }
 
-HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteMatch& match) {
+HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock) {
     const bool slices = (match.category == RouteCategory::EndpointSlicesCollection || match.category == RouteCategory::EndpointSliceItem);
     const bool item = (match.category == RouteCategory::EndpointsItem || match.category == RouteCategory::EndpointSliceItem);
     ResourceInfo info = slices ? ResourceInfo{"EndpointSlice", "discovery.k8s.io/v1", "EndpointSliceList", "endpointslices", "", true}
@@ -4278,7 +4153,7 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
             const models::JsonValue* m = doc.get("metadata");
             if (!m || m->get_string("name", "") != want) continue;
             if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
-                return list_response(req, info, {o}, std::string(), version);
+                return list_response(req, info, {o}, version);
             }
             HttpResponse resp;
             resp.status_code = 200;
@@ -4293,12 +4168,13 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
     if (window.requested > version || (window.exact && window.requested != version))
         return missing_revision(window.requested, version);
     filter_jsons(selector, objects);
+    ListMetadata meta(version);
     if (window.paged()) {
         for (const auto& json : objects) window.add(list_order_key(json), json);
         objects.clear();
-        window.finish(req, version, objects);
+        window.finish(req, meta, objects);
     }
-    return list_response(req, info, objects, list_json(info, objects, version), version);
+    return list_response(req, info, objects, meta, client_sock);
 }
 
 // =============================================================================

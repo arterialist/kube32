@@ -1160,6 +1160,9 @@ static void routing_memory() {
     reply = handler.handle_request(req, arena);
     const auto full = board::since(mark);
     assert(reply.status_code == 200 && reply.body.find("pod-63") != std::string::npos);
+    // One copy of the manifests and one buffered response. Reallocating
+    // the response must not briefly require a third copy on a TLS read.
+    assert(full.peak_total <= 2 * reply.body.size() + 16 * 1024);
     reply = {};
     req.query_string = "limit=1";
     mark = board::mark();

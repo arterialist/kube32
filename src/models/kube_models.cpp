@@ -1113,6 +1113,38 @@ KubePod parse_pod_manifest(const std::string& json_str) {
     return pod;
 }
 
+// A LabelSelector as kubectl prints it (metav1.FormatLabelSelector):
+// requirements sorted by key, "k=v", "k in (a,b)", "k notin (a,b)", "k", "!k"
+std::string format_label_selector(const JsonValue* sel) {
+    std::vector<std::pair<std::string, std::string>> parts;
+    if (sel && sel->is_object()) {
+        if (const JsonValue* ml = sel->get("matchLabels"); ml && ml->is_object()) {
+            for (const auto& kv : ml->obj_val) parts.emplace_back(kv.first, kv.first + "=" + (kv.second.is_string() ? kv.second.str_val : ""));
+        }
+        if (const JsonValue* me = sel->get("matchExpressions"); me && me->is_array()) {
+            for (const auto& e : me->arr_val) {
+                const std::string key = e.get_string("key", "");
+                const std::string op = e.get_string("operator", "");
+                std::vector<std::string> values;
+                if (const JsonValue* v = e.get("values"); v && v->is_array()) {
+                    for (const auto& s : v->arr_val) if (s.is_string()) values.push_back(s.str_val);
+                }
+                std::sort(values.begin(), values.end());
+                std::string list;
+                for (const auto& v : values) list += (list.empty() ? "" : ",") + v;
+                if (op == "In") parts.emplace_back(key, key + " in (" + list + ")");
+                else if (op == "NotIn") parts.emplace_back(key, key + " notin (" + list + ")");
+                else if (op == "Exists") parts.emplace_back(key, key);
+                else if (op == "DoesNotExist") parts.emplace_back(key, "!" + key);
+            }
+        }
+    }
+    std::stable_sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string out;
+    for (const auto& p : parts) out += (out.empty() ? "" : ",") + p.second;
+    return out.empty() ? "<none>" : out;
+}
+
 KubeDeployment parse_deployment_manifest(const std::string& json_str) {
     KubeDeployment deploy;
     JsonValue doc;
@@ -1123,6 +1155,11 @@ KubeDeployment parse_deployment_manifest(const std::string& json_str) {
 
     const JsonValue* meta = doc.get("metadata");
     if (meta && meta->is_object()) {
+        if (const auto* labels = meta->get("labels"); labels && labels->is_object()) {
+            for (const auto& kv : labels->obj_val) {
+                if (kv.second.is_string()) deploy.labels[kv.first] = kv.second.str_val;
+            }
+        }
         deploy.name = meta->get_string("name", "");
         deploy.namespace_name = meta->get_string("namespace", "default");
         deploy.age_seconds = age_seconds_since(meta->get_string("creationTimestamp", ""));
@@ -1136,22 +1173,18 @@ KubeDeployment parse_deployment_manifest(const std::string& json_str) {
             const JsonValue* tspec = tmpl->get("spec");
             if (tspec && tspec->is_object()) {
                 const JsonValue* containers = tspec->get("containers");
-                if (containers && containers->is_array() && !containers->arr_val.empty()) {
-                    const auto& c0 = containers->arr_val[0];
-                    if (c0.is_object()) {
-                        deploy.containers = c0.get_string("name", "app");
-                        deploy.images = c0.get_string("image", "wasm://app");
+                if (containers && containers->is_array()) {
+                    for (const auto& c : containers->arr_val) {
+                        if (!c.is_object()) continue;
+                        if (!deploy.containers.empty()) deploy.containers += ",";
+                        if (!deploy.images.empty()) deploy.images += ",";
+                        deploy.containers += c.get_string("name");
+                        deploy.images += c.get_string("image");
                     }
                 }
             }
         }
-        const JsonValue* sel = spec->get("selector");
-        if (sel && sel->is_object()) {
-            const JsonValue* ml = sel->get("matchLabels");
-            if (ml && ml->is_object() && !ml->obj_val.empty()) {
-                deploy.selector = ml->obj_val[0].first + "=" + ml->obj_val[0].second.str_val;
-            }
-        }
+        deploy.selector = format_label_selector(spec->get("selector"));
     }
 
     const JsonValue* status = doc.get("status");

@@ -170,14 +170,15 @@ uint64_t parse_quantity(const std::string& value);
 struct KubeDeployment {
     std::string name;
     std::string namespace_name{"default"};
-    uint32_t ready_replicas{1};
+    uint32_t ready_replicas{0};
     uint32_t replicas{1};
-    uint32_t updated_replicas{1};
-    uint32_t available_replicas{1};
+    uint32_t updated_replicas{0};
+    uint32_t available_replicas{0};
     uint64_t age_seconds{~0ULL};
-    std::string containers{"app"};
-    std::string images{"wasm://app"};
-    std::string selector{"app=test"};
+    std::string containers;
+    std::string images;
+    std::string selector;
+    std::map<std::string, std::string> labels;
 };
 
 // =============================================================================
@@ -219,5 +220,6 @@ std::map<std::string, uint16_t> node_pod_ports(const std::vector<std::string>& n
 KubeNode parse_node_manifest(const std::string& json_str);
 KubePod parse_pod_manifest(const std::string& json_str);
 KubeDeployment parse_deployment_manifest(const std::string& json_str);
+std::string format_label_selector(const JsonValue* selector);
 
 } // namespace kube32::models

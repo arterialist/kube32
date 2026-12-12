@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import tempfile
 import time
@@ -19,12 +20,14 @@ from test_kube32_cli import firmware_image
 @unittest.skipUnless(find_sim() and shutil.which("kubectl"), "requires kube32-sim and kubectl")
 class Simulator(unittest.TestCase):
     workers = ""
+    extra_args = ()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="kube32-operations-")
         self.addCleanup(tmp.cleanup)
         self.env = dict(os.environ, KUBECONFIG=os.path.join(tmp.name, "kubeconfig"), HOME=tmp.name)
         self.env.pop("KUBE32_API_TOKEN", None)
+        self.env.pop("KUBE32_SD_ROOT", None)
         self.port = free_port()
         self.pod_port = free_port()
         self.api = "http://127.0.0.1:%d" % self.port
@@ -32,7 +35,7 @@ class Simulator(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.command = [find_sim(), "--role", "standalone", "--workers", self.workers, "--port", str(self.port),
                         "--ipc-port", str(free_port()), "--pod-port", str(self.pod_port), "--reconcile-interval", "200",
-                        "--enable-flash", "--data-dir", os.path.join(tmp.name, "data")]
+                        "--enable-flash", "--data-dir", os.path.join(tmp.name, "data"), *self.extra_args]
         self.addCleanup(self.stop)
         self.start()
 
@@ -65,6 +68,52 @@ class Simulator(unittest.TestCase):
                                 capture_output=True, input=json.dumps(body) if body else None, timeout=35)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr if not success else result.stdout
+
+
+class PagedTables(Simulator):
+    extra_args = ("--tls",)
+
+    def test_plain_and_tls_tables(self):
+        for i in range(5):
+            self.kubectl("create", "-f", "-", body={
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": f"room-{i}", "labels": {"wing": "east", "floor": str(i)}},
+                "data": {"sample": "value"},
+            })
+        self.kubectl("create", "-f", "-", body={
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "sample", "labels": {"wing": "east"}},
+            "spec": {"replicas": 0, "selector": {"matchLabels": {"wing": "east", "app": "sample"}},
+                     "template": {"metadata": {"labels": {"wing": "east", "app": "sample"}},
+                                  "spec": {"containers": [{"name": "meter", "image": "wasm://embedded/echo"}]}}},
+        })
+
+        def check(*flags):
+            listing = self.kubectl(*flags, "get", "configmaps", "-l", "wing=east", "-L", "floor",
+                                   "--chunk-size=2", "--no-headers")
+            rows = [line.split() for line in listing.splitlines()]
+            self.assertEqual([(row[0], row[1], row[-1]) for row in rows],
+                             [(f"room-{i}", "1", str(i)) for i in range(5)])
+            deployed = self.kubectl(*flags, "get", "deployments", "-o", "wide", "--show-labels", "--no-headers")
+            self.assertEqual(deployed.split()[:4], ["sample", "0/0", "0", "0"])
+            self.assertEqual(deployed.split()[-4:], ["meter", "wasm://embedded/echo", "app=sample,wing=east", "wing=east"])
+
+        check()
+        home = self.env["HOME"]
+        cert = os.path.join(home, "data", "kube32", "tls", "cert.der")
+        if not os.path.isfile(cert):
+            with open(self.log.name, "rb") as f:
+                if b"[TLS] off: this build has no TLS" in f.read():
+                    self.skipTest("simulator built without OpenSSL")
+            self.fail("TLS simulator did not persist its certificate")
+        ca = os.path.join(home, "ca.pem")
+        with open(cert, "rb") as der, open(ca, "w", encoding="ascii") as pem:
+            pem.write(ssl.DER_cert_to_PEM_cert(der.read()))
+        self.stop()
+        self.command.extend(["--token", "table-test"])
+        self.start()
+        self.api = f"https://127.0.0.1:{self.port}"
+        check("--certificate-authority", ca, "--tls-server-name", "kube32-apiserver", "--token", "table-test")
 
 
 class MultiBoard(Simulator):

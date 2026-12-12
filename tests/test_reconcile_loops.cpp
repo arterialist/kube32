@@ -191,9 +191,9 @@ void test_list_revision_race() {
             {"/apis/batch/v1/namespaces/default/cronjobs", "/registry/cronjobs/default/"}}) {
         for (bool empty : {true, false}) {
             const auto revision = real->current_version();
-            store.after_snapshot = [&] {
-                if (empty) assert(real->put(prefix + "added", R"({"metadata":{"name":"added"}})", false).ok());
-                else assert(real->remove(prefix + "added").ok());
+            store.after_snapshot = [&, key = prefix + "added"] {
+                if (empty) assert(real->put(key, R"({"metadata":{"name":"added"}})", false).ok());
+                else assert(real->remove(key).ok());
             };
             auto result = call(client, api::HttpMethod::Get, path);
             assert(!store.after_snapshot && real->current_version() == revision + 1);

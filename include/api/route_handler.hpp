@@ -22,6 +22,7 @@ class Socket;
 namespace kube32::api {
 
 class WatchHub;
+struct ListMetadata;
 
 enum class RouteCategory {
     DiscoveryVersion,
@@ -207,14 +208,13 @@ private:
     std::string openapi_v3_document(const std::string& path) const;
     bool strict_fields_ok(RouteCategory category, std::string_view api_group, const std::string& body, std::string& out_unknown) const;
     HttpResponse dispatch(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock);
-    HttpResponse handle_endpoints(const HttpRequest& req, const RouteMatch& match);
+    HttpResponse handle_endpoints(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
     void seed_namespaces();
     // Shared helpers
-    std::string list_json(const ResourceInfo& info, const std::vector<std::string>& jsons, uint64_t version) const;
     // Apply field and label selectors in place, copy only matching
     // objects into `jsons`, then select the requested page.
     bool select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
-                     uint64_t& version, HttpResponse& err_out) const;
+                     ListMetadata& meta, HttpResponse& err_out) const;
     void stamp_new_object(models::JsonValue& doc, const std::string& ns, const ResourceInfo& info) const;
     HttpResponse handle_watch(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
     HttpResponse handle_generic(const HttpRequest& req, const RouteMatch& match, const ResourceInfo& info, osal::Socket* client_sock = nullptr);
