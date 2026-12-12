@@ -943,15 +943,6 @@ static void console_tcp_pcbs(Console& con) {
     }
 }
 
-static uint32_t crc32_bytes(const uint8_t* p, size_t n) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-    }
-    return ~c;
-}
-
 // Networks in range, at most `max`. The cluster access point alone cannot
 // scan, so the radio adds its station interface first (it stays up, idle). A
 // station still looking for its network refuses to scan: it stops looking
@@ -1196,6 +1187,7 @@ void console_task(void* arg) {
     Console& con = *ctx->first;
     NodeIdentity& ident = *ctx->second;
     std::string line;
+    bool overflow = false;
     char rx[256];
     // The `len` bytes after a frame header: what rx holds past index i, then
     // further reads of exactly the bytes still missing. Leaves i on the last
@@ -1238,6 +1230,7 @@ void console_task(void* arg) {
             char c = rx[i];
             if (c != '\n' && c != '\r') {
                 if (line.size() < 512) line.push_back(c);
+                else overflow = true;
                 if (line.size() == kube32::app::improv::kHeaderSize && line == kube32::app::improv::kHeader) {
                     // An Improv packet: binary, its length in the third byte
                     // after the header
@@ -1251,36 +1244,32 @@ void console_task(void* arg) {
                 }
                 continue;
             }
+            if (overflow) {
+                overflow = false;
+                line.clear();
+                continue;
+            }
             if (line.empty()) continue;
+            using Header = kube32::app::ConsoleFrameHeader;
+            const auto header = Header::parse(line);
             if (line == "K32_RESET") {
                 s_relay->reset();
-            } else if (line.rfind("K32_OPEN ", 0) == 0) {
-                unsigned id = 0, port = 0, len = 0, crc = 0;
-                if (sscanf(line.c_str() + 9, "%u %u %u %x", &id, &port, &len, &crc) == 4 && len > 0 && len < 64 * 1024) {
-                    bool fits = true;
-                    std::string req = read_payload(i, n, len, fits);
-                    if (fits) s_relay->open(id, static_cast<uint16_t>(port), std::move(req), crc);
-                    else s_relay->refuse(id, "503 Service Unavailable\r\nRetry-After: 1");
-                }
-            } else if (line.rfind("K32_CLOSE ", 0) == 0) {
-                s_relay->close(static_cast<uint32_t>(strtoul(line.c_str() + 10, nullptr, 10)));
-            } else if (line.rfind("K32_HTTP ", 0) == 0) {
-                unsigned port = 0, len = 0, crc = 0;
-                int fields = sscanf(line.c_str() + 9, "%u %u %x", &port, &len, &crc);
-                if (fields >= 2 && len > 0 && len < 64 * 1024) {
-                    bool fits = true;
-                    std::string req = read_payload(i, n, len, fits);
-                    if (!fits) {
-                        con.write("K32_ERR memory\n", 15);
-                        line.clear();
-                        continue;
-                    }
-                    if (fields == 3 && crc32_bytes(reinterpret_cast<const uint8_t*>(req.data()), req.size()) != crc) {
-                        con.write("K32_ERR crc\n", 12);
-                        line.clear();
-                        continue;
-                    }
-                    std::string resp = loopback_http(static_cast<uint16_t>(port), req);
+            } else if (header.kind == Header::Kind::Close) {
+                s_relay->close(header.id);
+            } else if (header.kind == Header::Kind::Open || header.kind == Header::Kind::Http) {
+                bool fits = true;
+                std::string req = read_payload(i, n, header.length, fits);
+                if (header.kind == Header::Kind::Open) {
+                    if (!fits) s_relay->refuse(header.id, "503 Service Unavailable\r\nRetry-After: 1");
+                    else if (req.size() != header.length) s_relay->refuse(header.id, "408 Request Timeout");
+                    else s_relay->open(header.id, header.port, std::move(req), header.crc);
+                } else if (!fits) {
+                    con.write("K32_ERR memory\n", 15);
+                } else if (req.size() != header.length ||
+                           (header.has_crc && kube32::app::ConsoleRelay::crc32(req.data(), req.size()) != header.crc)) {
+                    con.write("K32_ERR crc\n", 12);
+                } else {
+                    std::string resp = loopback_http(header.port, req);
                     char hdr[40];
                     int hl = snprintf(hdr, sizeof(hdr), "K32_RESP %u\n", static_cast<unsigned>(resp.size()));
                     // One write per frame: the UART driver keeps it contiguous on the wire

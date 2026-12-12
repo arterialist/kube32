@@ -1,6 +1,7 @@
 #include "app/console_relay.hpp"
 
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -43,6 +44,41 @@ bool send_all(int fd, const char* data, size_t len) {
 }
 
 }  // namespace
+
+ConsoleFrameHeader ConsoleFrameHeader::parse(std::string_view line) {
+    ConsoleFrameHeader h;
+    if (line.substr(0, 9) == "K32_OPEN ") h.kind = Kind::Open;
+    else if (line.substr(0, 9) == "K32_HTTP ") h.kind = Kind::Http;
+    else if (line.substr(0, 10) == "K32_CLOSE ") h.kind = Kind::Close;
+    else return {};
+    line.remove_prefix(h.kind == Kind::Close ? 10 : 9);
+
+    // Parse into the wire types. A port or length that would wrap, or a
+    // malformed optional checksum, must never select a different request.
+    auto skip_space = [&] {
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    };
+    auto number = [&](auto& value, int base = 10) {
+        if (line.empty()) return false;
+        const auto r = std::from_chars(line.data(), line.data() + line.size(), value, base);
+        if (r.ec != std::errc{}) return false;
+        line.remove_prefix(r.ptr - line.data());
+        if (!line.empty() && line.front() != ' ' && line.front() != '\t') return false;
+        skip_space();
+        return true;
+    };
+    skip_space();
+    if (h.kind != Kind::Http && !number(h.id)) return {};
+    if (h.kind != Kind::Close) {
+        if (!number(h.port) || !h.port || !number(h.length) || !h.length) return {};
+        if (h.kind == Kind::Open || !line.empty()) {
+            if (line.substr(0, 2) == "0x" || line.substr(0, 2) == "0X") line.remove_prefix(2);
+            if (!number(h.crc, 16)) return {};
+            h.has_crc = true;
+        }
+    }
+    return line.empty() ? h : ConsoleFrameHeader{};
+}
 
 uint32_t ConsoleRelay::crc32(const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);

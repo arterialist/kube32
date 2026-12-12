@@ -29,9 +29,22 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kube32::app {
+
+struct ConsoleFrameHeader {
+    enum class Kind { Invalid, Open, Close, Http };
+    Kind kind{Kind::Invalid};
+    uint32_t id{0};
+    uint16_t port{0};
+    uint16_t length{0};
+    uint32_t crc{0};
+    bool has_crc{false};  // The original K32_HTTP protocol allows an omitted CRC.
+
+    static ConsoleFrameHeader parse(std::string_view line);
+};
 
 struct ConsoleRelayOptions {
     std::string host{"127.0.0.1"};      // where requests go: this node, or the control plane

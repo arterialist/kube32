@@ -328,8 +328,29 @@ static void test_console_refuses_frame() {
     assert(events.peer_gone);
 }
 
+static void test_frame_headers() {
+    using Header = kube32::app::ConsoleFrameHeader;
+    using Kind = Header::Kind;
+    const auto h = Header::parse("K32_OPEN 4294967295 65535 65535 0000aaBB");
+    assert(h.kind == Kind::Open && h.id == UINT32_MAX && h.port == 65535 && h.length == 65535);
+    assert(h.has_crc && h.crc == 0xaabb);
+    const auto close = Header::parse("K32_CLOSE  45\t");
+    assert(close.kind == Kind::Close && close.id == 45);
+    const auto legacy = Header::parse("K32_HTTP 6443 127 ");
+    assert(legacy.kind == Kind::Http && legacy.port == 6443 && legacy.length == 127 && !legacy.has_crc);
+    const auto checked = Header::parse("K32_HTTP 8080\t20 0x0");
+    assert(checked.kind == Kind::Http && checked.has_crc && checked.crc == 0);
+    for (const char* line : {"K32_OPEN 1 80 99", "K32_OPEN 1 -1 123 abc", "K32_OPEN 1 65536 1 ff",
+                             "K32_HTTP 0 1 0", "K32_HTTP 123 0", "K32_HTTP 80 65536", "K32_HTTP 80 1 0x",
+                             "K32_HTTP 80 1 xyz", "K32_HTTP 80 1 abc-", "K32_HTTP 80 1 123456789",
+                             "K32_HTTP 80 1 ff extra", "K32_CLOSE ", "K32_CLOSE 4294967296", "K32_CLOSE 7junk"}) {
+        assert(Header::parse(line).kind == Kind::Invalid);
+    }
+}
+
 int main() {
     std::signal(SIGPIPE, SIG_IGN);   // the event servers write to connections the relay closes
+    test_frame_headers();
     test_reset_reports_slots_and_role();
     test_response_spans_frames();
     test_stream_beside_request_and_close();
