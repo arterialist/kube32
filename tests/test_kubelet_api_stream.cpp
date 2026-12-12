@@ -167,6 +167,41 @@ int main() {
         std::string read;
         assert(client.get("/api/v1/nodes/n1", read) == 200 && read.find(std::string(3100, 'y')) != std::string::npos);
         assert(client.renew_node_lease("n1", 15, ""));
+        // Poll just the rollout annotation. Neither a same-named label
+        // nor the other large annotations should appear in the answer.
+        const std::string key = "kube32.io/firmware";
+        assert(client.patch_node_status("n1", R"({"metadata":{"labels":{"kube32.io/firmware":"wrong"}}})"));
+        std::string target;
+        assert(client.get_node_annotation("n1", key, target) == 200 && target.empty());
+        const std::string sha(64, 'c');
+        assert(client.patch_node_status("n1", R"({"metadata":{"annotations":{"kube32.io/firmware":")" + sha + R"("}}})"));
+        client.set_max_body(256);
+        assert(client.get_node_annotation("n1", key, target) == 200 && target == sha);
+        client.set_max_body(0);
+        assert(client.get("/api/v1/nodes/n1", read) == 200);
+        const size_t whole = read.size();
+        assert(client.get("/api/v1/nodes/n1?kube32Annotation=kube32.io/firmware", read) == 200);
+        assert(read.size() < 256 && read.find("wrong") == std::string::npos);
+        std::cout << "[annotation] " << whole << " bytes for node, " << read.size() << " for one target" << std::endl;
+        auto legacy_read = [&](const std::string& legacy, int code, const std::string& expected, size_t limit = 0) {
+            osal::Socket l;
+            auto legacy_server = serve_once(l, 18695, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(legacy.size()) + "\r\n\r\n" + legacy);
+            kubelet::HttpKubeClient old("127.0.0.1", 18695);
+            old.set_max_body(limit);
+            assert(old.get_node_annotation("n1", key, target) == code && target == expected);
+            legacy_server.join();
+        };
+        legacy_read(R"({"metadata":{"labels":{"kube32.io/firmware":"label-only"}}})", 200, "");
+        legacy_read(R"({"metadata":{"annotations":null}})", 200, "");
+        const auto legacy = R"({"metadata":{"labels":{"kube32.io/firmware":"label"},"annotations":{"pad":")" +
+                            std::string(4096, 'x') + R"(","kube32.io/firmware":"val\u0075e"}}})";
+        legacy_read(legacy, 200, "value");
+        legacy_read(legacy, 0, "", 256);
+        legacy_read(legacy.substr(0, legacy.size() - 1), 0, "");
+        legacy_read(R"({"metadata":null})", 0, "");
+        legacy_read(R"({"metadata":{"annotations":[]}})", 0, "");
+        legacy_read(R"({"metadata":{"annotations":{"kube32.io/firmware":123}}})", 0, "");
+        legacy_read(R"({"metadata":{"annotations":{"kube32.io/firmware":"a\)", 0, "");
     }
     std::vector<std::pair<models::KubePod, std::string>> pods;
     g_max_alloc = 0;

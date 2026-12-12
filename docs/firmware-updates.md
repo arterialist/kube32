@@ -57,7 +57,7 @@ You cannot stage an image while a rollout is in progress.
 
 `kube32 firmware rollout` creates a `FirmwareRollout` named `firmware` for the staged image and watches it until completion or failure (`--no-wait` returns immediately). The rollout controller on the control plane iterates through the nodes. It updates workers first in alphabetical order and updates the control plane last. On the first node that has not confirmed the target image, the controller sets the `kube32.io/firmware` annotation to the image SHA-256:
 
-1. The kubelet reads the staged image size from the control plane. Between pod syncs, it downloads the image into its passive slot in ranges (32 KiB per request with PSRAM, 16 KiB without) and hashes the data as it arrives. A board without PSRAM streams the download through the 1 KiB HTTP client buffer without allocating memory for the full image.
+1. The kubelet reads the staged image size from the control plane. Between pod syncs, it downloads the image into its passive slot in ranges (32 KiB per request with PSRAM, 16 KiB without) and hashes the data as it arrives. A board without PSRAM streams the download through the 2 KiB HTTP client buffer without allocating memory for the full image.
 2. When the SHA-256 matches and the slot holds a bootable image, the kubelet sets that slot for the next boot and reboots the node.
 3. The bootloader boots the unconfirmed image. After the node registers and reports Ready in its heartbeats for 30 s without failing, the image confirms itself.
 4. The controller advances to the next node once the current node reports the image as confirmed.

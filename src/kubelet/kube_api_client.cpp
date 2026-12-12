@@ -680,12 +680,12 @@ private:
     bool in_items_{false};
 };
 
-// Reads the few fields the pod sync needs straight from a pod's JSON: no
-// tree and no copies, the fields are views into the text. Strings are taken
-// raw (names, uids and phases carry no escapes).
-class PodFieldScanner {
+// Read individual fields without building a tree for an entire Pod or
+// Node. Names, UIDs and phases contain no escapes. Annotations are decoded
+// separately, only for the key requested.
+class ObjectScanner {
 public:
-    explicit PodFieldScanner(std::string_view text) : p_(text.data()), end_(text.data() + text.size()) {}
+    explicit ObjectScanner(std::string_view text) : p_(text.data()), end_(text.data() + text.size()) {}
 
     bool scan(PodListEntry& e) {
         return object([&](std::string_view key) {
@@ -712,6 +712,27 @@ public:
             });
             return skip();
         });
+    }
+
+    // Older control planes ignore the projection and return a whole Node.
+    // Only metadata.annotations can supply a firmware target.
+    bool annotation(std::string_view key, std::string_view& value) {
+        bool metadata = false;
+        if (!object([&](std::string_view field) {
+            if (field != "metadata") return skip();
+            ws();
+            if (p_ == end_ || *p_ != '{') return false;
+            metadata = true;
+            return object([&](std::string_view k) {
+                if (k != "annotations") return skip();
+                ws();
+                if (end_ - p_ >= 4 && std::string_view(p_, 4) == "null") { p_ += 4; return true; }
+                if (p_ == end_ || *p_ != '{') return false;
+                return object([&](std::string_view label) { return label == key ? raw(value) : skip(); });
+            });
+        })) return false;
+        ws();
+        return metadata && p_ == end_;
     }
 
 private:
@@ -746,7 +767,12 @@ private:
     bool raw_string(std::string_view& out) {
         if (p_ >= end_ || *p_ != '"') return false;
         const char* start = ++p_;
-        while (p_ < end_ && *p_ != '"') p_ += (*p_ == '\\') ? 2 : 1;
+        while (p_ < end_ && *p_ != '"') {
+            if (*p_++ == '\\') {
+                if (p_ == end_) return false;
+                ++p_;
+            }
+        }
         if (p_ >= end_) return false;
         out = std::string_view(start, static_cast<size_t>(p_ - start));
         ++p_;
@@ -901,7 +927,7 @@ bool KubeApiClient::for_each_node_pod(mem::FunctionRef<void(const PodListEntry&)
         e.manifest = item.second;
         if (e.manifest.find("NodeNotReady") != std::string_view::npos) {
             PodListEntry scanned;
-            if (PodFieldScanner(e.manifest).scan(scanned)) e.readiness_withdrawn = scanned.readiness_withdrawn;
+            if (ObjectScanner(e.manifest).scan(scanned)) e.readiness_withdrawn = scanned.readiness_withdrawn;
         }
         e.pod = &pod;
         visit(e);
@@ -949,7 +975,7 @@ bool HttpKubeClient::for_each_node_pod(mem::FunctionRef<void(const PodListEntry&
     auto read_pod = [&](ItemBuffer& item) {
         if (unreadable) return;
         PodListEntry e;
-        if (!PodFieldScanner(item.view()).scan(e) || e.name.empty()) {
+        if (!ObjectScanner(item.view()).scan(e) || e.name.empty()) {
             unreadable = true;
             return;
         }
@@ -1147,31 +1173,30 @@ int HttpKubeClient::stream_get(const std::string& path, mem::FunctionRef<bool(co
 
 int HttpKubeClient::get_node_annotation(const std::string& node, std::string_view key, std::string& out) {
     out.clear();
-    // "<key>":"<value>", as the API server writes JSON (no spaces). The key
-    // holds no quote, so after a mismatch the match restarts at a quote or
-    // at the beginning.
-    char pattern[96];
-    const int plen = snprintf(pattern, sizeof(pattern), "\"%.*s\":\"", static_cast<int>(key.size()), key.data());
-    if (plen <= 0 || static_cast<size_t>(plen) >= sizeof(pattern)) return 0;
-    size_t matched = 0;
-    bool capturing = false, done = false;
+    constexpr auto allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/";
+    if (key.empty() || key.find_first_not_of(allowed) != std::string_view::npos) return 0;
     PathBuf path;
-    path.add("/api/v1/nodes/").add(node);
-    const int status = stream_request("GET", path.view(), std::string_view(), [&](const char* data, size_t len) {
-        for (size_t i = 0; i < len && !done; ++i) {
-            const char c = data[i];
-            if (capturing) {
-                if (c == '"' || out.size() >= 128) done = true;
-                else out.push_back(c);
-            } else if (c == pattern[matched]) {
-                if (++matched == static_cast<size_t>(plen)) capturing = true;
-            } else {
-                matched = c == '"' ? 1 : 0;
-            }
+    path.add("/api/v1/nodes/").add(node).add("?kube32Annotation=").add(key);
+    char fixed[256];
+    ItemBuffer item(fixed, sizeof(fixed));
+    bool overflow = false;
+    const int status = stream_request("GET", path.view(), {}, [&](const char* data, size_t len) {
+        if (max_body_ && item.view().size() + len > max_body_) {
+            overflow = true;
+            return false;
         }
-        return !done;
+        for (size_t i = 0; i < len; ++i) item.push_back(data[i]);
+        return true;
     });
-    if (status != 200 || (capturing && !done)) out.clear();
+    if (status != 200) return status;
+    std::string_view value;
+    if (overflow || !ObjectScanner(item.view()).annotation(key, value)) return 0;
+    if (!value.empty()) {
+        models::JsonValue decoded;
+        std::string err;
+        if (!models::parse_json(value, decoded, err) || !decoded.is_string()) return 0;
+        out = std::move(decoded.str_val);
+    }
     return status;
 }
 

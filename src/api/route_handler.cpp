@@ -1785,12 +1785,32 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         HttpResponse resp;
         resp.status_code = 200;
         // kubectl get <kind> <name> asks for a Table; answer with one row
+        std::string annotation;
         if (req.as_table) {
             resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
             resp.body = TableSerializer::build_nodes_table_json(std::vector<std::string>{existing_json}, store_.current_version());
+        } else if (query_param(req.query_string, "kube32Annotation", annotation)) {
+            // Firmware polling should not transmit a Node's telemetry,
+            // inventory and labels when the worker only needs one key.
+            if (annotation.empty()) return make_status(400, "BadRequest", "kube32Annotation requires a key");
+            std::string field;
+            // Normally there is no target. Stored Nodes use canonical
+            // JSON, so in this case we can also skip building their DOM.
+            const auto quoted = jstr(annotation).to_string();
+            if (existing_json.find(quoted) != std::string::npos) {
+                models::JsonValue doc;
+                std::string err;
+                if (!models::parse_json(existing_json, doc, err) || !doc.get("metadata"))
+                    return make_status(500, "InternalError", "Cannot parse stored Node");
+                const auto* annotations = doc.get("metadata")->get("annotations");
+                const auto* value = annotations ? annotations->get(annotation) : nullptr;
+                if (value) field = quoted + ":" + value->to_string();
+            }
+            resp.body = R"({"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":{"name":)" +
+                        jstr(name).to_string() + R"(,"annotations":{)" + field + "}}}";
         } else {
             resp.content_type = "application/json";
-            resp.body = existing_json;
+            resp.body = std::move(existing_json);
         }
         return resp;
     } else if (req.method == HttpMethod::Delete) {

@@ -130,6 +130,8 @@ See [Pod migration](migration.md) for the phases and the retention of Checkpoint
 
 ## Node annotations
 
+`GET /api/v1/nodes/{name}?kube32Annotation=kube32.io/firmware` returns a `meta.k8s.io/v1` `PartialObjectMetadata` with the Node name and just the requested annotation. The annotations map is empty when the key is absent. A worker polling for firmware also accepts a full Node from older servers.
+
 | Annotation | Set by | Value |
 | --- | --- | --- |
 | `kube32.io/interp-mops` | Kubelet, once at boot | The interpreter's speed: millions of wasm3 operations per second on a fixed integer kernel, timed on the stack and memory the node gives pods: the fastest of 10 runs a random 25 to 75 ms apart, by the CPU time the interpreter ran, e.g. `"6.88"` on a Cardputer |

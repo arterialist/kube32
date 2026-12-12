@@ -118,7 +118,7 @@ public:
     // Read into one allocation of the module's size (Content-Length)
     bool get_image(const std::string& sha256, runtime::ModuleBytes& out, std::string& why) override;
     int stream_get(const std::string& path, mem::FunctionRef<bool(const char*, size_t)> on_data, long* out_length = nullptr) override;
-    // Scans the Node as it streams in: nothing but the value is kept
+    // Requests just the annotation, falling back to full Nodes from older servers.
     int get_node_annotation(const std::string& node, std::string_view key, std::string& out) override;
     // Requests that start after this call go to host:port; one in flight
     // finishes at the address it began with. Safe to call from any thread.
