@@ -234,6 +234,7 @@ public:
     uint64_t current_version() const override { return real_.current_version(); }
     storage::Status flush(bool all) override { return real_.flush(all); }
     storage::Status commit() override { return real_.commit(); }
+    storage::JournalState journal_state() const override { return real_.journal_state(); }
     bool persistence_stats(storage::PersistenceStats& out) const override { return real_.persistence_stats(out); }
 
 private:
@@ -943,6 +944,8 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     if (!authenticated(req) && match.category != RouteCategory::DiscoveryVersion) {
         return make_status(401, "Unauthorized", "Unauthorized");
     }
+    if (store_.journal_state() == storage::JournalState::Unrecovered && match.category != RouteCategory::DiscoveryVersion)
+        return make_status(503, "ServiceUnavailable", "The object store journal could not be recovered");
 
     RequestScope scope;
     std::string dry;

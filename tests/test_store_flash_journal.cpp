@@ -530,11 +530,14 @@ static void test_unreadable_journal_is_left_alone() {
         o.flush_delay_ms = 60000;
         auto store = create_radix_store(o);
         assert(!store->recover().ok());
-        assert(store->put("/registry/configmaps/default/new", pod_json("new", "x"), false).ok());
+        assert(store->journal_state() == JournalState::Unrecovered);
+        assert(!store->put("/registry/configmaps/default/new", pod_json("new", "x"), false).ok());
         assert(!store->commit().ok());
         assert(!store->flush(true).ok());
         api::RouteHandler h(*store);
-        assert(call(h, api::HttpMethod::Post, "/api/v1/namespaces/default/configmaps", config_map("refused", "1")).status_code == 500);
+        assert(call(h, api::HttpMethod::Post, "/api/v1/namespaces/default/configmaps", config_map("refused", "1")).status_code == 503);
+        std::string missing;
+        assert(!store->get("/registry/configmaps/default/refused", missing).ok());
     }
     assert(flash.bytes() == image);
     flash.set_read_error(false);
@@ -979,7 +982,63 @@ static void test_journal_out_of_memory_is_reported() {
     std::cout << "[PASS] test_journal_out_of_memory_is_reported (refused at key " << key - 1 << ")" << std::endl;
 }
 
+// The in-memory flash index sees an append before the device confirms
+// durability. A repeated commit must retry the sync even on a dedup hit.
+static void test_retry_sync() {
+    struct FailingSync : RamFlashRegion {
+        using RamFlashRegion::RamFlashRegion;
+        bool broken{false};
+        std::function<void()> during_sync;
+        bool sync() override {
+            if (during_sync) during_sync();
+            return RamFlashRegion::sync() && !broken;
+        }
+    } flash(64 * 4096);
+    auto store = create_radix_store(log_options(flash));
+    assert(store->recover().ok());
+    assert(store->journal_state() == JournalState::Ready);
+    const std::string key = "/registry/configmaps/default/value";
+    assert(store->put(key, config_map("value", "first"), false).ok());
+    const auto syncs = flash.sync_count();
+    flash.broken = true;
+    assert(!store->commit().ok());
+    assert(!store->commit().ok());
+    assert(store->journal_state() == JournalState::WriteFailed);
+    PersistenceStats stats;
+    assert(store->persistence_stats(stats));
+    assert(stats.pending_keys == 1 && stats.write_errors == 2 && flash.sync_count() == syncs + 2);
+    flash.broken = false;
+    assert(store->commit().ok() && flash.sync_count() == syncs + 3);
+    assert(store->journal_state() == JournalState::Ready);
+    assert(store->persistence_stats(stats) && !stats.pending_keys);
+    // A writer can change a key in the batch while sync is in flight.
+    // Completion of the first batch must leave the second value pending.
+    assert(store->put(key, config_map("value", "second"), true).ok());
+    flash.during_sync = [&] { assert(store->put(key, config_map("value", "third"), true).ok()); };
+    assert(store->commit().ok());
+    flash.during_sync = {};
+    assert(store->persistence_stats(stats) && stats.pending_keys == 1);
+    assert(store->commit().ok());
+    {
+        auto recovered = create_radix_store(log_options(flash));
+        std::string value;
+        assert(recovered->recover().ok() && recovered->get(key, value).ok());
+        assert(value.find("third") != std::string::npos);
+    }
+    assert(store->remove(key).ok());
+    flash.broken = true;
+    assert(!store->commit().ok());
+    assert(!store->flush(true).ok());
+    flash.broken = false;
+    assert(store->flush(true).ok());
+    auto again = create_radix_store(log_options(flash));
+    std::string value;
+    assert(again->recover().ok() && !again->get(key, value).ok());
+    std::cout << "[PASS] failed sync blocks acknowledgement until the device succeeds" << std::endl;
+}
+
 int main() {
+    test_retry_sync();
     test_writes_on_a_fragmented_heap();
     test_journal_with_no_free_sector();
     test_journal_out_of_memory_is_reported();

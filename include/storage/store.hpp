@@ -86,6 +86,10 @@ struct StoreOptions {
     std::function<void(const std::function<void()>&)> io_call{};
 };
 
+// Readiness is cheap to sample even while the journal is syncing. A store
+// used without a flash log is healthy in its configured mode.
+enum class JournalState : uint8_t { Disabled, Ready, Unrecovered, WriteFailed };
+
 struct PersistenceStats {
     bool flash_log{false};
     size_t region_bytes{0};
@@ -161,6 +165,7 @@ public:
     // Callers that overlap share one journal write and one sync. Not OK when
     // a change could not be written; it stays pending and is retried.
     virtual Status commit() { return Status::Ok(); }
+    virtual JournalState journal_state() const { return JournalState::Disabled; }
     // False when the store has no flash journal.
     virtual bool persistence_stats(PersistenceStats& out) const { (void)out; return false; }
 };

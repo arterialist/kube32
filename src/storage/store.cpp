@@ -6,6 +6,7 @@
 
 #include <mutex>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -94,6 +95,7 @@ public:
         : options_(std::move(options)),
           journal_(options_.base_path) {
         if (options_.enable_flash_persistence && options_.flash_region) {
+            state_ = JournalState::Unrecovered;
             log_ = std::make_unique<FlashLog>(*options_.flash_region, options_.max_value_size_bytes + 1024);
         }
     }
@@ -118,6 +120,7 @@ public:
 
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+            if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
             size_t bytes = 0;
             bool on_flash = false;
             uint64_t version = 0;
@@ -209,6 +212,7 @@ public:
         if (!options_.enable_flash_persistence) return Status::Ok();
 
         if (log_) {
+            state_ = JournalState::Unrecovered;
             pending_.clear();
             deferred_fp_.clear();
             uint64_t max_rev = 0;
@@ -222,8 +226,10 @@ public:
                     tree_.remove(key);
                 }
             }, max_rev);
-            journal_unreadable_ = !ok;
-            if (!ok) return Status::InternalError("flash journal could not be read");
+            if (!ok) {
+                tree_.clear();
+                return Status::InternalError("flash journal could not be read");
+            }
             durable_bytes_ = 0;
             tree_.iterate_all([this](const std::string& key, const std::string& value, uint64_t, bool) {
                 const PersistClass pc = persist_class(key);
@@ -234,6 +240,8 @@ public:
             revision_reserved_ = max_rev;
             std::lock_guard<std::mutex> commit_lock(commit_mutex_);
             committed_version_ = current_version_;
+            sync_pending_ = false;
+            state_ = JournalState::Ready;
             return Status::Ok();
         }
 
@@ -285,6 +293,7 @@ public:
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
 
+            if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
             // OCC CAS check
             size_t existing_bytes = 0;
             uint64_t existing_ver = 0;
@@ -418,6 +427,7 @@ public:
 
     Status commit() override {
         if (!log_) return Status::Ok();
+        if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
         uint64_t target = 0;
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
@@ -448,8 +458,11 @@ public:
         return Status::Ok();
     }
 
+    JournalState journal_state() const override { return state_.load(); }
+
     bool persistence_stats(PersistenceStats& out) const override {
         if (!log_) return false;
+        std::lock_guard<std::mutex> serial(flush_mutex_);
         FlashLogStats ls = log_->stats();
         out.flash_log = true;
         out.region_bytes = ls.region_bytes;
@@ -485,26 +498,32 @@ private:
         uint64_t due;     // steady_ms() by which the change is written
         bool deferred;    // Node heartbeat churn only: commit() leaves it
         bool reserved;    // made for a write that has not happened yet
+        bool in_batch{false};  // a later mutation clears this before the batch finishes
     };
     // The pending changes a journal write takes: the due ones (the periodic
     // flush), every one but deferred heartbeats (commit), or all
     enum class Batch { Due, Urgent, All };
     // One change a batch writes. The value stays in the tree: it is written
     // from there, so a write needs no second block of the value's size
-    struct Item { std::string key; bool present; uint64_t rev; bool flash_only; };
+    // Map iterators remain valid across inserts. Only the serialized
+    // writer erases them. Keep each entry until its sync succeeds so
+    // even recovery from an allocation failure needs no new map nodes.
+    using PendingMap = std::map<std::string, Pending>;
+    struct Item { PendingMap::iterator slot; bool present; uint64_t rev; bool flash_only; };
 
     StoreOptions options_;
     mutable std::recursive_mutex rw_mutex_;
     RadixTree tree_;
     LittleFSJournal journal_;
     std::unique_ptr<FlashLog> log_;
-    std::map<std::string, Pending> pending_;        // key -> its change not yet on flash
+    PendingMap pending_;        // key -> its change not yet on flash
     std::map<std::string, uint64_t> deferred_fp_;   // Deferred keys: durable fingerprint last scheduled
-    std::mutex flush_mutex_;                        // one batch reaches the journal at a time, in order
+    mutable std::mutex flush_mutex_;                        // one batch reaches the journal at a time, in order
     std::mutex commit_mutex_;
     std::condition_variable commit_cv_;
     bool committing_{false};                        // a commit() caller is writing a batch
-    bool journal_unreadable_{false};                // recover() could not read the journal
+    std::atomic<JournalState> state_{JournalState::Disabled};
+    bool sync_pending_{false};    // survives a failed sync, including a batch with just a revision mark
     uint64_t committed_version_{0};                 // every change up to this revision is durable
     uint64_t revision_reserved_{0};
     size_t durable_bytes_{0};   // journal bytes the durable keys take once flushed
@@ -535,13 +554,18 @@ private:
 
     // The pending entry of `key`, made (not due yet) when there is none: the
     // half of schedule_flush_locked that allocates
-    std::map<std::string, Pending>::iterator reserve_flush_locked(const std::string& key) {
+    PendingMap::iterator reserve_flush_locked(const std::string& key) {
         return pending_.try_emplace(key, Pending{~static_cast<uint64_t>(0), true, true}).first;
     }
 
     // The half that cannot fail
-    void set_flush_locked(std::map<std::string, Pending>::iterator it, uint32_t delay_ms, bool deferred) {
+    void set_flush_locked(PendingMap::iterator it, uint32_t delay_ms, bool deferred) {
         const uint64_t due = steady_ms() + delay_ms;
+        if (it->second.in_batch) {
+            deferred = deferred && it->second.deferred;
+            it->second = Pending{due, deferred, false};
+            return;
+        }
         if (it->second.reserved) {
             it->second = Pending{due, deferred, false};
             return;
@@ -553,9 +577,11 @@ private:
     Status write_pending(Batch batch) {
         if (!log_) return Status::Ok();
         Status result = Status::InternalError("flash journal write did not run");
-        auto run = [&]() { result = write_batch(batch); };
+        bool ran = false;
+        auto run = [&]() { ran = true; result = write_batch(batch); };
         if (options_.io_call) options_.io_call(run);
         else run();
+        if (!ran && state_ != JournalState::Unrecovered) state_ = JournalState::WriteFailed;
         return result;
     }
 
@@ -563,19 +589,14 @@ private:
         std::lock_guard<std::mutex> serial(flush_mutex_);
         // The changes stay pending: a log started now would go over what
         // the journal holds
-        if (journal_unreadable_) return Status::InternalError("the flash journal could not be read at boot; nothing is written to it");
+        if (state_ == JournalState::Unrecovered) return Status::InternalError("the flash journal could not be read at boot; nothing is written to it");
         std::vector<Item> items;
         try {
-            return write_items(batch, items);
+            Status result = write_items(batch, items);
+            if (!result.ok()) state_ = JournalState::WriteFailed;
+            return result;
         } catch (const std::bad_alloc&) {
-            // Out of memory: what the batch took is pending again, for a later batch
-            std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-            for (Item& item : items) {
-                try {
-                    schedule_flush_locked(item.key, 1000);
-                } catch (const std::bad_alloc&) {
-                }
-            }
+            state_ = JournalState::WriteFailed;
             write_errors_++;
             return Status::OutOfMemory("out of memory while writing to the flash journal");
         }
@@ -621,16 +642,17 @@ private:
                     continue;
                 }
                 Item item;
-                item.key = it->first;
+                item.slot = it;
                 bool ephemeral = false;
                 bool on_flash = false;
-                item.present = tree_.stat(item.key, nullptr, &item.rev, &ephemeral, &on_flash) && !ephemeral;
+                item.present = tree_.stat(item.slot->first, nullptr, &item.rev, &ephemeral, &on_flash) && !ephemeral;
                 // A released value is in the journal already
                 if (item.present && on_flash) { it = pending_.erase(it); continue; }
                 if (!item.present) item.rev = current_version_;
-                item.flash_only = persist_class(item.key) == PersistClass::FlashOnly;
-                items.push_back(std::move(item));
-                it = pending_.erase(it);
+                item.flash_only = persist_class(item.slot->first) == PersistClass::FlashOnly;
+                items.push_back(item);
+                it->second.in_batch = true;
+                ++it;
             }
             // Deletes first: the space they free is counted already when a
             // put in the same batch is checked against the journal's capacity
@@ -639,10 +661,9 @@ private:
             if (current_version_ + kRevisionBlock / 2 > revision_reserved_) mark = current_version_ + kRevisionBlock;
         }
         Status result = Status::Ok();
-        bool wrote = false;
         if (mark) {
+            sync_pending_ = true;
             if (log_->append_revision_mark(mark)) {
-                wrote = true;
                 std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
                 revision_reserved_ = mark;
             } else {
@@ -650,8 +671,6 @@ private:
                 result = refusal("the revision mark");
             }
         }
-        std::vector<size_t> on_flash;   // FlashOnly values the journal now holds
-        on_flash.reserve(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
             Item& item = items[i];
             bool ok = true;
@@ -661,40 +680,49 @@ private:
                 std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
                 bool ephemeral = false;
                 bool released = false;
-                const std::string* value = tree_.value_of(item.key, &item.rev, &ephemeral, &released);
+                const std::string* value = tree_.value_of(item.slot->first, &item.rev, &ephemeral, &released);
                 // Removed since (its delete is pending), or written already
                 if (!value || ephemeral || released) continue;
                 const uint64_t fp = value_fingerprint(*value);
-                if (log_->has_value(item.key, fp)) {
+                if (log_->has_value(item.slot->first, fp)) {
                     unchanged_skipped_++;
-                    if (item.flash_only) on_flash.push_back(i);
                     continue;
                 }
-                ok = log_->append_put(item.key, *value, item.rev, fp);
+                sync_pending_ = true;
+                ok = log_->append_put(item.slot->first, *value, item.rev, fp);
             } else {
-                ok = log_->append_delete(item.key, item.rev);
+                sync_pending_ = true;
+                ok = log_->append_delete(item.slot->first, item.rev);
             }
             if (!ok) {
                 write_errors_++;
-                result = refusal(item.key);
+                result = refusal(item.slot->first);
                 // Out of memory may pass soon; the other causes do not
                 const uint32_t retry_ms = result.code == StatusCode::OutOfMemory ? 1000 : 5000;
                 std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-                schedule_flush_locked(item.key, retry_ms);
-            } else {
-                wrote = true;
-                if (item.present && item.flash_only) on_flash.push_back(i);
+                set_flush_locked(item.slot, retry_ms, false);
             }
         }
-        if (wrote && !log_->sync()) {
-            write_errors_++;
-            result = Status::InternalError("flash journal sync failed");
-        } else if (!on_flash.empty()) {
-            // Durable: the RAM copy goes, unless the key changed meanwhile
+        // An earlier append can already match the index even if the
+        // device refused its sync. Retry that barrier before acknowledging
+        // the revision or releasing a FlashOnly value from RAM.
+        if (sync_pending_) {
+            if (!log_->sync()) {
+                ++write_errors_;
+                return Status::InternalError("flash journal sync failed");
+            }
+            sync_pending_ = false;
+        }
+        if (!items.empty()) {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-            for (size_t i : on_flash) tree_.release_value(items[i].key, items[i].rev);
+            for (const auto& item : items) {
+                if (!item.slot->second.in_batch) continue;
+                if (item.present && item.flash_only) tree_.release_value(item.slot->first, item.rev);
+                pending_.erase(item.slot);
+            }
         }
         if (result.ok() && covered) {
+            state_ = JournalState::Ready;
             {
                 std::lock_guard<std::mutex> lock(commit_mutex_);
                 if (covered > committed_version_) committed_version_ = covered;
