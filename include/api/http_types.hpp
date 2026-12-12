@@ -104,6 +104,7 @@ struct HttpRequest {
     bool keep_alive{true};
     bool accepts_gzip{false};
     bool chunked_body{false};
+    bool return_minimal{false};    // Prefer: return=minimal on an API write
     std::string cookie;
     std::string if_none_match;
     std::string host;

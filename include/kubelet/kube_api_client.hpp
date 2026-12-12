@@ -167,7 +167,7 @@ private:
     int stream_request(const char* method, std::string_view path, std::string_view body,
                        mem::FunctionRef<bool(const char*, size_t)> on_data, long* out_content_length = nullptr,
                        mem::FunctionRef<bool(int, std::string_view)>* on_head = nullptr,
-                       const char* content_type = "application/json");
+                       const char* content_type = "application/json", bool minimal = false);
 
     // Where requests go, replaced as a whole by set_server. A request takes
     // a reference under the lock and uses it to the end, without a copy.

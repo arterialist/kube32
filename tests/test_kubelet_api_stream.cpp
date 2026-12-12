@@ -82,12 +82,13 @@ static std::thread serve_once(osal::Socket& listener, uint16_t port, std::string
 }
 
 // One raw request to the API server
-static std::string raw_http(uint16_t port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body) {
+static std::string raw_http(uint16_t port, const std::string& method, const std::string& path, const std::string& ctype,
+                            const std::string& body, const std::string& headers = "") {
     osal::Socket s;
     assert(s.create(osal::SocketType::Tcp) && s.connect("127.0.0.1", port, 2000));
     s.set_timeout(5000, 5000);
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: " + ctype + "\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\n"
-                      "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                      "Content-Length: " + std::to_string(body.size()) + "\r\n" + headers + "Connection: close\r\n\r\n" + body;
     assert(s.send_all(req.data(), req.size()));
     std::string out;
     char buf[4096];
@@ -139,6 +140,34 @@ int main() {
 
     kubelet::HttpKubeClient client("127.0.0.1", o.port);
     client.set_node_filter("n1");
+    {
+        const std::string prefer = "Prefer: return=minimal\r\n";
+        auto minimal = [](const std::string& r) {
+            return r.find("Preference-Applied: return=minimal\r\n") != std::string::npos &&
+                   r.find("Content-Length: 0\r\n") != std::string::npos && r.find("\r\n\r\n") + 4 == r.size();
+        };
+        const auto node = R"({"metadata":{"name":"n1","annotations":{"detail":")" + std::string(3100, 'z') + R"("}}})";
+        auto create = raw_http(o.port, "POST", "/api/v1/nodes", "application/json", node, prefer);
+        assert(create.find("HTTP/1.1 201") == 0 && minimal(create));
+        auto conflict = raw_http(o.port, "POST", "/api/v1/nodes", "application/json", node, prefer);
+        assert(conflict.find("HTTP/1.1 409") == 0 && !minimal(conflict) && conflict.find("AlreadyExists") != std::string::npos);
+        const std::string patch = R"({"status":{"conditions":[{"type":"Ready","status":"True"}]}})";
+        auto full = raw_http(o.port, "PATCH", "/api/v1/nodes/n1", "application/merge-patch+json", patch);
+        assert(full.find("HTTP/1.1 200") == 0 && full.find("resourceVersion") != std::string::npos);
+        auto ack = raw_http(o.port, "PATCH", "/api/v1/nodes/n1", "application/merge-patch+json", patch, prefer);
+        assert(ack.find("HTTP/1.1 200") == 0 && minimal(ack));
+        auto get = raw_http(o.port, "GET", "/api/v1/nodes/n1", "application/json", "", prefer);
+        assert(!minimal(get) && get.find("Ready") != std::string::npos && get.find(std::string(3100, 'z')) != std::string::npos);
+        std::cout << "[heartbeat] " << full.size() << " bytes with a Node, " << ack.size() << " bytes minimal" << std::endl;
+        assert(ack.size() < 180);
+
+        // A client must still send and receive writes larger than its stack buffer.
+        const auto large = R"({"metadata":{"annotations":{"note":")" + std::string(3100, 'y') + R"("}}})";
+        assert(client.patch_node_status("n1", large));
+        std::string read;
+        assert(client.get("/api/v1/nodes/n1", read) == 200 && read.find(std::string(3100, 'y')) != std::string::npos);
+        assert(client.renew_node_lease("n1", 15, ""));
+    }
     std::vector<std::pair<models::KubePod, std::string>> pods;
     g_max_alloc = 0;
     g_track = true;

@@ -260,7 +260,7 @@ std::string_view header_value(std::string_view head, std::string_view name) {
 // nothing from the heap (lwIP's own buffers aside).
 int HttpKubeClient::stream_request(const char* method, std::string_view path, std::string_view body,
                                    mem::FunctionRef<bool(const char*, size_t)> on_data, long* out_content_length,
-                                   mem::FunctionRef<bool(int, std::string_view)>* on_head, const char* content_type) {
+                                   mem::FunctionRef<bool(int, std::string_view)>* on_head, const char* content_type, bool minimal) {
     if (out_content_length) *out_content_length = -1;
     if (path.empty()) return 0;
     const auto server = endpoint();
@@ -293,25 +293,31 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
     }
 
     const char* conn_hdr = use_tls ? "keep-alive" : "close";
-    char req_buf[1024];
-    int head_len = snprintf(req_buf, sizeof(req_buf),
-                            "%s %.*s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kubelet/v1.33.0\r\nAccept: application/json\r\n"
-                            "Content-Type: %s\r\nContent-Length: %u\r\n%s%s%sConnection: %s\r\n\r\n",
-                            method, static_cast<int>(path.size()), path.data(), host_hdr,
-                            content_type, static_cast<unsigned>(body.size()), token_.empty() ? "" : "Authorization: Bearer ", token_.c_str(),
-                            token_.empty() ? "" : "\r\n", conn_hdr);
-    if (head_len <= 0 || static_cast<size_t>(head_len) >= sizeof(req_buf)) return 0;
-
     const uint32_t effective_timeout = (use_tls && timeout_ms_ < 8000) ? 8000 : timeout_ms_;
-    char buf[1024];
+    // Reuse the two 1 KiB buffers as one. A lease, heartbeat or Pod status
+    // usually fits with its head, avoiding a second small TCP packet.
+    char buf[2048];
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        const int head_len = snprintf(buf, sizeof(buf),
+            "%s %.*s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kubelet/v1.33.0\r\nAccept: application/json\r\n"
+            "Content-Type: %s\r\nContent-Length: %u\r\n%s%s%s%sConnection: %s\r\n\r\n",
+            method, static_cast<int>(path.size()), path.data(), host_hdr, content_type, static_cast<unsigned>(body.size()),
+            token_.empty() ? "" : "Authorization: Bearer ", token_.c_str(), token_.empty() ? "" : "\r\n",
+            minimal ? "Prefer: return=minimal\r\n" : "", conn_hdr);
+        if (head_len <= 0 || static_cast<size_t>(head_len) >= sizeof(buf)) return 0;
+        size_t send_len = static_cast<size_t>(head_len);
+        const bool separate = body.size() > sizeof(buf) - send_len;
+        if (!separate && !body.empty()) {
+            std::memcpy(buf + send_len, body.data(), body.size());
+            send_len += body.size();
+        }
         bool reused = false;
         osal::Socket sock = (use_tls && attempt == 0) ? take_idle(host, port, use_tls, reused) : osal::Socket();
         if (!reused) {
             if (!sock.create(osal::SocketType::Tcp)) return 0;
             sock.set_timeout(effective_timeout, effective_timeout);
-            // Head and body leave as two writes; without Nagle the body does not
+            // Larger bodies leave separately. Without Nagle the body does not
             // wait for the server to acknowledge the head
             sock.set_tcp_nodelay(true);
             if (!sock.connect(host.c_str(), port, effective_timeout)) return 0;
@@ -328,8 +334,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
             sock.set_timeout(effective_timeout, effective_timeout);
         }
 
-        if (!sock.send_all(req_buf, static_cast<size_t>(head_len)) ||
-            (!body.empty() && !sock.send_all(body.data(), body.size()))) {
+        if (!sock.send_all(buf, send_len) || (separate && !sock.send_all(body.data(), body.size()))) {
             sock.close();
             if (reused && net::can_replay_http(method)) continue;
             return 0;
@@ -485,7 +490,7 @@ int HttpKubeClient::exchange(const char* method, std::string_view path, std::str
             start->len += take;
         }
         return true;
-    }, nullptr, nullptr, content_type);
+    }, nullptr, nullptr, content_type, true);
 }
 
 bool HttpKubeClient::register_node(std::string_view node_json, bool& out_conflict) {

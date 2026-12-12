@@ -1651,7 +1651,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             HttpResponse resp;
             resp.status_code = 201;
             resp.content_type = "application/json";
-            resp.body = node_json;
+            if (!req.return_minimal) resp.body = std::move(node_json);
             return resp;
         } else if (req.method == HttpMethod::Put) {
             return make_status(405, "MethodNotAllowed", "PUT not allowed on collection endpoint " + req.path);
@@ -1757,14 +1757,14 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             storage::Status ps = store_.put_extended(key, updated_json, true, true, version, &written);
             if (turn.retry(ps, attempt)) continue;
             if (!ps.ok()) return store_failure(ps, "nodes", name);
-            if (!dry_run()) updated_json = storage::inject_resource_version(updated_json, written);
+            if (!req.return_minimal && !dry_run()) updated_json = storage::inject_resource_version(updated_json, written);
             break;
         }
 
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = updated_json;
+        if (!req.return_minimal) resp.body = std::move(updated_json);
         return resp;
     }
 
@@ -2062,7 +2062,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             HttpResponse resp;
             resp.status_code = 200;
             resp.content_type = "application/json";
-            resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
+            if (!req.return_minimal) resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
             return resp;
         }
     }

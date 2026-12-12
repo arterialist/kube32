@@ -38,8 +38,7 @@ private:
 /**
  * @brief High-performance, zero-allocation HTTP chunked stream serializer.
  * 
- * Maintained entirely on a 512-byte stack buffer. Direct-to-socket streaming ensures
- * O(1) memory footprint regardless of response payload size.
+ * One stack buffer holds 512 bytes of payload and the framing for a single write.
  */
 class ChunkedStreamWriter {
 public:
@@ -80,7 +79,7 @@ public:
                            "Transfer-Encoding: chunked\r\n"
                            "Connection: close\r\n\r\n",
                            status_code, status_text, content_type);
-        if (len <= 0) {
+        if (len <= 0 || static_cast<size_t>(len) >= sizeof(header_buf)) {
             has_error_ = true;
             return false;
         }
@@ -100,11 +99,11 @@ public:
         while (len > 0) {
             size_t space = CHUNK_CAPACITY - pos_;
             if (len < space) {
-                std::memcpy(buffer_ + pos_, data, len);
+                std::memcpy(buffer_ + kPrefix + pos_, data, len);
                 pos_ += len;
                 return true;
             } else {
-                std::memcpy(buffer_ + pos_, data, space);
+                std::memcpy(buffer_ + kPrefix + pos_, data, space);
                 pos_ += space;
                 data += space;
                 len -= space;
@@ -174,79 +173,57 @@ public:
         return true;
     }
 
-    /**
-     * @brief Flushes the accumulated buffer as an HTTP chunk and cooperatively yields.
-     */
     bool flush_chunk() {
         if (has_error_) return false;
-        if (pos_ == 0) return true;
-
-        char hex_hdr[16];
-        int hdr_len = snprintf(hex_hdr, sizeof(hex_hdr), "%X\r\n", static_cast<unsigned int>(pos_));
-        if (hdr_len <= 0) {
-            has_error_ = true;
-            return false;
-        }
-
-        // 1. Send chunk length in hex + CRLF
-        if (!sink_->write(hex_hdr, static_cast<size_t>(hdr_len))) {
-            has_error_ = true;
-            return false;
-        }
-
-        // 2. Send chunk data
-        if (!sink_->write(buffer_, pos_)) {
-            has_error_ = true;
-            return false;
-        }
-
-        // 3. Send trailing CRLF
-        if (!sink_->write("\r\n", 2)) {
-            has_error_ = true;
-            return false;
-        }
-
-        pos_ = 0;
-
-        // Cooperative yield to reset FreeRTOS TWDT
-        osal::Thread::yield();
-
-        return true;
+        return pos_ == 0 || send_frame(false);
     }
 
-    /**
-     * @brief Concludes the chunked stream by flushing remaining data and sending 0\r\n\r\n.
-     */
     bool finish() {
-        if (finished_) return !has_error_;
+        if (finished_ || has_error_) return !has_error_;
         finished_ = true;
-
-        if (pos_ > 0) {
-            if (!flush_chunk()) return false;
-        }
-
-        // Send HTTP terminating chunk
-        const char* terminal = "0\r\n\r\n";
-        if (!sink_->write(terminal, 5)) {
-            has_error_ = true;
-            return false;
-        }
-
-        // Cooperative yield
-        osal::Thread::yield();
-        return true;
+        return send_frame(true);
     }
 
     bool has_error() const { return has_error_; }
     size_t buffered_bytes() const { return pos_; }
 
 private:
+    // A worker's small receive ring can drop a burst of short writes.
+    // Encode the size backwards in the reserved prefix, so the payload
+    // stays put. Include the terminator with the last partial chunk.
+    static constexpr size_t kPrefix = 5;  // up to FFF\r\n
+    static constexpr size_t kSuffix = 7;  // \r\n0\r\n\r\n
+    static_assert(CHUNK_CAPACITY <= 0xfff);
+
+    bool send_frame(bool last) {
+        char* begin = buffer_ + kPrefix;
+        char* end = begin + pos_;
+        if (pos_) {
+            *--begin = '\n';
+            *--begin = '\r';
+            for (size_t n = pos_; n; n >>= 4) *--begin = "0123456789ABCDEF"[n & 15];
+            *end++ = '\r';
+            *end++ = '\n';
+        }
+        if (last) {
+            std::memcpy(end, "0\r\n\r\n", 5);
+            end += 5;
+        }
+        if (!sink_->write(begin, static_cast<size_t>(end - begin))) {
+            has_error_ = true;
+            return false;
+        }
+        pos_ = 0;
+        osal::Thread::yield();
+        return true;
+    }
+
     SocketSink socket_sink_;
     ISink* sink_{nullptr};
     size_t pos_{0};
     bool finished_{false};
     bool has_error_{false};
-    char buffer_[CHUNK_CAPACITY];
+    char buffer_[kPrefix + CHUNK_CAPACITY + kSuffix];
 };
 
 } // namespace kube32::api

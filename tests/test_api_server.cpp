@@ -277,8 +277,31 @@ void test_chunked_stream_writer_framing() {
     assert(sink.data.find("HTTP/1.1 200 OK\r\n") != std::string::npos);
     assert(sink.data.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
 
-    // Verify terminal chunk
-    assert(sink.data.rfind("0\r\n\r\n") != std::string::npos);
+    // One write per frame, including the terminator in the last write.
+    assert(sink.chunks.size() == 3);
+    assert(sink.chunks[1] == "200\r\n" + std::string(512, 'X') + "\r\n");
+    assert(sink.chunks[2] == "58\r\n" + std::string(88, 'X') + "\r\n0\r\n\r\n");
+
+    TestBufferSink edge;
+    {
+        ChunkedStreamWriter writer(edge);
+        assert(writer.write_char('x') && writer.flush_chunk() && writer.flush_chunk());
+        assert(writer.write(std::string(512, '\0')));
+        assert(writer.finish() && writer.finish());
+        assert(!writer.write("late"));
+    }
+    assert(edge.chunks.size() == 3);
+    assert(edge.chunks[0] == "1\r\nx\r\n");
+    assert(edge.chunks[1] == "200\r\n" + std::string(512, '\0') + "\r\n");
+    assert(edge.chunks[2] == "0\r\n\r\n");
+
+    TestBufferSink oversized;
+    {
+        ChunkedStreamWriter writer(oversized);
+        assert(!writer.send_headers(std::string(256, 'a').c_str()));
+        assert(writer.has_error() && !writer.finish());
+    }
+    assert(oversized.data.empty());
 
     std::cout << "[PASS] test_chunked_stream_writer_framing" << std::endl;
 }

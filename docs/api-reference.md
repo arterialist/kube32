@@ -2,6 +2,8 @@
 
 The API server (`src/api/`) listens on port 6443. It serves TLS and plain HTTP/1.1 on the same port, detected from the first bytes of each connection. Large responses stream with chunked transfer encoding.
 
+The kubelet sends [`Prefer: return=minimal`](https://www.rfc-editor.org/rfc/rfc7240.html#section-4.2) when it only needs to know whether a write succeeded. On ordinary API writes that return 200 or 201, this header requests an empty response with the original status code and `Preference-Applied: return=minimal`. This keeps every heartbeat from sending a full Node back to the worker. Reads and errors retain their response bodies. Older servers can ignore the preference.
+
 ## Authentication and TLS
 
 Bearer token authentication is optional and off by default. Set or disable a token, 16 to 128 characters, over the serial console with `K32_CMD:TOKEN:<token>` or `K32_CMD:TOKEN:off`.

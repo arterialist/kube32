@@ -645,6 +645,10 @@ bool HttpServer::parse_request_headers(const char* buf, size_t len, HttpRequest&
         if (header_is(key, "Accept")) {
             out_req.accept = std::string(val);
             if (out_req.accept.find("as=Table") != std::string::npos) out_req.as_table = true;
+        } else if (header_is(key, "Prefer")) {
+            out_req.return_minimal = header_is(val, "return=minimal") &&
+                (out_req.method == HttpMethod::Post || out_req.method == HttpMethod::Put ||
+                 out_req.method == HttpMethod::Patch || out_req.method == HttpMethod::Delete);
         } else if (header_is(key, "Content-Type")) {
             out_req.content_type = std::string(val);
         } else if (header_is(key, "Content-Length")) {
@@ -879,9 +883,15 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
             // kept-alive session spares kubectl and k9s a handshake per call.
             // Streamed lists announce Connection: close themselves.
             if (!sock.is_tls() || !req.keep_alive || resp.is_chunked) conn.set_close();
-            if (!resp.is_chunked) conn.send_simple(resp.status_code, resp.content_type, resp.body,
-                                                    resp.status_code == 429 ? "Retry-After: 1\r\n" : "");
-            else conn.mark_responded(resp.status_code);
+            if (resp.is_chunked) conn.mark_responded(resp.status_code);
+            else if (req.return_minimal && (resp.status_code == 200 || resp.status_code == 201)) {
+                // The handler has finished the journal commit. Keep its
+                // status and all failure bodies, omit successful write echoes.
+                conn.send_simple(resp.status_code, resp.content_type, {}, "Preference-Applied: return=minimal\r\n");
+            } else {
+                conn.send_simple(resp.status_code, resp.content_type, resp.body,
+                                 resp.status_code == 429 ? "Retry-After: 1\r\n" : "");
+            }
         } else {
             conn.send_simple(404, "application/json", "{\"error\":\"not_found\"}");
         }
