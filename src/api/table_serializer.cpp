@@ -3,6 +3,7 @@
 #include "models/volume.hpp"
 #include "osal/thread.hpp"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@ constexpr Table kDeployments{"Deployment", {"NAME", "READY", "UP-TO-DATE", "AVAI
 constexpr Table kGeneric[] = {
     {"Event", {"LAST SEEN", "TYPE", "REASON", "OBJECT", {"SUBOBJECT", true}, {"SOURCE", true}, "MESSAGE", {"FIRST SEEN", true}, {"COUNT", true}, {"NAME", true}}},
     {"Namespace", {"NAME", "STATUS", "AGE"}},
+    {"ResourceQuota", {"NAME", "REQUEST", "LIMIT", "AGE"}},
     {"Service", {"NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE", {"SELECTOR", true}}},
     {"ConfigMap", {"NAME", "DATA", "AGE"}},
     {"Secret", {"NAME", "TYPE", "DATA", "AGE"}},
@@ -451,6 +453,25 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         } else if (kind == "Namespace") {
             const models::JsonValue* st = doc.get("status");
             cells = {name, st ? st->get_string("phase", "") : "", age};
+        } else if (kind == "ResourceQuota") {
+            const auto* status = doc.get("status");
+            const auto* hard = status ? status->get("hard") : nullptr;
+            const auto* used = status ? status->get("used") : nullptr;
+            cells = {name, "", "", age};
+            if (hard && used) {
+                std::vector<std::string_view> resources;
+                for (const auto& entry : hard->obj_val) resources.push_back(entry.first);
+                std::sort(resources.begin(), resources.end());
+                for (const auto& resource : resources) {
+                    auto& column = cells[resource.rfind("limits.", 0) == 0 ? 2 : 1];
+                    if (!column.empty()) column += ", ";
+                    column += resource;
+                    column += ": ";
+                    column += used->get_string(resource, "0");
+                    column += "/";
+                    column += hard->get_string(resource);
+                }
+            }
         } else if (kind == "Service") {
             const models::JsonValue* spec = doc.get("spec");
             std::string type = spec ? spec->get_string("type", "ClusterIP") : "ClusterIP";

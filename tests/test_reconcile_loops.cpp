@@ -74,7 +74,7 @@ bool eventually(const std::function<bool()>& cond, uint32_t ms = 2000) {
 class MutedStore : public storage::Store {
 public:
     explicit MutedStore(storage::Store& real) : real_(real) {}
-    void set_create_check(CreateCheck check) override { real_.set_create_check(check); }
+    void set_write_check(WriteCheck check) override { real_.set_write_check(check); }
     std::atomic<bool> muted{false};
     bool refuse_pods{false};
     std::function<void()> after_pods;

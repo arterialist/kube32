@@ -45,6 +45,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Pod | `po` | get, list, watch, create, update, patch, delete; `status`, `log`, `eviction` | A running Pod bound to a node gets a grace period of 30 s by default. A finished Job Pod can wait for result accounting even with zero grace. See [Pod health checks](architecture/wasm-runtime.md#pod-health-checks). Create, update and non-status patch add 300 s `NoExecute` tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` unless already tolerated. See [Pod placement](architecture/scheduler.md#place-pods-together-or-apart) and [Eviction](#eviction) |
 | core `v1` | Node | `no` | get, list, watch, create, update, patch, delete; `status`, `proxy` | Registered by kubelets. `/api/v1/nodes/<node>/proxy/storage/<path>` supports `GET`, `PUT` and `DELETE` (`PUT` accepts chunked or `Content-Length` bodies up to 8 MiB on boards, 64 MiB on the simulator). `.../proxy/blobs[/<name>]` lists, reads, uploads (`PUT` requires `Content-Length` or `?size=<bytes>`), and deletes blobs ([Blobs](storage.md#blobs)). `.../proxy/modules`, `.../proxy/camera/snapshot[?quality=10..95]`, and `.../proxy/camera/preview` serve ESP-Mosaico module status and Camera frames on boards. `POST .../proxy/checkpoint/<ns>/<pod>/<container>` and `POST .../proxy/thaw/<ns>/<pod>/<container>` take and resume pod checkpoints ([Pod migration](migration.md#kubelet-endpoints)) |
 | core `v1` | Namespace | `ns` | get, list, watch, create, update, patch, delete, update `finalize` | [Namespace lifecycle](#namespace-lifecycle) and the `kubernetes.io/metadata.name` label |
+| core `v1` | ResourceQuota | `quota` | get, list, watch, create, update, patch, delete, read `status` | [Namespace budgets](#resource-quotas) for active Pods, memory, peripherals, storage and object counts |
 | core `v1` | Service | `svc` | get, list, watch, create, update, patch, delete | Resolves Ready backends for Ingress, `k32_http_call` and Service links |
 | core `v1` | Endpoints | `ep` | get, list | Read-only. Computed on read from Services and their pods. The Endpoints of a Service that selects the driver pods of `OnDemand` Devices carry the annotation `kube32.io/on-demand-devices` ([Activation](devices.md#activation)) |
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
@@ -85,6 +86,40 @@ Deleting a Namespace returns `202` and sets `status.phase` to `Terminating`. The
 If deletion takes longer than expected, run `kubectl get namespace workshop -o yaml` and inspect `status.conditions`. A condition identifies a remaining object, a pending [finalizer](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/) or a failed cleanup step. Let the controller that owns each finalizer finish its work. It can remove its entry from a child's `metadata.finalizers` or update a Namespace's `spec.finalizers` with `PUT /api/v1/namespaces/workshop/finalize` using the current `resourceVersion`. The API keeps the built-in `kubernetes` finalizer until the content sweep completes.
 
 **Retained storage.** Deleting a Namespace removes its claim records. [Files on local flash and microSD](storage.md) remain on the board. Check those directories before reusing a namespace and claim name for a different workload.
+
+## Resource quotas
+
+Use a [ResourceQuota](https://kubernetes.io/docs/concepts/policy/resource-quotas/) to cap requests from a namespace across the cluster. A quota applies to API clients, controller-created objects and server-side dry runs. Each write that increases usage must fit every matching quota. A rejected request returns `403 Forbidden` with the quota name, requested increase, current usage and limit. A Deployment that cannot create a replica reports `ReplicaFailure` and retries.
+
+Try the [board budget](https://github.com/arterialist/kube32/blob/main/examples/board-quota.yaml) on three Ready boards. Start in a fresh namespace with a two-Pod limit, inspect the third replica's failure and then raise the limit.
+
+```sh
+kubectl create namespace sampling
+kubectl -n sampling apply -f examples/board-quota.yaml
+kubectl -n sampling apply -f examples/spread.yaml
+kubectl -n sampling wait --for=condition=ReplicaFailure deployment/distributed
+kubectl -n sampling describe quota board-budget
+kubectl -n sampling describe deployment distributed
+kubectl -n sampling patch quota board-budget --type=merge -p '{"spec":{"hard":{"pods":"3"}}}'
+kubectl -n sampling rollout status deployment/distributed
+kubectl -n sampling get pods -o wide
+kubectl delete namespace sampling
+```
+
+| Key in `spec.hard` | What counts |
+| --- | --- |
+| `pods` | All Pods except those in `Succeeded` or `Failed`, including Pending Pods awaiting hardware |
+| `requests.memory` or `memory` | Container memory requests plus Wasm runtime overhead. An omitted request defaults from the limit. |
+| `limits.memory` | Container limits plus runtime overhead |
+| `requests.esp32.io/psram` | Requested PSRAM bytes |
+| `requests.esp32.io/gpio`, `requests.esp32.io/adc`, `requests.esp32.io/i2c`, `requests.esp32.io/uart`, `requests.esp32.io/rmt-tx`, `requests.esp32.io/rmt-rx` | [Peripheral requests](peripherals.md) by count or number. An input pin counts toward GPIO. Both `esp.io/` and `esp32.io/` requests charge the same budget. |
+| `requests.storage`, `persistentvolumeclaims` | Requested bytes and the number of claims, including pending claims. Prefix either key with `kube32-sd.storageclass.storage.k8s.io/` or `kube32-local.storageclass.storage.k8s.io/` to constrain one storage class. |
+| `configmaps`, `secrets`, `services`, `resourcequotas` | Stored objects of each kind |
+| `count/<resource>` or `count/<resource>.<group>` | Stored namespaced records, including completed Pods. Examples include `count/pods`, `count/deployments.apps`, `count/jobs.batch` and `count/devices.kube32.io`. |
+
+With a memory quota, every new container must declare the corresponding request or limit. A memory limit alone satisfies a request quota. Lowering a budget leaves existing Pods running. Updates that reduce consumption can proceed immediately. The [scheduler](architecture/scheduler.md) still checks hardware availability on individual boards.
+
+The control board measures current objects under the registry write lock, including after a restart. `status.used` refreshes asynchronously and can lag briefly. The controller recalculates it from the registry. Scopes, scope selectors, CPU quotas and unknown resource keys return `422 Invalid`. Anyone who can edit a quota can change its limits.
 
 ## Pod status
 
@@ -247,7 +282,7 @@ With selectors, a matching object appears as `ADDED` when it enters the set, `MO
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
 
 Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 

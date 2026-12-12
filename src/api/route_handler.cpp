@@ -10,6 +10,7 @@
 #include "controller/disruption_budget.hpp"
 #include "controller/local_volume.hpp"
 #include "controller/namespace_controller.hpp"
+#include "controller/resource_quota.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
@@ -117,6 +118,8 @@ HttpResponse store_failure(const storage::Status& s, const std::string& plural, 
         return RouteHandler::make_status(404, "NotFound", s.message, name, plural);
     if (s.code == storage::StatusCode::Forbidden)
         return RouteHandler::make_status(403, "Forbidden", s.message, name, plural);
+    if (s.code == storage::StatusCode::InvalidArgument)
+        return RouteHandler::make_status(422, "Invalid", s.message, name, plural);
     if (s.code == storage::StatusCode::AlreadyExists) {
         return RouteHandler::make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
     }
@@ -352,10 +355,10 @@ HttpResponse patch_failure(int status, const std::string& message) { return Rout
 class DryRunView : public storage::Store {
 public:
     explicit DryRunView(storage::Store& real) : real_(real) {}
-    void set_create_check(CreateCheck check) override { real_.set_create_check(check); }
+    void set_write_check(WriteCheck check) override { real_.set_write_check(check); }
     storage::Status get(const std::string& key, std::string& out) override { return real_.get(key, out); }
     storage::Status put(const std::string& key, const std::string& json, bool overwrite) override {
-        if (dry_run()) return check_put(key, overwrite, 0, nullptr);
+        if (dry_run()) return check_put(key, json, overwrite, 0, nullptr);
         return real_.put(key, json, overwrite);
     }
     storage::Status remove(const std::string& key, uint64_t expected_version = 0) override {
@@ -376,7 +379,7 @@ public:
     }
     storage::Status put_extended(const std::string& key, const std::string& json, bool overwrite, bool persist_to_flash,
                                  uint64_t expected_version, uint64_t* out_version) override {
-        if (dry_run()) return check_put(key, overwrite, expected_version, out_version);
+        if (dry_run()) return check_put(key, json, overwrite, expected_version, out_version);
         return real_.put_extended(key, json, overwrite, persist_to_flash, expected_version, out_version);
     }
     storage::Status list_extended(const std::string& prefix, std::vector<std::string>& out, std::vector<std::string>* keys) override {
@@ -402,16 +405,14 @@ public:
 
 private:
     storage::Store& real_;
-    storage::Status check_put(const std::string& key, bool overwrite, uint64_t expected, uint64_t* out_version) {
+    storage::Status check_put(const std::string& key, const std::string& json, bool overwrite, uint64_t expected, uint64_t* out_version) {
         std::string existing;
         uint64_t version = 0;
         bool exists = real_.get_extended(key, existing, &version).ok();
         if (expected && (!exists || version != expected)) return storage::Status::VersionConflict();
         if (exists && !overwrite) return storage::Status::AlreadyExists();
-        if (!exists) {
-            auto admission = controller::admit_namespaced_create(real_, key);
-            if (!admission.ok()) return admission;
-        }
+        auto admission = controller::admit_namespaced_write(real_, key, json, exists);
+        if (!admission.ok()) return admission;
         if (out_version) *out_version = real_.current_version() + 1;
         return storage::Status::Ok();
     }
@@ -601,6 +602,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::ConfigMapsCollection;
         return match;
     }
+    if (path == "/api/v1/resourcequotas") {
+        match.category = RouteCategory::QuotasCollection;
+        return match;
+    }
     if (path == "/api/v1/persistentvolumeclaims") {
         match.category = RouteCategory::ClaimsCollection;
         return match;
@@ -754,6 +759,16 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             } else if (rest.rfind("events/", 0) == 0) {
                 match.category = RouteCategory::EventItem;
                 match.resource_name = rest.substr(7);
+                return match;
+            } else if (rest == "resourcequotas") {
+                match.category = RouteCategory::QuotasCollection;
+                return match;
+            } else if (rest.rfind("resourcequotas/", 0) == 0) {
+                const auto item = rest.substr(sizeof("resourcequotas/") - 1);
+                const auto slash = item.find('/');
+                match.resource_name = item.substr(0, slash);
+                if (slash == std::string_view::npos) match.category = RouteCategory::QuotaItem;
+                else if (item.substr(slash) == "/status") match.category = RouteCategory::QuotaStatus;
                 return match;
             } else if (rest == "persistentvolumeclaims") {
                 match.category = RouteCategory::ClaimsCollection;
@@ -1308,9 +1323,8 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     if (req.method == HttpMethod::Post && !match.namespace_name.empty() && match.resource_name.empty()) {
         ResourceInfo info;
         if (resource_info(match.category, info) && info.namespaced) {
-            const auto name = std::string(match.namespace_name);
-            const auto admission = controller::admit_namespaced_create(store_, models::str_cat({info.root, name, "/"}));
-            if (!admission.ok()) return store_failure(admission, "namespaces", name);
+            const auto admission = controller::check_namespace(store_, match.namespace_name);
+            if (!admission.ok()) return store_failure(admission, "namespaces", std::string(match.namespace_name));
         }
     }
     if (writes && carries_pod_template(match.category) &&
@@ -1437,6 +1451,9 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::NamespacesCollection:
         case RouteCategory::NamespaceItem:
         case RouteCategory::NamespaceFinalize:
+        case RouteCategory::QuotasCollection:
+        case RouteCategory::QuotaItem:
+        case RouteCategory::QuotaStatus:
         case RouteCategory::LeasesNsCollection:
         case RouteCategory::LeaseItem:
         case RouteCategory::ConfigMapsCollection:
@@ -1653,6 +1670,9 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"patch\",\"update\",\"delete\"],\"shortNames\":[\"ev\"]},"
                         "{\"name\":\"configmaps\",\"singularName\":\"configmap\",\"namespaced\":true,\"kind\":\"ConfigMap\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"cm\"]},"
+                        R"({"name":"resourcequotas","singularName":"resourcequota","namespaced":true,"kind":"ResourceQuota",)"
+                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["quota"]},)"
+                        R"({"name":"resourcequotas/status","singularName":"","namespaced":true,"kind":"ResourceQuota","verbs":["get"]},)"
                         "{\"name\":\"persistentvolumeclaims\",\"singularName\":\"persistentvolumeclaim\",\"namespaced\":true,"
                         "\"kind\":\"PersistentVolumeClaim\",\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"pvc\"]},"
                         "{\"name\":\"persistentvolumeclaims/status\",\"singularName\":\"\",\"namespaced\":true,"
@@ -2785,6 +2805,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Event", "v1", "EventList", "events", "/registry/events/", true}; return true;
         case RouteCategory::ConfigMapsCollection: case RouteCategory::ConfigMapItem:
             out = {"ConfigMap", "v1", "ConfigMapList", "configmaps", "/registry/configmaps/", true}; return true;
+        case RouteCategory::QuotasCollection: case RouteCategory::QuotaItem: case RouteCategory::QuotaStatus:
+            out = {"ResourceQuota", "v1", "ResourceQuotaList", "resourcequotas", controller::kQuotaRoot, true}; return true;
         case RouteCategory::ClaimsCollection: case RouteCategory::ClaimItem: case RouteCategory::ClaimStatus:
             out = {"PersistentVolumeClaim", "v1", "PersistentVolumeClaimList", "persistentvolumeclaims", models::kClaimPrefix, true}; return true;
         case RouteCategory::SecretsCollection: case RouteCategory::SecretItem:
@@ -2819,6 +2841,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"api/v1", "", "v1", "Namespace", "namespaces", false},
         {"api/v1", "", "v1", "Service", "services", true},
         {"api/v1", "", "v1", "ConfigMap", "configmaps", true},
+        {"api/v1", "", "v1", "ResourceQuota", "resourcequotas", true},
         {"api/v1", "", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", true},
         {"api/v1", "", "v1", "Secret", "secrets", true},
         {"api/v1", "", "v1", "Event", "events", true},
@@ -3205,6 +3228,8 @@ static void default_service(models::JsonValue& svc) {
 }
 
 HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMatch& match, const ResourceInfo& info, osal::Socket* client_sock) {
+    if (match.category == RouteCategory::QuotaStatus && req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+        return make_status(405, "MethodNotAllowed", "The control plane owns ResourceQuota status");
     const bool finalize = match.category == RouteCategory::NamespaceFinalize;
     if (finalize && req.method != HttpMethod::Put)
         return make_status(405, "MethodNotAllowed", "Use PUT to release Namespace finalizers");
@@ -3212,6 +3237,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           finalize ||
                           match.category == RouteCategory::LeaseItem ||
                           match.category == RouteCategory::ConfigMapItem ||
+                          match.category == RouteCategory::QuotaItem ||
+                          match.category == RouteCategory::QuotaStatus ||
                           match.category == RouteCategory::ClaimItem ||
                           match.category == RouteCategory::ClaimStatus ||
                           match.category == RouteCategory::SecretItem ||
@@ -3290,6 +3317,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
             }
             stamp_new_object(doc, ns, info);
+            if (match.category == RouteCategory::QuotasCollection) {
+                auto status = controller::prepare_quota(store_, doc, true);
+                if (!status.ok()) return store_failure(status, plural, name);
+            }
             if (match.category == RouteCategory::LeasesNsCollection) fill_renew_time(doc);
             if (match.category == RouteCategory::ClaimsCollection) {
                 if (auto why = models::admit_claim(doc); !why.empty()) return make_status(422, "Invalid", why);
@@ -3405,6 +3436,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             stamp_namespace_name(*meta, name);
             if (auto why = controller::update_namespace(old_doc, target, finalize); !why.empty())
                 return make_status(422, "Invalid", why, name, plural);
+        }
+        if (match.category == RouteCategory::QuotaItem) {
+            auto status = controller::prepare_quota(store_, target, false);
+            if (!status.ok()) return store_failure(status, plural, name);
         }
         if (match.category == RouteCategory::ServiceItem) default_service(target);
         // The status subresource writes status alone, the object everything

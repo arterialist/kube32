@@ -648,8 +648,42 @@ static void test_commit_groups_concurrent_writers() {
     std::cout << "[PASS] test_commit_groups_concurrent_writers" << std::endl;
 }
 
-// commit() leaves Node heartbeat churn for the deferred interval: a status
-// update that only moves heartbeat fields costs no journal write.
+// Updating derived quota usage costs no additional immediate flash writes.
+static void test_commit_defers_only_quota_usage() {
+    RamFlashRegion flash(64 * 4096);
+    StoreOptions options = log_options(flash);
+    options.deferred_flush_delay_ms = 60000;
+    auto store = create_radix_store(options);
+    assert(store->recover().ok());
+    const std::string key = "/registry/resourcequotas/lab/capacity";
+    auto update = [&](int hard, int used, const std::string& extra = "") {
+        const std::string quota = R"({"metadata":{"name":"capacity","namespace":"lab","uid":"q")" + extra +
+            R"(},"spec":{"hard":{"pods":")" + std::to_string(hard) + R"("}},"status":{"used":{"pods":")" +
+            std::to_string(used) + R"("}}})";
+        assert(store->put(key, quota, true).ok());
+        assert(store->commit().ok());
+    };
+    update(10, 0);
+    PersistenceStats initial, after;
+    assert(store->persistence_stats(initial));
+    for (int i = 1; i <= 10; ++i) update(10, i);
+    assert(store->persistence_stats(after));
+    assert(after.records_written == initial.records_written && after.pending_keys == 1);
+    update(15, 10);
+    assert(store->persistence_stats(after));
+    assert(after.records_written == initial.records_written + 1 && after.pending_keys == 0);
+    update(15, 11);
+    update(15, 11, R"(,"finalizers":["lab.example.com/save"])");
+    assert(store->persistence_stats(after));
+    assert(after.records_written == initial.records_written + 2 && after.pending_keys == 0);
+    store = create_radix_store(options);
+    assert(store->recover().ok());
+    std::string recovered;
+    assert(store->get(key, recovered).ok() && recovered.find(R"("pods":"15")") != std::string::npos);
+    assert(recovered.find("lab.example.com/save") != std::string::npos);
+}
+
+// A change that only moves heartbeat fields can wait for the deferred interval.
 static void test_commit_leaves_heartbeats_deferred() {
     std::cout << "[RUN] test_commit_leaves_heartbeats_deferred" << std::endl;
     RamFlashRegion flash(64 * 4096);
@@ -1085,6 +1119,7 @@ int main() {
     test_api_writes_are_durable_before_the_answer();
     test_commit_groups_concurrent_writers();
     test_commit_leaves_heartbeats_deferred();
+    test_commit_defers_only_quota_usage();
     test_unpersisted_write_keeps_key_in_journal();
     std::cout << "All flash journal tests passed" << std::endl;
     return 0;

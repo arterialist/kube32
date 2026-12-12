@@ -414,6 +414,43 @@ class MultiBoard(Simulator):
         self.assertNotEqual(where["primary"], where["standby"])
         self.kubectl("delete", "-f", sample)
 
+    def test_board_quota(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("create", "namespace", "lab")
+
+        def lab(*args, **kwargs):
+            return self.kubectl("-n", "lab", *args, **kwargs)
+
+        lab("apply", "-f", os.path.join(REPO, "examples", "board-quota.yaml"))
+        lab("apply", "-f", os.path.join(REPO, "examples", "spread.yaml"))
+        lab("wait", "--for=condition=ReplicaFailure", "deployment/distributed", "--timeout=20s")
+        lab("wait", "--for=jsonpath={.status.used.pods}=2", "quota/board-budget", "--timeout=20s")
+        dep = json.loads(lab("get", "deployment/distributed", "-o", "json"))
+        failure = next(c for c in dep["status"]["conditions"] if c["type"] == "ReplicaFailure")
+        self.assertEqual(failure["reason"], "FailedCreate")
+        self.assertIn("exceeded quota: board-budget", failure["message"])
+        self.assertIn("pods: 2/2", lab("get", "quota"))
+        self.assertIn("requests.esp32.io/gpio", lab("describe", "quota/board-budget"))
+        rejected = lab("create", "-f", "-", "--dry-run=server", success=False, body={
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "extra"},
+            "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                      "resources": {"limits": {"memory": "16Ki"}}}]}})
+        self.assertIn("exceeded quota: board-budget", rejected)
+        self.assertEqual(len(json.loads(lab("get", "pods", "-o", "json"))["items"]), 2)
+        lab("patch", "quota/board-budget", "--type=merge", "-p", '{"spec":{"hard":{"pods":"3"}}}')
+        lab("rollout", "status", "deployment/distributed", "--timeout=30s")
+        lab("wait", "--for=jsonpath={.status.used.pods}=3", "quota/board-budget", "--timeout=20s")
+        pods = json.loads(lab("get", "pods", "-o", "json"))["items"]
+        self.assertEqual(len({p["spec"]["nodeName"] for p in pods}), 3)
+        self.assertIn("pods: 3/3", lab("get", "quota/board-budget"))
+        lab("scale", "deployment/distributed", "--replicas=0")
+        lab("wait", "--for=jsonpath={.status.used.pods}=0", "quota/board-budget", "--timeout=25s")
+        lab("delete", "quota/board-budget")
+        lab("create", "quota", "samples", "--hard=configmaps=1")
+        lab("create", "configmap", "a")
+        self.assertIn("exceeded quota: samples", lab("create", "configmap", "b", success=False))
+        self.kubectl("create", "configmap", "b")
+
     def test_namespace_deletion(self):
         self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
         lab = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))

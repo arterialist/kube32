@@ -17,6 +17,8 @@
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
 #include "controller/disruption_budget.hpp"
+#include "controller/namespace_controller.hpp"
+#include "controller/resource_quota.hpp"
 #include "controller/node_lifecycle_controller.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/workload_controller.hpp"
@@ -1043,6 +1045,39 @@ static board::Window placement_memory(int nodes, bool spread = false, bool hardw
     return usage;
 }
 
+// Admission and reporting each visit just one Pod at a time. Copying the
+// list would retain over 64 KiB before reading a single resource request.
+static void quota_memory() {
+    storage::StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = storage::create_radix_store(opts);
+    assert(controller::initialize_namespaces(*store).ok());
+    const std::string detail(1024, 'q');
+    auto insert = [&](unsigned i) {
+        const auto name = "sensor-" + std::to_string(i);
+        const auto pod = R"({"metadata":{"namespace":"default","name":")" + name +
+            R"(","annotations":{"detail":")" + detail +
+            R"("}},"spec":{"containers":[{"name":"reader","resources":{"limits":{"memory":"16Ki","esp32.io/gpio-4":"1"}}}]}})";
+        return store->put("/registry/pods/default/" + name, pod, false);
+    };
+    for (unsigned i = 0; i < 64; ++i) assert(insert(i).ok());
+    const std::string key = std::string(controller::kQuotaRoot) + "default/lab";
+    const std::string quota = R"({"metadata":{"namespace":"default","name":"lab","uid":"q"},)"
+                              R"("spec":{"hard":{"pods":"80","requests.memory":"1Mi","requests.esp32.io/gpio":"80"}}})";
+    assert(store->put(key, quota, false).ok());
+    assert(controller::reconcile_quotas(*store));
+    const auto mark = board::mark();
+    const auto start = std::chrono::steady_clock::now();
+    const auto denied = insert(64);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    assert(denied.code == storage::StatusCode::Forbidden && denied.message.find("requests.memory") != std::string::npos);
+    assert(controller::reconcile_quotas(*store));
+    const auto usage = board::since(mark);
+    std::printf("ResourceQuota (64 Pods): %zu bytes peak, %zu largest, %lld us/admission\n",
+                usage.peak_total, usage.largest, static_cast<long long>(elapsed.count()));
+    assert(usage.peak_total <= 24 * 1024 && usage.largest <= 4096);
+}
+
 // Budget accounting must also stream the Pod set. One 1 KiB annotation
 // per replica makes retaining all the raw manifests exceed this limit.
 static void disruption_memory() {
@@ -1175,6 +1210,7 @@ static void routing_memory() {
 
 int main(int argc, char** argv) {
     routing_memory();
+    quota_memory();
     disruption_memory();
     const auto single = placement_memory(1);
     const auto fleet = placement_memory(32);

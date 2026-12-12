@@ -74,6 +74,36 @@ def check_list_watch(maps):
     print("S3 list snapshot and watch replay across a selector change passed", flush=True)
 
 
+def check_quota(control, recovered=False):
+    path = NAMESPACES + "/sampling"
+    pods = path + "/pods"
+    quotas = path + "/resourcequotas"
+    gpio = "requests.esp32.io/gpio"
+
+    def sample(name, resource):
+        return {"kind": "Pod", "apiVersion": "v1", "metadata": {"name": name}, "spec": {
+            "nodeSelector": {"kubernetes.io/hostname": "disconnected"},
+            "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                            "resources": {"limits": {resource: "1", "memory": "16Ki"}}}]}}
+
+    if not recovered:
+        request(NAMESPACES, "POST", {"metadata": {"name": "sampling"}})
+        request(quotas, "POST", {"metadata": {"name": "board"}, "spec": {
+            "hard": {gpio: "1", "requests.memory": "256Ki", "pods": "2"}}})
+        request(pods, "POST", sample("first", "esp32.io/gpio-5"), expected=201)
+    request(pods + "/first")
+    blocked = request(pods, "POST", sample("next", "esp.io/gpio"), expected=403)
+    if blocked.get("reason") != "Forbidden" or gpio not in blocked.get("message", ""):
+        raise RuntimeError(f"Unexpected quota response: {blocked}")
+    wait_for("one reserved GPIO on the S3", lambda: request(quotas + "/board")["status"]["used"][gpio] == "1", control)
+    if recovered:
+        request(pods + "/first", "DELETE")
+        request(pods, "POST", sample("next", "esp.io/gpio"), expected=201)
+        request(path, "DELETE", expected=202)
+        wait_for("the S3 to release the sampling quota", lambda: not request(quotas)["items"], control)
+        print("S3 enforced the same GPIO quota across power loss and released it on Pod deletion", flush=True)
+
+
 def begin_namespace_cleanup():
     path = NAMESPACES + "/retired"
     item = {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"name": "offsets"}}
@@ -610,6 +640,7 @@ def main():
                 "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "local"},
                 "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "echo"}}},
             })
+            check_quota(control)
             namespace_uid = begin_namespace_cleanup()
             # Stop the VM immediately after the acknowledgement. No graceful
             # shutdown or final flush. Keep the same emulated flash and eFuses.
@@ -629,6 +660,7 @@ def main():
                 raise RuntimeError("The recovered disruption budget identity changed")
             request(PODS + "/local/eviction", "POST", {"kind": "Eviction", "apiVersion": "policy/v1"}, expected=429)
             finish_namespace_cleanup(control, namespace_uid)
+            check_quota(control, recovered=True)
     print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 

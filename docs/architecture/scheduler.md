@@ -12,6 +12,8 @@ Seven control loops run on the control plane next to the API server:
 
 The Deployment, DaemonSet, Job, CronJob, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
 
+The workload loop also advances [Namespace deletion](../api-reference.md#namespace-lifecycle) and publishes [ResourceQuota usage](../api-reference.md#resource-quotas). Admission checks a growth in usage against live objects under the same lock that inserts the object. Concurrent requests for the last GPIO allocation cannot both succeed.
+
 ## Scheduler
 
 The scheduler binds pods created without `spec.nodeName` during the create request. It holds the same lock across selection and insertion for API requests, Deployments, Jobs, DaemonSets and Devices. Each decision sees the reservations made by earlier creates. A successful insert publishes the corresponding scheduling event. A board with an active [firmware update](../firmware-updates.md#availability-during-maintenance) is excluded until it confirms the image or reports failure. A Pod submitted with `nodeName` set bypasses selection and capacity checks. Use a node selector to keep those checks.

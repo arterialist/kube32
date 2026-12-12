@@ -423,6 +423,9 @@ constexpr Field service_spec[] = {
     {1, "ports", F::Repeated, service_port}, {2, "selector", F::Labels}, {3, "clusterIP", F::Text},
     {4, "type", F::Text}, {7, "sessionAffinity", F::Text}, {10, "externalName", F::Text}, {}
 };
+constexpr Field quota_spec[] = {
+    {1, "hard", F::Quantities}, {2, "scopes", F::Strings}, {3, "scopeSelector", F::Message, presence_only}, {}
+};
 constexpr Field namespace_spec[] = {{1, "finalizers", F::Strings}, {}};
 
 const Field* spec_fields(std::string_view version, std::string_view kind) {
@@ -433,6 +436,7 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "batch/v1" && kind == "Job") return job_spec;
     if (version == "batch/v1" && kind == "CronJob") return cronjob_spec;
     if (version == "v1" && kind == "Service") return service_spec;
+    if (version == "v1" && kind == "ResourceQuota") return quota_spec;
     if (version == "v1" && kind == "Namespace") return namespace_spec;
     if (version == "policy/v1" && kind == "PodDisruptionBudget") return budget_spec;
     return nullptr;

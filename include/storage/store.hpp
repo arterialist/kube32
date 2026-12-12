@@ -130,11 +130,11 @@ class Store {
 public:
     virtual ~Store() = default;
 
-    // Installed during bootstrap. Run under the write lock when a put
-    // introduces a new key, before any journal or in-memory change. A
-    // check may look up another key in this store but must never write.
-    using CreateCheck = Status (*)(Store&, const std::string& key);
-    virtual void set_create_check(CreateCheck check) = 0;
+    // Installed during bootstrap. Run under the write lock after version
+    // checks, before any journal or in-memory change. An admission check
+    // may read this store, including a prefix, but must never write.
+    using WriteCheck = Status (*)(Store&, const std::string& key, const std::string& json, bool exists);
+    virtual void set_write_check(WriteCheck check) = 0;
 
     // Base contract (matches PROJECT.md Section 4.1)
     virtual Status get(const std::string& key, std::string& out_json) = 0;
@@ -192,7 +192,7 @@ public:
     // journal. A no-op for the file journal and RAM-only stores.
     virtual Status flush(bool all = false) { (void)all; return Status::Ok(); }
     // Returns once every change made before the call is durable in the flash
-    // journal, Node heartbeat status (deferred) and RAM-only keys aside.
+    // journal, deferred heartbeat and quota status and RAM-only keys aside.
     // Callers that overlap share one journal write and one sync. Not OK when
     // a change could not be written; it stays pending and is retried.
     virtual Status commit() { return Status::Ok(); }

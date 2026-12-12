@@ -19,6 +19,7 @@ ROLLOUTS = FIRMWARE + "rollouts"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
 CLAIMS = "/api/v1/namespaces/default/persistentvolumeclaims"
+QUOTAS = "/api/v1/namespaces/default/resourcequotas"
 JOBS = "/apis/batch/v1/namespaces/default/jobs"
 CRONJOBS = "/apis/batch/v1/namespaces/default/cronjobs"
 DAEMONSETS = "/apis/apps/v1/namespaces/default/daemonsets"
@@ -367,6 +368,10 @@ def exercise(board, initial, upgrade):
     failed_probe(board)
     temperature_daemonset(board, node["name"])
     boots = record_boot(board, node["name"])
+    quota = board.request(QUOTAS, "POST", {
+        "kind": "ResourceQuota", "apiVersion": "v1", "metadata": {"name": "board"},
+        "spec": {"hard": {"pods": "2", "requests.memory": "512Ki", "requests.storage": "64Ki"}},
+    }, expected=201)
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
@@ -380,6 +385,18 @@ def exercise(board, initial, upgrade):
         current = board.wait("the original Wasm Pod", PODS + "/echo", ready)
         if current["metadata"]["uid"] != pod["metadata"]["uid"] or current["spec"]["nodeName"] != node["name"]:
             raise RuntimeError("The S3 lost the Pod or its binding")
+        budget = board.wait("live quota usage", QUOTAS + "/board", lambda q: q["status"]["used"]["pods"] == "1")
+        if (budget["metadata"]["uid"] != quota["metadata"]["uid"] or
+                budget["status"]["used"]["requests.storage"] != "64Ki"):
+            raise RuntimeError("The S3 lost its quota or storage accounting")
+        rejected = board.request(PODS, "POST", {
+            "metadata": {"name": "too-large"},
+            "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                     "resources": {"limits": {"memory": "512Ki"}}}]},
+        }, expected=403)
+        if rejected.get("reason") != "Forbidden" or "requests.memory" not in rejected.get("message", ""):
+            raise RuntimeError(f"Unexpected memory quota response: {rejected}")
+        print("ESP32-S3 accounted for the live Pod and retained flash claim", flush=True)
 
     check_pod()
     board.request(BUDGETS, "POST", {

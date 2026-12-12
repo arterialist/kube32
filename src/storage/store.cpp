@@ -94,7 +94,7 @@ static uint64_t steady_ms() {
 static thread_local bool in_callback = false;
 
 class RadixStore : public Store {
-    CreateCheck check_create_{nullptr};
+    WriteCheck check_write_{nullptr};
     struct Watcher {
         Watcher(uint32_t i, const std::string& p, WatchCallback cb)
             : id(i), prefix(p), callback(std::move(cb)) {}
@@ -298,9 +298,9 @@ public:
         return Status::Ok();
     }
 
-    void set_create_check(CreateCheck check) override {
+    void set_write_check(WriteCheck check) override {
         std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-        check_create_ = check;
+        check_write_ = check;
     }
 
     Status put_extended(const std::string& key, const std::string& json,
@@ -339,8 +339,8 @@ public:
             if (exists && !overwrite) {
                 return Status::AlreadyExists();
             }
-            if (!exists && check_create_) {
-                auto admission = check_create_(*this, key);
+            if (check_write_) {
+                auto admission = check_write_(*this, key, json, exists);
                 if (!admission.ok()) return admission;
             }
 
@@ -389,7 +389,7 @@ public:
             bool deferred = false;
             if (scheduled) {
                 if (pclass == PersistClass::Deferred) {
-                    // Heartbeat churn waits, commit() included; a change that matters does not
+                    // Heartbeat and quota usage churn can wait across commits.
                     fp = durable_fingerprint(key, stored);
                     auto ins = deferred_fp_.try_emplace(key, ~fp);
                     fp_slot = ins.first;
@@ -554,12 +554,12 @@ public:
 private:
     struct Pending {
         uint64_t due;     // steady_ms() by which the change is written
-        bool deferred;    // Node heartbeat churn only: commit() leaves it
+        bool deferred;    // Derived status only. commit() leaves it pending.
         bool reserved;    // made for a write that has not happened yet
         bool in_batch{false};  // a later mutation clears this before the batch finishes
     };
     // The pending changes a journal write takes: the due ones (the periodic
-    // flush), every one but deferred heartbeats (commit), or all
+    // flush), every one but deferred status (commit), or all
     enum class Batch { Due, Urgent, All };
     // One change a batch writes. The value stays in the tree: it is written
     // from there, so a write needs no second block of the value's size

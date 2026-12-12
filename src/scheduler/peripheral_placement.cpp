@@ -1,4 +1,4 @@
-#include "peripheral_placement.hpp"
+#include "scheduler/peripheral_placement.hpp"
 #include "models/resources.hpp"
 #include "scheduler/scheduler.hpp"
 

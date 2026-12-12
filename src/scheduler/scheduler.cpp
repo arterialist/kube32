@@ -1,7 +1,7 @@
 #include "scheduler/scheduler.hpp"
 #include "models/resources.hpp"
 #include "topology.hpp"
-#include "peripheral_placement.hpp"
+#include "scheduler/peripheral_placement.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/local_volume.hpp"

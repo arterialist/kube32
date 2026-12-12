@@ -1,10 +1,8 @@
 #include "controller/namespace_controller.hpp"
 
-#include "models/cronjob.hpp"
+#include "controller/resource_quota.hpp"
 #include "models/job.hpp"
 #include "models/label_selector.hpp"
-#include "models/migration.hpp"
-#include "models/volume.hpp"
 #include "osal/thread.hpp"
 
 #include <algorithm>
@@ -22,36 +20,6 @@ using storage::Store;
 
 constexpr const char* kSystem[] = {"default", "kube-system", "kube-public", "kube-node-lease", "kube32-cluster"};
 constexpr const char* kFinalizer = "kubernetes";
-
-// Stop the sources of new Pods first. Retain credentials, network policies
-// and volume bindings until the last bound Pod has actually left the store.
-enum class Stage { Owners, Pods, Remaining };
-struct Collection {
-    const char* prefix;
-    Stage stage;
-};
-constexpr Collection kCollections[] = {
-    {models::kCronPrefix, Stage::Owners}, {"/registry/jobs/", Stage::Owners},
-    {"/registry/daemonsets/", Stage::Owners}, {"/registry/deployments/", Stage::Owners},
-    {"/registry/devices/", Stage::Owners}, {models::kCheckpointPrefix, Stage::Owners},
-    {"/registry/pods/", Stage::Pods},
-    {"/registry/services/", Stage::Remaining}, {"/registry/ingresses/", Stage::Remaining},
-    {"/registry/networkpolicies/", Stage::Remaining}, {"/registry/poddisruptionbudgets/", Stage::Remaining},
-    {models::kClaimPrefix, Stage::Remaining}, {"/registry/configmaps/", Stage::Remaining},
-    {"/registry/secrets/", Stage::Remaining}, {"/registry/leases/", Stage::Remaining},
-    {"/registry/events/", Stage::Remaining},
-};
-
-std::string_view namespace_of(std::string_view key) {
-    for (const auto& c : kCollections) {
-        if (key.rfind(c.prefix, 0) != 0) continue;
-        key.remove_prefix(std::char_traits<char>::length(c.prefix));
-        const auto slash = key.find('/');
-        if (slash != std::string_view::npos) return key.substr(0, slash);
-        break;
-    }
-    return {};
-}
 
 JsonValue text(const std::string& s) {
     return {JsonType::String, false, 0, s, {}, {}};
@@ -145,8 +113,7 @@ bool terminating_namespace(const JsonValue& doc) {
            (meta && (!meta->get_string("deletionTimestamp").empty() || meta->get("deletionGracePeriodSeconds")));
 }
 
-Status admit_namespaced_create(Store& store, const std::string& key) {
-    const auto ns = namespace_of(key);
+Status check_namespace(Store& store, std::string_view ns) {
     if (ns.empty()) return Status::Ok();
     std::string json;
     auto found = store.get(str_cat({kNamespaceRoot, ns}), json);
@@ -164,18 +131,29 @@ Status admit_namespaced_create(Store& store, const std::string& key) {
     return Status::Ok();
 }
 
+Status admit_namespaced_write(Store& store, const std::string& key, const std::string& json, bool exists) {
+    if (exists && key.rfind("/registry/pods/", 0) != 0) return Status::Ok();
+    const auto scope = namespaced_key(key);
+    if (!scope.collection) return Status::Ok();
+    if (!exists) {
+        auto result = check_namespace(store, scope.ns);
+        if (!result.ok()) return result;
+    }
+    return check_quota(store, scope, key, json, exists);
+}
+
 Status initialize_namespaces(Store& store) {
     // Older releases accepted manifests without a Namespace record. Recover
     // one per distinct namespace before enabling admission. Never infer a
     // name from user-supplied metadata or rewrite an existing Namespace.
-    store.set_create_check(admit_namespaced_create);
+    store.set_write_check(admit_namespaced_write);
     for (const auto* name : kSystem) {
         auto seeded = ensure_one(store, name);
         if (!seeded.ok()) return seeded;
     }
     std::set<std::string, std::less<>> names;
     auto read = store.visit("/registry/", [&](const std::string& key, const std::string&) {
-        const auto ns = namespace_of(key);
+        const auto ns = namespaced_key(key).ns;
         if (!ns.empty() && !protected_namespace(ns) && !names.count(ns) && models::valid_namespace_name(ns))
             names.emplace(ns);
         return true;
@@ -263,10 +241,10 @@ struct Action {
 
 // Owners are gone before Pod cleanup, so an orphan Job result can no
 // longer be consumed. The last Pod goes before PVC protection is released.
-bool external_finalizer(const Collection& c, const JsonValue& meta) {
+bool external_finalizer(const NamespacedResource& c, const JsonValue& meta) {
     if (const auto* list = meta.get("finalizers")) {
         for (const auto& f : list->arr_val) {
-            if (c.stage == Stage::Pods && f.str_val == models::kJobTracking) continue;
+            if (c.stage == SweepStage::Pods && f.str_val == models::kJobTracking) continue;
             if (std::string_view(c.prefix) == models::kClaimPrefix && f.str_val == "kubernetes.io/pvc-protection") continue;
             return true;
         }
@@ -280,10 +258,10 @@ struct Sweep {
     bool finalizers{false};
     bool failed{false};
 
-    void consider(const Collection& c, const std::string& key, const std::string& json, uint64_t version) {
+    void consider(const NamespacedResource& c, const std::string& key, const std::string& json, uint64_t version) {
         if (waiting.empty()) waiting = key.substr(sizeof("/registry/") - 1);
         int64_t grace = -1;
-        if (c.stage == Stage::Pods || json.find("\"finalizers\"") != std::string::npos) {
+        if (c.stage == SweepStage::Pods || json.find("\"finalizers\"") != std::string::npos) {
             JsonValue doc;
             std::string error;
             if (!version || !models::parse_json(json, doc, error) || !doc.get("metadata")) {
@@ -297,7 +275,7 @@ struct Sweep {
                 if (meta.get("deletionGracePeriodSeconds") || !meta.get_string("deletionTimestamp").empty()) return;
                 grace = 0;
             }
-            if (c.stage == Stage::Pods) {
+            if (c.stage == SweepStage::Pods) {
                 const auto* spec = doc.get("spec");
                 const auto node = spec ? spec->get_string("nodeName") : "";
                 const auto* st = doc.get("status");
@@ -315,8 +293,8 @@ struct Sweep {
     }
 
     void collect(Store& store, const std::string& ns) {
-        for (Stage stage : {Stage::Owners, Stage::Pods, Stage::Remaining}) {
-            for (const auto& c : kCollections) {
+        for (SweepStage stage : {SweepStage::Owners, SweepStage::Pods, SweepStage::Remaining}) {
+            for (const auto& c : kNamespacedResources) {
                 if (c.stage != stage) continue;
                 auto result = store.visit_versioned(str_cat({c.prefix, ns, "/"}),
                     [&](const std::string& key, const std::string& json, uint64_t version) {

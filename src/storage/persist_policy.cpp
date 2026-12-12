@@ -11,7 +11,8 @@ PersistClass persist_class(const std::string& key) {
     if (key.rfind("/registry/leases/", 0) == 0 || key.rfind("/registry/events/", 0) == 0) {
         return PersistClass::Ephemeral;
     }
-    if (key.rfind("/registry/nodes/", 0) == 0) return PersistClass::Deferred;
+    if (key.rfind("/registry/nodes/", 0) == 0 || key.rfind("/registry/resourcequotas/", 0) == 0)
+        return PersistClass::Deferred;
     if (key.rfind(kFlashOnlyPrefix, 0) == 0) return PersistClass::FlashOnly;
     return PersistClass::Immediate;
 }
@@ -28,6 +29,13 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
     std::string err;
     uint64_t h = 1469598103934665603ull;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return fnv(h, json);
+    if (key.rfind("/registry/resourcequotas/", 0) == 0) {
+        // Usage is a projection of the registry. An API commit must still
+        // make every change to policy or user metadata durable.
+        doc.remove("status");
+        if (auto* meta = doc.get_mut("metadata")) meta->remove("resourceVersion");
+        return fnv(h, doc.to_string());
+    }
     if (const models::JsonValue* meta = doc.get("metadata")) {
         if (const models::JsonValue* l = meta->get("labels")) h = fnv(h, l->to_string());
         if (const auto* a = meta->get("annotations")) {

@@ -504,3 +504,100 @@ func TestFederatedNamespaceProvisioning(t *testing.T) {
 		t.Fatalf("forwarded pod %v, error %v", pod, err)
 	}
 }
+
+func TestResourceQuotaOverProtobuf(t *testing.T) {
+	c := typedClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	const ns = "wire-quota"
+	if _, err := c.CoreV1().Namespaces().Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
+	quotas := c.CoreV1().ResourceQuotas(ns)
+	quota := &v1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "io"}, Spec: v1.ResourceQuotaSpec{
+		Hard: v1.ResourceList{
+			"requests.esp32.io/gpio":  resource.MustParse("1"),
+			v1.ResourceRequestsMemory: resource.MustParse("256Ki"),
+			v1.ResourcePods:           resource.MustParse("2"),
+			"count/jobs.batch":        resource.MustParse("3"),
+		},
+	}}
+	// Unsupported scope filters must survive wire decoding long enough for
+	// admission to reject them. Silently dropping one broadens the policy.
+	scoped := quota.DeepCopy()
+	scoped.Spec.Scopes = []v1.ResourceQuotaScope{v1.ResourceQuotaScopeBestEffort}
+	if _, err := quotas.Create(ctx, scoped, metav1.CreateOptions{}); !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid for scoped quota: %v", err)
+	}
+	scoped.Spec.Scopes = nil
+	scoped.Spec.ScopeSelector = &v1.ScopeSelector{MatchExpressions: []v1.ScopedResourceSelectorRequirement{{
+		ScopeName: v1.ResourceQuotaScopeNotTerminating, Operator: v1.ScopeSelectorOpExists,
+	}}}
+	if _, err := quotas.Create(ctx, scoped, metav1.CreateOptions{}); !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid for quota scopeSelector: %v", err)
+	}
+	q, err := quotas.Create(ctx, quota, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(quota.Spec.Hard, q.Status.Hard) {
+		t.Fatal("quota hard limits changed on the wire", diff.Diff(quota.Spec.Hard, q.Status.Hard))
+	}
+	w, err := quotas.Watch(ctx, metav1.ListOptions{ResourceVersion: q.ResourceVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	create := func(name, pin string) error {
+		_, err := c.CoreV1().Pods(ns).Create(ctx, &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.PodSpec{
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "offline"},
+				Containers: []v1.Container{{
+					Name: "echo", Image: "wasm://embedded/echo:v1",
+					Resources: v1.ResourceRequirements{Limits: v1.ResourceList{
+						v1.ResourceMemory:    resource.MustParse("16Ki"),
+						v1.ResourceName(pin): resource.MustParse("1"),
+					}},
+				}},
+			},
+		}, metav1.CreateOptions{})
+		return err
+	}
+	if err := create("first", "esp32.io/gpio-5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := create("second", "esp.io/gpio"); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden, got %v", err)
+	}
+	select {
+	case ev := <-w.ResultChan():
+		updated, ok := ev.Object.(*v1.ResourceQuota)
+		if ev.Type != watch.Modified || !ok || updated.UID != q.UID {
+			t.Fatalf("expected quota status update, got %+v", ev)
+		}
+		for _, key := range []v1.ResourceName{v1.ResourcePods, "requests.esp32.io/gpio"} {
+			n := updated.Status.Used[key]
+			if n.Value() != 1 {
+				t.Fatalf("unexpected %s usage: %v", key, updated.Status.Used)
+			}
+		}
+		mem := updated.Status.Used[v1.ResourceRequestsMemory]
+		if mem.Value() <= 16*1024 {
+			t.Fatalf("Pod overhead missing from quota: %s", mem.String())
+		}
+		if _, err := quotas.Update(ctx, q, metav1.UpdateOptions{}); !apierrors.IsConflict(err) {
+			t.Fatalf("expected stale update to conflict: %v", err)
+		}
+		updated.Spec.Hard["requests.esp32.io/gpio"] = resource.MustParse("2")
+		if _, err := quotas.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := create("second", "esp.io/gpio"); err != nil {
+		t.Fatal(err)
+	}
+}

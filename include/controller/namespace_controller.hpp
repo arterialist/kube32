@@ -11,7 +11,8 @@ inline constexpr char kNamespaceRoot[] = "/registry/namespaces/";
 // Idempotent for hosts that also construct the API handler directly.
 storage::Status initialize_namespaces(storage::Store& store);
 bool protected_namespace(std::string_view name);
-storage::Status admit_namespaced_create(storage::Store& store, const std::string& key);
+storage::Status check_namespace(storage::Store& store, std::string_view ns);
+storage::Status admit_namespaced_write(storage::Store& store, const std::string& key, const std::string& json, bool exists);
 
 // Namespace phases and the built-in finalizer belong to the server.
 // A non-empty result describes an invalid user-supplied finalizer.
