@@ -14,7 +14,7 @@ kubectl config use-context kube32
 
 ## Bearer token authentication
 
-To enable authentication, set the same bearer token on the control plane and on every worker node over the USB serial console at 115200 baud:
+[Install the control board certificate on each worker](#worker-https) before giving it a bearer token. Then set the same bearer token on the control plane and on each worker over the USB serial console at 115200 baud.
 
 ```
 K32_CMD:TOKEN:<token>
@@ -22,7 +22,7 @@ K32_CMD:TOKEN:<token>
 
 Tokens must be 16 to 128 printable ASCII characters without spaces. The command stores the token in the `k32` NVS namespace, returns `K32_OK token stored, rebooting`, and reboots the board.
 
-Control plane and worker nodes read the `token` NVS key at boot. This token grants full administrative access. Each kubelet sends it when talking to the API server. Keep the cluster on a trusted, isolated network. A worker using HTTP sends this credential in clear text.
+Control plane and worker nodes read the `token` NVS key at boot. This token grants full administrative access. Each kubelet sends it when talking to the API server. Keep the cluster on a trusted, isolated network. A worker using HTTP sends this credential in clear text. Rotate any token previously used over HTTP.
 
 If the board cannot open its settings or read a configured credential, it stops startup and reports the error on the serial console. Check the flash layout and NVS before resetting anything. An erased NVS partition loses the token, private key and certificate. An absent token starts the API with authentication disabled.
 
@@ -67,6 +67,33 @@ K32_OK cert
 Strip the `K32_CERT ` prefix and save the PEM block to a file such as `kube32-ca.pem`.
 
 On the host simulator, pass `kube32-sim --tls` to enable TLS on port 6443 (compiled in by default when OpenSSL 3 is found on the host). The simulator writes DER-encoded `key.der` and `cert.der` under `<data-dir>/kube32/tls/`, with `127.0.0.1` as its only IP SAN (omitting `--node-ip`), so LAN connections require `--tls-server-name=kube32-apiserver`.
+
+## Worker HTTPS
+
+Use a trusted USB connection to transfer the control board's **public** certificate. Replace the device names with your serial ports. Close any console or gateway already using the port.
+
+```sh
+kube32 console --port /dev/ttyACM0 --export-ca kube32-ca.pem
+kube32 console --port /dev/ttyACM1 --api-ca kube32-ca.pem
+```
+
+1. The first command reads `K32_CMD:CERT` on the control plane. It writes a new PEM file and prints its SHA-256 fingerprint.
+2. Run the second command on each worker. Compare the printed fingerprint with the one from the control plane. The worker validates the certificate, stores it under `api_ca` in NVS and reboots.
+3. Open `kube32 console --port /dev/ttyACM1`. Send `K32_CMD:STATUS` and check for `role=worker` and `api_tls=on`. The separate `tls` field describes the local API server. A worker can show `tls=off` even when it connects over HTTPS.
+4. Set the [administrator credential](#bearer-token-authentication) over serial. After reboot check `auth=token` and `api_tls=on`. From an authenticated client, check `kubectl get nodes` and `kubectl -n kube-node-lease get leases`.
+
+The worker verifies the name `kube32-apiserver` against the installed certificate even after a DHCP change. Once the board knows UTC it also checks validity dates. Registration, heartbeats, Pod sync, service lookup, the worker's connection to the egress gateway and API requests forwarded over USB use this trust setting. A failed handshake sends no API request and never retries in plain HTTP.
+
+If the control board loses its key or you replace it, fetch the new certificate over USB into a new file and repeat the install on every worker. The worker stays disconnected until it can verify the server. To return a worker to HTTP, first clear the token with `K32_CMD:TOKEN:off`, then send `K32_CMD:APICA:off` after reboot.
+
+For a host worker, use the same PEM. The example expects `KUBE32_API_TOKEN` in the worker environment when authentication is enabled.
+
+```sh
+kube32-sim --role worker --node-name lab-worker --node-id 7 \
+  --join https://192.168.4.1:6443 --api-ca kube32-ca.pem
+```
+
+With an explicit HTTPS URL and no `--api-ca`, the worker validates the original host name or IP against the system trust store. Automatic HTTPS discovery requires `--api-ca`. The Wasm egress CA setting is independent.
 
 ### Configuring kubeconfig for TLS and token auth
 
@@ -156,6 +183,7 @@ Use `KUBECONFIG="$dir/config" k9s --context plant -n plant` for the example acco
 
 ## Limitations
 
-- Worker kubelets send the bearer token to the API server over plain HTTP on the LAN.
+- Workers without a configured certificate still default to plain HTTP. Enabling TLS on the control board alone leaves these workers unchanged.
+- Worker HTTPS covers connections to the API server. Ingress, Pod traffic, IPC and the control plane's connections to worker storage and checkpoint endpoints need a trusted network.
 - The board administrator credential is shared across workers. ServiceAccount permissions apply to the Kubernetes API only.
 - The supported subset excludes ClusterRoles, ClusterRoleBindings, user and group subjects, impersonation, automatic token mounts, external JWT validation and token attestations. Policies have no effect when authentication is disabled.

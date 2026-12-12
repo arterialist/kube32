@@ -8,6 +8,7 @@
 #include "osal/system.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -323,15 +324,9 @@ bool time_before(const mbedtls_x509_time& a, const mbedtls_x509_time& b) {
     return false;
 }
 
-// The bundle's check, then the validity dates: the build leaves
-// MBEDTLS_HAVE_TIME_DATE off so that a board whose clock is not set yet does
-// not refuse every certificate as not yet valid. A chain the bundle does not
-// anchor stays NOT_TRUSTED: the bundle's callback reports it as an error,
-// which mbedTLS would turn into a fatal error instead of a refused
-// certificate.
-int verify_certificate(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
-    const uint32_t found = *flags;
-    if (esp_crt_verify_callback(ctx, crt, depth, flags) != 0) *flags = found | MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+// The board checks dates as soon as it knows UTC. Certificate chain and
+// hostname checks run even before time synchronization.
+int verify_dates(void*, mbedtls_x509_crt* crt, int, uint32_t* flags) {
     const uint64_t unix_ms = System::get_unix_time_ms();
     if (unix_ms == 0) return 0;
     const time_t secs = static_cast<time_t>(unix_ms / 1000);
@@ -341,6 +336,14 @@ int verify_certificate(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* fl
     if (time_before(crt->valid_to, now)) *flags |= MBEDTLS_X509_BADCERT_EXPIRED;
     if (time_before(now, crt->valid_from)) *flags |= MBEDTLS_X509_BADCERT_FUTURE;
     return 0;
+}
+
+// Only general egress uses the public bundle. Preserve NOT_TRUSTED when
+// the bundle callback fails, so the caller gets a certificate error.
+int verify_certificate(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
+    const uint32_t found = *flags;
+    if (esp_crt_verify_callback(ctx, crt, depth, flags) != 0) *flags = found | MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    return verify_dates(ctx, crt, depth, flags);
 }
 
 } // namespace
@@ -356,7 +359,11 @@ TlsClient::~TlsClient() {
 #endif
 }
 
-std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem, std::string& error) {
+std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem, std::string& error, Roots roots) {
+    if (roots == Roots::ProvidedOnly && extra_roots_pem.empty()) {
+        error = "missing TLS trust anchor";
+        return nullptr;
+    }
     std::unique_ptr<TlsClient> client(new TlsClient());
     Impl& impl = *client->impl_;
     mbedtls_x509_crt_init(&impl.roots);
@@ -380,7 +387,7 @@ std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem,
     mbedtls_ssl_conf_rng(&impl.conf, client_random, &impl);
 #endif
     mbedtls_ssl_conf_authmode(&impl.conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    if (esp_crt_bundle_attach(&impl.conf) != ESP_OK) {
+    if (roots == Roots::SystemAndProvided && esp_crt_bundle_attach(&impl.conf) != ESP_OK) {
         error = "the certificate bundle cannot be read";
         return nullptr;
     }
@@ -389,7 +396,7 @@ std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem,
         if (rc != 0) { error = "extra roots: " + mbedtls_message(rc); return nullptr; }
         mbedtls_ssl_conf_ca_chain(&impl.conf, &impl.roots, nullptr);
     }
-    mbedtls_ssl_conf_verify(&impl.conf, verify_certificate, nullptr);
+    mbedtls_ssl_conf_verify(&impl.conf, roots == Roots::ProvidedOnly ? verify_dates : verify_certificate, nullptr);
     return client;
 }
 
@@ -417,7 +424,8 @@ static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
 }
 
 TlsSession* tls_handshake(TlsServer& server, int fd) {
-    auto* s = new TlsSession();
+    auto* s = new (std::nothrow) TlsSession();
+    if (!s) return nullptr;
     s->fd = fd;
     mbedtls_ssl_init(&s->ssl);
     if (mbedtls_ssl_setup(&s->ssl, &server.impl().conf) != 0) {
@@ -428,8 +436,12 @@ TlsSession* tls_handshake(TlsServer& server, int fd) {
     mbedtls_ssl_set_bio(&s->ssl, &s->fd, bio_send, bio_recv, nullptr);
     int rc = mbedtls_ssl_handshake(&s->ssl);
     if (rc != 0) {
-        static int logged = 0;
-        if (logged < 8) { ++logged; printf("[TLS] handshake failed: %s\n", mbedtls_message(rc).c_str()); }
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 8) {
+            char reason[96];
+            mbedtls_strerror(rc, reason, sizeof(reason));
+            printf("[TLS] handshake failed: %s\n", reason);
+        }
         mbedtls_ssl_free(&s->ssl);
         delete s;
         return nullptr;
@@ -532,7 +544,7 @@ struct TlsClient::Impl {};
 TlsClient::TlsClient() : impl_(std::make_unique<Impl>()) {}
 TlsClient::~TlsClient() = default;
 
-std::unique_ptr<TlsClient> TlsClient::create(const std::string&, std::string& error) {
+std::unique_ptr<TlsClient> TlsClient::create(const std::string&, std::string& error, Roots) {
     error = "this build has no TLS";
     return nullptr;
 }

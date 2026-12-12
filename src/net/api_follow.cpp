@@ -1,4 +1,5 @@
 #include "net/api_follow.hpp"
+#include "net/tls_peer.hpp"
 
 #include "net/network_policy.hpp"
 #include "osal/osal.hpp"
@@ -85,7 +86,7 @@ bool is_kube32_version(int status, std::string_view body) {
     return status == 200 && body.find("\"kube32Version\"") != std::string_view::npos;
 }
 
-bool api_server_answers(const std::string& host, uint16_t port, uint32_t timeout_ms) {
+bool api_server_answers(const std::string& host, uint16_t port, uint32_t timeout_ms, const TlsPeer* tls) {
     const uint64_t deadline = osal::System::get_uptime_ms() + timeout_ms;
     auto left = [deadline] {
         const uint64_t now = osal::System::get_uptime_ms();
@@ -98,6 +99,10 @@ bool api_server_answers(const std::string& host, uint16_t port, uint32_t timeout
     if (!sock.create(osal::SocketType::Tcp) || left() == 0 || sock.connect_within(ip, port, left(), never) != 0) return false;
     if (left() == 0) return false;
     sock.set_timeout(left(), left());
+    if (tls) {
+        if (tls->handshake(sock, left(), never) != osal::TlsStatus::Ok || !left()) return false;
+        sock.set_timeout(left(), left());
+    }
     const std::string req = "GET /version HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
     if (!sock.send_all(req.data(), req.size())) return false;
     // The answer is a few hundred bytes; the status and the body are read until the server closes

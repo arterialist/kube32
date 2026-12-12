@@ -247,7 +247,7 @@ The gateway makes calls only for pods, and only on behalf of nodes:
 
 Pods share their node's address, so a pod that can reach the API server could name another pod of its node. With a token, a pod needs the token to do so.
 
-The connection from a worker to the gateway is plain HTTP over the cluster network, like the kubelet's API requests. The call's URL, headers, body, answer, and the bearer token cross the cluster access point protected by its WPA2 password. TLS and its certificate checks cover the connection from the control plane to the host.
+The connection from a worker to the gateway uses the kubelet's API transport. [Configure worker HTTPS](cluster-access.md#worker-https) to protect the URL, headers, body, answer and bearer token on that hop. With no worker trust anchor the board uses plain HTTP. The control plane separately verifies the remote HTTPS host using its egress trust store.
 
 A refused call returns `K32_ERR_PERM` to the pod, and the control plane logs `[EGRESS] gateway refused <address> (pod <pod>): <reason>` at most once per second. When the worker closes the connection (its pod stopped or timed out), the gateway ends the call and frees the session.
 

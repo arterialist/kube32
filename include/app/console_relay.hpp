@@ -20,6 +20,7 @@
 // Board frames start with 0x1e and are written whole, so log output can
 // surround a frame but never split it. CRCs are CRC-32 (zlib), in hex.
 
+#include "net/tls_peer.hpp"
 #include "osal/condition_variable.hpp"
 #include "osal/mutex.hpp"
 #include "osal/thread.hpp"
@@ -55,6 +56,8 @@ struct ConsoleRelayOptions {
     uint32_t idle_timeout_ms{300000};   // a stream whose server sends nothing for this long is cut
     size_t stack_size{6144};
     bool stack_in_psram{false};
+    net::TlsPeer::Ptr api_tls;          // worker to control board, including serial clients
+    uint16_t api_port{6443};
 };
 
 class ConsoleRelay {
@@ -77,6 +80,9 @@ public:
     // opening a connection: for a request the node could not take in.
     void refuse(uint32_t id, const char* status);
 
+    // Also used by the original, single-request K32_HTTP protocol.
+    osal::Socket connect_to(uint16_t port) const;
+
     static uint32_t crc32(const void* data, size_t len);
 
 private:
@@ -89,7 +95,7 @@ private:
     };
     struct Stream {
         uint32_t id;
-        int fd;
+        osal::Socket socket;
         uint64_t last_ms;
     };
 
@@ -100,7 +106,6 @@ private:
     void start_stream(uint32_t id, uint16_t port, const std::string& request);
     void end_stream(size_t index, bool cut);
     void drop_stream(size_t index);
-    int connect_to(uint16_t port);
     bool data_frame(uint32_t id, const char* data, size_t len);
     void end_frame(uint32_t id, bool cut);
     void respond(uint32_t id, const char* status);

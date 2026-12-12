@@ -10,7 +10,7 @@ Bearer token authentication is optional and off by default. Set or disable a tok
 
 - Unauthenticated requests receive `401 Unauthorized` with a Status body.
 - `/healthz`, `/livez`, `/readyz` and `/version` do not require authentication.
-- Worker kubelets read the same NVS `token` key and send it over plain HTTP on the LAN.
+- Worker kubelets read the same NVS `token` key. [Configure worker HTTPS](cluster-access.md#worker-https) before provisioning this credential. Workers default to plain HTTP.
 - With a board administrator token configured, [issue a scoped ServiceAccount token](cluster-access.md#namespace-access-for-an-operator) over HTTPS. `kubectl auth whoami` shows the identity. `kubectl auth can-i` evaluates its namespace permissions. With authentication off every caller has administrative access.
 
 On first boot, the control plane generates an ECDSA P-256 key and self-signed certificate in NVS for `kube32-apiserver`, `localhost`, the node name and the node IP. Run `K32_CMD:CERT` on the console to print the PEM certificate.

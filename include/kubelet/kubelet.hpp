@@ -92,6 +92,7 @@ struct KubeletConfig {
     std::string api_server_host{"127.0.0.1"};
     uint16_t api_server_port{6443};
     std::string api_token;                 // bearer token for the API server, empty when it has none
+    net::TlsPeer::Ptr api_tls;              // immutable trust settings, also used after reconnect
     size_t api_max_body{0};                // largest API response kept in memory (0: no limit)
     // Labels the node sets on its Node object besides kubernetes.io/hostname,
     // kubernetes.io/arch, kubernetes.io/os and the role label (for example

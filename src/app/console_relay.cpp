@@ -7,43 +7,11 @@
 #include <utility>
 #if defined(ESP_PLATFORM)
 #include <lwip/sockets.h>
-#include <lwip/netdb.h>
-#include <fcntl.h>
-#include <unistd.h>
 #else
 #include <sys/select.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <netdb.h>
-#include <fcntl.h>
-#include <unistd.h>
 #endif
 
 namespace kube32::app {
-
-namespace {
-
-#if defined(MSG_NOSIGNAL)
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
-
-bool send_all(int fd, const char* data, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = ::send(fd, data + off, len - off, kSendFlags);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return false;
-        }
-        off += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-}  // namespace
 
 ConsoleFrameHeader ConsoleFrameHeader::parse(std::string_view line) {
     ConsoleFrameHeader h;
@@ -164,18 +132,21 @@ void ConsoleRelay::run() {
         fd_set rd;
         FD_ZERO(&rd);
         int maxfd = -1;
+        bool pending = false;
         for (const auto& s : streams_) {
-            FD_SET(s.fd, &rd);
-            if (s.fd > maxfd) maxfd = s.fd;
+            const int fd = s.socket.native_handle();
+            FD_SET(fd, &rd);
+            if (fd > maxfd) maxfd = fd;
+            pending = pending || s.socket.tls_pending();
         }
         timeval tv{};
-        tv.tv_usec = 5 * 1000;
+        tv.tv_usec = pending ? 0 : 5 * 1000;
         int ready = ::select(maxfd + 1, &rd, nullptr, nullptr, &tv);
         const uint64_t now = osal::Thread::get_time_ms();
         for (size_t i = 0; i < streams_.size();) {
             Stream& s = streams_[i];
-            if (ready > 0 && FD_ISSET(s.fd, &rd)) {
-                ssize_t n = ::recv(s.fd, buf.data(), buf.size(), 0);
+            if (s.socket.tls_pending() || (ready > 0 && FD_ISSET(s.socket.native_handle(), &rd))) {
+                ssize_t n = s.socket.recv(buf.data(), buf.size());
                 if (n > 0) {
                     s.last_ms = now;
                     if (!data_frame(s.id, buf.data(), static_cast<size_t>(n))) {
@@ -183,7 +154,7 @@ void ConsoleRelay::run() {
                         continue;
                     }
                 } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    end_stream(i, false);
+                    end_stream(i, n < 0);
                     continue;
                 }
             } else if (now - s.last_ms > opts_.idle_timeout_ms) {
@@ -193,7 +164,6 @@ void ConsoleRelay::run() {
             ++i;
         }
     }
-    for (const auto& s : streams_) ::close(s.fd);
     streams_.clear();
 }
 
@@ -231,17 +201,12 @@ void ConsoleRelay::handle(Command& c) {
 }
 
 void ConsoleRelay::start_stream(uint32_t id, uint16_t port, const std::string& request) {
-    int fd = connect_to(port);
-    if (fd < 0) {
+    auto socket = connect_to(port);
+    if (!socket.is_valid() || !socket.send_all(request.data(), request.size())) {
         respond(id, "502 Bad Gateway");
         return;
     }
-    if (!send_all(fd, request.data(), request.size())) {
-        ::close(fd);
-        respond(id, "502 Bad Gateway");
-        return;
-    }
-    streams_.push_back({id, fd, osal::Thread::get_time_ms()});
+    streams_.push_back({id, std::move(socket), osal::Thread::get_time_ms()});
 }
 
 // The server's side is done: the response ended (cut: it was cut short)
@@ -253,53 +218,25 @@ void ConsoleRelay::end_stream(size_t index, bool cut) {
 
 // The gateway's side is done: no END frame
 void ConsoleRelay::drop_stream(size_t index) {
-    ::close(streams_[index].fd);
     streams_.erase(streams_.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
-int ConsoleRelay::connect_to(uint16_t port) {
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    char service[8];
-    snprintf(service, sizeof(service), "%u", static_cast<unsigned>(port));
-    if (::getaddrinfo(opts_.host.c_str(), service, &hints, &res) != 0 || !res) return -1;
-    int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) {
-        ::freeaddrinfo(res);
-        return -1;
-    }
-#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+osal::Socket ConsoleRelay::connect_to(uint16_t port) const {
+    osal::Socket socket;
+    auto never_stop = [] { return false; };
+    uint32_t ipv4;
+    if (osal::Socket::resolve_ipv4(opts_.host.c_str(), opts_.connect_timeout_ms, never_stop, ipv4) != 0 ||
+        !socket.create(osal::SocketType::Tcp)) return {};
+#if !defined(ESP_PLATFORM)
+    if (socket.native_handle() >= FD_SETSIZE) return {};
 #endif
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int rc = ::connect(fd, res->ai_addr, res->ai_addrlen);
-    ::freeaddrinfo(res);
-    if (rc != 0 && errno == EINPROGRESS) {
-        fd_set wr;
-        FD_ZERO(&wr);
-        FD_SET(fd, &wr);
-        timeval tv{};
-        tv.tv_sec = opts_.connect_timeout_ms / 1000;
-        tv.tv_usec = (opts_.connect_timeout_ms % 1000) * 1000;
-        int err = 0;
-        socklen_t len = sizeof(err);
-        if (::select(fd + 1, nullptr, &wr, nullptr, &tv) == 1 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) rc = 0;
-    }
-    if (rc != 0) {
-        ::close(fd);
-        return -1;
-    }
-    ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    int nodelay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    timeval send_timeout{};
-    send_timeout.tv_sec = 5;
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
-    return fd;
+    if (socket.connect_within(ipv4, port, opts_.connect_timeout_ms, never_stop) != 0) return {};
+    socket.set_tcp_nodelay(true);
+    if (port == opts_.api_port && opts_.api_tls &&
+        opts_.api_tls->handshake(socket, 8000, never_stop) != osal::TlsStatus::Ok) return {};
+    // A partial TLS record must not stall every other stream.
+    socket.set_timeout(50, 5000);
+    return socket;
 }
 
 bool ConsoleRelay::data_frame(uint32_t id, const char* data, size_t len) {

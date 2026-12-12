@@ -84,8 +84,10 @@ def cmd_console(args):
         return err_exit(str(e), EXIT_INPUT)
     from . import console
     try:
+        if args.export_ca or args.api_ca:
+            return console.api_certificate(port, export=args.export_ca, install=args.api_ca)
         return console.run(port)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return err_exit("%s: %s" % (port, e), EXIT_INPUT)
 
 
@@ -303,6 +305,9 @@ def build_parser(prog="kube32"):
 
     co = sub.add_parser("console", help="a board's serial console: prints what the board writes, sends the lines typed")
     co.add_argument("--port", help="serial port (default: KUBE32_SERIAL_PORT, or the one board connected)")
+    trust = co.add_mutually_exclusive_group()
+    trust.add_argument("--export-ca", metavar="FILE", help="save the control board's public API certificate to a new PEM file")
+    trust.add_argument("--api-ca", metavar="FILE", help="install the control board's PEM on a worker and reboot it into HTTPS mode")
     co.set_defaults(func=cmd_console)
 
     gw = sub.add_parser("gateway", help="serve a board's API server and ingress on local ports over its USB console")

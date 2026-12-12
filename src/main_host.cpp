@@ -114,24 +114,6 @@ private:
 // choice of source address toward it is that of the default route
 static constexpr const char* kRouteProbeHost = "192.0.2.1";
 
-// One request to the API server whose answer is only its status
-static int api_call(const std::string& host, uint16_t port, const std::string& token, const char* method, const std::string& path,
-                    const std::string& body, const char* content_type) {
-    kube32::osal::Socket s;
-    if (!s.create(kube32::osal::SocketType::Tcp) || !s.connect(host.c_str(), port, 3000)) return 0;
-    s.set_timeout(10000, 10000);
-    std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\nContent-Type: " + content_type +
-                      "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
-    if (!token.empty()) req += "Authorization: Bearer " + token + "\r\n";
-    req += "\r\n" + body;
-    if (!s.send_all(req.data(), req.size())) return 0;
-    char buf[64];
-    const ssize_t n = s.recv(buf, sizeof(buf) - 1);
-    if (n < 12) return 0;
-    buf[n] = '\0';
-    return std::atoi(buf + 9);
-}
-
 // The pods bound to `node` that a drain moves or evicts: all but DaemonSet pods
 static std::vector<std::pair<std::string, std::string>> node_pods(kube32::kubelet::HttpKubeClient& api, const std::string& node, bool& ok) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -159,10 +141,8 @@ static std::vector<std::pair<std::string, std::string>> node_pods(kube32::kubele
 // cordoned and marked kube32.io/left, so the node lifecycle controller
 // evicts them when it goes NotReady; the worker makes it schedulable again
 // when it starts.
-static bool leave_cluster(const std::string& host, uint16_t port, const std::string& token, const std::string& node) {
-    kube32::kubelet::HttpKubeClient api(host, port);
-    api.set_bearer_token(token);
-    const int cordoned = api_call(host, port, token, "PATCH", "/api/v1/nodes/" + node,
+static bool leave_cluster(kube32::kubelet::HttpKubeClient& api, const std::string& node) {
+    const int cordoned = api.request_status("PATCH", "/api/v1/nodes/" + node,
                                   "{\"spec\":{\"unschedulable\":true},\"metadata\":{\"annotations\":{\"kube32.io/left\":\"true\"}}}",
                                   "application/merge-patch+json");
     if (cordoned != 200) {
@@ -175,7 +155,7 @@ static bool leave_cluster(const std::string& host, uint16_t port, const std::str
     for (const auto& p : pods) {
         const std::string body = "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":\"" + p.second +
                                  "\",\"namespace\":\"" + p.first + "\"}}";
-        const int st = api_call(host, port, token, "POST", "/api/v1/namespaces/" + p.first + "/pods/" + p.second + "/eviction", body,
+        const int st = api.request_status("POST", "/api/v1/namespaces/" + p.first + "/pods/" + p.second + "/eviction", body,
                                 "application/json");
         if (st == 404 || st == 405) {
             std::cout << "[LEAVE] the control plane does not evict pods (HTTP " << st << "); leaving after the cordon" << std::endl;
@@ -299,6 +279,7 @@ struct SimOptions {
     std::string worker_board{"cardputer"}; // kube32.io/board of the in-process workers
     std::string token;                     // API bearer token (also KUBE32_API_TOKEN)
     bool tls{false};                       // HTTPS on the API port next to plain HTTP
+    std::string api_ca;                    // worker: trust only this PEM for the API endpoint
     std::string egress_ca;                 // PEM file of further roots pods' https calls trust
     std::string node_ip{"127.0.0.1"};      // address the nodes report (pod IPs): a LAN address lets boards reach their pods, "auto" follows the network
     bool node_ip_set{false};               // --node-ip given
@@ -340,7 +321,8 @@ static void print_sim_usage(std::ostream& out) {
            "  --join <url>                worker: API server to register with; the worker follows the control\n"
            "                              plane's announced API address when the server stays silent for 30 s\n"
            "  --token <token>             API bearer token (also KUBE32_API_TOKEN)\n"
-           "  --tls                       serve HTTPS next to plain HTTP on the API port\n"
+           "  --tls                       enable HTTPS on the API port, or require HTTPS as a worker\n"
+           "  --api-ca <file>             worker: verify kube32-apiserver with this PEM over HTTPS\n"
            "  --egress-ca <file>          PEM roots that pods' https:// calls trust besides the system's\n"
            "  --data-dir <dir>            store and node storage root (default /tmp/kube32_<node>_data);\n"
            "                              each node's firmware slots are files below it (firmware*/)\n"
@@ -454,6 +436,13 @@ static SimOptions parse_sim_args(int argc, char* argv[]) {
         else if (arg == "--worker-board" && i + 1 < argc) opts.worker_board = argv[++i];
         else if (arg == "--token" && i + 1 < argc) opts.token = argv[++i];
         else if (arg == "--tls") opts.tls = true;
+        else if (arg == "--api-ca" && i + 1 < argc) {
+            opts.api_ca = argv[++i];
+            if (opts.api_ca.empty()) {
+                std::cerr << "kube32-sim: --api-ca needs a PEM file\n";
+                std::exit(2);
+            }
+        }
         else if (arg == "--egress-ca" && i + 1 < argc) opts.egress_ca = argv[++i];
         else if (arg == "--node-ip" && i + 1 < argc) { opts.node_ip = argv[++i]; opts.node_ip_set = true; }
         else if (arg == "--heap-budget" && i + 1 < argc) {
@@ -531,23 +520,36 @@ static SimOptions parse_sim_args(int argc, char* argv[]) {
     return opts;
 }
 
-static bool parse_url(const std::string& url, std::string& out_host, uint16_t& out_port) {
-    if (url.empty()) return false;
-    std::string s = url;
-    if (s.rfind("http://", 0) == 0) s = s.substr(7);
-    else if (s.rfind("https://", 0) == 0) s = s.substr(8);
-
-    size_t colon = s.find(':');
-    if (colon != std::string::npos) {
-        out_host = s.substr(0, colon);
-        size_t slash = s.find('/', colon);
-        std::string port_str = (slash != std::string::npos) ? s.substr(colon + 1, slash - (colon + 1)) : s.substr(colon + 1);
-        out_port = static_cast<uint16_t>(std::stoi(port_str));
-    } else {
-        size_t slash = s.find('/');
-        out_host = (slash != std::string::npos) ? s.substr(0, slash) : s;
-        out_port = 80;
+// Worker discovery supports IPv4 and DNS names. A join address has no
+// userinfo, path or query. Never silently strip an explicit TLS scheme.
+static bool parse_join(std::string_view url, std::string& host, uint16_t& port, bool& tls) {
+    if (url.substr(0, 8) == "https://") {
+        tls = true;
+        port = 443;
+        url.remove_prefix(8);
+    } else if (url.substr(0, 7) == "http://") {
+        if (tls) return false;
+        port = 80;
+        url.remove_prefix(7);
     }
+    if (!url.empty() && url.back() == '/') url.remove_suffix(1);
+    const auto colon = url.find(':');
+    if (colon != std::string_view::npos) {
+        const auto digits = url.substr(colon + 1);
+        if (digits.empty() || digits.size() > 5) return false;
+        unsigned value = 0;
+        for (char c : digits) {
+            if (c < '0' || c > '9') return false;
+            value = value * 10 + (c - '0');
+        }
+        if (!value || value > 65535) return false;
+        port = static_cast<uint16_t>(value);
+        url = url.substr(0, colon);
+    }
+    if (url.empty() || url.size() > 253 ||
+        url.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string_view::npos)
+        return false;
+    host.assign(url);
     return true;
 }
 
@@ -724,6 +726,10 @@ int main(int argc, char* argv[]) {
 #endif
 
     SimOptions opts = parse_sim_args(argc, argv);
+    if (!opts.api_ca.empty() && opts.role != "worker") {
+        std::cerr << "kube32-sim: --api-ca applies to --role worker\n";
+        return 2;
+    }
 
     // Host has memory to spare: 16 KiB per pod log ring (the device keeps 2 KiB)
     kube32::runtime::PodLogStore::runtime().set_ring_capacity(16 * 1024);
@@ -935,11 +941,19 @@ int main(int argc, char* argv[]) {
         // WORKER ROLE
         std::string master_host = "127.0.0.1";
         uint16_t master_port = 6443;
+        bool secure_api = !opts.api_ca.empty() || opts.tls;
 
         if (!opts.join_url.empty() && opts.join_url != "auto") {
-            parse_url(opts.join_url, master_host, master_port);
+            if (!parse_join(opts.join_url, master_host, master_port, secure_api)) {
+                std::cerr << "[FATAL] Invalid --join endpoint. Use https://host:port with --api-ca or --tls.\n";
+                return 2;
+            }
         } else {
             // Auto-discovery via mDNS
+            if (secure_api && opts.api_ca.empty()) {
+                std::cerr << "[FATAL] HTTPS discovery needs --api-ca or an explicit --join server name.\n";
+                return 2;
+            }
             std::cout << "[M4-NET] Discovering Kube32 Control Plane via ZeroConf mDNS..." << std::endl;
             auto mdns = kube32::net::create_mdns_discovery();
             kube32::net::ServiceEndpoint ep;
@@ -955,6 +969,29 @@ int main(int argc, char* argv[]) {
         // The API server is read through `api` from here on: the worker
         // dials another address when the control plane announces one
         ApiEndpoint api(master_host, master_port);
+        kube32::net::TlsPeer::Ptr api_tls;
+        if (secure_api) {
+            std::string why;
+            if (!opts.api_ca.empty()) {
+                std::ifstream in(opts.api_ca, std::ios::binary);
+                std::string pem(65536, '\0');
+                in.read(pem.data(), static_cast<std::streamsize>(pem.size()));
+                if (!in.eof() || in.gcount() <= 0 || in.bad()) {
+                    std::cerr << "[FATAL] Cannot read --api-ca. Expected a PEM file under 64 KiB.\n";
+                    return 2;
+                }
+                pem.resize(static_cast<size_t>(in.gcount()));
+                api_tls = kube32::net::TlsPeer::board(pem, why);
+            } else {
+                api_tls = kube32::net::TlsPeer::create(master_host, "", kube32::osal::TlsClient::Roots::SystemAndProvided, why);
+            }
+            if (!api_tls) {
+                std::cerr << "[FATAL] Cannot configure API TLS: " << why << std::endl;
+                return 2;
+            }
+        } else if (!opts.token.empty() && !kube32::net::is_loopback_host(master_host)) {
+            std::cerr << "[WORKER] WARNING: HTTP sends the API token in clear text. Use --api-ca with HTTPS.\n";
+        }
 
         // The address the node reports follows the network: with --node-ip
         // auto, and without --node-ip when the API server is not on this
@@ -981,6 +1018,7 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.node_name = opts.node_name;
         kubelet_cfg.api_server_host = master_host;
         kubelet_cfg.api_server_port = master_port;
+        kubelet_cfg.api_tls = api_tls;
         kubelet_cfg.node_ip = node_ip;
         kubelet_cfg.node_ip_provider = node_ip_now;
         kubelet_cfg.heartbeat_interval_ms = opts.lease_interval_ms;
@@ -1008,7 +1046,7 @@ int main(int argc, char* argv[]) {
         // k32_http_call: Services resolved through the API server; the
         // kubelet keeps the NetworkPolicies of this node's namespaces;
         // https:// calls go to the control plane's egress gateway
-        auto api_client = std::make_shared<kube32::kubelet::HttpKubeClient>(master_host, master_port);
+        auto api_client = std::make_shared<kube32::kubelet::HttpKubeClient>(master_host, master_port, api_tls);
         api_client->set_bearer_token(opts.token);
         auto api_get = [api_client](const std::string& path, std::string& body) { return api_client->get(path, body); };
         kubelet_cfg.network_policies = std::make_shared<kube32::net::NodeNetworkPolicies>();
@@ -1016,6 +1054,7 @@ int main(int argc, char* argv[]) {
         sc_opts.gateway_host = master_host;
         sc_opts.gateway_port = master_port;
         sc_opts.gateway_token = opts.token;
+        sc_opts.gateway_tls = api_tls;
         // A use of an OnDemand Device: the activate subresource; the answer's body is not kept
         sc_opts.activate_device = [api_client](const std::string& ns, const std::string& name) {
             auto head = [](int, std::string_view) { return true; };
@@ -1045,7 +1084,7 @@ int main(int argc, char* argv[]) {
             const int st = api_client->get_node_annotation(opts.node_name, "kube32.io/left", left);
             if (st == 200 && left.empty()) {
                 left_checked = true;
-            } else if (st == 200 && api_call(api.host(), api.port(), opts.token, "PATCH", "/api/v1/nodes/" + opts.node_name,
+            } else if (st == 200 && api_client->request_status("PATCH", "/api/v1/nodes/" + opts.node_name,
                                              "{\"spec\":{\"unschedulable\":null},\"metadata\":{\"annotations\":{\"kube32.io/left\":null}}}",
                                              "application/merge-patch+json") == 200) {
                 std::cout << "[SIM] " << opts.node_name << " is schedulable again" << std::endl;
@@ -1053,7 +1092,7 @@ int main(int argc, char* argv[]) {
         };
 
         std::cout << "[READY] Kubelet worker agent running for " << opts.node_name
-                  << " -> connected to http://" << master_host << ":" << master_port << std::endl;
+                  << " -> " << (api_tls ? "https://" : "http://") << master_host << ":" << master_port << std::endl;
         if (linux_board) linux_board->show_ready(node_ip, "http://" + master_host + "/");
 
         // As on the boards (net::ApiFollower): after kApiSilenceBeforeFollowMs
@@ -1072,7 +1111,9 @@ int main(int argc, char* argv[]) {
                 const uint16_t port = api.port();
                 const std::string next = follower.poll(now, kubelet->last_sync_ok_ms(), quiet_since,
                     kube32::ipc::ChannelManager::instance().api_announcements(),
-                    [port](const std::string& host) { return kube32::net::api_server_answers(host, port); });
+                    [port, &api_tls](const std::string& host) {
+                        return kube32::net::api_server_answers(host, port, kube32::net::kApiProbeTimeoutMs, api_tls.get());
+                    });
                 if (next.empty()) continue;
                 std::cout << "[NET] no answer from " << from << "; " << (next == follower.home() ? "the home address " : "the announced address ")
                           << next << " answers, switching" << std::endl;
@@ -1117,7 +1158,7 @@ int main(int argc, char* argv[]) {
         if (!rebooting) {
             std::atomic<bool> left{false};
             std::thread leave([&] {
-                emptied = leave_cluster(api.host(), api.port(), opts.token, opts.node_name);
+                emptied = leave_cluster(*api_client, opts.node_name);
                 left.store(true);
             });
             while (!left.load()) tick();
@@ -1130,9 +1171,9 @@ int main(int argc, char* argv[]) {
         kubelet->stop();
         // After the kubelet stops, so no heartbeat registers the Node again
         if (emptied) {
-            const int node_st = api_call(api.host(), api.port(), opts.token, "DELETE", "/api/v1/nodes/" + opts.node_name, "",
+            const int node_st = api_client->request_status("DELETE", "/api/v1/nodes/" + opts.node_name, "",
                                          "application/json");
-            api_call(api.host(), api.port(), opts.token, "DELETE",
+            api_client->request_status("DELETE",
                      "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/" + opts.node_name, "", "application/json");
             std::cout << "[LEAVE] deleted Node " << opts.node_name << ": HTTP " << node_st << std::endl;
         }

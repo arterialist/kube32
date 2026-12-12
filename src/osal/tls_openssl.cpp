@@ -1,6 +1,6 @@
 // TLS for host builds (OpenSSL), the counterpart of the mbedTLS
 // implementation the firmware uses (tls_mbedtls.cpp): same certificate shape,
-// same session interface for osal::Socket. Clients trust the system's store.
+// same session interface for osal::Socket and the same cluster trust policy.
 
 #if !defined(ESP_PLATFORM) && defined(KUBE32_HAS_OPENSSL)
 
@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -61,10 +62,14 @@ X509* make_certificate(EVP_PKEY* key, const std::vector<std::string>& dns, const
     X509* cert = X509_new();
     if (!cert) return nullptr;
     unsigned char serial[16];
-    RAND_bytes(serial, sizeof(serial));
+    if (RAND_bytes(serial, sizeof(serial)) != 1) { X509_free(cert); return nullptr; }
     serial[0] &= 0x7F;
     BIGNUM* bn = BN_bin2bn(serial, sizeof(serial), nullptr);
-    BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert));
+    if (!bn || !BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert))) {
+        BN_free(bn);
+        X509_free(cert);
+        return nullptr;
+    }
     BN_free(bn);
     std::string san;
     for (const auto& d : dns) san += (san.empty() ? "DNS:" : ",DNS:") + d;
@@ -159,7 +164,11 @@ TlsClient::~TlsClient() {
     if (impl_->ctx) SSL_CTX_free(impl_->ctx);
 }
 
-std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem, std::string& error) {
+std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem, std::string& error, Roots roots) {
+    if (roots == Roots::ProvidedOnly && extra_roots_pem.empty()) {
+        error = "missing TLS trust anchor";
+        return nullptr;
+    }
     std::unique_ptr<TlsClient> client(new TlsClient());
     Impl& impl = *client->impl_;
     impl.ctx = SSL_CTX_new(TLS_client_method());
@@ -171,11 +180,11 @@ std::unique_ptr<TlsClient> TlsClient::create(const std::string& extra_roots_pem,
     // A server that closes without close_notify ends the stream (as mbedTLS
     // reports it); the HTTP framing tells whether the answer was complete
     SSL_CTX_set_options(impl.ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
-    SSL_CTX_set_default_verify_paths(impl.ctx);
+    if (roots == Roots::SystemAndProvided) SSL_CTX_set_default_verify_paths(impl.ctx);
     // A statically linked simulator carries the OpenSSL directory of the
     // machine that built it, so it also reads the system's CA bundle where
     // Linux distributions and macOS keep it ($SSL_CERT_FILE takes precedence)
-    if (!std::getenv("SSL_CERT_FILE")) {
+    if (roots == Roots::SystemAndProvided && !std::getenv("SSL_CERT_FILE")) {
         for (const char* bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
                                    "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"}) {
             if (SSL_CTX_load_verify_locations(impl.ctx, bundle, nullptr) == 1) break;
@@ -209,10 +218,10 @@ struct TlsSession {
 TlsSession* tls_handshake(TlsServer& server, int fd) {
     SSL* ssl = SSL_new(server.impl().ctx);
     if (!ssl) return nullptr;
-    SSL_set_fd(ssl, fd);
-    if (SSL_accept(ssl) != 1) {
-        static int logged = 0;
-        if (logged < 8) { ++logged; std::printf("[TLS] handshake failed: %s\n", openssl_error().c_str()); }
+    if (SSL_set_fd(ssl, fd) != 1 || SSL_accept(ssl) != 1) {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 8) std::printf("[TLS] handshake failed: %s\n", openssl_error().c_str());
+        ERR_clear_error();
         SSL_free(ssl);
         return nullptr;
     }
@@ -228,13 +237,15 @@ TlsSession* tls_connect(TlsClient& client, int fd, const char* host, uint64_t de
         if (why) *why = openssl_error();
         return nullptr;
     }
-    SSL_set_fd(ssl, fd);
     struct in_addr addr;
-    if (inet_pton(AF_INET, host, &addr) == 1) {
-        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
-    } else {
-        SSL_set_tlsext_host_name(ssl, host);
-        SSL_set1_host(ssl, host);
+    const bool named = inet_pton(AF_INET, host, &addr) == 1
+        ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host) == 1
+        : SSL_set_tlsext_host_name(ssl, host) == 1 && SSL_set1_host(ssl, host) == 1;
+    if (!named || SSL_set_fd(ssl, fd) != 1) {
+        status = TlsStatus::Handshake;
+        if (why) *why = openssl_error();
+        SSL_free(ssl);
+        return nullptr;
     }
     int rc;
     while ((rc = SSL_connect(ssl)) != 1) {

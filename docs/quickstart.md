@@ -160,7 +160,7 @@ kubectl config use-context kube32
 kubectl get nodes
 ```
 
-If bearer token authentication is enabled with `K32_CMD:TOKEN:<token>`, export the TLS certificate with `K32_CMD:CERT` and configure HTTPS:
+Before enabling bearer tokens, [export the control board certificate and install it on each worker](cluster-access.md#worker-https). Set `K32_CMD:TOKEN:<token>` over USB and configure HTTPS with the exported certificate.
 
 ```sh
 kubectl config set-cluster kube32 --server=https://<control-plane-ip>:6443 --tls-server-name=kube32-apiserver --certificate-authority=<ca.crt> --embed-certs

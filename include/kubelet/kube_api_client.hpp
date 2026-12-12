@@ -5,6 +5,7 @@
 #include "runtime/image_registry.hpp"
 #include "osal/mutex.hpp"
 #include "osal/socket.hpp"
+#include "net/tls_peer.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -101,7 +102,7 @@ public:
 // Standard HTTP/1.1 REST Client implementation for Kubelet
 class HttpKubeClient : public KubeApiClient {
 public:
-    HttpKubeClient(std::string host, uint16_t port);
+    HttpKubeClient(std::string host, uint16_t port, net::TlsPeer::Ptr tls = {});
     ~HttpKubeClient() override = default;
 
     bool register_node(std::string_view node_json, bool& out_conflict) override;
@@ -144,6 +145,11 @@ public:
     void set_max_body(size_t bytes) { max_body_ = bytes; }
     // How long a connect, a send or a wait for the answer may take (default 3 s)
     void set_timeout_ms(uint32_t ms) { timeout_ms_ = ms; }
+    // Use the same credential, authority and retry rules for node drain
+    // and deregistration as for heartbeats.
+    int request_status(const char* method, std::string_view path, std::string_view body, const char* content_type) {
+        return exchange(method, path, body, nullptr, content_type);
+    }
     // One request of any method: the response head (status line and
     // headers) reaches `on_head` with the status, then the body reaches
     // `on_data` as it arrives; false from either ends the exchange. Returns
@@ -198,6 +204,7 @@ private:
 
     mutable osal::Mutex endpoint_mutex_;
     std::shared_ptr<const Endpoint> endpoint_;
+    const net::TlsPeer::Ptr tls_;
     osal::Mutex pool_mutex_;
     std::vector<IdleConn> idle_;
     std::string node_filter_;

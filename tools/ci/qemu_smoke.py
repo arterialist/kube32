@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 API_PORT = 6443
 POD_PORT = 27000
@@ -180,7 +182,8 @@ def process(name, command, work):
                 if "[FIRMWARE]" in line or "[BLOBS]" in line or "[STORE] journal" in line or "[TEST]" in line:
                     print(name, line, flush=True)
             for marker in ("Guru Meditation", "panic'ed", "abort() was called", "Rebooting...", "watchdog got triggered"):
-                if marker in console and not (marker == "Rebooting..." and "K32_OK token stored, rebooting" in console):
+                configured = any(ok in console for ok in ("K32_OK token stored, rebooting", "K32_OK API trust stored, rebooting"))
+                if marker in console and not (marker == "Rebooting..." and configured):
                     raise RuntimeError(f"{name} reported {marker}")
         except BaseException:
             if serial.exists():
@@ -768,8 +771,12 @@ def emulator(chip, flash, work, qemu):
 
 
 def console_command(child, serial, command, marker):
+    return uart_response(child, serial, ("K32_CMD:" + command + "\n").encode(), marker)
+
+
+def uart_response(child, serial, data, marker):
     offset = serial.stat().st_size
-    child.stdin.write(("K32_CMD:" + command + "\n").encode())
+    child.stdin.write(data)
     child.stdin.flush()
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -782,6 +789,23 @@ def console_command(child, serial, command, marker):
     raise TimeoutError(f"UART did not return {marker}")
 
 
+def check_serial_api(worker, uart, admin, node):
+    request = (f"GET /api/v1/nodes/{node} HTTP/1.1\r\nHost: kube32-apiserver\r\n"
+               f"Authorization: Bearer {admin}\r\nConnection: close\r\n\r\n").encode()
+    header = f"K32_OPEN 9 6443 {len(request)} {zlib.crc32(request):08x}\n".encode()
+    stream = uart_response(worker, uart, header + request, "K32_END 9 0").encode()
+    output = bytearray()
+    for frame in re.finditer(rb"\x1eK32_DATA 9 (\d+) ([0-9a-f]+)\n", stream):
+        size = int(frame[1])
+        data = stream[frame.end():frame.end() + size]
+        if len(data) != size or zlib.crc32(data) != int(frame[2], 16):
+            raise RuntimeError("Corrupt API response over serial")
+        output.extend(data)
+    if not output.startswith(b"HTTP/1.1 200 ") or node.encode() not in output:
+        raise RuntimeError("Worker failed to forward a serial API request to the control plane")
+    print("C3 serial gateway read the authenticated Node over HTTPS", flush=True)
+
+
 def enable_credentials(child, serial):
     # The firmware reboots after committing the administrator token.
     # With -no-reboot this exits the emulator, preserving its flash.
@@ -792,7 +816,7 @@ def enable_credentials(child, serial):
     return admin
 
 
-def check_credentials(control, serial, admin):
+def check_credentials(control, serial, admin, worker_cmd=None):
     wait_for("the protected API on the S3", lambda: request("/readyz", text=True, starting=True), control, timeout=150)
     request("/api/v1/nodes", expected=401)
     utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -852,6 +876,86 @@ def check_credentials(control, serial, admin):
     finally:
         api.close()
     print("S3 verified TLS, scoped Pod access, RoleBinding removal and token revocation", flush=True)
+    if worker_cmd:
+        check_worker_tls(control, serial.parent, worker_cmd, pem, admin, call)
+        api.close()
+
+
+def check_worker_tls(control, work, worker_cmd, pem, admin, call):
+    """Install the trust anchor before giving the C3 a bearer credential."""
+    def configured(name, command, marker):
+        with process(name, worker_cmd, work) as worker:
+            uart = work / (name + ".uart")
+            wait_for("C3 console before configuring " + name,
+                     lambda: b"[WORKER] kubelet ->" in uart.read_bytes(), control, worker)
+            console_command(worker, uart, command, marker)
+            if worker.wait(timeout=20) != 0:
+                raise RuntimeError("C3 failed to reboot after configuring " + name)
+
+    configured("trust", f"APICA:{len(pem.encode())}\n{pem}", "K32_OK API trust stored, rebooting")
+    configured("auth", "TOKEN:" + admin, "K32_OK token stored, rebooting")
+    with process("secure", worker_cmd, work) as worker:
+        uart = work / "secure.uart"
+        wait_for("the worker to load API trust from flash",
+                 lambda: b"[WORKER] kubelet -> https://" in uart.read_bytes(), control, worker)
+        status = console_command(worker, uart, "STATUS", "api_tls=on")
+        if "api_tls=on" not in status or "auth=token" not in status:
+            raise RuntimeError("C3 did not enable TLS with the configured credential")
+        console_command(worker, uart, "APICA:off", "K32_ERR clear the worker token before disabling HTTPS")
+
+        def online():
+            nodes = call("/api/v1/nodes", admin)["items"]
+            for n in nodes:
+                if (n["metadata"]["labels"].get("kube32.io/chip") == "esp32c3" and ready(n)
+                        and not n.get("spec", {}).get("taints")):
+                    return n["metadata"]["name"]
+
+        node = wait_for("the C3 to register over verified HTTPS", online, control, worker, timeout=120)
+        leases = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases"
+
+        def revision():
+            return next((lease["metadata"]["resourceVersion"] for lease in call(leases, admin)["items"]
+                         if lease["metadata"]["name"] == node), None)
+
+        before = wait_for("a C3 Lease over HTTPS", revision, control, worker)
+        name = "tls-echo"
+        call(PODS, admin, 201, "POST", {
+            "metadata": {"name": name}, "spec": {"nodeName": node, "terminationGracePeriodSeconds": 1,
+                "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "32Ki"}}}]}})
+        wait_for("the authenticated worker to run an echo Pod",
+                 lambda: ready(call(PODS + "/" + name, admin)), control, worker, timeout=120)
+        wait_for("the authenticated worker to renew its Lease",
+                 lambda: revision() not in (None, before), control, worker)
+        if request("/tls", pod=name).get("requests") != 1:
+            raise RuntimeError("TLS-joined worker did not serve its Wasm Pod")
+        uid = call(PODS + "/" + name, admin)["metadata"]["uid"]
+        monitor = work / "network.qmp"
+        worker_link(monitor, False)
+        try:
+            wait_for("the S3 to withdraw the disconnected HTTPS worker",
+                     lambda: not ready(call(PODS + "/" + name, admin)), control, worker, timeout=125)
+        finally:
+            worker_link(monitor, True)
+        wait_for("the HTTPS worker to rejoin and restore readiness",
+                 lambda: online() == node and ready(call(PODS + "/" + name, admin)), control, worker, timeout=125)
+        if call(PODS + "/" + name, admin)["metadata"]["uid"] != uid or request("/tls", pod=name).get("requests") != 2:
+            raise RuntimeError("Reconnecting over HTTPS lost the C3 Pod or its state")
+        call(PODS + "/" + name, admin, method="DELETE")
+        wait_for("the authenticated worker to release its Pod",
+                 lambda: not any(p["metadata"]["name"] == name for p in call(PODS, admin)["items"]), control, worker)
+        check_serial_api(worker, uart, admin, node)
+        report = console_command(worker, uart, "TASKS", "K32_OK tasks")
+        for task in ("k32_kubelet", "k32_kubelet_hb", "udp_ipc_rx"):
+            match = re.search(r"K32_TASK " + task + r"\s+.*stack_free=\s*(\d+)", report)
+            if not match or int(match[1]) < 1024:
+                raise RuntimeError(f"C3 stack margin below 1 KiB or missing for {task}")
+            print(match[0], flush=True)
+        status = console_command(worker, uart, "STATUS", "api_tls=on")
+        minimum = re.search(r"min_free_heap=(\d+)", status)
+        if not minimum or int(minimum[1]) < 8192:
+            raise RuntimeError("C3 TLS worker has less than 8 KiB of internal heap headroom")
+        print("C3 minimum free heap", minimum[1], flush=True)
+        print("C3 joined the S3 over verified TLS, renewed a Lease and ran a Wasm Pod", flush=True)
 
 
 def main():
@@ -907,7 +1011,7 @@ def main():
             check_quota(control, recovered=True)
             admin = enable_credentials(control, work / "recovery.uart")
         with process("access", control_cmd, work) as control:
-            check_credentials(control, work / "access.uart", admin)
+            check_credentials(control, work / "access.uart", admin, worker_cmd)
     print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 

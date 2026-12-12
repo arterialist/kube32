@@ -251,6 +251,7 @@ int main() {
         o.workers = 2;
         o.worker_stack_bytes = 262144;
         o.watch_streams = 0;
+        o.tls = other.get();
         std::unique_ptr<api::HttpServer> server;
         for (uint16_t p = 18650; p < 18660 && !server; ++p) {
             o.port = p;
@@ -285,6 +286,22 @@ int main() {
         app::install_service_client(&stranger);
         c = call_pod("default/a-0", "/call?u=" + hosts.url(trusted, "/hello"));
         assert(rc_of(c) == K32_ERR_PERM);
+
+        // The control-plane certificate and the root used to reach the
+        // destination have independent trust stores on separate machines.
+        auto secure = wo;
+        secure.gateway_tls = net::TlsPeer::board(other->certificate_pem(), err);
+        assert(secure.gateway_tls);
+        app::ServiceClient paired(app::make_api_service_resolver(no_api), secure);
+        app::install_service_client(&paired);
+        c = call_pod("default/a-0", "/call?u=" + hosts.url(trusted, "/hello"));
+        assert(rc_of(c) == 200);
+        secure.gateway_tls = net::TlsPeer::board(ca->certificate_pem(), err);
+        assert(secure.gateway_tls);
+        app::ServiceClient unpaired(app::make_api_service_resolver(no_api), secure);
+        app::install_service_client(&unpaired);
+        c = call_pod("default/a-0", "/call?u=" + hosts.url(trusted, "/hello"));
+        assert(rc_of(c) == K32_ERR_CERT);
 
         // Without a token: the caller must be the pod's node. a-0's node
         // has this address, b-0's another

@@ -17,8 +17,8 @@
 
 namespace kube32::kubelet {
 
-HttpKubeClient::HttpKubeClient(std::string host, uint16_t port)
-    : endpoint_(std::make_shared<const Endpoint>(Endpoint{std::move(host), port})) {}
+HttpKubeClient::HttpKubeClient(std::string host, uint16_t port, net::TlsPeer::Ptr tls)
+    : endpoint_(std::make_shared<const Endpoint>(Endpoint{std::move(host), port})), tls_(std::move(tls)) {}
 
 std::shared_ptr<const HttpKubeClient::Endpoint> HttpKubeClient::endpoint() const {
     osal::LockGuard guard(endpoint_mutex_);
@@ -262,7 +262,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
     if (out_content_length) *out_content_length = -1;
     if (path.empty()) return 0;
     const auto server = endpoint();
-    bool use_tls = false;
+    bool use_tls = tls_ != nullptr;
     std::string host = server->host;
     uint16_t port = server->port;
     if (host.rfind("https://", 0) == 0) {
@@ -270,6 +270,7 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
         host = host.substr(8);
         port = 443;
     } else if (host.rfind("http://", 0) == 0) {
+        if (tls_) return 0;
         host = host.substr(7);
     }
     while (!host.empty() && host.back() == '/') host.pop_back();
@@ -319,7 +320,19 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
             // wait for the server to acknowledge the head
             sock.set_tcp_nodelay(true);
             if (!sock.connect(host.c_str(), port, effective_timeout)) return 0;
-            if (use_tls) {
+            if (tls_) {
+                auto never_stop = [] { return false; };
+                const auto result = tls_->handshake(sock, effective_timeout, never_stop);
+                const bool changed = tls_->status_changed(result);
+                if (result != osal::TlsStatus::Ok) {
+                    if (changed) {
+                        const char* cause = result == osal::TlsStatus::Certificate ? "API certificate rejected, check server name, CA and clock" :
+                                            result == osal::TlsStatus::Timeout ? "API handshake timed out" : "API handshake failed";
+                        std::fprintf(stderr, "[TLS] %s\n", cause);
+                    }
+                    return 0;
+                }
+            } else if (use_tls) {
                 static std::unique_ptr<osal::TlsClient> tls_client = []() {
                     std::string err;
                     return osal::TlsClient::create("", err);
@@ -328,9 +341,10 @@ int HttpKubeClient::stream_request(const char* method, std::string_view path, st
                 auto never_stop = []() -> bool { return false; };
                 if (sock.tls_connect(*tls_client, host, effective_timeout, never_stop) != osal::TlsStatus::Ok) return 0;
             }
-        } else {
-            sock.set_timeout(effective_timeout, effective_timeout);
         }
+        // Handshakes use short polling timeouts. Give fresh and pooled
+        // connections the same deadline for sending a request.
+        sock.set_timeout(effective_timeout, effective_timeout);
 
         if (!sock.send_all(buf, send_len) || (separate && !sock.send_all(body.data(), body.size()))) {
             sock.close();

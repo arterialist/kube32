@@ -9,6 +9,8 @@
 
 namespace kube32::net {
 
+class TlsPeer;
+
 // A worker that has not heard its API server for this long looks for it at
 // another address: its home address, or one its control plane announces.
 constexpr uint64_t kApiSilenceBeforeFollowMs = 30000;
@@ -68,7 +70,8 @@ bool is_kube32_version(int status, std::string_view body);
 
 // GET /version at host:port in at most timeout_ms: true when a kube32 API
 // server answers
-bool api_server_answers(const std::string& host, uint16_t port, uint32_t timeout_ms = kApiProbeTimeoutMs);
+bool api_server_answers(const std::string& host, uint16_t port, uint32_t timeout_ms = kApiProbeTimeoutMs,
+                        const TlsPeer* tls = nullptr);
 
 // A host that names the machine it is used on: localhost or an address of
 // 127.0.0.0/8. A worker that dials one shares its host with the control plane.

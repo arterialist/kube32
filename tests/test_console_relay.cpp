@@ -126,7 +126,7 @@ int end_of(const std::vector<Frame>& fs, uint32_t id) {
 // runs `serve` on its own thread.
 class Server {
 public:
-    explicit Server(std::function<void(int)> serve) : serve_(std::move(serve)) {
+    explicit Server(std::function<void(int)> serve, bool read_head = true) : serve_(std::move(serve)) {
         fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         int one = 1;
         ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -140,7 +140,7 @@ public:
         ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len);
         port = ntohs(a.sin_port);
         ::listen(fd_, 8);
-        accept_ = std::thread([this] {
+        accept_ = std::thread([this, read_head] {
             while (true) {
                 int c = ::accept(fd_, nullptr, nullptr);
                 if (c < 0) return;
@@ -148,10 +148,10 @@ public:
                     ::close(c);
                     return;
                 }
-                conns_.emplace_back([this, c] {
+                conns_.emplace_back([this, c, read_head] {
                     std::string head;
                     char ch;
-                    while (head.find("\r\n\r\n") == std::string::npos && ::recv(c, &ch, 1, 0) == 1) head.push_back(ch);
+                    while (read_head && head.find("\r\n\r\n") == std::string::npos && ::recv(c, &ch, 1, 0) == 1) head.push_back(ch);
                     serve_(c);
                     ::close(c);
                 });
@@ -245,6 +245,49 @@ static void test_response_spans_frames() {
     size_t data_frames = 0;
     for (const auto& f : fs) if (f.kind == "DATA") { assert(f.data.size() <= 1024); ++data_frames; }
     assert(data_frames >= 5);
+}
+
+static void test_worker_api_tls() {
+    if (!kube32::osal::tls_available()) return;
+    std::cout << "[RUN] test_worker_api_tls" << std::endl;
+    std::string error;
+    auto tls = kube32::osal::TlsServer::create({}, {}, {}, {}, error);
+    auto other = kube32::osal::TlsServer::create({}, {}, {}, {}, error);
+    assert(tls && other);
+    const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" + std::string(5000, 'x');
+    const std::string req = "GET /api HTTP/1.1\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n";
+    std::atomic<size_t> received{0};
+    Server server([&](int c) {
+        kube32::osal::Socket client(::dup(c));
+        client.set_timeout(2000, 2000);
+        if (!client.tls_accept(*tls)) return;
+        std::string data;
+        while (data.size() < req.size()) {
+            char buf[32];
+            auto n = client.recv(buf, sizeof(buf));
+            if (n <= 0) return;
+            data.append(buf, static_cast<size_t>(n));
+        }
+        assert(data == req);
+        ++received;
+        assert(client.send_all(response.data(), response.size()));
+    }, false);
+    for (bool trusted : {false, true}) {
+        Console con;
+        auto opts = options(2);
+        opts.role = "worker";
+        opts.api_port = server.port;
+        opts.api_tls = kube32::net::TlsPeer::board((trusted ? tls : other)->certificate_pem(), error);
+        assert(opts.api_tls);
+        ConsoleRelay relay(opts, [&](const char* d, size_t n) { return con.write(d, n); });
+        open(relay, 9, server.port, req);
+        assert(con.wait([](const auto& fs) { return end_of(fs, 9) >= 0; }));
+        const auto fs = con.frames();
+        assert(end_of(fs, 9) == 0);
+        if (trusted) assert(body_of(fs, 9) == response);
+        else assert(body_of(fs, 9).find("502 Bad Gateway") != std::string::npos);
+        assert(received.load() == (trusted ? 1u : 0u));
+    }
 }
 
 // An open event stream does not hold up a request beside it, and K32_CLOSE
@@ -353,6 +396,7 @@ int main() {
     test_frame_headers();
     test_reset_reports_slots_and_role();
     test_response_spans_frames();
+    test_worker_api_tls();
     test_stream_beside_request_and_close();
     test_slots();
     test_refused_port();

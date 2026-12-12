@@ -1096,6 +1096,14 @@ int32_t ServiceClient::call_gateway(const runtime::ServiceCallRequest& req, cons
         return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
     }
     sock.set_tcp_nodelay(true);
+    if (opts_.gateway_tls) {
+        auto stop = [&req] { return call_stopped(req); };
+        sock.set_timeout(250, left_ms() ? left_ms() : 1);
+        const auto result = opts_.gateway_tls->handshake(sock, left_ms(), stop);
+        if (result == osal::TlsStatus::Certificate) return fail(K32_ERR_CERT);
+        if (result == osal::TlsStatus::Timeout || !left_ms()) return fail(K32_ERR_TIMEOUT);
+        if (result != osal::TlsStatus::Ok) return fail(K32_ERR_IO);
+    }
     std::string head;
     head.reserve(256 + req.caller_pod.size() + opts_.gateway_token.size());
     head.append("POST /apis/kube32.io/v1/egress?pod=").append(req.caller_pod.data(), req.caller_pod.size());

@@ -282,17 +282,27 @@ std::string cluster_ap_password(bool control_plane) {
     return pass;
 }
 
-bool read_nvs_blob(const char* key, std::string& out) {
+esp_err_t load_nvs_blob(const char* key, std::string& out) {
     nvs_handle_t h;
-    if (nvs_open("k32", NVS_READONLY, &h) != ESP_OK) return false;
+    auto result = nvs_open("k32", NVS_READONLY, &h);
+    if (result != ESP_OK) return result;
     size_t len = 0;
-    bool ok = nvs_get_blob(h, key, nullptr, &len) == ESP_OK && len > 0 && len < 4096;
-    if (ok) {
-        out.assign(len, '\0');
-        ok = nvs_get_blob(h, key, &out[0], &len) == ESP_OK;
+    result = nvs_get_blob(h, key, nullptr, &len);
+    if (result == ESP_OK && (!len || len >= 4096)) result = ESP_ERR_INVALID_SIZE;
+    if (result == ESP_OK) {
+        try {
+            out.assign(len, '\0');
+            result = nvs_get_blob(h, key, out.data(), &len);
+        } catch (const std::bad_alloc&) {
+            result = ESP_ERR_NO_MEM;
+        }
     }
     nvs_close(h);
-    return ok;
+    return result;
+}
+
+bool read_nvs_blob(const char* key, std::string& out) {
+    return load_nvs_blob(key, out) == ESP_OK;
 }
 
 // Writes one string to the "k32" NVS namespace; "" erases the key.
@@ -307,12 +317,14 @@ esp_err_t write_nvs_str(const char* key, const std::string& value) {
     return result;
 }
 
-void write_nvs_blob(const char* key, const std::string& value) {
+esp_err_t write_nvs_blob(const char* key, const std::string& value) {
     nvs_handle_t h;
-    if (nvs_open("k32", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, key, value.data(), value.size());
-    nvs_commit(h);
+    auto result = nvs_open("k32", NVS_READWRITE, &h);
+    if (result != ESP_OK) return result;
+    result = nvs_set_blob(h, key, value.data(), value.size());
+    if (result == ESP_OK) result = nvs_commit(h);
     nvs_close(h);
+    return result;
 }
 
 bool read_nvs_wifi(std::string& ssid, std::string& pass) {
@@ -482,12 +494,12 @@ struct Console {
 // Forwards one raw HTTP request to a server over loopback, or over the cluster
 // network when this node does not host the port (workers forward to the control
 // plane). The request must carry "Connection: close".
-static std::string s_forward_host = "127.0.0.1";
 static kube32::api::HttpServer* s_api_server = nullptr;       // for console toggles
 static kube32::storage::Store* s_store = nullptr;             // control plane: journal figures for the console
 static kube32::runtime::WasmRuntime* s_runtime = nullptr;     // the containers K32_STATUS counts
 static std::string s_journal_location;                         // control plane: where the store's journal is
 static bool s_api_token_set = false;
+static kube32::net::TlsPeer::Ptr s_worker_tls;
 static kube32::osal::TlsServer* s_tls = nullptr;               // control plane: the API server's certificate
 static kube32::api::HttpServer* s_ingress_server = nullptr;
 static std::unique_ptr<kube32::app::ConsoleRelay> s_relay;     // streams for tools/kube32_serial_gateway.py
@@ -495,8 +507,8 @@ static std::shared_ptr<kube32::hal::FirmwareSlots> s_firmware_slots;   // the ap
 static kube32::api::FirmwareApi* s_firmware_api = nullptr;     // control plane: the staged image
 std::string loopback_http(uint16_t port, const std::string& request) {
     std::string response;
-    kube32::osal::Socket sock;
-    if (!sock.create(kube32::osal::SocketType::Tcp) || !sock.connect(s_forward_host.c_str(), port, 2000)) {
+    auto sock = s_relay->connect_to(port);
+    if (!sock.is_valid()) {
         return "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     }
     sock.set_timeout(8000, 5000);
@@ -1193,6 +1205,7 @@ static void console_ipc(Console& con) {
 //   K32_CMD:SYSRESERVE:<size>|auto                       -> PSRAM kept back for the system, stored in NVS, reboot
 //   K32_CMD:PODCORES:<1|2>                               -> pod workers on a board with PSRAM, stored in NVS, reboot
 //   K32_CMD:CERT                                         -> the API server's TLS certificate (PEM)
+//   K32_CMD:APICA:<byte count>\n<PEM> or APICA:off        -> worker trust anchor, stored in NVS, reboot
 //   K32_CMD:FIRMWARE                                     -> the running image and its slot (and what is staged)
 //   K32_CMD:BENCH:<kernel>:<n>:<runs>                    -> the benchmark kernels run natively (docs/benchmarks.md)
 //   K32_CMD:BENCH:hostcall:<calls>                       -> <calls> native esp_timer_get_time calls
@@ -1289,7 +1302,12 @@ void console_task(void* arg) {
                            (header.has_crc && kube32::app::ConsoleRelay::crc32(req.data(), req.size()) != header.crc)) {
                     con.write("K32_ERR crc\n", 12);
                 } else {
-                    std::string resp = loopback_http(header.port, req);
+                    std::string resp;
+                    if (s_worker_tls && header.port == 6443) {
+                        console_run_deep(con, [&] { resp = loopback_http(header.port, req); }, 12288);
+                    } else {
+                        resp = loopback_http(header.port, req);
+                    }
                     char hdr[40];
                     int hl = snprintf(hdr, sizeof(hdr), "K32_RESP %u\n", static_cast<unsigned>(resp.size()));
                     // One write per frame: the UART driver keeps it contiguous on the wire
@@ -1303,7 +1321,7 @@ void console_task(void* arg) {
                 char buf[448];
                 const std::string chip = kube32::hal::chip_display_name();
                 int l = snprintf(buf, sizeof(buf),
-                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s total_psram=%u\n",
+                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s total_psram=%u api_tls=%s\n",
                     ident.name.c_str(), ident.is_control_plane ? "control-plane" : "worker", ident.mac.c_str(),
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1316,7 +1334,7 @@ void console_task(void* arg) {
                     s_tls ? "on" : "off",
                     ident.board ? ident.board->name() : "generic",
                     chip.c_str(), kube32::api::build_info().arch,
-                    (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+                    (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM), s_worker_tls ? "on" : "off");
                 con.write(buf, std::min(static_cast<size_t>(l), sizeof(buf) - 1));
             } else if (line == "K32_CMD:TIME" || line.rfind("K32_CMD:TIME:", 0) == 0) {
                 // A cluster without an uplink still needs real calendar time.
@@ -1359,6 +1377,49 @@ void console_task(void* arg) {
                     l = snprintf(buf, sizeof(buf), "K32_STORE journal=none\n");
                 }
                 con.write(buf, std::min(static_cast<size_t>(l), sizeof(buf) - 1));
+            } else if (line.rfind("K32_CMD:APICA:", 0) == 0) {
+                const std::string_view arg = std::string_view(line).substr(14);
+                const bool clear = arg == "off";
+                size_t size = 0;
+                if (!arg.empty() && arg.size() <= 4 && arg.find_first_not_of("0123456789") == std::string_view::npos)
+                    for (char digit : arg) size = size * 10 + (digit - '0');
+                bool fits = true;
+                std::string pem;
+                if (size > 0 && size < 4096) pem = read_payload(i, n, size, fits);
+                if (ident.is_control_plane) {
+                    constexpr char msg[] = "K32_ERR APICA is for workers\n";
+                    con.write(msg, sizeof(msg) - 1);
+                } else if (clear && s_api_token_set) {
+                    constexpr char msg[] = "K32_ERR clear the worker token before disabling HTTPS\n";
+                    con.write(msg, sizeof(msg) - 1);
+                } else if (!clear && (!fits || !size || pem.size() != size || pem.find('\0') != std::string::npos)) {
+                    constexpr char msg[] = "K32_ERR expected 1 to 4095 PEM bytes after APICA length\n";
+                    con.write(msg, sizeof(msg) - 1);
+                } else {
+                    console_run_deep(con, [&] {
+                        try {
+                            std::string why;
+                            if (!clear && !kube32::net::TlsPeer::board(pem, why)) {
+                                constexpr char msg[] = "K32_ERR invalid API certificate\n";
+                                con.write(msg, sizeof(msg) - 1);
+                                return;
+                            }
+                            const auto result = clear ? write_nvs_str("api_ca", "") : write_nvs_blob("api_ca", pem);
+                            if (result != ESP_OK) {
+                                constexpr char msg[] = "K32_ERR API certificate storage failed\n";
+                                con.write(msg, sizeof(msg) - 1);
+                                return;
+                            }
+                            constexpr char ok[] = "K32_OK API trust stored, rebooting\n";
+                            con.write(ok, sizeof(ok) - 1);
+                            vTaskDelay(pdMS_TO_TICKS(200));
+                            esp_restart();
+                        } catch (const std::bad_alloc&) {
+                            constexpr char msg[] = "K32_ERR no memory for API certificate\n";
+                            con.write(msg, sizeof(msg) - 1);
+                        }
+                    }, 8192);
+                }
             } else if (line == "K32_CMD:CERT") {
                 if (s_tls) {
                     const std::string& pem = s_tls->certificate_pem();
@@ -2562,6 +2623,10 @@ void cluster_task(void* pv) {
                 tls_error);
             if (tls) {
                 http_opts.tls = tls.get();
+                // Board workers sync every eight seconds. Retain the last
+                // few sessions across a sync to avoid a new handshake per
+                // list. The idle TLS session limit still bounds their RAM.
+                http_opts.keepalive_timeout_ms = 12000;
                 s_tls = tls.get();
                 printf("[TLS] API server certificate ready in %llu ms (%d bytes internal RAM): https://%s:6443, tls-server-name kube32-apiserver\n",
                        (unsigned long long)(kube32::osal::System::get_uptime_ms() - t0),
@@ -2688,6 +2753,29 @@ void cluster_task(void* pv) {
     } else {
         kubelet_cfg.api_server_host = api_host;
         kubelet_cfg.api_server_port = 6443;
+        {
+            std::string pem, error;
+            const auto result = load_nvs_blob("api_ca", pem);
+            if (result == ESP_OK) {
+                try {
+                    kubelet_cfg.api_tls = kube32::net::TlsPeer::board(pem, error);
+                } catch (const std::bad_alloc&) {
+                    settings_error("API trust anchor", ESP_ERR_NO_MEM);
+                    return;
+                }
+                if (!kubelet_cfg.api_tls) {
+                    settings_error("API trust anchor", ESP_ERR_INVALID_STATE);
+                    return;
+                }
+                s_worker_tls = kubelet_cfg.api_tls;
+                if (kubelet_cfg.task_stack_size < 14336) kubelet_cfg.task_stack_size = 14336;
+            } else if (result != ESP_ERR_NVS_NOT_FOUND) {
+                settings_error("API trust anchor", result);
+                return;
+            } else if (s_api_token_set) {
+                printf("[WORKER] WARNING: HTTP sends the API token in clear text. Install a certificate with kube32 console --api-ca.\n");
+            }
+        }
         // The control plane may sit on another access point: reach it over UDP too
         kube32::ipc::ChannelManager::instance().add_seed_peer(api_host, 7400);
         // A control plane that has moved, or one without ESP-NOW such as a
@@ -2727,7 +2815,7 @@ void cluster_task(void* pv) {
         // namespaces with its pod sync; https:// calls go to the control
         // plane's egress gateway
         static std::shared_ptr<kube32::kubelet::HttpKubeClient> svc_api;
-        svc_api = std::make_shared<kube32::kubelet::HttpKubeClient>(api_host, 6443);
+        svc_api = std::make_shared<kube32::kubelet::HttpKubeClient>(api_host, 6443, kubelet_cfg.api_tls);
         if (s_api_token_set) svc_api->set_bearer_token(api_token);
         if (!ident.has_psram) svc_api->set_max_body(16 * 1024);
         auto api_get = [](const std::string& path, std::string& body) { return svc_api->get(path, body); };
@@ -2742,6 +2830,7 @@ void cluster_task(void* pv) {
         }
         sc_opts.gateway_host = api_host;
         sc_opts.gateway_port = 6443;
+        sc_opts.gateway_tls = kubelet_cfg.api_tls;
         if (s_api_token_set) sc_opts.gateway_token = api_token;
         // A use of an OnDemand Device: the activate subresource; the answer's body is not kept
         sc_opts.activate_device = [](const std::string& ns, const std::string& name) {
@@ -2763,7 +2852,7 @@ void cluster_task(void* pv) {
             [k = kubelet.get(), name = ident.name](std::string_view, uint32_t, const uint8_t* data, size_t len) {
                 if (len == name.size() && std::memcmp(data, name.data(), len) == 0) k->request_sync();
             });
-        printf("[WORKER] kubelet -> http://%s:6443\n", api_host.c_str());
+        printf("[WORKER] kubelet -> %s://%s:6443\n", s_worker_tls ? "https" : "http", api_host.c_str());
     }
     if (has_display) {
         // The boot screen stays product-neutral on purpose: what runs the
@@ -2781,17 +2870,17 @@ void cluster_task(void* pv) {
 
     // Console on a small task of its own
     console.init(ident.board && ident.board->usb_only_console());   // USB only on boards sharing UART0 pins (Cardputer), else USB + UART0
-    if (!ident.is_control_plane) s_forward_host = api_host;   // workers relay console HTTP to the control plane
     if (ingress) s_ingress_server = ingress->server();
     {
         kube32::app::ConsoleRelayOptions ro;
-        ro.host = s_forward_host;
+        if (!ident.is_control_plane) ro.host = api_host;
         ro.role = ident.is_control_plane ? "control-plane" : "worker";
         // An idle stream (an event stream or a watch) costs a socket; the
         // ingress takes 6 event streams and the API server 8 watches
         ro.slots = ident.has_psram ? 10 : 2;
         ro.chunk = ident.has_psram ? 2048 : 768;   // a DATA frame fits the 4096 or 2048-byte TX ring
-        ro.stack_size = ident.has_psram ? 6144 : 5120;
+        ro.api_tls = s_worker_tls;
+        ro.stack_size = s_worker_tls ? 12288 : ident.has_psram ? 6144 : 5120;
         ro.stack_in_psram = ident.has_psram;
         s_relay = std::make_unique<kube32::app::ConsoleRelay>(ro, [](const char* data, size_t len) {
             return console.write_frame(data, len, 2000);
@@ -2980,7 +3069,8 @@ void cluster_task(void* pv) {
                 const std::string next = follower.poll(now, contact, quiet_since,
                     kube32::ipc::ChannelManager::instance().api_announcements(), [&](const std::string& host) {
                         kube32::osal::System::feed_watchdog();
-                        return net_mgr->station_has_ip() && kube32::net::api_server_answers(host, 6443);
+                        return net_mgr->station_has_ip() && kube32::net::api_server_answers(
+                            host, 6443, kube32::net::kApiProbeTimeoutMs, kubelet_cfg.api_tls.get());
                     });
                 if (follower.control_plane() != known) write_nvs_str("apicp", follower.control_plane());
                 if (!next.empty()) {
@@ -3059,6 +3149,14 @@ extern "C" void app_main() {
     kube32::osal::Thread::Config cluster_cfg;
     cluster_cfg.name = "k32_cluster";
     cluster_cfg.stack_size = 9216;
+    // The follower probes an announced address on this task. Reserve
+    // handshake space only on boards configured for HTTPS.
+    nvs_handle_t settings;
+    if (nvs_open("k32", NVS_READONLY, &settings) == ESP_OK) {
+        size_t length = 0;
+        if (nvs_get_blob(settings, "api_ca", nullptr, &length) == ESP_OK) cluster_cfg.stack_size = 12288;
+        nvs_close(settings);
+    }
     cluster_cfg.priority = 5;
     cluster_cfg.core_affinity = 0;
     kube32::osal::Thread::create(cluster_task, nullptr, cluster_cfg);

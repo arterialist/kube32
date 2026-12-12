@@ -63,10 +63,14 @@ private:
 // Trust settings every client connection shares
 class TlsClient {
 public:
+    enum class Roots { SystemAndProvided, ProvidedOnly };
     // `extra_roots_pem`: further trusted roots (PEM, one or more
     // certificates), a private CA say. Null (with `error` set) when the build
     // has no TLS or they cannot be read.
-    static std::unique_ptr<TlsClient> create(const std::string& extra_roots_pem, std::string& error);
+    // Cluster links use ProvidedOnly to keep the board's trust anchor
+    // separate from both public CAs and the Wasm egress configuration.
+    static std::unique_ptr<TlsClient> create(const std::string& extra_roots_pem, std::string& error,
+                                              Roots roots = Roots::SystemAndProvided);
     ~TlsClient();
 
     struct Impl;

@@ -115,7 +115,7 @@ Kubelet::Kubelet(const KubeletConfig& config,
                  std::unique_ptr<KubeApiClient> api_client)
     : config_(config), runtime_(runtime), api_client_(std::move(api_client)) {
     if (!api_client_) {
-        auto client = std::make_unique<HttpKubeClient>(config_.api_server_host, config_.api_server_port);
+        auto client = std::make_unique<HttpKubeClient>(config_.api_server_host, config_.api_server_port, config_.api_tls);
         client->set_node_filter(config_.node_name);
         client->set_bearer_token(config_.api_token);
         client->set_max_body(config_.api_max_body);
@@ -207,7 +207,9 @@ bool Kubelet::start() {
     // initialises Wasm modules (seconds on a 240 MHz core).
     osal::Thread::Config h_cfg;
     h_cfg.name = "k32_kubelet_hb";
-    h_cfg.stack_size = config_.task_stack_in_psram ? 12288 : 8192;   // the status patch (1.5 KB) and the metrics sample (1.5 KB) are written here
+    // A stale idle connection can require a full TLS handshake while
+    // the heartbeat's status patch and HTTP buffers are still live.
+    h_cfg.stack_size = config_.api_tls ? 14336 : config_.task_stack_in_psram ? 12288 : 8192;
     h_cfg.priority = config_.task_priority;
     h_cfg.core_affinity = config_.core_affinity;
     h_cfg.stack_in_psram = config_.task_stack_in_psram;

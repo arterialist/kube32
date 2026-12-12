@@ -56,6 +56,7 @@
 #include "runtime/app_pod.hpp"
 #include "osal/mutex.hpp"
 #include "osal/socket.hpp"
+#include "net/tls_peer.hpp"
 
 #include <atomic>
 #include <functional>
@@ -133,6 +134,7 @@ struct ServiceClientOptions {
     std::string gateway_host;
     uint16_t gateway_port{6443};
     std::string gateway_token;
+    net::TlsPeer::Ptr gateway_tls;
     // OnDemand Devices (DeviceDemand): how a use is reported (unset: never),
     // this node's name, and how long a call waits for an Idle Device's driver
     DeviceDemand::Activate activate_device;
