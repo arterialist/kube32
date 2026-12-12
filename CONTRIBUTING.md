@@ -54,6 +54,19 @@ idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkcon
 
 `tools/embed_assets.py` generates the embedded tables at configure time. ESP-IDF fails the build when the image does not fit the smallest app slot of `partitions.csv`, as `tools/pio_slot_check.py` does under PlatformIO. To build the simulator from a shell where `IDF_PATH` is set, pass `-DKUBE32_BUILD_FIRMWARE=OFF` to CMake.
 
+### ESP32-C3 emulation
+
+Run the committed sources in [Espressif QEMU](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/tools/qemu.html) with Docker. The container uses no host ports, board, kubeconfig, or network connection.
+
+```bash
+git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1 \
+  bash -ec 'tar -xf - && bash tools/ci/test_qemu.sh'
+```
+
+For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout inside the same image. The script builds the simulator, builds the C3 firmware with `sdkconfig.defaults.qemu`, and merges the bootloader, partition table, OTA data and app into a 4 MiB flash image. The test writes only a temporary copy. To repeat just the boot test, run `python3 tools/ci/qemu_smoke.py` in that environment.
+
+The simulator runs only the control plane. The test requires a Ready FreeRTOS RISC-V worker, verifies its single-slot configuration and blob API, then calls a Wasm pod on the board through the emulated Ethernet interface. It checks the request counter across calls, replaces the pod, and waits for cleanup. CI runs the same test after building the normal C3 image. Wi-Fi, peripherals, flash wear and physical watchdog timing still need hardware tests.
+
 ### Example apps and Rust SDK
 
 Build the Tessera pods and web bundle:

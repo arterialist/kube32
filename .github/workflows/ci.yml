@@ -177,8 +177,8 @@ jobs:
           python3 tests/integration/runner.py --suite devices
           python3 tests/integration/runner.py --suite llm
       # The test skips itself without kubectl, clang and a wasm linker
-      - name: kube32 mcp against the simulator
-        run: KUBE32_SIM=build/kube32-sim python3 -m unittest discover -s tools/tests -p test_kube32_mcp_sim.py -v
+      - name: CLI, rollouts and MCP against the simulator
+        run: KUBE32_SIM=build/kube32-sim python3 -m unittest discover -s tools/tests -p 'test_kube32_*_sim.py' -v
       - name: Stress scripts (each starts its own simulator)
         run: |
           for script in test_api_chunked_stream_stress test_api_malformed_requests test_api_socket_disconnect test_sim_wasm_sandbox; do
@@ -265,3 +265,10 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . "$IDF_PATH/export.sh"
           idf.py -B "build-${{ matrix.target }}" -DIDF_TARGET="${{ matrix.target }}" -DSDKCONFIG="build-${{ matrix.target }}/sdkconfig" build
+      - name: Boot a C3 worker in Espressif QEMU and exercise two Wasm revisions
+        if: matrix.target == 'esp32c3'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          bash tools/ci/test_qemu.sh
