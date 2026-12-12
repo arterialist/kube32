@@ -590,10 +590,22 @@ void test_daemonset_loop() {
         }
     }
     assert(wc.passes() > quiet);
-    // A node that joins with the label gets its pod; its heartbeats are no change
+    // The new Pod triggers a pass which updates the DaemonSet's status.
+    // The status write itself queues one more pass. Observe that pass
+    // before attributing any further wakeup to a heartbeat.
+    std::atomic<uint64_t> status_pass{0};
+    const auto watch = store->watch("/registry/daemonsets/default/hud", [&](const storage::WatchEvent& event) {
+        const auto ds = parse(event.json);
+        const auto* status = ds.get("status");
+        if (status && status->get_int("updatedNumberScheduled") == 1) status_pass.store(wc.passes());
+    });
     store->put("/registry/nodes/node-b", node_json("node-b", R"(,"board":"cardputer")", "up"), true);
     assert(eventually([&] { return pods(*store).size() == 1; }));
-    osal::Thread::sleep_ms(200);
+    assert(eventually([&] {
+        const auto written = status_pass.load();
+        return written && wc.passes() > written;
+    }));
+    store->unwatch(watch);
     const uint64_t settled = wc.passes();
     for (int i = 0; i < 5; ++i) {
         store->put("/registry/nodes/node-b", node_json("node-b", R"(,"board":"cardputer")", "beat " + std::to_string(i)), true);
