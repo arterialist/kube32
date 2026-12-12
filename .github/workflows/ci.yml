@@ -229,10 +229,17 @@ jobs:
         with:
           path: ~/.platformio
           key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-      - name: Install PlatformIO
-        run: pip install platformio==6.1.18
-      - name: pio run -e esp32s3
-        run: pio run -e esp32s3
+      - name: Install PlatformIO, esptool and Espressif esp-emu
+        run: |
+          pip install platformio==6.1.18 esptool==5.4.0
+          archive=esp-emu-1.2.0-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --location --retry 3 "https://github.com/espressif/esp-emulator/releases/download/v1.2.0/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "560236344fd69dc8d74bc862c79aea01f7a69ac626ae3f54b1b0946bbce078c1  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$archive"
+          echo "$RUNNER_TEMP/esp-emu-1.2.0-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+      - name: Build and test Wi-Fi, disruption budgets and both OTA slots in esp-emu
+        timeout-minutes: 20
+        run: bash tools/ci/test_esp_emu.sh
 
   firmware-idf:
     name: Firmware (ESP-IDF ${{ matrix.idf }}, ${{ matrix.target }})

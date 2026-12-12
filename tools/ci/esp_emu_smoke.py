@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Exercise an ESP32-S3 production build, both OTA slots and its serial API in esp-emu."""
+
+import argparse
+import hashlib
+import http.client
+import io
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import zlib
+
+FIRMWARE = "/apis/kube32.io/v1/firmware"
+ROLLOUTS = FIRMWARE + "rollouts"
+BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
+PODS = "/api/v1/namespaces/default/pods"
+
+
+def connect(emulator, port):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and emulator.poll() is None:
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=90)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"UART unavailable, esp-emu exit status {emulator.poll()}")
+
+
+class Response:
+    """Present one length-delimited K32_RESP to the HTTP parser."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, *args, **kwargs):
+        return io.BytesIO(self.data)
+
+
+class Board:
+    def __init__(self, sock, reader):
+        self.sock = sock
+        self.reader = reader
+
+    def until(self, token):
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            line = self.reader.readline()
+            if not line:
+                raise RuntimeError(f"UART closed waiting for {token!r}")
+            if any(word in line for word in (b"Guru Meditation", b"panic'ed", b"abort() was called",
+                                             b"watchdog got triggered", b"K32_ERR")):
+                raise RuntimeError(line.decode(errors="replace").strip())
+            if b"[FIRMWARE]" in line or b"[STORE] journal" in line:
+                print(line.decode(errors="replace").strip(), flush=True)
+            if token in line:
+                return line.split(token, 1)[1]
+        raise TimeoutError(f"Missing UART output {token!r}")
+
+    def request(self, path, method="GET", body=b"", *, expected=200, port=6443):
+        binary = isinstance(body, bytes)
+        if not binary:
+            body = json.dumps(body).encode()
+        media = "application/octet-stream" if binary else "application/json"
+        if method == "PATCH":
+            media = "application/merge-patch+json"
+        raw = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {media}\r\n"
+               f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+        self.sock.sendall(f"K32_HTTP {port} {len(raw)} {zlib.crc32(raw):08x}\n".encode() + raw)
+        size = int(self.until(b"K32_RESP "))
+        reply = http.client.HTTPResponse(Response(self.reader.read(size)))
+        reply.begin()
+        data = reply.read()
+        if reply.status != expected:
+            raise RuntimeError(f"{method} {path} returned {reply.status}: {data[:500]!r}")
+        return json.loads(data) if data else None
+
+    def wait(self, description, path, test):
+        print("Waiting for", description, flush=True)
+        deadline = time.monotonic() + 150
+        last = None
+        while time.monotonic() < deadline:
+            last = self.request(path)
+            if test(last):
+                return last
+            time.sleep(0.6)
+        raise TimeoutError(f"Timed out waiting for {description}: {last.get('status')}")
+
+    def boot(self):
+        self.until(b"[POD] 2 pod worker")
+        nodes = self.wait("a Ready S3", "/api/v1/nodes", lambda obj: len(obj["items"]) == 1 and ready(obj["items"][0]))
+        return nodes["items"][0]["metadata"]
+
+    def join_wifi(self):
+        # Credentials for the private access point emulated in this process.
+        self.sock.sendall(b"K32_CMD:WIFI:kube32-lab:kube32-emu-lab\n")
+        self.until(b"K32_OK wifi stored")
+        self.until(b"[NET] uplink up")
+        meta = self.boot()
+        self.wait("Wi-Fi DHCP address on the Node", "/api/v1/nodes/" + meta["name"],
+                  lambda n: {"type": "InternalIP", "address": "10.0.2.2"} in n["status"]["addresses"])
+        return meta
+
+    def stage(self, image):
+        data = image.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        print(f"Staging {len(data)} bytes ({sha[:12]})", flush=True)
+        size = 32 * 1024
+        for pos in range(0, len(data), size):
+            path = f"{FIRMWARE}/image?offset={pos}&size={len(data)}&sha256={sha}"
+            st = self.request(path, "PUT", data[pos:pos + size])["status"]
+            if st["received"] != min(pos + size, len(data)):
+                raise RuntimeError(f"Wrong firmware range: {st}")
+        if st["phase"] != "Staged" or st["sha256"] != sha:
+            raise RuntimeError(f"Unexpected staged image: {st}")
+        return sha
+
+    def rollout(self, name, sha, paused):
+        return self.request(ROLLOUTS, "POST", {
+            "apiVersion": "kube32.io/v1", "kind": "FirmwareRollout", "metadata": {"name": name},
+            "spec": {"sha256": sha, "nodeSelector": {"kube32.io/chip": "esp32s3"}, "paused": paused},
+        }, expected=201)
+
+    def phase(self, rollout, desired):
+        def observed(obj):
+            st = obj.get("status", {})
+            if obj["metadata"]["uid"] != rollout["metadata"]["uid"]:
+                raise RuntimeError("The rollout was replaced")
+            if st.get("phase") in ("Failed", "Complete") and st["phase"] != desired:
+                raise RuntimeError(f"Unexpected final state: {st}")
+            return st.get("phase") == desired and st.get("observedGeneration") == obj["metadata"]["generation"]
+
+        return self.wait(desired, ROLLOUTS + "/" + rollout["metadata"]["name"], observed)["status"]
+
+
+def ready(obj):
+    return any(c.get("type") == "Ready" and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
+
+
+def exercise(board, initial, upgrade):
+    board.boot()
+    node = board.join_wifi()
+    node_path = "/api/v1/nodes/" + node["name"]
+    if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
+        raise RuntimeError("Unexpected initial firmware")
+    pod = board.request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
+        "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                 "resources": {"requests": {"memory": "32Ki"}}}]},
+    }, expected=201)
+
+    def check_pod():
+        current = board.wait("the original Wasm Pod", PODS + "/echo", ready)
+        if current["metadata"]["uid"] != pod["metadata"]["uid"] or current["spec"]["nodeName"] != node["name"]:
+            raise RuntimeError("The S3 lost the Pod or its binding")
+
+    check_pod()
+    board.request(BUDGETS, "POST", {
+        "kind": "PodDisruptionBudget", "apiVersion": "policy/v1", "metadata": {"name": "local"},
+        "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "echo"}}},
+    }, expected=201)
+    sha = board.stage(upgrade)
+    rollout = board.rollout("upgrade", sha, paused=True)
+    paused = board.phase(rollout, "Paused")
+    if paused["targets"] != {node["name"]: node["uid"]}:
+        raise RuntimeError(f"Wrong Node selected: {paused}")
+    board.request(ROLLOUTS + "/upgrade", "PATCH", {"spec": {"paused": False}})
+    blocked = board.phase(rollout, "Blocked")
+    if "default/local" not in blocked["message"] or "kube32.io/firmware" in board.request(node_path)["metadata"]["annotations"]:
+        raise RuntimeError(f"The Pod was not protected: {blocked}")
+    board.request(BUDGETS + "/local", "PATCH", {"spec": {"minAvailable": 0}})
+    board.until(b"[FIRMWARE] rebooting into ota_1")
+    board.boot()
+    st = board.phase(rollout, "Complete")
+    meta = board.request(node_path)["metadata"]
+    ann = meta["annotations"]
+    if (st["updatedNodes"] != 1 or meta["uid"] != node["uid"] or ann["kube32.io/firmware-slot"] != "ota_1" or
+            ann["kube32.io/firmware-sha256"] != sha or ann["kube32.io/firmware-state"] != "Confirmed" or
+            board.request("/version")["kube32Version"] != st["version"] or board.request(FIRMWARE)["status"]["phase"] != "Empty"):
+        raise RuntimeError(f"The S3 did not confirm the new firmware: {st}")
+    check_pod()
+
+    # Reinstall the first image and reset it before its Ready interval has
+    # elapsed. The ESP-IDF bootloader must boot the confirmed slot instead.
+    attempted = board.stage(initial)
+    retry = board.rollout("rollback", attempted, paused=False)
+    board.until(b"[FIRMWARE] rebooting into ota_0")
+    board.until(b"[POD] 2 pod worker")
+    board.sock.sendall(b"K32_CMD:REBOOT\n")
+    board.until(b"K32_OK rebooting")
+    board.boot()
+    board.phase(retry, "Failed")
+    ann = board.request(node_path)["metadata"]["annotations"]
+    if (ann["kube32.io/firmware-slot"] != "ota_1" or ann["kube32.io/firmware-sha256"] != sha or
+            ann["kube32.io/firmware-failed"] != attempted or ann["kube32.io/firmware-state"] != "Confirmed"):
+        raise RuntimeError("The bootloader did not restore the confirmed firmware")
+    check_pod()
+    print("ESP32-S3 rollout, confirmation, rollback and Pod recovery passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emulator", default="esp-emu")
+    parser.add_argument("--flash", required=True, type=Path)
+    parser.add_argument("--initial", required=True, type=Path)
+    parser.add_argument("--upgrade", required=True, type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="kube32-emu-") as tmp:
+        config = Path(tmp) / "settings.json"
+        config.write_text('{"autoupdate":false}')
+        flash = Path(tmp) / "flash.bin"
+        flash.write_bytes(args.flash.read_bytes().ljust(8 * 1024 * 1024, b"\xff"))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [args.emulator, "--config", str(config), "--chip", "esp32s3", "--firmware", str(flash),
+                   "--wifi-ssid", "kube32-lab", "--wifi-password", "kube32-emu-lab",
+                   "--psram-size", "8M", "--net", "user,net=10.0.2.0/24", "--timeout", "900s",
+                   "--console", "uart0", "--uart-tcp", f"127.0.0.1:{port}"]
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL) as child:
+            try:
+                with connect(child, port) as sock, sock.makefile("rb") as reader:
+                    exercise(Board(sock, reader), args.initial, args.upgrade)
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+
+
+if __name__ == "__main__":
+    main()

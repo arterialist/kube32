@@ -65,7 +65,7 @@ git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1
 
 For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout inside the same image. It builds both ESP-IDF apps with `sdkconfig.defaults.qemu` and merges each with its bootloader, partition table and OTA data. Run `python3 tools/ci/qemu_smoke.py` to exercise the same builds again. It uses private copies of the flash images.
 
-- The [ESP32-S3](https://github.com/espressif/esp-toolchain-docs/blob/main/qemu/esp32s3/README.md) gets 8 MiB flash, 2 MiB quad PSRAM and a temporary virtual eFuse file specifying a MAC and the factory ADC calibration version. Its normal boot logic makes it the control plane.
+- The [ESP32-S3](https://github.com/espressif/esp-toolchain-docs/blob/main/qemu/esp32s3/README.md) gets 8 MiB flash, 2 MiB quad PSRAM and a temporary virtual eFuse file specifying a MAC and the factory ADC calibration version. Its normal boot logic makes it the control plane. A paused rollout selects the S3 by chip and confirms its existing image while the single-slot C3 stays outside the selection.
 - An ESP32-C3 with 4 MiB flash joins as a worker through the forwarded API port. The test checks that the running slot is unavailable for blobs and OTA. A Deployment requiring RISC-V waits for a reservation to lift. The next revision tolerates the reservation. Both serve two requests. A `NoExecute` taint then evicts the Pod and holds its replacement Pending.
 - A two-replica Deployment requires two hostnames. One Pod becomes Ready on the S3. Its sibling waits until the test removes the C3 taint. The test then requires a Ready replica on each chip.
 - The S3 rejects a drain under a 100% PodDisruptionBudget and accepts a dry run after the budget allows one disruption. QEMU then disconnects the C3 Ethernet link. The S3 marks its Pod unready when the lease expires and refuses to evict the last healthy Pod. After reconnection, the original C3 container must serve the next request.
@@ -73,6 +73,18 @@ For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout insid
 - A companion waits for a Pod that requests PSRAM. Both must run on the S3. The companion blocks a later Pod through anti-affinity. After removing the companion, the test calls the PSRAM Pod through a Service and Ingress, writes a ConfigMap and kills the S3 emulator immediately after acknowledgement. A second boot from the same flash must recover the ConfigMap, Pod identity and working Ingress.
 
 Both CPUs run FreeRTOS. The test uses QEMU's OpenCores Ethernet interfaces and user-mode forwarding. Wi-Fi, ESP-NOW, real sensors, flash wear, power loss during a physical erase and timing under load still need hardware tests.
+
+### Wi-Fi and firmware updates in esp-emu
+
+Install [Espressif esp-emu](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-guides/tools/esp-emu.html) on Linux or macOS. CI uses [v1.2.0](https://github.com/espressif/esp-emulator/releases/tag/v1.2.0) with a pinned archive checksum. Put the binary on `PATH` or set `ESP_EMU_PATH`. Install PlatformIO 6.1.18 and esptool 5.4.0 in a Python environment. Run this in a disposable checkout because the test rebuilds the default S3 output twice with distinct version strings.
+
+```bash
+bash tools/ci/test_esp_emu.sh
+```
+
+The test packages two standard ESP32-S3 builds with the release script. It runs the first with 8 MiB of PSRAM, provisions the emulator's Wi-Fi access point over virtual UART, checks the DHCP address on the Node and deploys a Wasm Pod. All API requests use the board's serial gateway on a temporary loopback port. The image is uploaded through the firmware API in 32 KiB ranges. The test checks that pause and a PodDisruptionBudget each prevent activation, then confirms a new boot in the second slot. It stages the first image again, resets during verification and checks bootloader rollback, the failed rollout and the original Pod UID.
+
+The two emulators cover different hardware paths. QEMU runs the mixed cluster over OpenCores Ethernet. On QEMU 9.2.2 (20260417) the S3 image verifier rejected a newly written slot even when the backing file matched the upload byte for byte. The OTA test uses esp-emu with the standard firmware and all ESP-IDF image checks enabled. Physical power loss, RF behavior, flash wear and electrical I/O still need board tests.
 
 ### Example apps and Rust SDK
 

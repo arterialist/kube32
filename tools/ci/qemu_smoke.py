@@ -117,6 +117,8 @@ def firmware_node(chip):
             raise RuntimeError(f"Unexpected {chip} node info: {info}")
         if annotations.get("kube32.io/firmware-slot-bytes") != str(slot):
             raise RuntimeError(f"Incorrect {chip} update slot capacity")
+        if node["metadata"]["labels"].get("kube32.io/chip") != chip:
+            raise RuntimeError(f"Missing {chip} placement label")
         if not annotations.get("kube32.io/free-peripherals", "").startswith("1/"):
             raise RuntimeError(f"Missing {chip} peripheral inventory")
         return node["metadata"]["name"]
@@ -158,6 +160,30 @@ def exercise(control, worker, cp, monitor):
     if any(s["medium"] == "flash" for s in request("/blobs", port=POD_PORT)["stores"]):
         raise RuntimeError("The C3 exposed its running partition as blob storage")
     worker_path = "/api/v1/nodes/" + node
+    # Select the S3's current firmware. The single-slot C3 must stay
+    # outside the rollout, even when both chips are Ready together.
+    rollouts = "/apis/kube32.io/v1/firmwarerollouts"
+    board = request("/api/v1/nodes/" + cp)["metadata"]
+    sha = board["annotations"]["kube32.io/firmware-sha256"]
+    request(rollouts, "POST", {
+        "apiVersion": "kube32.io/v1", "kind": "FirmwareRollout", "metadata": {"name": "canary"},
+        "spec": {"sha256": sha, "nodeSelector": {"kube32.io/chip": "esp32s3"}, "paused": True},
+    })
+
+    def selected(phase):
+        status = request(rollouts + "/canary").get("status", {})
+        if status.get("phase") == "Failed":
+            raise RuntimeError(f"S3 selection failed: {status}")
+        if status.get("phase") != phase:
+            return False
+        return status["totalNodes"] == status["updatedNodes"] == 1 and status["targets"] == {cp: board["uid"]}
+
+    wait_for("only the S3 to be selected for firmware", lambda: selected("Paused"), control, worker)
+    request(rollouts + "/canary", "PATCH", {"spec": {"paused": False}})
+    wait_for("confirmation of the existing S3 image", lambda: selected("Complete"), control, worker)
+    if "kube32.io/firmware" in request(worker_path)["metadata"]["annotations"]:
+        raise RuntimeError("The rollout targeted the C3")
+    request(rollouts + "/canary", "DELETE")
     taint = {"key": "example.com/reserved", "value": "probe", "effect": "NoSchedule"}
     request(worker_path, "PATCH", {"spec": {"taints": [taint]}})
     term = {"matchExpressions": [{"key": "kubernetes.io/arch", "operator": "In", "values": ["riscv32"]}]}

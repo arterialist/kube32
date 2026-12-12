@@ -5,7 +5,7 @@
 
 kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers.
 
-`kubectl` and k9s manage a cluster of boards over Wi-Fi or USB serial. Pods are WebAssembly modules executed by the [wasm3](https://github.com/wasm3/wasm3) interpreter. One firmware image runs on every board. A board with PSRAM acts as the control plane and runs a local kubelet, while boards without PSRAM join as workers. The same sources build `kube32-sim`, a host simulator for macOS and Linux.
+`kubectl` and k9s manage a cluster of boards over Wi-Fi or USB serial. Pods are WebAssembly modules executed by the [wasm3](https://github.com/wasm3/wasm3) interpreter. Each chip target uses the same firmware for both roles. A board with PSRAM acts as the control plane and runs a local kubelet, while boards without PSRAM join as workers. The same sources build `kube32-sim`, a host simulator for macOS and Linux.
 
 ## Features
 
@@ -21,7 +21,7 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 - Pod migration: a running pod moves to another node with its memory and clock, on `kube32 move`, `kubectl drain`, memory pressure, a faster node, or a hardware need (`k32_need`, `kube32.io/placement: hardware`), copies state between pods (`kube32 copy`), and restores from a periodic checkpoint when its node is lost. See [docs/migration.md](docs/migration.md).
 - Container lifecycle management with `restartPolicy` set to `Always`, `OnFailure`, or `Never`, exponential CrashLoopBackOff, and distinct exit codes for Wasm traps, gas exhaustion, and `OOMKilled`.
 - Optional bearer-token authentication and automatic self-signed ECDSA P-256 TLS on port 6443.
-- Firmware rollouts through the cluster: one node at a time, SHA-256 checked, with bootloader rollback when an image does not come up healthy.
+- [Roll out firmware to selected boards](docs/firmware-updates.md#canary-updates-in-a-mixed-cluster), pause between reboots and respect PodDisruptionBudgets. Each board checks the written slot against the SHA-256 and rolls back an unconfirmed boot.
 - Pub/sub events via `k32_event_emit` and `kube32.io/event-topics`, bridged across nodes over ESP-NOW and UDP port 7400.
 - Multi-node host simulator `kube32-sim`, and the `kube32` command for flashing boards, running the simulator, and creating, building, checking, and deploying pods over the network or to node storage.
 
@@ -34,7 +34,7 @@ kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for 
 | Control plane or worker | ESP32-S31, 16 MB flash, octal PSRAM | Espressif ESP32-S31-Function-CoreBoard-1 (`s31-coreboard`), ESP-Mosaico (`esp-mosaico`, 480x480 AMOLED, touch, audio, Camera/Interaction modules) |
 | Host / Linux SBC | macOS or Linux (`x86_64` / `arm64`) | `kube32-sim`, M5Stack Cardputer Zero (`--board cardputer-zero`), or macOS CoreAudio (`--board macos`) |
 
-See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets. To run a firmware cluster without boards, see [ESP32-S3 control plane and ESP32-C3 worker in Espressif QEMU](CONTRIBUTING.md#two-board-cluster-in-espressif-qemu).
+See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets. Without boards, run an [ESP32-S3 control plane and ESP32-C3 worker in Espressif QEMU](CONTRIBUTING.md#two-board-cluster-in-espressif-qemu) or [test Wi-Fi and OTA rollback in esp-emu](CONTRIBUTING.md#wi-fi-and-firmware-updates-in-esp-emu).
 
 ## Performance
 
