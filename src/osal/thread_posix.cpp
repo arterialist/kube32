@@ -336,6 +336,26 @@ uintptr_t Thread::current_id() {
 
 namespace kube32::osal {
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define K32_OSAL_SANITIZED
+#endif
+#endif
+
+static size_t host_stack_size(size_t requested) {
+    // A controller may start a worker from inside a reconcile. On macOS the
+    // ASan pthread_create interceptor alone needs about 55 KiB of caller stack.
+#if defined(K32_OSAL_SANITIZED) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    size_t minimum = 256 * 1024;
+#else
+    size_t minimum = 64 * 1024;
+#endif
+#if defined(PTHREAD_STACK_MIN)
+    minimum = std::max(minimum, static_cast<size_t>(PTHREAD_STACK_MIN));
+#endif
+    return std::max(requested, minimum);
+}
+
 struct Thread::Impl {
     pthread_t handle{0};
     bool is_valid{false};
@@ -411,13 +431,7 @@ bool Thread::start(EntryFn entry, void* arg, const Config& config) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     if (config.stack_size > 0) {
-        // POSIX host simulation requires >= 64 KB (65536) to accommodate host TLS,
-        // C++ dynamic initialization, and AddressSanitizer/UBSan shadow redzones.
-        size_t min_stack = 65536;
-#if defined(PTHREAD_STACK_MIN)
-        min_stack = std::max(min_stack, static_cast<size_t>(PTHREAD_STACK_MIN));
-#endif
-        size_t actual_stack = std::max(config.stack_size, min_stack);
+        size_t actual_stack = host_stack_size(config.stack_size);
         int src = pthread_attr_setstacksize(&attr, actual_stack);
         if (src != 0) {
             std::fprintf(stderr, "[OSAL] thread %s: stack size %zu rejected: %s\n",
@@ -498,11 +512,7 @@ bool Thread::create(EntryFn entry, void* arg, const Config& config) {
     if (config.name) std::strncpy(ctx->name, config.name, sizeof(ctx->name) - 1);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    size_t min_stack = 65536;
-#if defined(PTHREAD_STACK_MIN)
-    min_stack = std::max(min_stack, static_cast<size_t>(PTHREAD_STACK_MIN));
-#endif
-    pthread_attr_setstacksize(&attr, std::max(config.stack_size, min_stack));
+    pthread_attr_setstacksize(&attr, host_stack_size(config.stack_size));
     pthread_t handle;
     int rc = pthread_create(&handle, &attr, [](void* p) -> void* {
         auto* c = static_cast<Ctx*>(p);
