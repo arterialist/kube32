@@ -48,7 +48,7 @@ public:
         le(0xE9, c.t1); le(0xEB, c.gh2); regs[0xED] = static_cast<uint8_t>(c.gh1); regs[0xEE] = static_cast<uint8_t>(c.gh3);
         regs[0x00] = static_cast<uint8_t>(c.res_heat_val);
         regs[0x02] = static_cast<uint8_t>(c.res_heat_range << 4 | 0x0A);   // other bits of the register set
-        regs[0x04] = static_cast<uint8_t>(c.range_sw_err << 4 | 0x03);
+        regs[0x04] = static_cast<uint8_t>((c.range_sw_err & 0x0F) << 4 | 0x03);
     }
 
     int32_t write(const uint8_t* data, size_t len) override {
