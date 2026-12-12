@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <iostream>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <cstdlib>
@@ -750,7 +750,7 @@ private:
                 if (why & controller::ReconcileTrigger::kChange) ++changes_;
                 if (why) pass(osal::System::get_uptime_ms(), (why & controller::ReconcileTrigger::kResync) != 0);
             } catch (const std::exception& e) {
-                std::cout << "[SCHED] reconcile skipped: " << e.what() << std::endl;
+                std::printf("[SCHED] reconcile skipped: %s\n", e.what());
             }
             trigger_.wait(osal::System::get_uptime_ms(), config_.resync_interval_ms);
         }

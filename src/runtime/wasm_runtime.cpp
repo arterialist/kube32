@@ -21,7 +21,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <iostream>
+#include <cstdio>
 #include <map>
 #include <random>
 #include <vector>
@@ -40,7 +40,7 @@ struct WasmRuntime::Impl {
             if ((*it)->lingering()) { ++it; continue; }
             const std::string pod_id = (*it)->config().pod_id;
             it = lingering.erase(it);
-            std::cout << "[RUNTIME] " << pod_id << ": thread ended, memory released" << std::endl;
+            std::printf("[RUNTIME] %s: thread ended, memory released\n", pod_id.c_str());
         }
     }
 };

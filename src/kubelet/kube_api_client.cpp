@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <sstream>
-#include <iostream>
 #include <cstdio>
 #include <cstring>
 #include <cctype>
@@ -508,7 +506,7 @@ bool HttpKubeClient::register_node(std::string_view node_json, bool& out_conflic
     const uint64_t now = osal::System::get_uptime_ms();
     if (last_log_ms == 0 || now - last_log_ms >= 10000) {
         last_log_ms = now;
-        std::cout << "[KUBELET] node registration failed: http " << status << std::endl;
+        std::printf("[KUBELET] node registration failed: http %d\n", status);
     }
     return false;
 }
@@ -526,8 +524,8 @@ NodeHeartbeat HttpKubeClient::patch_node_heartbeat(const std::string& node_name,
     // entries stay side by side
     const int status = exchange("PATCH", path.view(), patch_json, &answer, "application/strategic-merge-patch+json");
     if (status != 200) {
-        std::cout << "[KUBELET] node status patch failed: http " << status
-                  << (answer.len ? " " : "") << std::string_view(answer.text, std::min<size_t>(answer.len, 120)) << std::endl;
+        std::printf("[KUBELET] node status patch failed: http %d%s%.*s\n", status, (answer.len ? " " : ""),
+                    static_cast<int>(std::min<size_t>(answer.len, 120)), answer.text);
     }
     if (status == 404) return NodeHeartbeat::Missing;
     return status == 200 ? NodeHeartbeat::Accepted : NodeHeartbeat::Unavailable;
@@ -1133,7 +1131,7 @@ int HttpKubeClient::get(const std::string& path, std::string& out_body) {
         return true;
     });
     if (too_big) {
-        std::cout << "[KUBELET] GET " << path.substr(0, 80) << ": response over " << max_body_ << " bytes, dropped" << std::endl;
+        std::printf("[KUBELET] GET %.80s: response over %zu bytes, dropped\n", path.c_str(), max_body_);
         status = 0;
         std::string().swap(out_body);
     }

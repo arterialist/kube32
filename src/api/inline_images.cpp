@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <iostream>
 
 namespace kube32::api {
 
@@ -527,7 +526,7 @@ size_t InlineImages::collect_garbage() {
         if (lookup(digest, img)) remove_image(img);
         store_.remove(image_keys[i]);
         ++removed;
-        std::cout << "[API] removed image sha256:" << digest.substr(0, 12) << " (" << img.size << " bytes): no object refers to it" << std::endl;
+        std::printf("[API] removed image sha256:%.12s (%zu bytes): no object refers to it\n", digest.c_str(), img.size);
     }
     return removed;
 }
@@ -544,10 +543,10 @@ size_t InlineImages::migrate() {
             const size_t before = objects[i].size();
             if (admit(objects[i], false, out, status, why) && store_.put(keys[i], out, true).ok()) {
                 ++moved;
-                std::cout << "[API] " << keys[i] << ": inline image moved to the image store (" << before << " -> " << out.size()
-                          << " bytes)" << std::endl;
+                std::printf("[API] %s: inline image moved to the image store (%zu -> %zu bytes)\n", keys[i].c_str(), before,
+                            out.size());
             } else {
-                std::cout << "[API] " << keys[i] << ": inline image kept in the object: " << why << std::endl;
+                std::printf("[API] %s: inline image kept in the object: %s\n", keys[i].c_str(), why.c_str());
             }
             std::string().swap(objects[i]);
         }

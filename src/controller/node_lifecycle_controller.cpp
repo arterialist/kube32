@@ -6,7 +6,7 @@
 #include "models/tolerations.hpp"
 #include "osal/system.hpp"
 
-#include <iostream>
+#include <cstdio>
 #include <vector>
 
 namespace kube32::controller {
@@ -54,7 +54,7 @@ void NodeLifecycleController::run_loop() {
         try {
             reconcile_nodes();
         } catch (const std::exception& e) {
-            std::cout << "[LIFECYCLE] pass skipped: " << e.what() << std::endl;
+            std::printf("[LIFECYCLE] pass skipped: %s\n", e.what());
         }
         osal::Thread::sleep_ms(config_.check_interval_ms);
     }

@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 
 namespace kube32::app {
 
@@ -177,11 +176,12 @@ bool PodServer::start() {
     server_ = std::make_unique<api::HttpServer>(o, nullptr, nullptr);
     server_->set_handler(&handler_);
     if (!server_->start()) {
-        std::cout << "[POD-HTTP] failed to bind port " << opts_.port << std::endl;
+        std::printf("[POD-HTTP] failed to bind port %u\n", static_cast<unsigned>(opts_.port));
         server_.reset();
         return false;
     }
-    std::cout << "[POD-HTTP] pod HTTP server on :" << opts_.port << " (" << o.workers << " workers)" << std::endl;
+    std::printf("[POD-HTTP] pod HTTP server on :%u (%u workers)\n", static_cast<unsigned>(opts_.port),
+                static_cast<unsigned>(o.workers));
     return true;
 }
 
@@ -206,7 +206,7 @@ void install_default_platform_hooks() {
     }
     if (!hooks.display_text) {
         hooks.display_text = [](int32_t x, int32_t y, const char* text, size_t len, uint32_t, uint32_t) -> int32_t {
-            std::cout << "[DISPLAY " << x << "," << y << "] " << std::string(text, len) << std::endl;
+            std::printf("[DISPLAY %d,%d] %.*s\n", static_cast<int>(x), static_cast<int>(y), static_cast<int>(len), text);
             return 0;
         };
     }
@@ -215,7 +215,7 @@ void install_default_platform_hooks() {
     if (!hooks.display_blit) hooks.display_blit = [](int32_t, int32_t, int32_t, int32_t, const uint16_t*) -> int32_t { return 0; };
     if (!hooks.key_read) hooks.key_read = []() -> int32_t { return -11; };
     if (!hooks.tone) hooks.tone = [](uint32_t f, uint32_t ms, uint32_t) -> int32_t {
-        std::cout << "[TONE] " << f << " Hz for " << ms << " ms" << std::endl;
+        std::printf("[TONE] %u Hz for %u ms\n", static_cast<unsigned>(f), static_cast<unsigned>(ms));
         return 0;
     };
     runtime::set_app_platform_hooks(hooks);

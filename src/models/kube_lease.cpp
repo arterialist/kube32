@@ -2,7 +2,6 @@
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
 #include <cstdio>
-#include <sstream>
 
 namespace kube32::models {
 

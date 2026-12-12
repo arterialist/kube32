@@ -58,6 +58,7 @@
 #include <cstring>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <functional>
 #include <thread>
 #include <unistd.h>
@@ -713,6 +714,8 @@ static void release_mac_audio() {}
 #endif
 
 int main(int argc, char* argv[]) {
+    // Make each worker log line visible even when the console is piped.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 #if defined(SIGPIPE)

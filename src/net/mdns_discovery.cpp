@@ -3,8 +3,9 @@
 #include "osal/thread.hpp"
 #include "osal/system.hpp"
 
-#include <iostream>
+#if !defined(KUBE32_TARGET_ESP32)
 #include <sstream>
+#endif
 #include <cstring>
 #include <atomic>
 #include <chrono>

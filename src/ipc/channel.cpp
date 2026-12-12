@@ -6,7 +6,6 @@
 #include <cstring>
 #include <algorithm>
 #include <cstdio>
-#include <iostream>
 #include <new>
 #include <cstdlib>
 #include <deque>
@@ -275,11 +274,11 @@ public:
             if (!bound) osal::Thread::sleep_ms(100);
         }
         if (!bound) {
-            std::cout << "[IPC] UDP transport failed to bind port " << port_ << std::endl;
+            std::printf("[IPC] UDP transport failed to bind port %u\n", static_cast<unsigned>(port_));
             sock_.close();
             return false;
         }
-        std::cout << "[IPC] UDP channel transport listening on port " << port_ << std::endl;
+        std::printf("[IPC] UDP channel transport listening on port %u\n", static_cast<unsigned>(port_));
         sock_.set_timeout(100, 100);
 
         running_.store(true);
@@ -487,7 +486,7 @@ bool ChannelManager::init(uint32_t node_id, uint16_t base_udp_port) {
         initialized_ = true;
         return true;
     }
-    std::cout << "[IPC] channel transport failed to start (node " << node_id << ")" << std::endl;
+    std::printf("[IPC] channel transport failed to start (node %u)\n", static_cast<unsigned>(node_id));
     transport_.reset();
     return false;
 }
@@ -1245,7 +1244,7 @@ void ChannelManager::add_seed_peer(const std::string& ip, uint16_t port) {
     ep.ip_address = ip;
     ep.udp_port = port ? port : 7400;
     seed_peers_.push_back(ep);
-    std::cout << "[IPC] seed peer " << ip << ":" << ep.udp_port << std::endl;
+    std::printf("[IPC] seed peer %s:%u\n", ip.c_str(), static_cast<unsigned>(ep.udp_port));
 }
 
 void ChannelManager::handle_hello(const K32CHeader* hdr, const uint8_t* payload, size_t len, const NodeEndpoint* source) {
@@ -1289,7 +1288,7 @@ void ChannelManager::handle_hello(const K32CHeader* hdr, const uint8_t* payload,
     slot.hello_count++;
     slot.last_seen_ms = now;
     if (is_new) {
-        std::cout << "[IPC] Discovered peer node " << slot.node_name << " (id " << node_id << ")" << std::endl << std::flush;
+        std::printf("[IPC] Discovered peer node %s (id %u)\n", slot.node_name.c_str(), static_cast<unsigned>(node_id));
     }
 }
 

@@ -6,7 +6,6 @@
 #include <cstring>
 #include <cctype>
 #include <algorithm>
-#include <sstream>
 
 namespace kube32::api {
 

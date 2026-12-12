@@ -1,5 +1,4 @@
 #include "net/network_manager.hpp"
-#include <iostream>
 #include <atomic>
 
 #if defined(KUBE32_TARGET_ESP32)

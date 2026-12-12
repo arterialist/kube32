@@ -8,7 +8,6 @@
 #include <cctype>
 #include <vector>
 #include <algorithm>
-#include <iostream>
 #include <sys/select.h>
 #if defined(ESP_PLATFORM)
 #include <lwip/sockets.h>

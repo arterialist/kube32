@@ -204,6 +204,7 @@ See [docs/flashing-troubleshooting.md](docs/flashing-troubleshooting.md) for the
 
 - Match the formatting, naming, and structure of the surrounding code.
 - Firmware and host simulator share `src/` and `include/`. Keep target-specific entry points in `src/main_esp32.cpp` and `src/main_host.cpp`.
+- Use `std::printf` with a literal format string for firmware console messages. Pulling C++ streams and locales into the ESP32-S3 image cost about 222 KiB of flash and 5.7 KiB of static RAM. Keep host-only stream headers inside the host guard.
 - Write code comments in the present tense.
 - Do not commit generated build outputs or `src/embedded/embedded_blobs_esp.cpp`. Only rebuilt pod and web assets under `images/` are committed alongside their source changes.
 - Never commit Wi-Fi credentials, bearer tokens, MAC addresses, or local network addresses.

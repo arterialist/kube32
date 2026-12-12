@@ -20,7 +20,6 @@
 #include "m3_env.h"
 #include "m3_host.h"
 
-#include <iostream>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -877,8 +876,8 @@ bool ContainerLifecycleController::stop(uint32_t grace_period_ms) {
             // unmetered). Report the container stopped; the thread keeps its
             // stack and the module until it returns and traps (lingering()).
             if (worker_thread_->is_joinable() && still_running && !worker_done_.load()) {
-                std::cout << "[RUNTIME] " << config_.pod_id << ": guest did not stop within " << grace_period_ms
-                          << " ms; its memory is released when the host call it is in returns" << std::endl;
+                std::printf("[RUNTIME] %s: guest did not stop within %u ms; its memory is released when the host call it is in returns\n",
+                            config_.pod_id.c_str(), static_cast<unsigned>(grace_period_ms));
                 PodLogStore::runtime().append(config_.pod_id, "[kube32] container did not stop within the grace period (Error, exit code 137)");
                 stop_gave_up_.store(true);
                 osal::LockGuard guard(mutex_);
@@ -897,7 +896,7 @@ bool ContainerLifecycleController::stop(uint32_t grace_period_ms) {
             worker_thread_.reset();   // waits for the kernel to retire a static task
             worker_stack_bytes_.store(0);
             if (pod_stack_) { kube32_pool_stack_free(pod_stack_); pod_stack_ = nullptr; }
-            std::cout << "[RUNTIME] " << config_.pod_id << ": stopped (" << status_.termination_reason << ")" << std::endl;
+            std::printf("[RUNTIME] %s: stopped (%s)\n", config_.pod_id.c_str(), status_.termination_reason.c_str());
             PodLogStore::runtime().append(config_.pod_id, "[kube32] container stopped (" +
                                                               (status_.termination_reason.empty() ? std::string("stop requested by kubelet") : status_.termination_reason) + ")");
         }
@@ -1046,7 +1045,7 @@ int32_t ContainerLifecycleController::call_function(const std::string& fn_name, 
 
     if (call_r != m3Err_none) {
         // Trap occurred during function call
-        std::cout << "[RUNTIME] " << config_.pod_id << ": trap in " << fn_name << ": " << call_r << std::endl;
+        std::printf("[RUNTIME] %s: trap in %s: %s\n", config_.pod_id.c_str(), fn_name.c_str(), call_r);
         TrapContext ctx;
         ctx.stop_requested = stop_requested_.load();
         ctx.memory_grow_error = rt->lastMemoryGrowError;

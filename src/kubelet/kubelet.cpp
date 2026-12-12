@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <charconv>
 #include <functional>
-#include <iostream>
 #include <new>
 #include <tuple>
 #include <cerrno>
@@ -232,7 +231,7 @@ void Kubelet::run_heartbeat_loop() {
                 }
             }
         } catch (const std::exception& e) {
-            std::cout << "[KUBELET] heartbeat failed: " << e.what() << std::endl;
+            std::printf("[KUBELET] heartbeat failed: %s\n", e.what());
         }
         osal::System::feed_watchdog();
         osal::Thread::sleep_ms(250);
@@ -302,8 +301,7 @@ void Kubelet::run_loop() {
             step = "firmware";
             if (firmware_) firmware_->tick(osal::System::get_uptime_ms(), registered_.load());
         } catch (const std::exception& e) {
-            std::cout << "[KUBELET] " << step << " failed: " << e.what() << " (free heap "
-                      << osal::System::get_free_heap_bytes() << ")" << std::endl;
+            std::printf("[KUBELET] %s failed: %s (free heap %zu)\n", step, e.what(), osal::System::get_free_heap_bytes());
             osal::Thread::sleep_ms(500);
         }
 
@@ -488,10 +486,12 @@ void Kubelet::refresh_node_labels() {
     }
     for (const auto& kv : found) {
         auto it = found_labels_.find(kv.first);
-        if (it == found_labels_.end() || it->second != kv.second) std::cout << "[KUBELET] node label " << kv.first << "=" << kv.second << std::endl;
+        if (it == found_labels_.end() || it->second != kv.second) {
+            std::printf("[KUBELET] node label %s=%s\n", kv.first.c_str(), kv.second.c_str());
+        }
     }
     for (const auto& kv : found_labels_) {
-        if (!found.count(kv.first)) std::cout << "[KUBELET] node label " << kv.first << " removed" << std::endl;
+        if (!found.count(kv.first)) std::printf("[KUBELET] node label %s removed\n", kv.first.c_str());
     }
     found_labels_ = std::move(found);
     std::map<std::string, std::string> labels = config_.node_labels;
@@ -514,7 +514,7 @@ void Kubelet::drop_stale_node_labels() {
         if (kv.first.rfind(config_.node_label_prefix, 0) != 0 || found_labels_.count(kv.first)) continue;
         patch += patch.empty() ? "{\"metadata\":{\"labels\":{" : ",";
         patch += "\"" + kv.first + "\":null";
-        std::cout << "[KUBELET] node label " << kv.first << " removed" << std::endl;
+        std::printf("[KUBELET] node label %s removed\n", kv.first.c_str());
     }
     if (!patch.empty()) api_client_->patch_node_status(config_.node_name, patch + "}}}");
 }
@@ -534,7 +534,7 @@ void Kubelet::refresh_node_ip(bool publish) {
             config_.node_ip = ip;
             status_reporter_->set_node_ip(ip);
             node_address_reported_ = false;
-            std::cout << "[KUBELET] node address is now " << ip << std::endl;
+            std::printf("[KUBELET] node address is now %s\n", ip.c_str());
         }
     }
     // Heartbeats carry no addresses, and registering over an existing Node
@@ -584,7 +584,7 @@ NodeHeartbeat Kubelet::report_heartbeat() {
     // would replace small heartbeats with repeated full Node submissions
     // and block Pod monitoring until all the registration exchanges finish.
     if (result == NodeHeartbeat::Missing) {
-        std::cout << "[KUBELET] node missing, re-registering " << config_.node_name << std::endl;
+        std::printf("[KUBELET] node missing, re-registering %s\n", config_.node_name.c_str());
         registered_.store(false);
     }
     return result;
@@ -731,7 +731,7 @@ void Kubelet::refresh_network_policies(uint64_t now_ms) {
         if (status == 200 || status == 404) {
             policies.set_policies(ns, std::move(compiled));
         } else if (all) {
-            std::cout << "[KUBELET] cannot list the network policies of namespace " << ns << " (http " << status << ")" << std::endl;
+            std::printf("[KUBELET] cannot list the network policies of namespace %s (http %d)\n", ns.c_str(), status);
         }
     }
 }
@@ -866,7 +866,8 @@ void Kubelet::sync_assigned_pods() {
             LocalPodRecord previous = it->second;
             active_pods_.erase(it);
             if (previous.execution_phase == PodExecutionPhase::CrashLoopBackOff) {
-                std::cout << "[KUBELET] " << key << ": restarting container (restart " << (previous.restart_count + 1) << ")" << std::endl;
+                std::printf("[KUBELET] %s: restarting container (restart %u)\n", key.c_str(),
+                            static_cast<unsigned>(previous.restart_count + 1));
             }
             start_pod_guarded(st.pod, st.manifest, &previous);
         }
@@ -899,7 +900,7 @@ void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
     rec.last_error_message = "Pod was rejected: Node didn't have enough resource: pods, requested: 1, used: " +
                              std::to_string(admitted_pods()) + ", capacity: " + std::to_string(config_.max_pods);
     auto& stored = (active_pods_[pod.namespace_name + "/" + pod.name] = rec);
-    std::cout << "[KUBELET] " << rec.namespace_name << "/" << rec.name << ": " << rec.last_error_message << std::endl;
+    std::printf("[KUBELET] %s/%s: %s\n", rec.namespace_name.c_str(), rec.name.c_str(), rec.last_error_message.c_str());
     publish_exit(stored, "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
                              "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
     record_pod_event(rec, "OutOfpods", rec.last_error_message, true);
@@ -947,8 +948,9 @@ void Kubelet::repack_pool(uint64_t now_ms) {
             }
         }
         if (smaller.empty()) continue;
-        std::cout << "[KUBELET] " << kv.first << ": its module does not fit beside the pods loaded before it; stopping "
-                  << smaller.size() << " smaller pod(s) so it loads first" << std::endl;
+        std::printf("[KUBELET] %s: its module does not fit beside the pods loaded before it; "
+                    "stopping %zu smaller pod(s) so it loads first\n",
+                    kv.first.c_str(), smaller.size());
         for (const auto& key : smaller) {
             LocalPodRecord& rec = active_pods_[key];
             runtime_.terminate(key);
@@ -993,14 +995,14 @@ bool Kubelet::wait_for(const std::string& pod_key, LocalPodRecord& rec, PodExecu
         rec.last_wait_log_ms = previous->last_wait_log_ms;
         if (now - rec.last_wait_log_ms >= 60000) {
             rec.last_wait_log_ms = now;
-            std::cout << "[KUBELET] " << pod_key << ": still waiting: " << why << std::endl;
+            std::printf("[KUBELET] %s: still waiting: %s\n", pod_key.c_str(), why.c_str());
         }
         active_pods_[pod_key] = rec;
         return false;
     }
     rec.last_wait_log_ms = osal::System::get_uptime_ms();
     active_pods_[pod_key] = rec;
-    std::cout << "[KUBELET] " << pod_key << ": " << why << "; waiting" << std::endl;
+    std::printf("[KUBELET] %s: %s; waiting\n", pod_key.c_str(), why.c_str());
     const std::string message = why + "; retrying every " + std::to_string(config_.memory_retry_ms / 1000) + " s";
     std::string status_patch = "{\"status\":{\"phase\":\"Pending\","
                                "\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},"
@@ -1087,7 +1089,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 wasm_stack = static_cast<uint32_t>(v);
                 wasm_stack_set = true;
             } else {
-                std::cout << "[KUBELET] " << pod_key << ": ignoring kube32.io/wasm-stack \"" << it->second << "\" (want 512 to 64Ki)" << std::endl;
+                std::printf("[KUBELET] %s: ignoring kube32.io/wasm-stack \"%s\" (want 512 to 64Ki)\n", pod_key.c_str(),
+                            it->second.c_str());
             }
         }
     }
@@ -1145,7 +1148,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                       ", the node can give pods at most " + kib(capacity) + " (" + reserve + " kept for the system)"
                 : "Pod was rejected: Node didn't have enough resource: memory, its linear memory of " + kib(linear) +
                       " needs one piece, the largest the node can give is " + kib(linear_max);
-            std::cout << "[KUBELET] " << pod_key << ": " << why << std::endl;
+            std::printf("[KUBELET] %s: %s\n", pod_key.c_str(), why.c_str());
             rec.execution_phase = PodExecutionPhase::Failed;
             rec.last_error_message = why;
             active_pods_[pod_key] = rec;
@@ -1254,7 +1257,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             rec.last_error_message = env_err;
             rec.next_restart_allowed_ms = osal::System::get_uptime_ms() + config_.restart_backoff_initial_ms;
             active_pods_[pod_key] = rec;
-            std::cout << "[KUBELET] " << pod_key << ": CreateContainerConfigError: " << env_err << std::endl;
+            std::printf("[KUBELET] %s: CreateContainerConfigError: %s\n", pod_key.c_str(), env_err.c_str());
             std::string status_patch = "{\"status\":{\"phase\":\"Pending\","
                                        "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"},"
                                        "{\"type\":\"ContainersReady\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],"
@@ -1295,7 +1298,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         if (blob_module) {
             image_bytes = blob_module->view();
             image_len = static_cast<size_t>(blob_module->size());
-            std::cout << "[KUBELET] " << pod_key << ": blob image " << blob_name << ", " << image_len << " bytes, read in place" << std::endl;
+            std::printf("[KUBELET] %s: blob image %s, %zu bytes, read in place\n", pod_key.c_str(), blob_name.c_str(), image_len);
         } else if (found) {
             image_error = "blob " + blob_name + " is not mapped: a module runs in place from the flash blob store only";
         } else {
@@ -1308,7 +1311,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         std::string sd_path, why;
         uint64_t t_pull = osal::System::get_uptime_ms();
         if (!pull_sd_image(sd_name, sd_tag, inline_bytes, sd_path, why)) {
-            std::cout << "[KUBELET] " << pod_key << ": image '" << pod.image << "': " << why << std::endl;
+            std::printf("[KUBELET] %s: image '%s': %s\n", pod_key.c_str(), pod.image.c_str(), why.c_str());
             if (runtime::module_error_is_out_of_memory(why)) return wait_for_module_memory(pod_key, rec, why, previous, restarting);
             record_pod_event(rec, "Failed", "Failed to pull image \"" + pod.image + "\": " + why, true);
             return [&]() {
@@ -1326,8 +1329,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         image_bytes = inline_bytes.data();
         image_len = inline_bytes.size();
         asset_directory = hal::sd_root_path() + "/kube32/images/" + sd_name;
-        std::cout << "[KUBELET] " << pod_key << ": pulled " << sd_path << " (" << image_len << " bytes, "
-                  << (osal::System::get_uptime_ms() - t_pull) << " ms)" << std::endl;
+        std::printf("[KUBELET] %s: pulled %s (%zu bytes, %llu ms)\n", pod_key.c_str(), sd_path.c_str(), image_len,
+                    static_cast<unsigned long long>(osal::System::get_uptime_ms() - t_pull));
         record_pod_event(rec, "Pulled", "Successfully pulled image \"" + pod.image + "\" in " +
                                         std::to_string(osal::System::get_uptime_ms() - t_pull) + "ms (" +
                                         std::to_string(image_len) + " bytes, sd card, " + sd_path + ")", false);
@@ -1350,9 +1353,9 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 record_pod_event(rec, "Pulled", "Successfully pulled image \"" + pod.image + "\" in " +
                                                 std::to_string(osal::System::get_uptime_ms() - t_pull) + "ms (" + std::to_string(image_len) +
                                                 " bytes, control plane, sha256:" + digest->second.substr(0, 12) + ")", false);
-                std::cout << "[KUBELET] " << pod_key << ": image sha256:" << digest->second.substr(0, 12) << ", " << image_len << " bytes" << std::endl;
+                std::printf("[KUBELET] %s: image sha256:%.12s, %zu bytes\n", pod_key.c_str(), digest->second.c_str(), image_len);
             } else {
-                std::cout << "[KUBELET] " << pod_key << ": image sha256:" << digest->second.substr(0, 12) << ": " << why << std::endl;
+                std::printf("[KUBELET] %s: image sha256:%.12s: %s\n", pod_key.c_str(), digest->second.c_str(), why.c_str());
                 if (runtime::module_error_is_out_of_memory(why)) return wait_for_module_memory(pod_key, rec, why, previous, restarting);
                 image_error = why;
             }
@@ -1375,9 +1378,9 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                     }
                     char crc_hex[12];
                     snprintf(crc_hex, sizeof(crc_hex), "%08x", static_cast<unsigned>(~crc));
-                    std::cout << "[KUBELET] " << pod_key << ": inline image, " << image_len << " bytes, crc32 " << crc_hex << std::endl;
+                    std::printf("[KUBELET] %s: inline image, %zu bytes, crc32 %s\n", pod_key.c_str(), image_len, crc_hex);
                 } else if (!why.empty()) {
-                    std::cout << "[KUBELET] " << pod_key << ": inline image: " << why << std::endl;
+                    std::printf("[KUBELET] %s: inline image: %s\n", pod_key.c_str(), why.c_str());
                     if (runtime::module_error_is_out_of_memory(why)) return wait_for_module_memory(pod_key, rec, why, previous, restarting);
                     image_error = why;
                 }
@@ -1411,8 +1414,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     if (pod.invalid_probes) return fail_pod("InvalidProbe", "Unsupported health check in stored Pod spec", 128);
 
     if (!image_bytes || image_len == 0) {
-        std::cout << "[KUBELET] " << pod_key << ": image '" << pod.image << "' (key '" << image_key
-                  << "') not found in local registry" << std::endl;
+        std::printf("[KUBELET] %s: image '%s' (key '%s') not found in local registry\n", pod_key.c_str(), pod.image.c_str(),
+                    image_key.c_str());
         const std::string why = image_error.empty() ? "not present in the node image registry" : image_error;
         record_pod_event(rec, "Failed", "Failed to pull image \"" + pod.image + "\": " + why, true);
         return fail_pod("ErrImagePull", "image " + pod.image + ": " + json_escape(why), 1);
@@ -1451,7 +1454,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 char* end = nullptr;
                 unsigned long long v = std::strtoull(it->second.c_str(), &end, 10);
                 if (end && *end == '\0' && v > 0) spec.gas_budget_per_call = v;
-                else std::cout << "[KUBELET] " << pod_key << ": ignoring kube32.io/execution-budget \"" << it->second << "\" (want a number or \"off\")" << std::endl;
+                else std::printf("[KUBELET] %s: ignoring kube32.io/execution-budget \"%s\" (want a number or \"off\")\n",
+                                 pod_key.c_str(), it->second.c_str());
             }
         }
     }
@@ -1488,7 +1492,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             if (end != v.c_str() && (unit.empty() || unit == "ms" || unit == "s") && n >= 50 && n <= 3600000) {
                 spec.tick_interval_ms = static_cast<uint32_t>(n);
             } else {
-                std::cout << "[KUBELET] " << pod_key << ": ignoring kube32.io/tick-interval \"" << v << "\" (want 50ms to 1h, e.g. \"250ms\" or \"2s\")" << std::endl;
+                std::printf("[KUBELET] %s: ignoring kube32.io/tick-interval \"%s\" (want 50ms to 1h, e.g. \"250ms\" or \"2s\")\n",
+                            pod_key.c_str(), v.c_str());
             }
         }
     }
@@ -1496,7 +1501,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     // its events, "0" or "1"; "auto" or none places it by load
     if (auto it = pod.annotations.find("kube32.io/core"); it != pod.annotations.end() && it->second != "auto") {
         if (it->second == "0" || it->second == "1") spec.core = it->second[0] - '0';
-        else std::cout << "[KUBELET] " << pod_key << ": ignoring kube32.io/core \"" << it->second << "\" (want 0, 1 or auto)" << std::endl;
+        else std::printf("[KUBELET] %s: ignoring kube32.io/core \"%s\" (want 0, 1 or auto)\n", pod_key.c_str(), it->second.c_str());
     }
     // Modules read into pod memory move into the runtime (no second copy);
     // embedded images and blob images are used in place
@@ -1507,7 +1512,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     if (!deployed && runtime::deploy_error_is_restore(deploy_err)) {
         // The control plane falls back (restores elsewhere, or starts the pod
         // fresh): a container that cannot restore is not restarted here
-        std::cout << "[KUBELET] " << pod_key << ": " << deploy_err << std::endl;
+        std::printf("[KUBELET] %s: %s\n", pod_key.c_str(), deploy_err.c_str());
         hal::CapabilityFirewall::instance().unregister_pod(pod_key);
         LocalPodRecord& stored = (active_pods_[pod_key] = rec);
         handle_pod_failure(stored, deploy_err, 128, "RestoreError");
@@ -1525,7 +1530,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         return wait_for_memory(pod_key, rec, "not enough memory to load the module: " + deploy_err, previous);
     }
     if (!deployed) {
-        std::cout << "[KUBELET] " << pod_key << ": deploy failed: " << deploy_err << std::endl;
+        std::printf("[KUBELET] %s: deploy failed: %s\n", pod_key.c_str(), deploy_err.c_str());
         record_pod_event(rec, "Failed", "Error: failed to create container " + rec.container_name + ": " + deploy_err, true);
         LocalPodRecord& stored = (active_pods_[pod_key] = rec);
         handle_container_exit(pod_key, stored, 128, "StartError", deploy_err);
@@ -1536,15 +1541,15 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         // Typically the pod thread's stack could not be allocated; say so
         // instead of reporting a container that does not exist as Running.
         std::string why = "failed to start container " + rec.container_name + ": cannot create pod thread (out of memory)";
-        std::cout << "[KUBELET] " << pod_key << ": " << why << std::endl;
+        std::printf("[KUBELET] %s: %s\n", pod_key.c_str(), why.c_str());
         record_pod_event(rec, "Failed", "Error: " + why, true);
         runtime_.terminate(pod_key);
         LocalPodRecord& stored = (active_pods_[pod_key] = rec);
         handle_container_exit(pod_key, stored, 128, "StartError", why);
         return false;
     }
-    std::cout << "[KUBELET] " << pod_key << ": running image " << image_key << " (" << image_len
-              << " bytes, limit " << rec.memory_limit_bytes / 1024 << " KiB)" << std::endl;
+    std::printf("[KUBELET] %s: running image %s (%zu bytes, limit %u KiB)\n", pod_key.c_str(), image_key.c_str(),
+                image_len, static_cast<unsigned>(rec.memory_limit_bytes / 1024));
     record_pod_event(rec, "Started", "Started container " + rec.container_name +
                                      (rec.restored_from.empty() ? std::string() : " from checkpoint " + rec.restored_from), false);
 
@@ -1623,7 +1628,7 @@ void Kubelet::check_running(const std::string& key, LocalPodRecord& rec, bool pr
 }
 
 bool Kubelet::terminate_pod(const std::string& pod_key) {
-    std::cout << "[KUBELET] " << pod_key << ": terminating" << std::endl;
+    std::printf("[KUBELET] %s: terminating\n", pod_key.c_str());
     // The container's memory is given back before anything is reported: on
     // a node out of memory the report may fail, the stop must not
     runtime_.terminate(pod_key);
@@ -1635,7 +1640,7 @@ bool Kubelet::terminate_pod(const std::string& pod_key) {
             // The "container stopped" line is the ring's last record; flush it
             ship_pod_logs_locked(pod_key, it->second);
         } catch (const std::bad_alloc&) {
-            std::cout << "[KUBELET] " << pod_key << ": stopped, not reported (out of memory)" << std::endl;
+            std::printf("[KUBELET] %s: stopped, not reported (out of memory)\n", pod_key.c_str());
         }
         active_pods_.erase(it);
     }
@@ -1761,8 +1766,9 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
     status_patch += last_state_json(rec);
     status_patch += "}]}}";
     publish_exit(rec, std::move(status_patch));
-    std::cout << "[KUBELET] " << pod_key << ": container " << cname << " exited (" << reason << ", exit code " << exit_code
-              << "), restartPolicy " << rec.restart_policy << ": restarting in " << delay / 1000 << " s" << std::endl;
+    std::printf("[KUBELET] %s: container %s exited (%s, exit code %d), restartPolicy %s: restarting in %llu s\n",
+                pod_key.c_str(), cname.c_str(), reason.c_str(), static_cast<int>(exit_code), rec.restart_policy.c_str(),
+                static_cast<unsigned long long>(delay / 1000));
     record_pod_event(rec, "BackOff", "Back-off restarting failed container " + cname + " in pod " + rec.name + "_" +
                                      rec.namespace_name + "(" + rec.uid + ")", true);
 }
@@ -1921,7 +1927,7 @@ void Kubelet::push_metrics_sample() {
     body += "]}";
     if (body.overflowed()) {
         static bool logged = false;
-        if (!logged) std::cout << "[KUBELET] metrics sample over " << sizeof(body_buf) << " bytes, not sent" << std::endl;
+        if (!logged) std::printf("[KUBELET] metrics sample over %zu bytes, not sent\n", sizeof(body_buf));
         logged = true;
         return;
     }

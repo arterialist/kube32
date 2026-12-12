@@ -8,7 +8,6 @@
 #endif
 #include <cctype>
 #include <cstdio>
-#include <iostream>
 
 namespace kube32::hal {
 
@@ -1495,10 +1494,11 @@ void CapabilityFirewall::log_violation(const std::string& pod_id, PeripheralType
     logged++;
     static const char* const names[] = {"gpio", "adc", "i2c", "uart", "ipc", "display", "keyboard", "speaker", "sd", "service-call", "rmt-tx", "rmt-rx", "chip-temp", "microphone", "touch", "led", "camera", "interact", "imu", "motor"};   // PeripheralType order
     unsigned ti = static_cast<unsigned>(type);
-    std::cout << "[FIREWALL] denied " << pod_id << ": " << (ti < sizeof(names) / sizeof(names[0]) ? names[ti] : "peripheral")
-              << " " << target;
-    if (address >= 0) std::cout << " address " << models::hex_byte(static_cast<uint8_t>(address));
-    std::cout << " " << (mode == AccessMode::Write ? "write" : "read") << std::endl;
+    char addr[16] = {};
+    if (address >= 0) std::snprintf(addr, sizeof(addr), " address 0x%02x", static_cast<unsigned>(address) & 0xff);
+    std::printf("[FIREWALL] denied %s: %s %u%s %s\n", pod_id.c_str(),
+                ti < sizeof(names) / sizeof(names[0]) ? names[ti] : "peripheral",
+                static_cast<unsigned>(target), addr, mode == AccessMode::Write ? "write" : "read");
 }
 
 } // namespace kube32::hal

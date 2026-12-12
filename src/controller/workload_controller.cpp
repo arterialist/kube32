@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iostream>
+#include <cstdio>
 #include <map>
 #include <set>
 
@@ -137,7 +137,7 @@ void WorkloadController::run_loop() {
         try {
             if (trigger_.due(osal::System::get_uptime_ms())) reconcile();
         } catch (const std::exception& e) {
-            std::cout << "[WORKLOAD] pass skipped: " << e.what() << std::endl;
+            std::printf("[WORKLOAD] pass skipped: %s\n", e.what());
         }
         osal::System::feed_watchdog();
         trigger_.wait(osal::System::get_uptime_ms(), cfg_.resync_interval_ms);

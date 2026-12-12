@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <iostream>
 #include <strings.h>
 
 namespace kube32::app {
@@ -307,11 +306,12 @@ bool IngressController::start() {
     server_ = std::make_unique<api::HttpServer>(o, static_cast<storage::Store*>(nullptr), nullptr);
     server_->set_handler(this);
     if (!server_->start()) {
-        std::cout << "[INGRESS] failed to bind port " << opts_.port << std::endl;
+        std::printf("[INGRESS] failed to bind port %u\n", static_cast<unsigned>(opts_.port));
         return false;
     }
     hub_->start();
-    std::cout << "[INGRESS] controller on :" << opts_.port << " (" << o.workers << " workers), routes from networking.k8s.io/v1 Ingress" << std::endl;
+    std::printf("[INGRESS] controller on :%u (%u workers), routes from networking.k8s.io/v1 Ingress\n",
+                static_cast<unsigned>(opts_.port), static_cast<unsigned>(o.workers));
     return true;
 }
 
@@ -364,7 +364,7 @@ void IngressController::rebuild_locked() {
         if (!table) return;
     } catch (const std::exception& e) {
         // Leave the revision pending. The next request or tick retries.
-        std::cout << "[INGRESS] routing table rebuild skipped: " << e.what() << std::endl;
+        std::printf("[INGRESS] routing table rebuild skipped: %s\n", e.what());
         return;
     }
     sync_subscriptions_locked(*table);
@@ -482,7 +482,7 @@ void IngressController::tick() {
         try {
             hub_->broadcast(kClusterHash, "cluster", build_cluster_json());
         } catch (const std::exception& e) {
-            std::cout << "[INGRESS] telemetry skipped: " << e.what() << std::endl;
+            std::printf("[INGRESS] telemetry skipped: %s\n", e.what());
         }
     }
 }

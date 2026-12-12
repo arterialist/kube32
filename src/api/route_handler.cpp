@@ -2,7 +2,7 @@
 #include "api/firmware_api.hpp"
 #include "models/firmware.hpp"
 #include "osal/sha256.hpp"
-#include <iostream>
+#include <cstdio>
 #include "api/table_serializer.hpp"
 #include "api/selectors.hpp"
 #include "api/watch_hub.hpp"
@@ -33,7 +33,6 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
-#include <sstream>
 
 namespace kube32::api {
 
@@ -2995,7 +2994,8 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
     }
 
     if (!watch_hub_->has_capacity()) {
-        std::cout << "[API] watch refused for " << req.path << ": " << watch_hub_->options().max_streams << " streams already open" << std::endl;
+        std::printf("[API] watch refused for %s: %zu streams already open\n", req.path.c_str(),
+                    watch_hub_->options().max_streams);
         return make_status(429, "TooManyRequests",
                            "watch limit reached (" + std::to_string(watch_hub_->options().max_streams) + " concurrent streams)");
     }
@@ -4078,7 +4078,7 @@ HttpResponse RouteHandler::handle_image(const HttpRequest& req, const RouteMatch
                                img.size);
         if (client_sock->send_all(head, static_cast<size_t>(n))) {
             if (!images_->read(digest, [&](const char* data, size_t len) { return client_sock->send_all(data, len); }, why)) {
-                std::cout << "[API] image sha256:" << digest.substr(0, 12) << " cut short: " << why << std::endl;
+                std::printf("[API] image sha256:%.12s cut short: %s\n", digest.c_str(), why.c_str());
             }
         }
         resp.is_chunked = true;

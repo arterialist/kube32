@@ -1,5 +1,4 @@
 #include "api/watch_hub.hpp"
-#include <iostream>
 #include "osal/system.hpp"
 
 #include <cerrno>
@@ -93,7 +92,7 @@ bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec) {
         return false;
     }
     streams_.push_back(std::move(s));
-    std::cout << "[API] watch stream opened (" << streams_.size() << "/" << options_.max_streams << " in use)" << std::endl;
+    std::printf("[API] watch stream opened (%zu/%zu in use)\n", streams_.size(), options_.max_streams);
     return true;
 }
 
@@ -377,7 +376,7 @@ void WatchHub::run() {
                 alive = serve(s, now, pending[i], overflowed[i]);
             } catch (const std::exception& e) {
                 // Out of memory: the stream ends and its client watches again
-                std::cout << "[API] watch stream ended: " << e.what() << std::endl;
+                std::printf("[API] watch stream ended: %s\n", e.what());
             }
             pending[i].clear();
             if (alive && now >= s.deadline_ms) alive = false;   // client re-watches, as with kube-apiserver timeouts
@@ -423,7 +422,7 @@ void WatchHub::run() {
                     finish(*streams_[i]);
                     streams_.erase(streams_.begin() + static_cast<long>(i));
                     dropped_.fetch_add(1, std::memory_order_relaxed);
-                    std::cout << "[API] watch stream closed (" << streams_.size() << "/" << options_.max_streams << " in use)" << std::endl;
+                    std::printf("[API] watch stream closed (%zu/%zu in use)\n", streams_.size(), options_.max_streams);
                 } else {
                     ++i;
                 }

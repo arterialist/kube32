@@ -7,7 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iostream>
+#include <cstdio>
 #include <set>
 
 namespace kube32::controller {
@@ -79,7 +79,7 @@ void DeploymentController::run_loop() {
         try {
             if (trigger_.due(osal::System::get_uptime_ms())) reconcile();
         } catch (const std::exception& e) {
-            std::cout << "[DEPLOY] pass skipped: " << e.what() << std::endl;
+            std::printf("[DEPLOY] pass skipped: %s\n", e.what());
         }
         osal::System::feed_watchdog();
         trigger_.wait(osal::System::get_uptime_ms(), cfg_.resync_interval_ms);

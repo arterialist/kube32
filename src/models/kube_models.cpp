@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <sstream>
 #include <iomanip>
 #include <stdexcept>
 #include <algorithm>
