@@ -66,6 +66,47 @@ class Simulator(unittest.TestCase):
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
 
+    def test_indexed_job(self):
+        with open(os.path.join(REPO, "examples", "indexed-job.json")) as f:
+            batch = json.load(f)
+        batch["spec"]["suspend"] = True
+        target = "job/sensor-batch"
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "node/board-c", "--timeout=20s")
+        self.kubectl("create", "-f", "-", body=batch)
+        self.kubectl("wait", "--for=condition=Suspended", target, "--timeout=10s")
+        self.assertIn("Suspended", self.kubectl("get", target))
+        self.assertFalse(json.loads(self.kubectl("get", "pods", "-o", "json"))["items"])
+        self.kubectl("patch", target, "--type=merge", "-p", '{"spec":{"suspend":false}}')
+        self.kubectl("wait", "--for=condition=Complete", target, "--timeout=30s")
+        result = json.loads(self.kubectl("get", target, "-o", "json"))
+        self.assertEqual(result["status"]["completedIndexes"], "0-3")
+        self.assertEqual(result["status"]["succeeded"], 4)
+        self.assertEqual(result["status"]["failed"], 0)
+        table = self.kubectl("get", "jobs", "-o", "wide")
+        for value in ("Complete", "4/4", "wasm://inline/sensor-batch"):
+            self.assertIn(value, table)
+        group = json.loads(self.kubectl("get", "pods", "-l", "batch.kubernetes.io/job-name=sensor-batch", "-o", "json"))["items"]
+        self.assertEqual(len(group), 4)
+        self.assertGreaterEqual(len({p["spec"]["nodeName"] for p in group}), 2)
+        answers = ("13 peak=16", "4 peak=5", "42 peak=44", "75 peak=90")
+        for p in group:
+            i = int(p["metadata"]["labels"]["batch.kubernetes.io/job-completion-index"])
+            self.assertEqual(p["status"]["phase"], "Succeeded")
+            self.assertIn(f"CHANNEL_{i} mean={answers[i]}", self.kubectl("logs", p["metadata"]["name"]))
+        self.assertIn("CHANNEL_", self.kubectl("logs", target))
+        # Clear Pod history, restart from the same flash journal and
+        # reconcile once more. A finished batch must stay finished.
+        self.kubectl("delete", "pods", "-l", "app=sensor-batch", "--timeout=10s")
+        self.stop()
+        self.start()
+        self.kubectl("wait", "--for=condition=Complete", target, "--timeout=10s")
+        restored = json.loads(self.kubectl("get", target, "-o", "json"))
+        self.assertEqual(restored["metadata"]["uid"], result["metadata"]["uid"])
+        self.assertEqual(restored["status"], result["status"])
+        self.assertFalse(json.loads(self.kubectl("get", "pods", "-l", "app=sensor-batch", "-o", "json"))["items"])
+        self.kubectl("patch", target, "--type=merge", "-p", '{"spec":{"ttlSecondsAfterFinished":0}}')
+        self.kubectl("wait", "--for=delete", target, "--timeout=10s")
+
     def test_canary_firmware(self):
         def firmware(*args):
             result = subprocess.run([*cli_command(), "firmware", *args, "--server", self.api],

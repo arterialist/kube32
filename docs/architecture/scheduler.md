@@ -202,9 +202,37 @@ One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets and J
 
 ### Job
 
-- Starts pods from the template until `completions`, defaulting to 1, reach `Succeeded`, running at most `parallelism`, defaulting to 1, active pods at a time, then sets the `Complete` condition.
-- Counts `Failed` pods against `backoffLimit`, which defaults to 6. When exceeded, the controller deletes active pods and sets the `Failed` condition with reason `BackoffLimitExceeded`.
-- Rejects Jobs whose pod template `restartPolicy` is not `Never` or `OnFailure`. Containers restarted in place under `OnFailure` do not count as pod failures.
+[Run a batch on boards](https://github.com/arterialist/kube32/blob/main/examples/indexed-job.json) with `batch/v1`. The manifest includes a [Rust program](https://github.com/arterialist/kube32/blob/main/sdk/rust/examples/sensor-batch/src/lib.rs) and four channels of sample readings. Each Pod computes the mean and peak of one channel. The example runs two Pods at a time and asks the scheduler to spread them across hostnames. An entry point needs PSRAM. One board with room for a Pod is enough.
+
+```sh
+kubectl create -f examples/indexed-job.json
+kubectl wait --for=condition=Complete job/sensor-batch --timeout=200s
+kubectl get jobs -o wide
+kubectl get pods -l batch.kubernetes.io/job-name=sensor-batch -L batch.kubernetes.io/job-completion-index
+kubectl logs -l batch.kubernetes.io/job-name=sensor-batch --prefix
+```
+
+Expect `4/4` completions and `status.completedIndexes` equal to `0-3`. For example, the Pod at index 2 logs `CHANNEL_2 mean=42 peak=44`. The Job and its Pods expire ten minutes after the Job finishes. Use `kubectl delete job sensor-batch` to remove them sooner.
+
+| Work to run | Job fields | Completion rule |
+| --- | --- | --- |
+| One task | Omit `completions` and `parallelism` | One Pod succeeds |
+| Fixed number of tasks | Set `completions` and optionally `parallelism` | The requested number succeed |
+| Indexed tasks | Set `completionMode` to `Indexed` and set `completions` | Each index succeeds once |
+| Work queue | Set `parallelism` and omit `completions` | After the first success, no new workers start. The remaining workers finish their tasks. |
+
+The controller assigns each indexed Pod a `JOB_COMPLETION_INDEX` environment variable, a `batch.kubernetes.io/job-completion-index` label and annotation, and a hostname of `<job>-<index>`. It stores completed ranges on the Job, so a controller restart or removal of a recorded successful Pod keeps that index complete. As with [Kubernetes Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/), an index can execute more than once. Make writes to external devices idempotent. The pair of Job UID and index identifies a unit of work across retries.
+
+- **Pause and resume** with `kubectl patch job sensor-batch --type=merge -p '{"spec":{"suspend":true}}'` and the same patch with `false`. Suspension removes active Pods, retains finished work and resets the active deadline on resume. Setting `parallelism` to zero also stops active Pods, while the deadline keeps running.
+- **Bound retries** with `backoffLimit` (default 6). Failed Pods count toward the limit. With `restartPolicy: OnFailure`, the controller also checks restart counts on active Pods. Retry delays start at ten seconds, double and stop growing at ten minutes. A Job template requires `Never` or `OnFailure`.
+- **Isolate failing tasks** with `backoffLimitPerIndex` on an Indexed Job with `restartPolicy: Never`. Other indexes can run during a retry delay. Exhausted indexes appear in `status.failedIndexes` and fail the Job once all indexes finish. `maxFailedIndexes` allows early termination when that count is exceeded. The default global limit with per-index retries is 2147483647.
+- **Bound elapsed time** with `activeDeadlineSeconds`, including time waiting for placement. `DeadlineExceeded` stops remaining work. A `FailureTarget` condition precedes `Failed` while Pods terminate. An optional `ttlSecondsAfterFinished` removes either a failed or a successful Job and its Pods. Zero allows cleanup on the next controller pass.
+
+The shared workload loop wakes for deadlines and retry delays. Timers use board uptime. After a reboot the controller recovers deadline and cleanup timers from stored timestamps when a wall clock is available. Without those timestamps a timer starts again at first observation. Retry delays restart after reboot. `kubectl get jobs` can show a blank duration before the clock is set.
+
+The controller creates at most eight Pods and records up to sixteen results per Job per pass. A finished Pod keeps its `batch.kubernetes.io/job-tracking` finalizer until the Job records its UID in `status.uncountedTerminatedPods`. After releasing the finalizer, the controller adds the result to the counters and clears the pending UID. This lets clients collect finished Pods even during a controller restart. The controller maintains `kube32.io/job-index-retries` on the Job for unfinished indexes with prior failures. Deleting a failed Pod during backoff preserves its retry budget. Size each batch to leave flash journal space for the Pod records you retain.
+
+The Pod template, completion mode and per-index retry limit are immutable. An Indexed Job with equal `parallelism` and `completions` can scale by changing both together. kube32 generates a selector from the Job UID. Custom controllers, manual selectors, `podFailurePolicy`, `successPolicy`, gang scheduling and replacement before termination are unsupported.
 
 ## Checkpoint controller
 

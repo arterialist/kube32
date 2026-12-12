@@ -209,6 +209,8 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the SDK and the example pods
         run: cargo build --release --target wasm32-unknown-unknown --locked
+      - name: Verify the module shipped in the Indexed Job
+        run: python3 examples/sensor-batch/embed.py --check
       - name: SDK unit tests (host target)
         run: cargo test -p kube32-sdk --locked --features linalg
       - name: Check the example modules against the runtime ABI

@@ -306,8 +306,8 @@ macro_rules! kube32_app {
 
 /// Exports `app_main` for a pod that runs its own loop (display, keyboard,
 /// channels) instead of handling requests. The host runs it on the pod's own
-/// thread; returning ends the container (the pod log says
-/// `entrypoint returned, container completed`). The return value is not used.
+/// thread. Returning ends the container. Zero signals success and a nonzero
+/// exit code signals failure to the kubelet.
 ///
 /// ```ignore
 /// fn main_loop() -> i32 { loop { /* ... */ } }

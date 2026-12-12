@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kube32-sdk", "examples/counter", "examples/notes"]
+members = ["kube32-sdk", "examples/counter", "examples/notes", "examples/sensor-batch"]
 
 # Profiles live at the workspace root; cargo ignores them in member crates.
 [profile.release]

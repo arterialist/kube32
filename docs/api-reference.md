@@ -51,9 +51,9 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | Secret | | get, list, watch, create, update, patch, delete | Stored in the object store |
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
-| `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete | Template `restartPolicy` must be `Always` or unset, 422 otherwise |
+| `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | Template `restartPolicy` must be `Always` or unset, 422 otherwise |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
-| `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete | Template `restartPolicy` must be `Never` or `OnFailure`, 422 otherwise |
+| `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete, read `status` | [Indexed tasks, work queues, suspension, deadlines, retries and cleanup](architecture/scheduler.md#job) |
 | `coordination.k8s.io/v1` | Lease | | get, list, watch, create, update, patch, delete | Kept in RAM for node heartbeats with duration `max(15 s, 3 * heartbeat)`. `POST` and `PUT` upsert. When a lease expires, the node is marked `Ready=Unknown` (`NodeStatusUnknown`) with `node.kubernetes.io/unreachable:NoSchedule`. Its Ready Pods become `Ready=False` with reason `NodeNotReady`. After the eviction timeout (30 s by default) `node.kubernetes.io/unreachable:NoExecute` is added and pods are unbound and rescheduled once their matching `tolerationSeconds` elapses |
 | `networking.k8s.io/v1` | Ingress | `ing` | get, list, watch, create, update, patch, delete | Routes HTTP traffic on port 80 |
 | `networking.k8s.io/v1` | NetworkPolicy | `netpol` | get, list, watch, create, update, patch, delete | Validated and defaulted as by kube-apiserver. Egress rules restrict `k32_http_call` on the calling pod's node ([NetworkPolicy](networking.md#networkpolicy)); ingress rules are stored and not enforced |
@@ -179,7 +179,7 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
-The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, FirmwareRollout, Device and Checkpoint. DaemonSets, Jobs and metrics return plain objects for client-side printing.
+The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, Job, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
 
 OpenAPI v3 documents advertise `fieldValidation`. When `kubectl` sends `fieldValidation=Strict`, the server rejects unknown top-level and `metadata` fields with `400 BadRequest`:
 

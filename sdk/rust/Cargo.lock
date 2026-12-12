@@ -19,3 +19,10 @@ version = "0.1.0"
 dependencies = [
  "kube32-sdk",
 ]
+
+[[package]]
+name = "sensor-batch"
+version = "0.1.0"
+dependencies = [
+ "kube32-sdk",
+]

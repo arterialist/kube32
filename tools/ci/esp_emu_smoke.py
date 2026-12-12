@@ -17,6 +17,7 @@ FIRMWARE = "/apis/kube32.io/v1/firmware"
 ROLLOUTS = FIRMWARE + "rollouts"
 BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
+JOBS = "/apis/batch/v1/namespaces/default/jobs"
 
 
 def connect(emulator, port):
@@ -61,7 +62,7 @@ class Board:
                 return line.split(token, 1)[1]
         raise TimeoutError(f"Missing UART output {token!r}")
 
-    def request(self, path, method="GET", body=b"", *, expected=200, port=6443):
+    def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False):
         binary = isinstance(body, bytes)
         if not binary:
             body = json.dumps(body).encode()
@@ -77,6 +78,8 @@ class Board:
         data = reply.read()
         if reply.status != expected:
             raise RuntimeError(f"{method} {path} returned {reply.status}: {data[:500]!r}")
+        if text:
+            return data.decode()
         return json.loads(data) if data else None
 
     def wait(self, description, path, test):
@@ -141,12 +144,50 @@ def ready(obj):
     return any(c.get("type") == "Ready" and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
 
 
+def indexed_job(board):
+    batch = json.loads((Path(__file__).resolve().parents[2] / "examples" / "indexed-job.json").read_text())
+    batch["spec"]["suspend"] = True
+    created = board.request(JOBS, "POST", batch, expected=201)
+    name = created["metadata"]["name"]
+    path = JOBS + "/" + name
+
+    def has_condition(obj, condition):
+        for c in obj.get("status", {}).get("conditions", []):
+            if c["status"] == "True" and c["type"] == "Failed":
+                raise RuntimeError(f"Indexed Job failed: {obj['status']}")
+            if c["type"] == condition and c["status"] == "True":
+                return True
+        return False
+
+    board.wait("the suspended Job", path, lambda obj: has_condition(obj, "Suspended"))
+    if board.request(PODS)["items"]:
+        raise RuntimeError("The suspended Job started a Pod")
+    board.request(path, "PATCH", {"spec": {"suspend": False}})
+    result = board.wait("four completed indexes", path, lambda obj: has_condition(obj, "Complete"))
+    if result["status"]["completedIndexes"] != "0-3":
+        raise RuntimeError(f"Unexpected Job result: {result['status']}")
+    answers = ("13 peak=16", "4 peak=5", "42 peak=44", "75 peak=90")
+    pods = board.request(PODS)["items"]
+    if len(pods) != len(answers):
+        raise RuntimeError("Wrong number of Job Pods")
+    for pod in pods:
+        i = int(pod["metadata"]["labels"]["batch.kubernetes.io/job-completion-index"])
+        log = board.request(PODS + "/" + pod["metadata"]["name"] + "/log", text=True)
+        if pod["status"]["phase"] != "Succeeded" or f"CHANNEL_{i} mean={answers[i]}" not in log:
+            raise RuntimeError(f"Index {i} returned the wrong result: {log[:300]}")
+    board.request(path, "PATCH", {"spec": {"ttlSecondsAfterFinished": 0}})
+    board.wait("Job cleanup", JOBS, lambda obj: not obj["items"])
+    board.wait("Job Pod cleanup", PODS, lambda obj: not obj["items"])
+    print("Indexed Rust Job, suspension, outputs and TTL cleanup passed", flush=True)
+
+
 def exercise(board, initial, upgrade):
     board.boot()
     node = board.join_wifi()
     node_path = "/api/v1/nodes/" + node["name"]
     if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
         raise RuntimeError("Unexpected initial firmware")
+    indexed_job(board)
     pod = board.request(PODS, "POST", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",

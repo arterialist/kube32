@@ -82,7 +82,9 @@ Install [Espressif esp-emu](https://docs.espressif.com/projects/esp-idf/en/lates
 bash tools/ci/test_esp_emu.sh
 ```
 
-The test packages two standard ESP32-S3 builds with the release script. It runs the first with 8 MiB of PSRAM, provisions the emulator's Wi-Fi access point over virtual UART, checks the DHCP address on the Node and deploys a Wasm Pod. All API requests use the board's serial gateway on a temporary loopback port. The image is uploaded through the firmware API in 32 KiB ranges. The test checks that pause and a PodDisruptionBudget each prevent activation, then confirms a new boot in the second slot. It stages the first image again, resets during verification and checks bootloader rollback, the failed rollout and the original Pod UID.
+The test packages two standard ESP32-S3 builds with the release script. It runs the first with 8 MiB of PSRAM, provisions the emulator's Wi-Fi access point over virtual UART and checks the DHCP address on the Node. It resumes a suspended Indexed Job, checks each Rust Pod's output and waits for TTL cleanup. All API requests use the board's serial gateway on a temporary loopback port.
+
+With an echo Pod running, the test uploads an image through the firmware API in 32 KiB ranges. It checks that pause and a PodDisruptionBudget each prevent activation, then confirms a new boot in the second slot. It stages the first image again, resets during verification and checks bootloader rollback, the failed rollout and the original Pod UID.
 
 The two emulators cover different hardware paths. QEMU runs the mixed cluster over OpenCores Ethernet. On QEMU 9.2.2 (20260417) the S3 image verifier rejected a newly written slot even when the backing file matched the upload byte for byte. The OTA test uses esp-emu with the standard firmware and all ESP-IDF image checks enabled. Physical power loss, RF behavior, flash wear and electrical I/O still need board tests.
 
@@ -99,6 +101,8 @@ Build the Rust SDK and example modules:
 ```bash
 cd sdk/rust && cargo build --release --target wasm32-unknown-unknown --locked
 ```
+
+The Indexed Job in `examples/indexed-job.json` contains the compiled sensor-batch module. After changing the Rust code, build with the Rust version in `.github/workflows/ci.yml` and run `python3 examples/sensor-batch/embed.py` from `sdk/rust`. CI checks the bytes and the image name with `--check`.
 
 ### The kube32 command
 
