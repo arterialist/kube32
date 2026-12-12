@@ -8,6 +8,7 @@
 // driver pod is replaced when its wait ends, with nothing else changing.
 
 #include "api/route_handler.hpp"
+#include "api/timestamp_backfill.hpp"
 #include "app/service_client.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
@@ -119,6 +120,54 @@ public:
 private:
     storage::Store& real_;
 };
+
+void test_time_sync_races() {
+    auto real = ram_store();
+    MutedStore writer(*real);
+    uint64_t wall = 0, up = 1000;
+    auto backfill = std::make_unique<api::TimestampBackfill>(writer, 64, [&] { return wall; }, [&] { return up; });
+    const auto key = "/registry/cronjobs/default/sampler";
+    const auto before = R"({"metadata":{"name":"sampler"},"spec":{"suspend":false}})";
+    const auto after = R"({"metadata":{"name":"sampler"},"spec":{"suspend":true}})";
+    assert(real->put(key, before, false).ok());
+    wall = 1793620800000ULL;
+    up += 60000;
+    writer.before_cas = [&] { assert(real->put(key, after, true).ok()); };
+    assert(backfill->run() == 0 && backfill->pending() == 1);
+    std::string stored;
+    assert(real->get(key, stored).ok() && parse(stored).get("spec")->get_bool("suspend"));
+    writer.before_cas = {};
+    assert(backfill->run() == 1);
+    assert(real->get(key, stored).ok() && parse(stored).get("spec")->get_bool("suspend"));
+    assert(parse(stored).get("metadata")->get_string("creationTimestamp") == "2026-11-02T11:59:00Z");
+    assert(real->remove(key).ok());
+    assert(real->put(key, before, false).ok());
+    writer.before_cas = [&] { assert(real->remove(key).ok()); };
+    assert(backfill->run() == 0 && !real->get(key, stored).ok());
+    assert(backfill->pending() == 0);
+
+    assert(real->put(key, before, false).ok());
+    writer.before_cas = [&] {
+        ++up;
+        assert(real->remove(key).ok());
+        assert(real->put(key, after, false).ok());
+    };
+    assert(backfill->run() == 0 && backfill->pending() == 1);
+    writer.before_cas = {};
+    for (size_t i = 0; i < 34; ++i)
+        assert(real->put("/registry/configmaps/default/item-" + std::to_string(i), before, false).ok());
+    assert(backfill->run() == 35 && backfill->pending() == 0);
+    assert(real->get(key, stored).ok() && parse(stored).get("spec")->get_bool("suspend"));
+    assert(parse(stored).get("metadata")->get_string("creationTimestamp") == "2026-11-02T12:00:00Z");
+
+    // The store copies both callbacks before running the first one. Its
+    // second callback may therefore run after the last backfill is gone.
+    backfill.reset();
+    auto watch = real->watch(key, [&](const storage::WatchEvent&) { backfill.reset(); });
+    backfill = std::make_unique<api::TimestampBackfill>(*real);
+    assert(real->remove(key).ok() && !backfill);
+    real->unwatch(watch);
+}
 
 // Force a real controller write after the API has read the Deployment but
 // before it can commit a patch. No sleeps or thread scheduling assumptions.
@@ -831,6 +880,7 @@ void test_daemonset_loop() {
 } // namespace
 
 int main() {
+    test_time_sync_races();
     test_controller_write_races();
     test_service_cache_revision();
     test_trigger();

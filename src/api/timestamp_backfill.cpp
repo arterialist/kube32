@@ -1,8 +1,10 @@
 #include "api/timestamp_backfill.hpp"
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
+#include "osal/mutex.hpp"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -20,102 +22,137 @@ static uint64_t key_hash(const std::string& key) {
     return h;
 }
 
+struct TimestampBackfill::State {
+    struct Note {
+        uint64_t hash;
+        uint64_t birth;      // creation revision, distinguishes same-name replacements
+        uint64_t created_ms;
+        uint64_t updated_ms;
+    };
+
+    size_t limit;
+    Clock unix_ms;
+    Clock uptime_ms;
+    osal::Mutex mutex;
+    std::vector<Note> notes;
+
+    auto position(uint64_t hash) {
+        return std::lower_bound(notes.begin(), notes.end(), hash, [](const Note& n, uint64_t h) { return n.hash < h; });
+    }
+
+    // A callback runs on the writer's thread, outside the store lock. An
+    // earlier delete can arrive after the replacement has already been seen.
+    void change(const storage::WatchEvent& ev) {
+        const bool added = ev.type == storage::WatchEventType::Added;
+        const bool synchronized = unix_ms() != 0;
+        if (ev.type == storage::WatchEventType::Modified && synchronized) return;
+        const uint64_t hash = key_hash(ev.key);
+        const uint64_t now = uptime_ms();
+        osal::LockGuard guard(mutex);
+        auto it = position(hash);
+        const bool found = it != notes.end() && it->hash == hash;
+        if (found && ev.resource_version < it->birth) return;
+        if (ev.type == storage::WatchEventType::Deleted || (added && synchronized && ev.json.find("\"creationTimestamp\"") != std::string::npos)) {
+            if (found) notes.erase(it);
+        } else if (added) {
+            Note n{hash, ev.resource_version, now, now};
+            if (found) *it = n;
+            else if (notes.size() < limit) notes.insert(it, n);
+        } else if (found) {
+            it->updated_ms = std::max(it->updated_ms, now);
+        }
+    }
+
+    bool lookup(uint64_t hash, Note* out = nullptr) {
+        osal::LockGuard guard(mutex);
+        auto it = position(hash);
+        if (it == notes.end() || it->hash != hash) return false;
+        if (out) *out = *it;
+        return true;
+    }
+
+    void forget(const Note& n) {
+        osal::LockGuard guard(mutex);
+        auto it = position(n.hash);
+        if (it != notes.end() && it->hash == n.hash && it->birth == n.birth) notes.erase(it);
+    }
+};
+
 TimestampBackfill::TimestampBackfill(storage::Store& store, size_t max_objects, Clock unix_ms, Clock uptime_ms)
-    : store_(store), max_objects_(max_objects), unix_ms_(std::move(unix_ms)), uptime_ms_(std::move(uptime_ms)) {
-    if (!unix_ms_) unix_ms_ = [] { return osal::System::get_unix_time_ms(); };
-    if (!uptime_ms_) uptime_ms_ = [] { return osal::System::get_uptime_ms(); };
-    watch_id_ = store_.watch(kRegistry, [this](const storage::WatchEvent& ev) { on_change(ev); });
+    : store_(store), state_(std::make_shared<State>()) {
+    state_->limit = max_objects;
+    state_->unix_ms = unix_ms ? std::move(unix_ms) : Clock(osal::System::get_unix_time_ms);
+    state_->uptime_ms = uptime_ms ? std::move(uptime_ms) : Clock(osal::System::get_uptime_ms);
+    // unwatch() cannot cancel a notification already copied by a writer.
+    watch_id_ = store_.watch(kRegistry, [weak = std::weak_ptr<State>(state_)](const storage::WatchEvent& ev) {
+        if (auto state = weak.lock()) state->change(ev);
+    });
 }
 
 TimestampBackfill::~TimestampBackfill() {
     store_.unwatch(watch_id_);
 }
 
-// On the writer's thread, after the write: notes only, never the store
-void TimestampBackfill::on_change(const storage::WatchEvent& ev) {
-    if (ev.type == storage::WatchEventType::Added && ev.json.find("\"creationTimestamp\"") != std::string::npos) return;
-    // Once the clock is set, writers stamp their own updates
-    if (ev.type == storage::WatchEventType::Modified && unix_ms_() != 0) return;
-    const uint64_t h = key_hash(ev.key);
-    const uint64_t now = uptime_ms_();
-    osal::LockGuard guard(mutex_);
-    auto it = std::find_if(notes_.begin(), notes_.end(), [h](const Note& n) { return n.key_hash == h; });
-    if (ev.type == storage::WatchEventType::Deleted) {
-        if (it != notes_.end()) notes_.erase(it);
-    } else if (ev.type == storage::WatchEventType::Added) {
-        if (it != notes_.end()) *it = Note{h, now, now};   // deleted and created again
-        else if (notes_.size() < max_objects_) notes_.push_back(Note{h, now, now});
-    } else if (it != notes_.end()) {
-        it->updated_ms = now;
-    }
-}
-
 size_t TimestampBackfill::pending() const {
-    osal::LockGuard guard(mutex_);
-    return notes_.size();
+    osal::LockGuard guard(state_->mutex);
+    return state_->notes.size();
 }
 
 size_t TimestampBackfill::run() {
-    const uint64_t unix_now = unix_ms_();
-    if (unix_now == 0) return 0;
-    std::vector<Note> notes;
-    {
-        osal::LockGuard guard(mutex_);
-        if (notes_.empty()) return 0;
-        notes = notes_;
-    }
-    const uint64_t up = uptime_ms_();
+    const uint64_t unix_now = state_->unix_ms();
+    if (!unix_now || !pending()) return 0;
+    const uint64_t up = state_->uptime_ms();
     auto wall = [&](uint64_t at) { return models::format_rfc3339(unix_now - std::min(unix_now, up > at ? up - at : 0)); };
 
-    std::vector<std::string> jsons, keys;
-    store_.list_extended(kRegistry, jsons, &keys);
+    // A board may synchronize after it has already filled its journal.
+    // Page the matching keys and keep at most one object's contents in RAM.
     size_t updated = 0;
-    std::vector<uint64_t> stored(keys.size());
-    std::vector<uint64_t> done;   // stamped, or with nothing left to stamp
-    for (size_t i = 0; i < jsons.size(); ++i) {
-        const uint64_t h = stored[i] = key_hash(keys[i]);
-        auto note = std::find_if(notes.begin(), notes.end(), [h](const Note& n) { return n.key_hash == h; });
-        if (note == notes.end()) continue;
-        models::JsonValue doc;
-        std::string err;
-        models::JsonValue* meta = nullptr;
-        if (models::parse_json(jsons[i], doc, err) && doc.is_object()) meta = doc.get_mut("metadata");
-        if (!meta || !meta->is_object()) {
-            done.push_back(h);
-            continue;
+    std::string cursor;
+    std::array<std::string, 8> keys;
+    for (;;) {
+        size_t count = 0;
+        auto scan = store_.visit(kRegistry, [&](const std::string& key, const std::string&) {
+            if (key > cursor && state_->lookup(key_hash(key))) keys[count++] = key;
+            return count < keys.size();
+        });
+        if (!scan.ok()) break;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& key = keys[i];
+            State::Note note;
+            std::string json, err;
+            uint64_t version = 0;
+            if (!store_.get_extended(key, json, &version).ok() || !version || !state_->lookup(key_hash(key), &note) ||
+                note.birth > version) continue;
+            models::JsonValue doc;
+            if (!models::parse_json(json, doc, err)) continue;
+            auto* meta = doc.get_mut("metadata");
+            if (!meta || !meta->is_object()) {
+                state_->forget(note);
+                continue;
+            }
+            bool changed = false;
+            auto stamp = [&](models::JsonValue& obj, const char* field, uint64_t at) {
+                if (!obj.get_string(field).empty()) return;
+                obj.set(field, models::JsonValue{models::JsonType::String, false, 0, wall(at), {}, {}});
+                changed = true;
+            };
+            stamp(*meta, "creationTimestamp", note.created_ms);
+            const bool event = key.rfind(kEvents, 0) == 0;
+            if (event) {
+                stamp(doc, "firstTimestamp", note.created_ms);
+                stamp(doc, "lastTimestamp", note.updated_ms);
+            }
+            if (changed) {
+                // A delete or newer update after the read must win. A write
+                // conflict leaves this note pending for the next pass.
+                if (!store_.put_extended(key, doc.to_string(), true, !event, version).ok()) continue;
+                ++updated;
+            }
+            state_->forget(note);
         }
-        const bool is_event = keys[i].rfind(kEvents, 0) == 0;
-        bool changed = false;
-        auto stamp = [&](models::JsonValue& obj, const char* field, uint64_t at) {
-            if (!obj.get_string(field, "").empty()) return;
-            obj.set(field, models::JsonValue{models::JsonType::String, false, 0, wall(at), {}, {}});
-            changed = true;
-        };
-        stamp(*meta, "creationTimestamp", note->created_ms);
-        if (is_event) {
-            stamp(doc, "firstTimestamp", note->created_ms);
-            stamp(doc, "lastTimestamp", note->updated_ms);
-        }
-        if (!changed) {
-            done.push_back(h);
-            continue;
-        }
-        // Events are kept off flash, everything else is written as usual
-        storage::Status s = is_event ? store_.put_extended(keys[i], doc.to_string(), true, false)
-                                     : store_.put(keys[i], doc.to_string(), true);
-        if (s.ok()) {
-            ++updated;
-            done.push_back(h);
-        }
+        if (count < keys.size()) break;
+        cursor = std::move(keys.back());
     }
-    // Notes of objects no longer stored go too; one created meanwhile stays
-    osal::LockGuard guard(mutex_);
-    notes_.erase(std::remove_if(notes_.begin(), notes_.end(), [&](const Note& n) {
-        if (std::find(done.begin(), done.end(), n.key_hash) != done.end()) return true;
-        const bool listed = std::find(stored.begin(), stored.end(), n.key_hash) != stored.end();
-        const bool noted_before = std::find_if(notes.begin(), notes.end(), [&](const Note& o) { return o.key_hash == n.key_hash; }) != notes.end();
-        return noted_before && !listed;
-    }), notes_.end());
     return updated;
 }
 

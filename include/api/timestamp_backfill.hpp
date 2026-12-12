@@ -11,12 +11,11 @@
 // as <unknown>.
 
 #include "storage/store.hpp"
-#include "osal/mutex.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <vector>
+#include <memory>
 
 namespace kube32::api {
 
@@ -25,7 +24,7 @@ public:
     using Clock = std::function<uint64_t()>;
 
     // Watches the objects created in `store` from now on, at most
-    // `max_objects` of them (a note takes 24 bytes; more objects stay
+    // `max_objects` of them (a note takes 32 bytes; more objects stay
     // unstamped). The clocks default to the system's.
     explicit TimestampBackfill(storage::Store& store, size_t max_objects = 256, Clock unix_ms = nullptr, Clock uptime_ms = nullptr);
     ~TimestampBackfill();
@@ -40,20 +39,10 @@ public:
     size_t pending() const;
 
 private:
-    struct Note {
-        uint64_t key_hash;
-        uint64_t created_ms;    // uptime
-        uint64_t updated_ms;    // uptime of the last update before the clock was set
-    };
-    void on_change(const storage::WatchEvent& event);
-
+    struct State;
     storage::Store& store_;
-    size_t max_objects_;
-    Clock unix_ms_;
-    Clock uptime_ms_;
+    std::shared_ptr<State> state_;
     uint32_t watch_id_{0};
-    mutable osal::Mutex mutex_;
-    std::vector<Note> notes_;
 };
 
 } // namespace kube32::api
