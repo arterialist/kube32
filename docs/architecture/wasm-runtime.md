@@ -78,6 +78,10 @@ Boards without PSRAM keep one `k32_tick` thread and one `k32_events` thread on c
 
 `kubectl top pod` reports each container's CPU time over the kubelet's 5 s sample window. The runtime counts the thread CPU time of every call into the pod (`k32_init`, `k32_alloc`, `k32_handle`, `k32_tick`, `k32_event`) from the moment the call holds the pod's call lock, plus the CPU time of the pod's own thread when it has an entry point. On the boards the figure is the FreeRTOS run-time counter of the task (esp_timer microseconds). In the simulator it is the thread's CPU clock. Time a call spends blocked does not count: waiting for the pod's call lock or the shared interpreter stack, socket I/O in `k32_http_call`, `esp32_delay_ms`, and waits in channel receives. A pod that calls another pod of the same node in-process (`k32_http_call` to a Service) is charged for its own work only, and the callee for its work. `kubectl top node` reports the time both cores spend outside their idle tasks.
 
+The kubelet sends one complete roster per heartbeat. Small samples fit on the task stack. Larger samples grow into a single request, so the control plane can retire missing Pods without dropping an earlier batch. A Pod's first sample establishes a CPU baseline. The first sample after a counter reset does the same. A missing CPU value means a rate is unavailable.
+
+The API checks the reporting Node, Pod UID, binding and container restart count. Replacing a Pod or restarting its container invalidates the old reading immediately. Samples expire after 30 seconds without an update. During a rolling upgrade, older workers can still supply readings for `kubectl top`. Only a worker that reports the Pod UID and restart count can supply data for a scaling decision.
+
 ## CPU limits
 
 Use `requests.cpu` for [placement](scheduler.md) and `limits.cpu` to pace a busy Wasm guest. This example reserves one eighth of a core and lets the Pod use up to half a core on average.

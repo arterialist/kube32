@@ -215,6 +215,17 @@ void test_metrics_registry() {
     std::string pj = api::MetricsRegistry::pod_metrics_json(p);
     assert(pj.find("\"memory\":\"71667\"") != std::string::npos);
     assert(pj.find("\"cpu\"") == std::string::npos);
+    // Invalid snapshots leave the last good set intact, even when only a
+    // later Pod is malformed. Never convert negative counters to unsigned.
+    for (const auto* bad : {R"("window_ms":-1)", R"("timestamp":"yesterday")",
+                            R"("usage":{"memory_bytes":-1})", R"("usage":{"cpu_nanocores":"100"})",
+                            R"("pods":{})", R"("pods":[{"name":"a"},{"name":"a"}])",
+                            R"("pods":[{"name":"p"},{"name":"q","containers":[{"cpu_nanocores":1.5}]}])",
+                            R"("pods":[{"name":"x/y"}])", R"("pods":[{"name":"p","containers":[{"name":"\""}]}])",
+                            R"("pods":[{"name":"p","containers":[{"name":"c"},{"name":"c"}]}])"}) {
+        assert(!reg.ingest(std::string(R"({"node":"n1",)") + bad + "}", err));
+        assert(reg.pod("default", "p", p) && p.containers.size() == 1 && p.containers[0].memory_bytes == 71667);
+    }
     // Every pod of every node is kept: 40 pods on a second node, more than
     // one push of a board holds, all served
     std::string many = "{\"node\":\"n2\",\"window_ms\":5000,\"usage\":{},\"pods\":[";
@@ -249,11 +260,52 @@ void test_metrics_registry() {
     assert(handler.handle_request(req, arena).body.find("metrics.k8s.io") != std::string::npos);
     req.method = api::HttpMethod::Post;
     req.path = "/apis/metrics.k8s.io/v1beta1/nodes/n1";
+    store->put("/registry/nodes/n1", R"({"metadata":{"name":"n1","uid":"node-a"}})", true);
+    req.body = R"({"node":"n2","window_ms":100,"usage":{"memory_bytes":5}})";
+    assert(handler.handle_request(req, arena).status_code == 400);
     req.body = "{\"node\":\"n1\",\"window_ms\":100,\"usage\":{\"memory_bytes\":5}}";
     assert(handler.handle_request(req, arena).status_code == 200);
     req.method = api::HttpMethod::Get;
     req.path = "/apis/metrics.k8s.io/v1beta1/nodes";
     assert(handler.handle_request(req, arena).body.find("\"name\":\"n1\"") != std::string::npos);
+    const std::string key = "/registry/pods/default/echo";
+    auto bind = [&](const std::string& uid, int restarts) {
+        store->put(key, R"({"metadata":{"name":"echo","namespace":"default","uid":")" + uid +
+            R"("},"spec":{"nodeName":"n1"},"status":{"phase":"Running","containerStatuses":[{"name":"c","restartCount":)" +
+            std::to_string(restarts) + "}]}}", true);
+    };
+    auto post = [&](const std::string& fields) {
+        req.method = api::HttpMethod::Post;
+        req.path = "/apis/metrics.k8s.io/v1beta1/nodes/n1";
+        req.body = R"({"node":"n1","window_ms":5000,"pods":[{"name":"echo","window_ms":2500,)" + fields +
+            R"("containers":[{"name":"c","cpu_nanocores":1234}]}]})";
+        assert(handler.handle_request(req, arena).status_code == 200);
+        req.method = api::HttpMethod::Get;
+        req.path = "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/echo";
+    };
+    bind("first", 0);
+    post(R"("uid":"first","restartCount":0,)");
+    auto before = handler.handle_request(req, arena);
+    assert(before.status_code == 200 && before.body.find("\"window\":\"2.500s\"") != std::string::npos);
+    assert(before.body.find("\"uid\":\"first\"") != std::string::npos);
+    bind("second", 0);
+    assert(handler.handle_request(req, arena).status_code == 404);
+    post(R"("uid":"second","restartCount":0,)");
+    post(R"("uid":"first","restartCount":0,)");  // delayed report must not displace the replacement
+    assert(handler.metrics().pod("default", "echo", p) && p.verified && p.uid == "second");
+    bind("second", 1);
+    assert(handler.handle_request(req, arena).status_code == 404);
+    post(R"("uid":"second","restartCount":1,)");
+    assert(handler.handle_request(req, arena).status_code == 200);
+    post(""); // an older kubelet can still serve kubectl top
+    assert(handler.metrics().pod("default", "echo", p) && !p.verified);
+    assert(handler.handle_request(req, arena).status_code == 200);
+    store->remove(key);
+    req.path = "/apis/metrics.k8s.io/v1beta1/pods";
+    assert(handler.handle_request(req, arena).body.find("\"items\":[]") != std::string::npos);
+    store->remove("/registry/nodes/n1");
+    req.path = "/apis/metrics.k8s.io/v1beta1/nodes/n1";
+    assert(handler.handle_request(req, arena).status_code == 404);
     std::cout << "[PASS] test_metrics_registry" << std::endl;
 }
 

@@ -1,6 +1,13 @@
 #include "api/metrics_registry.hpp"
 #include "models/kube_models.hpp"
+#include "models/json_view.hpp"
+#include "models/label_selector.hpp"
 #include "osal/system.hpp"
+#include "storage/store.hpp"
+
+#include <charconv>
+#include <cmath>
+#include <type_traits>
 
 namespace kube32::api {
 
@@ -10,64 +17,160 @@ bool MetricsRegistry::fresh(uint64_t received_uptime_ms, uint64_t now) const {
     return now - received_uptime_ms <= stale_after_ms_;
 }
 
-bool MetricsRegistry::ingest(const std::string& json, std::string& err) {
-    models::JsonValue doc;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    std::string node = doc.get_string("node", "");
-    if (node.empty()) { err = "node is required"; return false; }
-    uint64_t now = osal::System::get_uptime_ms();
-    uint64_t window = static_cast<uint64_t>(doc.get_int("window_ms", 0));
-    uint64_t ts = 0;
-    std::string ts_str = doc.get_string("timestamp", "");
-    if (!ts_str.empty()) models::parse_rfc3339(ts_str, ts);
+namespace {
+using models::JsonValue;
+using models::member_view;
 
+// Names enter both registry keys and JSON output. The local simulator
+// also accepts upper-case names and underscores.
+bool identifier(std::string_view s) {
+    return !s.empty() && s.size() <= 253 && s != "." && s != ".." &&
+        s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") == std::string_view::npos;
+}
+
+bool number(const JsonValue& obj, const char* key, uint64_t& out) {
+    const auto* v = obj.get(key);
+    if (!v) return true;
+    if (!v->is_number() || !std::isfinite(v->num_val) || v->num_val < 0 ||
+        v->num_val >= static_cast<double>(INT64_MAX) || v->num_val != std::trunc(v->num_val)) return false;
+    out = static_cast<uint64_t>(v->num_val);
+    return true;
+}
+
+template<class Sample>
+bool usage(const JsonValue& obj, Sample& out) {
+    out.has_cpu = obj.get("cpu_nanocores") != nullptr;
+    out.has_memory = obj.get("memory_bytes") != nullptr;
+    return obj.is_object() && number(obj, "cpu_nanocores", out.cpu_nanocores) &&
+           number(obj, "memory_bytes", out.memory_bytes);
+}
+
+std::string_view string_field(std::string_view obj, std::string_view key) {
+    const auto text = member_view(obj, key);
+    if (text.size() < 2 || text.front() != '"' || text.back() != '"') return {};
+    return text.substr(1, text.size() - 2);
+}
+
+// The store owns the JSON during the visit. Inspect just the identity and
+// binding, even for a Pod with a large inline module. Never nest this lock
+// inside the metrics lock.
+template<class Sample>
+bool matches(storage::Store& store, const std::string& key, const Sample& s, std::string* capture) {
+    bool found = false;
+    store.visit(key, [&](const std::string& name, const std::string& raw) {
+        if (name != key) return true;
+        const auto meta = member_view(raw, "metadata");
+        const auto uid = string_field(meta, "uid");
+        if (uid.empty() || (!s.uid.empty() && uid != s.uid)) return false;
+        auto deleting = member_view(meta, "deletionTimestamp");
+        if (!deleting.empty() && deleting != "null") return false;
+        if constexpr (std::is_same_v<Sample, PodUsageSample>) {
+            const auto status = member_view(raw, "status");
+            if (string_field(status, "phase") != "Running" || string_field(member_view(raw, "spec"), "nodeName") != s.node)
+                return false;
+            if (s.verified) {
+                auto cs = member_view(status, "containerStatuses");
+                const auto start = cs.find('{');
+                uint32_t restarts = 0;
+                if (start != cs.npos) {
+                    const auto value = member_view(cs.substr(start), "restartCount");
+                    if (!value.empty()) {
+                        const auto result = std::from_chars(value.data(), value.data() + value.size(), restarts);
+                        if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) return false;
+                    }
+                }
+                if (restarts != s.restart_count) return false;
+            }
+        }
+        if (capture) capture->assign(uid);
+        found = true;
+        return false;
+    });
+    return found;
+}
+} // namespace
+
+bool MetricsRegistry::current(storage::Store& store, const NodeUsageSample& s) {
+    return matches(store, "/registry/nodes/" + s.node, s, nullptr);
+}
+
+bool MetricsRegistry::current(storage::Store& store, const PodUsageSample& s) {
+    return matches(store, "/registry/pods/" + s.namespace_name + "/" + s.name, s, nullptr);
+}
+
+bool MetricsRegistry::ingest(const std::string& json, std::string& err, std::string_view target, storage::Store* store) {
+    JsonValue doc;
+    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
     NodeUsageSample ns;
-    ns.node = node;
-    ns.window_ms = window;
-    ns.sample_unix_ms = ts;
-    ns.received_uptime_ms = now;
-    if (const auto* usage = doc.get("usage")) {
-        if (usage->get("cpu_nanocores")) { ns.has_cpu = true; ns.cpu_nanocores = static_cast<uint64_t>(usage->get_int("cpu_nanocores", 0)); }
-        if (usage->get("memory_bytes")) { ns.has_memory = true; ns.memory_bytes = static_cast<uint64_t>(usage->get_int("memory_bytes", 0)); }
+    ns.node = doc.get_string("node");
+    auto invalid = [&](const char* why) { err = why; return false; };
+    if (!identifier(ns.node) || (!target.empty() && ns.node != target)) return invalid("node must match the requested Node");
+    if (!number(doc, "window_ms", ns.window_ms)) return invalid("invalid sample window");
+    if (doc.get("timestamp") && !models::parse_rfc3339(doc.get_string("timestamp"), ns.sample_unix_ms))
+        return invalid("invalid sample timestamp");
+    if (const auto* u = doc.get("usage"); u && !usage(*u, ns)) return invalid("invalid Node usage");
+    if (store && !matches(*store, "/registry/nodes/" + ns.node, ns, &ns.uid)) return invalid("unregistered Node");
+
+    // Validate the entire sample before replacing the last good readings.
+    // Build the new map entries off-lock, then transfer their nodes directly.
+    std::map<std::string, PodUsageSample> next;
+    if (const auto* pods = doc.get("pods")) {
+        if (!pods->is_array()) return invalid("pods must be an array");
+        for (const auto& p : pods->arr_val) {
+            auto name = p.get_string("name");
+            auto space = p.get_string("namespace", "default");
+            if (!identifier(name) || !models::valid_namespace_name(space)) return invalid("invalid Pod identity");
+            auto [it, inserted] = next.try_emplace(space + "/" + name);
+            if (!inserted) return invalid("duplicate Pod");
+            auto& ps = it->second;
+            ps.name = std::move(name);
+            ps.namespace_name = std::move(space);
+            ps.uid = p.get_string("uid");
+            ps.node = ns.node;
+            ps.sample_unix_ms = ns.sample_unix_ms;
+            ps.window_ms = ns.window_ms;
+            uint64_t restarts = 0;
+            if (!number(p, "window_ms", ps.window_ms) || !number(p, "restartCount", restarts) || restarts > UINT32_MAX ||
+                (p.get("uid") && !p.get("uid")->is_string())) return invalid("invalid Pod sample");
+            ps.verified = !ps.uid.empty() && p.get("restartCount");
+            ps.restart_count = static_cast<uint32_t>(restarts);
+            if (const auto* cs = p.get("containers")) {
+                if (!cs->is_array()) return invalid("containers must be an array");
+                for (const auto& c : cs->arr_val) {
+                    ContainerUsage cu;
+                    cu.name = c.get_string("name", ps.name);
+                    if (!identifier(cu.name) || !usage(c, cu)) return invalid("invalid container usage");
+                    for (const auto& other : ps.containers)
+                        if (other.name == cu.name) return invalid("duplicate container");
+                    ps.containers.push_back(std::move(cu));
+                }
+            }
+            // A delayed heartbeat can race a move, deletion or restart.
+            // Retain a marker so it cannot erase a newer valid sample.
+            if (store && !matches(*store, "/registry/pods/" + it->first, ps, &ps.uid)) ps.name.clear();
+        }
     }
 
     osal::LockGuard guard(mutex_);
-    nodes_[node] = ns;
-    // The push lists every pod the node runs: its pods missing from it are
-    // gone, and so are the samples of nodes that stopped pushing
+    const auto now = osal::System::get_uptime_ms();
+    ns.received_uptime_ms = now;
+    auto& node = nodes_[ns.node];
+    node = std::move(ns);
     for (auto it = pods_.begin(); it != pods_.end();) {
-        const bool gone = it->second.node == node || !fresh(it->second.received_uptime_ms, now);
+        const bool gone = (it->second.node == node.node && !next.count(it->first)) || !fresh(it->second.received_uptime_ms, now);
         it = gone ? pods_.erase(it) : std::next(it);
     }
-    for (auto it = nodes_.begin(); it != nodes_.end();) it = fresh(it->second.received_uptime_ms, now) ? std::next(it) : nodes_.erase(it);
-    if (const auto* pods = doc.get("pods")) {
-        if (pods->is_array()) {
-            for (const auto& p : pods->arr_val) {
-                if (!p.is_object()) continue;
-                PodUsageSample ps;
-                ps.namespace_name = p.get_string("namespace", "default");
-                ps.name = p.get_string("name", "");
-                if (ps.name.empty()) continue;
-                ps.node = node;
-                ps.window_ms = window;
-                ps.sample_unix_ms = ts;
-                ps.received_uptime_ms = now;
-                if (const auto* cs = p.get("containers")) {
-                    if (cs->is_array()) {
-                        for (const auto& c : cs->arr_val) {
-                            ContainerUsage cu;
-                            cu.name = c.get_string("name", ps.name);
-                            if (c.get("cpu_nanocores")) { cu.has_cpu = true; cu.cpu_nanocores = static_cast<uint64_t>(c.get_int("cpu_nanocores", 0)); }
-                            if (c.get("memory_bytes")) { cu.has_memory = true; cu.memory_bytes = static_cast<uint64_t>(c.get_int("memory_bytes", 0)); }
-                            ps.containers.push_back(std::move(cu));
-                        }
-                    }
-                }
-                std::string key = ps.namespace_name + "/" + ps.name;
-                pods_[key] = std::move(ps);
-            }
+    for (auto it = nodes_.begin(); it != nodes_.end();)
+        it = fresh(it->second.received_uptime_ms, now) ? std::next(it) : nodes_.erase(it);
+    for (auto it = next.begin(); it != next.end();) {
+        if (it->second.name.empty()) it = next.erase(it);
+        else {
+            it->second.received_uptime_ms = now;
+            pods_.erase(it->first);
+            ++it;
         }
     }
+    pods_.merge(next);
     return true;
 }
 
@@ -137,6 +240,7 @@ static std::string window_field(uint64_t window_ms) {
 
 std::string MetricsRegistry::node_metrics_json(const NodeUsageSample& s) {
     std::string out = "{\"kind\":\"NodeMetrics\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"metadata\":{\"name\":\"" + s.node + "\"";
+    if (!s.uid.empty()) out += ",\"uid\":\"" + s.uid + "\"";
     if (s.sample_unix_ms) out += ",\"creationTimestamp\":\"" + models::format_rfc3339(s.sample_unix_ms) + "\"";
     out += "},";
     if (s.sample_unix_ms) out += "\"timestamp\":\"" + models::format_rfc3339(s.sample_unix_ms) + "\",";
@@ -149,6 +253,7 @@ std::string MetricsRegistry::node_metrics_json(const NodeUsageSample& s) {
 std::string MetricsRegistry::pod_metrics_json(const PodUsageSample& s) {
     std::string out = "{\"kind\":\"PodMetrics\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"metadata\":{\"name\":\"" + s.name +
                       "\",\"namespace\":\"" + s.namespace_name + "\"";
+    if (!s.uid.empty()) out += ",\"uid\":\"" + s.uid + "\"";
     if (s.sample_unix_ms) out += ",\"creationTimestamp\":\"" + models::format_rfc3339(s.sample_unix_ms) + "\"";
     out += "},";
     if (s.sample_unix_ms) out += "\"timestamp\":\"" + models::format_rfc3339(s.sample_unix_ms) + "\",";

@@ -4237,7 +4237,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
     if (match.category == RouteCategory::MetricsNodeItem && req.method == HttpMethod::Post) {
         // Kubelet push (see kubelet/metrics_provider.hpp for the measurement)
         std::string err;
-        if (req.body.empty() || !metrics_.ingest(req.body, err)) {
+        if (req.body.empty() || !metrics_.ingest(req.body, err, name, &store_)) {
             return make_status(400, "BadRequest", "metrics sample rejected: " + err);
         }
         return make_status(200, "Success", "metrics for node \"" + name + "\" recorded", name, "nodes");
@@ -4250,9 +4250,12 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
         case RouteCategory::MetricsNodes: {
             std::vector<NodeUsageSample> samples = metrics_.nodes();
             std::string body = "{\"kind\":\"NodeMetricsList\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"metadata\":{},\"items\":[";
-            for (size_t i = 0; i < samples.size(); ++i) {
-                if (i) body += ",";
-                body += MetricsRegistry::node_metrics_json(samples[i]);
+            bool first = true;
+            for (const auto& s : samples) {
+                if (!MetricsRegistry::current(store_, s)) continue;
+                if (!first) body += ",";
+                first = false;
+                body += MetricsRegistry::node_metrics_json(s);
             }
             body += "]}";
             resp.body = (req.method == HttpMethod::Head) ? "" : body;
@@ -4260,7 +4263,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
         }
         case RouteCategory::MetricsNodeItem: {
             NodeUsageSample s;
-            if (!metrics_.node(name, s)) {
+            if (!metrics_.node(name, s) || !MetricsRegistry::current(store_, s)) {
                 return make_status(404, "NotFound", "nodemetrics.metrics.k8s.io \"" + name + "\" not found", name, "nodes");
             }
             resp.body = (req.method == HttpMethod::Head) ? "" : MetricsRegistry::node_metrics_json(s);
@@ -4275,6 +4278,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
             std::string body = "{\"kind\":\"PodMetricsList\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"metadata\":{},\"items\":[";
             bool first = true;
             for (const auto& s : samples) {
+                if (!MetricsRegistry::current(store_, s)) continue;
                 if (!sel.empty()) {
                     std::string pj;
                     if (!store_.get("/registry/pods/" + s.namespace_name + "/" + s.name, pj).ok() || !sel.matches_json(pj)) continue;
@@ -4289,7 +4293,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
         }
         case RouteCategory::MetricsPodItem: {
             PodUsageSample s;
-            if (!metrics_.pod(ns.empty() ? "default" : ns, name, s)) {
+            if (!metrics_.pod(ns.empty() ? "default" : ns, name, s) || !MetricsRegistry::current(store_, s)) {
                 return make_status(404, "NotFound", "podmetrics.metrics.k8s.io \"" + name + "\" not found", name, "pods");
             }
             resp.body = (req.method == HttpMethod::Head) ? "" : MetricsRegistry::pod_metrics_json(s);

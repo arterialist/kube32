@@ -66,7 +66,7 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 | `networking.k8s.io/v1` | Ingress | `ing` | get, list, watch, create, update, patch, delete | Routes HTTP traffic on port 80 |
 | `networking.k8s.io/v1` | NetworkPolicy | `netpol` | get, list, watch, create, update, patch, delete | Validated and defaulted as by kube-apiserver. Egress rules restrict `k32_http_call` on the calling pod's node ([NetworkPolicy](networking.md#networkpolicy)); ingress rules are stored and not enforced |
 | `discovery.k8s.io/v1` | EndpointSlice | | get, list | Read-only. Computed on read from Services and their pods |
-| `metrics.k8s.io/v1beta1` | NodeMetrics, PodMetrics | | get, list | Kubelet samples of every running pod, kept 30 s |
+| `metrics.k8s.io/v1beta1` | NodeMetrics, PodMetrics | | get, list | [CPU and memory samples](architecture/wasm-runtime.md#cpu-usage) tied to the running Pod UID, retained for 30 seconds |
 | `rbac.authorization.k8s.io/v1` | Role, RoleBinding | | get, list, watch, create, update, patch, delete | Namespaced. RoleBinding subjects are ServiceAccounts. The Role reference is immutable. Writes require the administrator. |
 | `authentication.k8s.io/v1` | SelfSubjectReview | | create | Current username, UID and groups |
 | `authorization.k8s.io/v1` | SelfSubjectAccessReview, SelfSubjectRulesReview | | create | Check an operation or list rules in a namespace |

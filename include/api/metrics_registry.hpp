@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace kube32::storage { class Store; }
 
 namespace kube32::api {
 
@@ -27,6 +30,7 @@ struct ContainerUsage {
 
 struct NodeUsageSample {
     std::string node;
+    std::string uid;
     bool has_cpu{false};
     uint64_t cpu_nanocores{0};
     bool has_memory{false};
@@ -40,6 +44,11 @@ struct PodUsageSample {
     std::string namespace_name;
     std::string name;
     std::string node;
+    std::string uid;
+    // Older kubelets report names only. Keep their kubectl top output,
+    // but never use an unverified sample to scale a replacement Pod.
+    uint32_t restart_count{0};
+    bool verified{false};
     std::vector<ContainerUsage> containers;
     uint64_t window_ms{0};
     uint64_t sample_unix_ms{0};
@@ -52,8 +61,12 @@ public:
 
     // Kubelet push body:
     // {"node":"n","window_ms":5000,"timestamp":"...","usage":{"cpu_nanocores":N,"memory_bytes":N},
-    //  "pods":[{"namespace":"ns","name":"p","containers":[{"name":"c","cpu_nanocores":N,"memory_bytes":N}]}]}
-    bool ingest(const std::string& json, std::string& err);
+    //  "pods":[{"namespace":"ns","name":"p","uid":"...","restartCount":0,"window_ms":5000,
+    //           "containers":[{"name":"c","cpu_nanocores":N,"memory_bytes":N}]}]}
+    bool ingest(const std::string& json, std::string& err, std::string_view target = {}, storage::Store* store = nullptr);
+
+    static bool current(storage::Store& store, const NodeUsageSample& sample);
+    static bool current(storage::Store& store, const PodUsageSample& sample);
 
     bool node(const std::string& name, NodeUsageSample& out) const;
     std::vector<NodeUsageSample> nodes() const;

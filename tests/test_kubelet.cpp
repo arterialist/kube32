@@ -9,6 +9,7 @@
 #include <cassert>
 #include "osal/system.hpp"
 #include "api/version_info.hpp"
+#include "api/metrics_registry.hpp"
 #include <thread>
 
 using namespace kube32::kubelet;
@@ -19,6 +20,11 @@ public:
     bool registered{false};
     bool node_patched{false};
     std::string last_node_patch;
+    std::string metrics_sample;
+    bool push_metrics(const std::string&, std::string_view sample) override {
+        metrics_sample.assign(sample);
+        return true;
+    }
     std::vector<std::pair<KubePod, std::string>> mock_pods;
     std::string last_pod_status_patch;
     int rejected_status_writes{0};
@@ -572,6 +578,71 @@ public:
     }
 };
 
+void test_metrics_full_node() {
+    struct Meter final : MetricsProvider {
+        uint64_t busy{100}, wall{1000};
+        bool sample_node(NodeResourceSample& out) override {
+            out.has_cpu = true;
+            out.cpu_busy_us = busy;
+            out.cpu_wall_us = wall;
+            return true;
+        }
+        bool sample_pod(const std::string&, kube32::runtime::Runtime&, PodResourceSample& out) override {
+            out.has_cpu = out.has_memory = true;
+            out.cpu_busy_us = busy;
+            out.memory_bytes = 16000;
+            return true;
+        }
+    };
+    KubeletConfig cfg;
+    cfg.node_name = "full";
+    MockControlledRuntime rt;
+    auto client = std::make_unique<MockKubeClient>();
+    auto* c = client.get();
+    for (unsigned i = 0; i < cfg.max_pods; ++i) {
+        const auto index = std::to_string(i);
+        const auto manifest = R"({"metadata":{"name":"sample-)" + index + R"(","uid":"uid-)" + index +
+            R"(","namespace":"default"},"spec":{"nodeName":"full","containers":[{"name":"c","image":"wasm://sensor"}]}})";
+        c->mock_pods.emplace_back(parse_pod_manifest(manifest), manifest);
+    }
+    Kubelet k(cfg, rt, std::move(client));
+    auto meter = std::make_unique<Meter>();
+    auto* clock = meter.get();
+    k.set_metrics_provider(std::move(meter));
+    k.sync_assigned_pods();
+    assert(rt.deploy_count == 64);
+    kube32::api::MetricsRegistry registry;
+    kube32::api::PodUsageSample p;
+    kube32::api::NodeUsageSample n;
+    std::string err;
+    auto report = [&] {
+        c->metrics_sample.clear();
+        k.push_metrics_sample();
+        assert(c->metrics_sample.size() > 1536);
+        assert(registry.ingest(c->metrics_sample, err));
+        assert(registry.node("full", n) && registry.pods("").size() == cfg.max_pods);
+        assert(registry.pod("default", "sample-63", p) && p.verified && p.uid == "uid-63");
+        assert(p.containers.size() == 1 && p.containers[0].memory_bytes == 16000);
+    };
+    report();
+    assert(!n.has_cpu && !p.containers[0].has_cpu);
+    kube32::osal::Thread::sleep_ms(5);
+    clock->wall += 120000000000ULL;
+    clock->busy += 60000000000ULL;
+    report();
+    assert(n.has_cpu && n.cpu_nanocores == 500000000);
+    assert(p.containers[0].has_cpu && p.window_ms > 0 && p.window_ms < n.window_ms);
+    // Counter resets are missing data until a new baseline is available.
+    clock->wall += 5000000;
+    clock->busy = 10;
+    report();
+    assert(!n.has_cpu && !p.containers[0].has_cpu);
+    c->mock_pods.clear();
+    k.sync_assigned_pods();
+    k.push_metrics_sample();
+    assert(registry.ingest(c->metrics_sample, err) && registry.pods("").empty());
+}
+
 void test_kubelet_capability_admission_rejection() {
     kube32::hal::CapabilityFirewall::instance().reset();
 
@@ -1025,6 +1096,7 @@ int main() {
     test_kubelet_restart_history_after_node_restart();
     test_kubelet_max_pods();
     test_kubelet_cpu_admission();
+    test_metrics_full_node();
     test_kubelet_releases_stale_before_admission();
     test_kubelet_starts_per_sync();
     test_kubelet_thread_lifecycle();

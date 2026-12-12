@@ -1901,21 +1901,57 @@ void Kubelet::ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& r
     }
 }
 
-static void append_uint(mem::FixedText& out, uint64_t v) {
+namespace {
+// The common case stays on the heartbeat stack. If a longer roster needs
+// more space, retain the bytes already written and grow a single request.
+// A second push would tell older control planes to forget the first batch.
+class MetricsText {
+public:
+    void append(const char* s, size_t len) {
+        if (overflow_.empty() && len <= sizeof(local_) - size_) {
+            std::memcpy(local_ + size_, s, len);
+            size_ += len;
+            return;
+        }
+        if (overflow_.empty()) {
+            overflow_.reserve(std::max(2 * sizeof(local_), estimate_));
+            overflow_.append(local_, size_);
+        }
+        overflow_.append(s, len);
+    }
+    void operator+=(std::string_view s) { append(s.data(), s.size()); }
+    void reserve_pods(size_t count) { estimate_ = size_ + 220 * count; }
+    std::string_view view() const {
+        return overflow_.empty() ? std::string_view(local_, size_) : std::string_view(overflow_);
+    }
+private:
+    char local_[1536];
+    size_t size_{0}, estimate_{0};
+    std::string overflow_;
+};
+
+void append_uint(MetricsText& out, uint64_t v) {
     char buf[24];
     out.append(buf, static_cast<size_t>(std::to_chars(buf, buf + sizeof(buf), v).ptr - buf));
 }
 
-// The sample is written on this thread's stack: nothing is taken from the
-// heap. Room for about ten pods; a larger sample is not sent.
+// Keep integer precision on the usual path. A very long interval (a
+// disconnected board) can overflow even a 64-bit intermediate product.
+uint64_t cpu_rate(uint64_t busy, uint64_t elapsed) {
+    constexpr uint64_t nano = 1000000000;
+    if (busy <= UINT64_MAX / nano) return busy * nano / elapsed;
+    const auto rate = static_cast<double>(busy) * nano / elapsed;
+    return rate >= static_cast<double>(INT64_MAX) ? INT64_MAX : static_cast<uint64_t>(rate);
+}
+} // namespace
+
 void Kubelet::push_metrics_sample() {
     if (!metrics_) return;
     NodeResourceSample node;
     bool have_node = metrics_->sample_node(node);
     const uint64_t wall_now_us = osal::Thread::get_time_us();
 
-    char body_buf[1536];
-    mem::FixedText body(body_buf);
+    MetricsText body;
     body += "{\"node\":\"";
     body += config_.node_name;
     body += "\"";
@@ -1932,16 +1968,17 @@ void Kubelet::push_metrics_sample() {
     bool have_cpu = false;
     uint64_t nanocores = 0;
     if (have_node) {
-        if (node.has_cpu && has_node_sample_ && last_node_sample_.has_cpu && node.cpu_wall_us > last_node_sample_.cpu_wall_us) {
+        if (node.has_cpu && has_node_sample_ && last_node_sample_.has_cpu && node.cpu_wall_us > last_node_sample_.cpu_wall_us &&
+            node.cpu_busy_us >= last_node_sample_.cpu_busy_us) {
             uint64_t dbusy = node.cpu_busy_us - last_node_sample_.cpu_busy_us;
             uint64_t dwall = node.cpu_wall_us - last_node_sample_.cpu_wall_us;
-            nanocores = (dbusy * 1000000000ULL) / dwall;
+            nanocores = cpu_rate(dbusy, dwall);
             have_cpu = true;
             window_ms = dwall / 1000ULL;
         }
         last_node_sample_ = node;
         has_node_sample_ = true;
-    }
+    } else has_node_sample_ = false;
     if (window_ms == 0) window_ms = (last_heartbeat_ms_ > 0) ? (osal::System::get_uptime_ms() - last_heartbeat_ms_) : 0;
     body += ",\"window_ms\":";
     append_uint(body, window_ms);
@@ -1961,27 +1998,41 @@ void Kubelet::push_metrics_sample() {
     bool first = true;
     {
         osal::LockGuard guard(state_mutex_);
+        body.reserve_pods(active_pods_.size());
         for (auto& kv : active_pods_) {
             LocalPodRecord& rec = kv.second;
             PodResourceSample ps;
-            if (!metrics_->sample_pod(kv.first, runtime_, ps)) continue;
+            if (rec.execution_phase != PodExecutionPhase::Running || !metrics_->sample_pod(kv.first, runtime_, ps)) {
+                rec.has_cpu_sample = false;
+                continue;
+            }
             if (!first) body += ",";
             first = false;
             body += "{\"namespace\":\"";
             body += rec.namespace_name;
             body += "\",\"name\":\"";
             body += rec.name;
-            body += "\",\"containers\":[{\"name\":\"";
-            body += rec.container_name.empty() ? rec.name : rec.container_name;
-            body += "\"";
-            if (ps.has_cpu && rec.has_cpu_sample && wall_now_us > rec.last_cpu_wall_us) {
-                uint64_t dbusy = ps.cpu_busy_us >= rec.last_cpu_busy_us ? ps.cpu_busy_us - rec.last_cpu_busy_us : 0;
-                uint64_t dwall = wall_now_us - rec.last_cpu_wall_us;
-                body += ",\"cpu_nanocores\":";
-                append_uint(body, (dbusy * 1000000000ULL) / dwall);
+            body += "\",\"uid\":\"";
+            body += rec.uid;
+            body += "\",\"restartCount\":";
+            append_uint(body, rec.restart_count);
+            const auto elapsed = wall_now_us > rec.last_cpu_wall_us ? wall_now_us - rec.last_cpu_wall_us : 0;
+            const bool measured = ps.has_cpu && rec.has_cpu_sample && elapsed >= 1000 && ps.cpu_busy_us >= rec.last_cpu_busy_us;
+            if (measured) {
+                body += ",\"window_ms\":";
+                append_uint(body, elapsed / 1000);
             }
+            body += ",\"containers\":[{\"name\":\"";
+            const auto& container = rec.container_name.empty() ? rec.name : rec.container_name;
+            if (container.find_first_of("\"\\\r\n\t") == std::string::npos) body += container;
+            else body += json_escape(container);
+            body += "\"";
+            if (measured) {
+                body += ",\"cpu_nanocores\":";
+                append_uint(body, cpu_rate(ps.cpu_busy_us - rec.last_cpu_busy_us, elapsed));
+            }
+            rec.has_cpu_sample = ps.has_cpu;
             if (ps.has_cpu) {
-                rec.has_cpu_sample = true;
                 rec.last_cpu_busy_us = ps.cpu_busy_us;
                 rec.last_cpu_wall_us = wall_now_us;
             }
@@ -1993,12 +2044,6 @@ void Kubelet::push_metrics_sample() {
         }
     }
     body += "]}";
-    if (body.overflowed()) {
-        static bool logged = false;
-        if (!logged) std::printf("[KUBELET] metrics sample over %zu bytes, not sent\n", sizeof(body_buf));
-        logged = true;
-        return;
-    }
     api_client_->push_metrics(config_.node_name, body.view());
 }
 

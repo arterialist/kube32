@@ -875,6 +875,28 @@ class HealthProbes(Simulator):
 
 
 class Operations(Simulator):
+    def test_top_full_roster(self):
+        count = 16  # well beyond the old 1536-byte push
+        self.kubectl("create", "deployment", "readers", "--image=embedded/echo:v1", f"--replicas={count}")
+        self.kubectl("rollout", "status", "deployment/readers", "--timeout=40s")
+        pods = json.loads(self.kubectl("get", "pods", "-l", "app=readers", "-o", "json"))["items"]
+        expected = {p["metadata"]["name"]: p["metadata"]["uid"] for p in pods}
+        self.assertEqual(len(expected), count)
+        path = "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods"
+        deadline = time.monotonic() + 30
+        while True:
+            items = json.loads(self.kubectl("get", "--raw", path))["items"]
+            actual = {p["metadata"]["name"]: p["metadata"].get("uid") for p in items}
+            if actual == expected and all("cpu" in p["containers"][0]["usage"] for p in items):
+                break
+            if time.monotonic() >= deadline:
+                self.fail(f"Missing or stale samples for {expected.keys() - actual.keys()}: {items[:2]}")
+            time.sleep(0.5)
+        rows = self.kubectl("top", "pods", "-l", "app=readers", "--no-headers").splitlines()
+        self.assertEqual({r.split()[0] for r in rows}, set(expected))
+        self.assertTrue(all("<unknown>" not in r for r in rows))
+        self.assertIn("esp32-node-01", self.kubectl("top", "nodes"))
+
     def test_pin_reservation_survives_restart(self):
         self.kubectl("wait", "--for=condition=Ready", "node/esp32-node-01", "--timeout=20s")
 

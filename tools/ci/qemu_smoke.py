@@ -1098,6 +1098,13 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
         if request("/tls", pod=name).get("requests") != 1:
             raise RuntimeError("TLS-joined worker did not serve its Wasm Pod")
         uid = call(PODS + "/" + name, admin)["metadata"]["uid"]
+
+        def measured():
+            items = call("/apis/metrics.k8s.io/v1beta1/namespaces/default/pods", admin)["items"]
+            return any(p["metadata"].get("uid") == uid and p["containers"][0]["name"] == "echo" and
+                       {"cpu", "memory"} <= p["containers"][0]["usage"].keys() for p in items)
+
+        wait_for("a matching C3 Pod UID, CPU and memory sample over HTTPS", measured, control, worker, timeout=120)
         monitor = work / "network.qmp"
         worker_link(monitor, False)
         try:
