@@ -581,7 +581,13 @@ int main() {
     assert(http("DELETE", "/apis/kube32.io/v1/firmware").status == 409);
     g_max_alloc = 0;
     g_track = true;
-    const bool complete = run_until(cp, nodes, reboots, 60000, [&] { return rollout_status(*cp.store, "phase") == "Complete"; });
+    // Registration carries the firmware annotations. A later tick drains
+    // queued Events after the kubelet sees the registration succeed.
+    const bool complete = run_until(cp, nodes, reboots, 60000, [&] {
+        if (rollout_status(*cp.store, "phase") != "Complete") return false;
+        for (Node* n : nodes) if (!has_event(*cp.store, "FirmwareUpdated", n->name)) return false;
+        return has_event(*cp.store, "FirmwareRolloutComplete", "firmware");
+    });
     g_track = false;
     if (!complete) {
         std::cout << "rollout: " << rollout_status(*cp.store, "phase") << " " << rollout_status(*cp.store, "message") << std::endl;
@@ -630,7 +636,9 @@ int main() {
         osal::Thread::sleep_ms(150);
         n.slots->reboot();
     };
-    const bool failed = run_until(cp, nodes, reboots, 30000, [&] { return rollout_status(*cp.store, "phase") == "Failed"; }, crash_v3);
+    const bool failed = run_until(cp, nodes, reboots, 30000, [&] {
+        return rollout_status(*cp.store, "phase") == "Failed" && has_event(*cp.store, "FirmwareRolledBack", "w1");
+    }, crash_v3);
     assert(failed);
     // w1 is back on v2, says so, and the rollout went no further
     assert((reboots == std::vector<std::string>{"w1", "w1"}));
