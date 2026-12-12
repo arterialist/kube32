@@ -231,7 +231,9 @@ private:
 
     bool allocate_generic_gpios(uint32_t count, DeviceGrant& grant, const std::string& pod_id, std::vector<uint32_t>& out_claimed, std::string& out_error);
     bool allocate_generic_i2c(uint32_t count, DeviceGrant& grant, const std::string& pod_id, std::vector<uint32_t>& out_claimed, std::string& out_error);
-    bool allocate_generic_adc(uint32_t count, DeviceGrant& grant, const std::string& pod_id, std::vector<uint32_t>& out_claimed, std::string& out_error);
+    bool reserve_adc_pad(uint32_t ch, const std::string& pod_id, std::vector<uint32_t>& pins, std::string& error);
+    bool allocate_generic_adc(uint32_t count, DeviceGrant& grant, const std::string& pod_id,
+                              std::vector<uint32_t>& channels, std::vector<uint32_t>& pins, std::string& out_error);
     bool allocate_generic_uart(uint32_t count, DeviceGrant& grant, const std::string& pod_id, std::vector<uint32_t>& out_claimed, std::string& out_error);
     // Claims `pin` for the pod as part of `what` ("I2C0 sda", "RMT TX"):
     // refused when the chip or the board reserves it (unless `also_allowed`

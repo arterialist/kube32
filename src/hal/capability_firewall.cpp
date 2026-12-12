@@ -224,7 +224,23 @@ bool CapabilityFirewall::allocate_generic_i2c(uint32_t count, DeviceGrant& grant
     return true;
 }
 
-bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant, const std::string& pod_id, std::vector<uint32_t>& out_claimed, std::string& out_error) {
+// A GPIO driver and an ADC driver cannot independently own the same pad.
+// Reserving a channel gives no digital GPIO permissions. A Pod explicitly
+// requesting both functions on the same pin may switch between them.
+bool CapabilityFirewall::reserve_adc_pad(uint32_t ch, const std::string& pod_id, std::vector<uint32_t>& pins,
+                                         std::string& error) {
+    const int pin = adc1_channel_gpio(ch);
+    if (pin < 0 || pin >= 64) {
+        error = "No GPIO for ADC1 channel " + std::to_string(ch);
+        return false;
+    }
+    if (gpio_owners_[pin] == pod_id) return true;
+    return claim_pin(pod_id, static_cast<uint32_t>(pin), "ADC1", 0, pins, error);
+}
+
+bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant, const std::string& pod_id,
+                                               std::vector<uint32_t>& out_claimed, std::vector<uint32_t>& pins,
+                                               std::string& out_error) {
     uint32_t allocated = 0;
     std::vector<uint32_t> claimed_channels;
 
@@ -232,6 +248,8 @@ bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant
     for (uint32_t ch = 0; ch < KUBE32_ADC1_CHANNELS && allocated < count; ++ch) {
         if ((claimable & (1U << ch)) == 0) continue;
         if (!adc1_owners_[ch].empty()) continue;
+        const int pin = adc1_channel_gpio(ch);
+        if (pin < 0 || pin >= 64 || !gpio_owners_[pin].empty()) continue;
         claimed_channels.push_back(ch);
         allocated++;
     }
@@ -242,6 +260,7 @@ bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant
     }
 
     for (uint32_t ch : claimed_channels) {
+        if (!reserve_adc_pad(ch, pod_id, pins, out_error)) return false;
         grant.adc1_channel_mask |= (1U << ch);
         adc1_owners_[ch] = pod_id;
         allocated_adc1_mask_ |= (1U << ch);
@@ -624,6 +643,10 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                             out_error = "Hardware Collision: ADC1 channel " + std::to_string(ch) + " claimed by " + adc1_owners_[ch];
                             return false;
                         }
+                        if (!reserve_adc_pad(ch, pod_id, claimed_gpios, out_error)) {
+                            cleanup_claimed();
+                            return false;
+                        }
                         grant.adc1_channel_mask |= (1U << ch);
                         adc1_owners_[ch] = pod_id;
                         allocated_adc1_mask_ |= (1U << ch);
@@ -865,11 +888,12 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
         cleanup_claimed();
         return false;
     }
-    if (generic_gpio_count > 0 && !allocate_generic_gpios(generic_gpio_count, grant, pod_id, claimed_gpios, out_error)) {
+    // Allocate ADC-capable pads before less constrained digital pins.
+    if (generic_adc_count > 0 && !allocate_generic_adc(generic_adc_count, grant, pod_id, claimed_adcs, claimed_gpios, out_error)) {
         cleanup_claimed();
         return false;
     }
-    if (generic_adc_count > 0 && !allocate_generic_adc(generic_adc_count, grant, pod_id, claimed_adcs, out_error)) {
+    if (generic_gpio_count > 0 && !allocate_generic_gpios(generic_gpio_count, grant, pod_id, claimed_gpios, out_error)) {
         cleanup_claimed();
         return false;
     }
@@ -975,7 +999,8 @@ bool CapabilityFirewall::grant_capabilities_locked(const std::string& pod_id, co
     for (uint32_t ch = 0; ch < 16; ++ch) {
         if ((grant.adc1_channel_mask & (1U << ch)) != 0) {
             if (ch >= KUBE32_ADC1_CHANNELS || (claimable_adc1_mask_locked() & (1U << ch)) == 0 ||
-                (!adc1_owners_[ch].empty() && adc1_owners_[ch] != pod_id)) {
+                (!adc1_owners_[ch].empty() && adc1_owners_[ch] != pod_id) ||
+                !reserve_adc_pad(ch, pod_id, claimed_gpios, out_error)) {
                 for (uint32_t p : claimed_gpios) {
                     gpio_owners_[p].clear();
                     allocated_gpio_mask_ &= ~(1ULL << p);

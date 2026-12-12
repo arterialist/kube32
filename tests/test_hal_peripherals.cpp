@@ -353,9 +353,13 @@ void test_peripheral_collision_prevention() {
         assert(!fw.register_pod("pod-i2c-b", m_i2c_b, err));
         assert(err.find("Hardware Collision") != std::string::npos);
 
-        // ADC1 Collision
-        std::string m_adc_a = "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"esp32.io/adc1-channel-1\":\"1\"}}}]}}";
-        std::string m_adc_b = "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"esp32.io/adc1-channel-1\":\"1\"}}}]}}";
+        // GPIO 2, held by pod-a, is also the pad for ADC1 channel 1.
+        const auto same_pad = R"({"spec":{"containers":[{"resources":{"requests":{"esp32.io/adc1-channel-1":"1"}}}]}})";
+        assert(!fw.register_pod("pod-adc-a", same_pad, err));
+        assert(err.find("GPIO 2") != std::string::npos && err.find("pod-a") != std::string::npos);
+        // An independent channel remains available to one owner.
+        std::string m_adc_a = "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"esp32.io/adc1-channel-2\":\"1\"}}}]}}";
+        std::string m_adc_b = "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"esp32.io/adc1-channel-2\":\"1\"}}}]}}";
         assert(fw.register_pod("pod-adc-a", m_adc_a, err));
         err.clear();
         assert(!fw.register_pod("pod-adc-b", m_adc_b, err));

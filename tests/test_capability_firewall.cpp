@@ -189,6 +189,40 @@ void test_collision_prevention() {
     std::cout << "[PASS] test_collision_prevention" << std::endl;
 }
 
+void test_adc_pad_ownership() {
+    auto& fw = CapabilityFirewall::instance();
+    fw.reset();
+    const auto digital = R"({"spec":{"containers":[{"resources":{"requests":{"esp.io/gpio-1":"1"}}}]}})";
+    const auto analog = R"({"spec":{"containers":[{"resources":{"requests":{"esp32.io/adc1-channel-0":"1"}}}]}})";
+    const auto pool = R"({"spec":{"containers":[{"resources":{"requests":{"esp.io/adc":"1","esp.io/gpio":"1"}}}]}})";
+    std::string error;
+    assert(fw.register_pod("analog", analog, error));
+    assert(fw.check_permission("analog", PeripheralType::ADC1, 0, AccessMode::Read));
+    assert(!fw.check_permission("analog", PeripheralType::GPIO, 1, AccessMode::Read));
+    assert(!fw.register_pod("digital", digital, error));
+    assert(fw.get_allocated_gpio_mask() == 2);
+    fw.unregister_pod("analog");
+    assert(fw.register_pod("digital", digital, error));
+    assert(!fw.register_pod("analog", analog, error));
+    assert(fw.get_allocated_adc1_mask() == 0);
+    assert(fw.register_pod("pool", pool, error));
+    assert(fw.get_allocated_adc1_mask() == 2);
+    assert(fw.get_allocated_gpio_mask() == 14);
+    fw.unregister_pod("pool");
+    fw.unregister_pod("digital");
+    assert(!fw.get_allocated_gpio_mask() && !fw.get_allocated_adc1_mask());
+    // Failure on a later resource must also return the analog pad.
+    assert(!fw.register_pod("bad", R"({"spec":{"containers":[{"resources":{"requests":{
+        "esp.io/adc1-channel-0":"1","esp.io/gpio-28":"1"}}}]}})", error));
+    assert(!fw.get_allocated_gpio_mask() && !fw.get_allocated_adc1_mask());
+    DeviceGrant grant;
+    grant.adc1_channel_mask = 1;
+    assert(fw.grant_capabilities("native", grant, error));
+    assert(!fw.register_pod("digital", digital, error));
+    fw.unregister_pod("native");
+    assert(!fw.get_allocated_gpio_mask() && !fw.get_allocated_adc1_mask());
+}
+
 void test_generic_resource_pools() {
     CapabilityFirewall& fw = CapabilityFirewall::instance();
     fw.reset();
@@ -286,6 +320,7 @@ int main() {
     test_specific_gpio_grant_and_firewall();
     test_reserved_pin_protection();
     test_collision_prevention();
+    test_adc_pad_ownership();
     test_generic_resource_pools();
     test_mock_hal_peripherals();
 
