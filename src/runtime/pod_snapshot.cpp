@@ -75,7 +75,7 @@ bool saved_global(const M3Global& g) { return g.isMutable && !g.imported; }
 // Writes through `out` and hashes, counting bytes
 struct Emitter {
     SnapshotWrite out;
-    osal::Sha256 sha;
+    osal::Sha256 sha{};
     size_t total{0};
     bool ok{true};
     bool put(const void* data, size_t len) {

@@ -13,6 +13,7 @@
 #include "hal/node_storage.hpp"
 #include "ipc/channel.hpp"
 #include "osal/sha256.hpp"
+#include "osal/system.hpp"
 #include "osal/thread.hpp"
 #include "runtime/pod_snapshot.hpp"
 #include "storage/store.hpp"
@@ -134,8 +135,11 @@ int main() {
         assert(call(*rt, "default/probe-a", "peek", {4}) == 1);
 
         std::string why;
+        // Direct test calls bypass the host's freeze gate. Bound the
+        // captured clock by the readings on either side of the freeze.
+        const auto before = call(*rt, "default/probe-a", "time");
         assert(host.freeze("default/probe-a", 1000, why) == 0 && host.is_frozen("default/probe-a"));
-        const int32_t t_frozen = call(*rt, "default/probe-a", "time");
+        const auto after = call(*rt, "default/probe-a", "time");
         // A frozen pod answers 503 and holds events
         c = k32test::call_pod("default/probe-a", "/count");
         assert(c.status == 503 && c.headers.find("Retry-After: 1") != std::string::npos);
@@ -153,18 +157,21 @@ int main() {
                   << h.sections << " sections, pod time " << h.pod_time_ms << " ms" << std::endl;
         assert(h.version == 1 && h.memory_pages == 2 && h.memory_bytes == 2 * 65536 && h.sections == 5);
         assert(std::memcmp(snap.data() + snap.size() - 32, sum.digest, 32) == 0);
-        assert(h.pod_time_ms >= static_cast<uint64_t>(t_frozen) && h.pod_time_ms <= static_cast<uint64_t>(t_frozen) + 50);
+        assert(h.pod_time_ms == sum.pod_time_ms);
+        assert(h.pod_time_ms >= static_cast<uint64_t>(before) && h.pod_time_ms <= static_cast<uint64_t>(after));
 
         // The move: the old pod goes, the new one restores 300 ms later
         assert(rt->terminate("default/probe-a"));
         osal::Thread::sleep_ms(300);
+        const auto restore_start = osal::System::get_uptime_ms();
         assert(restore(*rt, "default/probe-a", wasm, snap, 128 * 1024, 777).empty());
         assert(call(*rt, "default/probe-a", "check") == kAllState);
         assert(call(*rt, "default/probe-a", "peek", {16}) == 1);   // k32_restored ran once
         // The clock continues from the snapshot, the 300 ms gap not counted
         const int32_t t_restored = call(*rt, "default/probe-a", "time");
-        std::cout << "[clock] frozen at " << t_frozen << " ms, restored reads " << t_restored << " ms" << std::endl;
-        assert(t_restored >= static_cast<int32_t>(h.pod_time_ms) && t_restored < static_cast<int32_t>(h.pod_time_ms) + 250);
+        const auto elapsed = osal::System::get_uptime_ms() - restore_start;
+        std::cout << "[clock] frozen at " << h.pod_time_ms << " ms, restored reads " << t_restored << " ms" << std::endl;
+        assert(t_restored >= static_cast<int32_t>(h.pod_time_ms) && static_cast<uint64_t>(t_restored) <= h.pod_time_ms + elapsed);
         // The request count continues
         assert(count_of("default/probe-a") == "4");
         // The held events arrive after the restore, in order

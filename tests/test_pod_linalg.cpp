@@ -1029,6 +1029,7 @@ static void test_conv() {
         for (int with_bias = 0; with_bias < 2; with_bias++) {
             const std::vector<float> b = with_bias ? bias : std::vector<float>();
             conv_reference(s, w, ws, b, in, xs, want);
+            assert(want.size() == static_cast<size_t>(s.n) * (s.y1 - s.y0) * wo * s.cout);
             got.assign(want.size() + 1, 12345.0f);   // one float of margin, untouched
             conv3x3_i8(bytes_of(got), w.data(), bytes_of(ws), with_bias ? bytes_of(bias) : nullptr, in.data(), xs, s.cin, s.cout, s.h, s.w,
                        s.stride, s.up, s.n, s.y0, s.y1);

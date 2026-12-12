@@ -225,7 +225,10 @@ void test_k32c_wire_protocol_fuzzing() {
         for (size_t l : test_lens) {
             mgr.on_frame_received(trunc, l);
         }
-        // No delivered, no bad magic (len check happens before magic check)
+        // Five corrupt headers, three checksum errors and eight short frames.
+        assert(mgr.stats().frames_received.load() == initial_rx + 5 + 3 + 8);
+        assert(mgr.stats().frames_delivered.load() == initial_delivered);
+        assert(mgr.stats().bad_magic_errors.load() == initial_bad_magic + 5);
         std::cout << "        -> 8 truncated lengths safely discarded without segfault or memory leak.\n";
     }
 
@@ -301,7 +304,7 @@ void test_watchdog_and_yield_robustness() {
     std::atomic<bool> failed{false};
 
     for (int t = 0; t < THREAD_COUNT; ++t) {
-        workers.emplace_back([&, t]() {
+        workers.emplace_back([&]() {
             try {
                 for (int i = 0; i < ITERATIONS; ++i) {
                     System::feed_watchdog();

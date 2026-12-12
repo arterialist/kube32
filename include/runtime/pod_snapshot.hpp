@@ -126,7 +126,6 @@ private:
     uint32_t sections_left_{0};
     uint8_t* memory_{nullptr};
     std::vector<uint8_t> buf_;     // the current small section
-    uint8_t digest_[32];
     size_t total_{0};
     std::string why_;
     struct Hash;
