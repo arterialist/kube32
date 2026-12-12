@@ -208,6 +208,8 @@ void test_metrics_registry() {
     assert(nj.find("\"memory\":\"176Ki\"") != std::string::npos);
     assert(nj.find("\"cpu\"") == std::string::npos);          // never a fabricated zero
     assert(nj.find("\"window\":\"5.000s\"") != std::string::npos);
+    n.window_ms = UINT64_MAX;
+    assert(api::MetricsRegistry::node_metrics_json(n).find("\"window\":\"18446744073709551.615s\",") != std::string::npos);
     api::PodUsageSample p;
     assert(reg.pod("default", "p", p));
     std::string pj = api::MetricsRegistry::pod_metrics_json(p);

@@ -260,7 +260,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     d_m3MaxNativeStack=98304
     d_m3NativeStackMargin=6144
 )
-target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format -Wno-missing-field-initializers)
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-missing-field-initializers)
 
 # Keep control-plane code small even on targets built with -O2.
 set(KUBE32_SIZE_SRCS ${KUBE32_APP_SRCS})

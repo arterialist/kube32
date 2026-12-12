@@ -129,7 +129,7 @@ static void append_usage(std::string& out, bool has_cpu, uint64_t cpu, bool has_
 }
 
 static std::string window_field(uint64_t window_ms) {
-    char buf[32];
+    char buf[40];
     snprintf(buf, sizeof(buf), "\"window\":\"%llu.%03us\"", static_cast<unsigned long long>(window_ms / 1000ULL),
              static_cast<unsigned>(window_ms % 1000ULL));
     return buf;

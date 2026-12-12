@@ -317,9 +317,10 @@ bool HttpServer::start() {
         w->scratch.resize(kWorkerScratchBytes);
         w->thread = std::make_unique<osal::Thread>();
         osal::Thread::Config cfg;
-        static char names[8][16];
-        snprintf(names[i % 8], sizeof(names[0]), "%.9s_w%u", options_.name, i);
-        cfg.name = names[i % 8];
+        // Thread::start copies the name before returning.
+        char name[24];
+        snprintf(name, sizeof(name), "%.9s_w%u", options_.name, static_cast<unsigned>(i));
+        cfg.name = name;
         cfg.stack_size = options_.worker_stack_bytes;
         cfg.priority = options_.worker_priority;
         cfg.core_affinity = options_.worker_core_affinity;

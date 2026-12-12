@@ -66,8 +66,8 @@ bool fail(std::string& why, std::initializer_list<std::string_view> parts) {
 
 // "<field>[<i>]"
 std::string item(const std::string& field, size_t i) {
-    char n[12];
-    std::snprintf(n, sizeof n, "[%u]", static_cast<unsigned>(i));
+    char n[24];
+    std::snprintf(n, sizeof n, "[%zu]", i);
     return field + n;
 }
 
@@ -310,7 +310,8 @@ bool parse_cidr(std::string_view text, uint32_t& net, uint32_t& mask) {
 
 std::string format_ipv4(uint32_t addr) {
     char buf[16];
-    std::snprintf(buf, sizeof buf, "%u.%u.%u.%u", (addr >> 24) & 255, (addr >> 16) & 255, (addr >> 8) & 255, addr & 255);
+    const auto ip = static_cast<unsigned>(addr);
+    std::snprintf(buf, sizeof buf, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
     return buf;
 }
 

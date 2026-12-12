@@ -2,6 +2,7 @@
 #include "models/device.hpp"
 #include "osal/thread.hpp"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <cctype>
@@ -158,8 +159,8 @@ bool TableSerializer::write_pod_row(ChunkedStreamWriter& writer, const models::K
     if (!writer.write("\",\"")) return false;
 
     // 1: READY
-    char ready_buf[16];
-    snprintf(ready_buf, sizeof(ready_buf), "%u/%u", pod.ready_containers, pod.total_containers);
+    char ready_buf[22];
+    snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, pod.ready_containers, pod.total_containers);
     if (!writer.write(ready_buf)) return false;
     if (!writer.write("\",\"")) return false;
 
@@ -169,7 +170,7 @@ bool TableSerializer::write_pod_row(ChunkedStreamWriter& writer, const models::K
 
     // 3: RESTARTS
     char restart_buf[16];
-    snprintf(restart_buf, sizeof(restart_buf), "%u", pod.restart_count);
+    snprintf(restart_buf, sizeof(restart_buf), "%" PRIu32, pod.restart_count);
     if (!writer.write(restart_buf)) return false;
     if (!writer.write("\",\"")) return false;
 
@@ -204,20 +205,20 @@ bool TableSerializer::write_deployment_row(ChunkedStreamWriter& writer, const mo
     if (!writer.write("\",\"")) return false;
 
     // 1: READY
-    char ready_buf[16];
-    snprintf(ready_buf, sizeof(ready_buf), "%u/%u", deploy.ready_replicas, deploy.replicas);
+    char ready_buf[22];
+    snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, deploy.ready_replicas, deploy.replicas);
     if (!writer.write(ready_buf)) return false;
     if (!writer.write("\",\"")) return false;
 
     // 2: UP-TO-DATE
     char uptodate_buf[16];
-    snprintf(uptodate_buf, sizeof(uptodate_buf), "%u", deploy.updated_replicas);
+    snprintf(uptodate_buf, sizeof(uptodate_buf), "%" PRIu32, deploy.updated_replicas);
     if (!writer.write(uptodate_buf)) return false;
     if (!writer.write("\",\"")) return false;
 
     // 3: AVAILABLE
     char avail_buf[16];
-    snprintf(avail_buf, sizeof(avail_buf), "%u", deploy.available_replicas);
+    snprintf(avail_buf, sizeof(avail_buf), "%" PRIu32, deploy.available_replicas);
     if (!writer.write(avail_buf)) return false;
     if (!writer.write("\",\"")) return false;
 
@@ -451,8 +452,8 @@ std::string TableSerializer::build_pods_table_json(const std::vector<std::string
         models::KubePod pod = models::parse_pod_manifest(pod_jsons[i]);
         char age_buf[16];
         format_age(pod.age_seconds, age_buf, sizeof(age_buf));
-        char ready_buf[16];
-        snprintf(ready_buf, sizeof(ready_buf), "%u/%u", pod.ready_containers, pod.total_containers);
+        char ready_buf[22];
+        snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, pod.ready_containers, pod.total_containers);
         clean += "{\"cells\":[\"" + pod.name + "\",\"" + ready_buf + "\",\"" +
                  pod.status + "\",\"" + std::to_string(pod.restart_count) + "\",\"" +
                  age_buf + "\",\"" + (pod.ip.empty() ? "<none>" : pod.ip) + "\",\"" +
@@ -481,8 +482,8 @@ std::string TableSerializer::build_deployments_table_json(const std::vector<std:
         models::KubeDeployment deploy = models::parse_deployment_manifest(deployment_jsons[i]);
         char age_buf[16];
         format_age(deploy.age_seconds, age_buf, sizeof(age_buf));
-        char ready_buf[16];
-        snprintf(ready_buf, sizeof(ready_buf), "%u/%u", deploy.ready_replicas, deploy.replicas);
+        char ready_buf[22];
+        snprintf(ready_buf, sizeof(ready_buf), "%" PRIu32 "/%" PRIu32, deploy.ready_replicas, deploy.replicas);
         clean += "{\"cells\":[\"" + deploy.name + "\",\"" + ready_buf + "\",\"" +
                  std::to_string(deploy.updated_replicas) + "\",\"" +
                  std::to_string(deploy.available_replicas) + "\",\"" +
