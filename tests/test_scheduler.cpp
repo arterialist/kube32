@@ -4,6 +4,7 @@
 #include "runtime/wasm_runtime.hpp"
 #include "storage/store.hpp"
 #include "models/kube_models.hpp"
+#include "models/resources.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
 
@@ -44,8 +45,50 @@ void test_quantity_parser() {
     assert(parse_quantity("64K") == 0);
     assert(parse_quantity("240ki") == 0);
     assert(parse_quantity("-1Ki") == 0);
+    assert(parse_quantity("0.0000000001") == 1);
+    assert(parse_quantity("1000000000.1") == 1000000001);
+    assert(parse_quantity("1.000000000000001Ki") == 1025);
+    assert(parse_quantity(".0009765625Ki") == 1);
+    assert(parse_quantity("1.75Ei") == (7ULL << 58));
+    assert(parse_quantity("1E") == 1000000000000000000ULL);
+    assert(parse_quantity("18446744073709551614.1") == UINT64_MAX);
+    assert(parse_quantity("18446744073709551616") == UINT64_MAX);
+    assert(parse_quantity("1e-9999999999") == 1);
+    assert(parse_quantity("2e+9999999999") == UINT64_MAX);
+    assert(parse_quantity("0e+9999999999") == 0);
+    assert(parse_quantity("1e+") == 0);
+    assert(parse_quantity("1.0.2") == 0);
+    assert(parse_quantity("0.1Mi") == 104858);
 
     std::cout << "[PASS] test_quantity_parser" << std::endl;
+}
+
+void test_memory_defaults() {
+    using namespace kube32::models;
+    const std::string mixed = R"({"spec":{"containers":[{"name":"c","resources":{
+        "requests":{"esp.io/gpio":1},"limits":{"memory":98304,"esp.io/psram":"128Ki"}}}]}})";
+    auto request = extract_pod_resource_requests(mixed);
+    assert(request.memory_bytes == 96 * 1024 && request.psram_bytes == 128 * 1024);
+    auto pod = parse_pod_manifest(mixed);
+    assert(pod.memory_limit_bytes == request.memory_bytes && pod.memory_request_bytes == request.memory_bytes);
+    assert(pod.psram_request_bytes == request.psram_bytes && pod.gpio_request == 1);
+    JsonValue original;
+    std::string err;
+    assert(parse_json(mixed, original, err));
+    const auto& container = original.get("spec")->get("containers")->arr_val[0];
+    assert(linear_memory_budget(container_memory(container)) == 128 * 1024);
+    const auto small = R"({"spec":{"containers":[{"resources":{
+        "requests":{"memory":"6Ki","esp32.io/psram":"8Ki"},"limits":{"memory":"12Ki"}}}]}})";
+    request = extract_pod_resource_requests(small);
+    assert(request.memory_bytes == 6144 && request.psram_bytes == 8192);
+    pod = parse_pod_manifest(small);
+    assert(pod.memory_request_set && pod.memory_request_bytes == 6144 && pod.memory_limit_bytes == 12288);
+    assert(parse_json(small, original, err));
+    assert(linear_memory_budget(container_memory(original.get("spec")->get("containers")->arr_val[0])) == 12288);
+    const auto node = extract_node_allocatable(R"({"status":{"allocatable":{"memory":8192,"esp.io/psram":4096}}})");
+    assert(node.memory_bytes == 8192 && node.psram_bytes == 4096);
+    const auto huge = R"({"spec":{"containers":[{"resources":{"requests":{"memory":"100Ei"}}}],"overhead":{"memory":"1Ki"}}})";
+    assert(extract_pod_resource_requests(huge).memory_bytes == UINT64_MAX);
 }
 
 void test_predicates() {
@@ -579,6 +622,7 @@ int main() {
     std::cout << "=== Running Kube32 Autonomous Scheduler Unit Tests ===" << std::endl;
     test_pod_count_limit();
     test_quantity_parser();
+    test_memory_defaults();
     test_predicates();
     test_scheduler_atomic_binding();
     test_deleted_node_reconciliation();

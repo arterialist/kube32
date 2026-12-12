@@ -213,6 +213,9 @@ def exercise(control, worker, cp):
     labels = {"app": "distributed"}
     template["metadata"]["labels"] = labels
     del template["spec"]["affinity"]
+    # Default a missing memory request from a numeric limit. Reserving
+    # the default 64 KiB plus overhead can strand a small C3.
+    template["spec"]["containers"][0]["resources"] = {"requests": {}, "limits": {"memory": 32768}}
     template["spec"]["topologySpreadConstraints"] = [
         {"maxSkew": 1, "minDomains": 2, "topologyKey": "kubernetes.io/hostname",
          "nodeTaintsPolicy": "Honor", "whenUnsatisfiable": "DoNotSchedule",
@@ -245,6 +248,21 @@ def exercise(control, worker, cp):
     wait_for("two Ready replicas on separate boards", distributed, control, worker)
     request(DEPLOYMENTS + "/distributed", "DELETE")
     wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
+
+    # A PSRAM limit remains a placement requirement when another key
+    # appears in requests. The C3 advertises no external RAM.
+    limited = request(PODS, "POST", {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "limited"},
+        "spec": {"nodeSelector": {"kubernetes.io/arch": "riscv32"},
+                 "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                 "resources": {"requests": {"memory": "8Ki"},
+                                               "limits": {"esp.io/psram": 8192}}}]},
+    })
+    if limited["spec"].get("nodeName") or not any(
+        "Insufficient esp32.io/psram" in c.get("message", "") for c in limited["status"]["conditions"]
+    ):
+        raise RuntimeError(f"PSRAM requirement was lost on the C3: {limited['status']}")
+    request(PODS + "/limited", "DELETE")
 
 
 def serve_local(control, node):

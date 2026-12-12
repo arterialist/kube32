@@ -93,6 +93,7 @@ set(KUBE32_APP_SRCS
     models/json_patch.cpp
     models/label_selector.cpp
     models/placement.cpp
+    models/resources.cpp
     models/tolerations.cpp
     models/device.cpp
     models/migration.cpp

@@ -1,4 +1,5 @@
 #include "kubelet/kubelet.hpp"
+#include "models/resources.hpp"
 #include "kubelet/pod_env.hpp"
 #include <cstdlib>
 #include <new>
@@ -1053,10 +1054,9 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     // the sandbox size on PSRAM nodes; otherwise limits.memory, then
     // requests.memory, then one 64 KiB page. A budget below one page caps the
     // pod's first page at that size (ContainerConfig::memory_limit_bytes).
-    uint64_t mem = pod.memory_limit_bytes > 0 ? pod.memory_limit_bytes
-                 : (pod.memory_request_set ? pod.memory_request_bytes : 64 * 1024);
-    if (pod.psram_request_bytes > mem) mem = pod.psram_request_bytes;
-    rec.memory_limit_bytes = static_cast<uint32_t>(mem);
+    const auto mem = models::linear_memory_budget({pod.memory_request_set ? pod.memory_request_bytes : 0,
+                                                    pod.memory_limit_bytes, pod.psram_request_bytes});
+    rec.memory_limit_bytes = mem;
     // kube32.io/wasm-stack: the module's operand stack (default 4 KiB for
     // pods of at most one page, 16 KiB above), 512 bytes to 64 KiB
     uint32_t wasm_stack = mem <= 64 * 1024 ? 4 * 1024 : 16 * 1024;

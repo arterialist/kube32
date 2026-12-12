@@ -1,4 +1,5 @@
 #include "scheduler/scheduler.hpp"
+#include "models/resources.hpp"
 #include "topology.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
@@ -22,9 +23,9 @@ uint64_t parse_quantity(const std::string& val) {
     return models::parse_quantity(val);
 }
 
-// A pod without a memory request or limit: the one 64 KiB page of linear
-// memory the kubelet gives it. The runtime's own memory is its overhead.
-static constexpr uint64_t kDefaultPodMemoryBytes = 64 * 1024;
+static void add_bytes(uint64_t& total, uint64_t amount) {
+    total += std::min(amount, UINT64_MAX - total);
+}
 
 static ResourceSpec pod_resource_requests(const models::JsonValue& doc);
 
@@ -33,7 +34,7 @@ ResourceSpec extract_pod_resource_requests(const std::string& pod_json) {
     std::string err;
     if (!models::parse_json(pod_json, doc, err) || !doc.is_object()) {
         ResourceSpec spec;
-        spec.memory_bytes = kDefaultPodMemoryBytes;
+        spec.memory_bytes = models::kDefaultLinearMemory;
         return spec;
     }
     return pod_resource_requests(doc);
@@ -43,13 +44,13 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
     ResourceSpec spec;
     const models::JsonValue* spec_val = doc.get("spec");
     if (!spec_val || !spec_val->is_object()) {
-        spec.memory_bytes = kDefaultPodMemoryBytes;
+        spec.memory_bytes = models::kDefaultLinearMemory;
         return spec;
     }
 
     const models::JsonValue* containers = spec_val->get("containers");
     if (!containers || !containers->is_array()) {
-        spec.memory_bytes = kDefaultPodMemoryBytes;
+        spec.memory_bytes = models::kDefaultLinearMemory;
         return spec;
     }
 
@@ -73,17 +74,9 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
         }
         if (!req || !req->is_object()) continue;
 
-        // Memory
-        std::string mem_str = req->get_string("memory", "");
-        if (!mem_str.empty()) {
-            total_mem += parse_quantity(mem_str);
-        }
-
-        // PSRAM: esp.io/psram or esp32.io/psram
-        std::string psram_str = req->get_string("esp.io/psram", req->get_string("esp32.io/psram", ""));
-        if (!psram_str.empty()) {
-            total_psram += parse_quantity(psram_str);
-        }
+        const auto memory = models::container_memory(c);
+        add_bytes(total_mem, memory.request);
+        add_bytes(total_psram, memory.psram);
 
         // GPIO: esp.io/gpio or esp32.io/gpio
         std::string gpio_str = req->get_string("esp.io/gpio", req->get_string("esp32.io/gpio", ""));
@@ -122,11 +115,11 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
         if (!rmt_rx_str.empty()) total_rmt_rx += static_cast<uint32_t>(parse_quantity(rmt_rx_str));
     }
 
-    spec.memory_bytes = (total_mem > 0) ? total_mem : kDefaultPodMemoryBytes;
+    spec.memory_bytes = (total_mem > 0) ? total_mem : models::kDefaultLinearMemory;
     // Pod Overhead: what the runtime takes beyond the containers' requests
     // (set at admission), counted as Kubernetes' scheduler counts it
     if (const models::JsonValue* overhead = spec_val->get("overhead"); overhead && overhead->is_object()) {
-        spec.memory_bytes += parse_quantity(overhead->get_string("memory", ""));
+        add_bytes(spec.memory_bytes, models::quantity(overhead->get("memory")).value);
     }
     spec.psram_bytes = total_psram;
     spec.gpio_pins = total_gpio;
@@ -158,14 +151,15 @@ static ResourceSpec node_allocatable(const models::JsonValue& doc) {
     }
 
     // A resource the node does not list is a resource it does not have.
-    spec.memory_bytes = parse_quantity(alloc->get_string("memory", ""));
+    spec.memory_bytes = models::quantity(alloc->get("memory")).value;
     spec.gpio_pins = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/gpio", alloc->get_string("esp32.io/gpio", ""))));
     spec.i2c_buses = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/i2c", alloc->get_string("esp32.io/i2c", ""))));
     spec.uart_ports = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/uart", alloc->get_string("esp32.io/uart", ""))));
     spec.adc_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/adc", alloc->get_string("esp32.io/adc", ""))));
     spec.rmt_tx_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/rmt-tx", alloc->get_string("esp32.io/rmt-tx", ""))));
     spec.rmt_rx_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/rmt-rx", alloc->get_string("esp32.io/rmt-rx", ""))));
-    spec.psram_bytes = parse_quantity(alloc->get_string("esp.io/psram", alloc->get_string("esp32.io/psram", "")));
+    const auto* psram = alloc->get("esp32.io/psram");
+    spec.psram_bytes = models::quantity(psram ? psram : alloc->get("esp.io/psram")).value;
     spec.pods = static_cast<uint32_t>(parse_quantity(alloc->get_string("pods", "")));
 
     return spec;
@@ -247,8 +241,8 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
 
         ResourceSpec req = pod_resource_requests(doc);
         ResourceSpec& used = node->second.allocated;
-        used.memory_bytes += req.memory_bytes;
-        used.psram_bytes += req.psram_bytes;
+        add_bytes(used.memory_bytes, req.memory_bytes);
+        add_bytes(used.psram_bytes, req.psram_bytes);
 
         if (phase != "Running" && phase != "Pending") return true;
         const bool reflected = phase == "Running" && container_running(status) && node_rv > 0 &&

@@ -1,0 +1,31 @@
+#pragma once
+
+#include "models/kube_models.hpp"
+
+namespace kube32::models {
+
+// Retain the distinction between an invalid quantity, zero and a positive
+// fraction. Memory rounds up to bytes. Discrete devices require whole units.
+struct Quantity {
+    uint64_t value{0};
+    bool valid{false};
+    bool fractional{false};
+};
+
+Quantity quantity(const JsonValue* value);
+
+struct ContainerMemory {
+    uint64_t request{0};
+    uint64_t limit{0};
+    uint64_t psram{0};
+};
+
+constexpr uint32_t kDefaultLinearMemory = 64 * 1024;
+
+// Kubernetes defaults each missing request from the corresponding limit.
+// The Wasm budget may be larger than the scheduler reservation.
+ContainerMemory container_memory(const JsonValue& container, std::string* error = nullptr);
+uint32_t linear_memory_budget(const ContainerMemory& memory);
+std::string validate_pod_resources(const JsonValue& spec);
+
+} // namespace kube32::models

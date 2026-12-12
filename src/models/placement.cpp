@@ -1,4 +1,5 @@
 #include "models/placement.hpp"
+#include "models/resources.hpp"
 #include "models/label_selector.hpp"
 #include "models/tolerations.hpp"
 
@@ -202,6 +203,7 @@ std::string validate_node_placement(const JsonValue& spec) {
 }
 
 std::string validate_pod_placement(const JsonValue& spec) {
+    if (auto why = validate_pod_resources(spec); !why.empty()) return why;
     if (const auto* sel = field(spec, "nodeSelector")) {
         if (!sel->is_object()) return "nodeSelector must be an object";
         for (const auto& [key, v] : sel->obj_val) {

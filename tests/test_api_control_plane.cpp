@@ -625,6 +625,12 @@ static void test_json_int_out_of_range() {
     assert(v.get_int("ok", 0) == 9007199254740991LL);
     assert(v.get_int("s", 7) == 7);
     assert(v.get_int("missing", 5) == 5);
+    const auto large = parse(v.to_string());
+    assert(large.get_int("big") == INT64_MAX && large.get_int("neg") == INT64_MIN);
+    assert(!parse_json("1e309", v, err));
+    assert(!parse_json("1e-999", v, err));
+    assert(parse_json("123456.78901234", v, err));
+    assert(parse(v.to_string()).num_val == v.num_val);
 }
 
 static void test_pod_admission() {
@@ -646,6 +652,18 @@ static void test_pod_admission() {
         assert(call(h, HttpMethod::Post, pods, pod(invalid)).status_code == 422);
     }
     const auto start = store->current_version();
+    for (const auto* invalid : {
+            R"({"requests":{"memory":"-12Mi"}})", R"({"requests":{"memory":"240ki"}})",
+            R"({"limits":{"memory":0}})", R"({"limits":{"memory":true}})",
+            R"({"requests":{"memory":"100Ei"}})", R"({"limits":{"memory":8192},"requests":{"memory":"9Ki"}})",
+            R"({"requests":{"esp.io/psram":"1Ki"},"limits":{"esp32.io/psram":"2Ki"}})",
+            R"({"requests":{"esp.io/psram":"bogus","esp32.io/psram":"1"}})", R"({"requests":"1Mi"})"}) {
+        const std::string body = std::string(R"({"metadata":{"name":"bad"},"spec":{"containers":[{"name":"web","resources":)") +
+                                 invalid + "}]}}";
+        const auto r = call(h, HttpMethod::Post, pods, body);
+        assert(r.status_code == 422 && r.body.find("containers") != std::string::npos);
+    }
+    assert(store->current_version() == start);
     assert(call(h, HttpMethod::Post, pods, pod("dry"), "dryRun=All").status_code == 201);
     assert(store->current_version() == start);
     const auto created = call(h, HttpMethod::Post, pods, pod(long_name));

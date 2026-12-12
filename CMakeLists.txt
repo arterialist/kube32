@@ -150,6 +150,7 @@ else()
         src/models/kube_lease.cpp
         src/models/label_selector.cpp
         src/models/placement.cpp
+        src/models/resources.cpp
         src/models/tolerations.cpp
         src/models/device.cpp
         src/models/migration.cpp

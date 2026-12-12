@@ -1,4 +1,5 @@
 #include "runtime/wasm_runtime.hpp"
+#include "models/resources.hpp"
 #include "runtime/image_registry.hpp"
 #if defined(ESP_PLATFORM)
 #include "esp_heap_caps.h"
@@ -622,20 +623,7 @@ size_t set_pod_overhead(models::JsonValue& pod) {
     if (!containers || !containers->is_array()) return 0;
     size_t overhead = 0;
     for (const auto& c : containers->arr_val) {
-        // The linear memory budget, as the kubelet takes it: esp32.io/psram
-        // when larger, else limits.memory, then requests.memory, then a page
-        uint64_t mem = 0, psram = 0;
-        if (const models::JsonValue* res = c.get("resources")) {
-            const models::JsonValue* lim = res->get("limits");
-            const models::JsonValue* req = res->get("requests");
-            if (lim && lim->is_object()) mem = models::parse_quantity(lim->get_string("memory", ""));
-            if (!mem && req && req->is_object()) mem = models::parse_quantity(req->get_string("memory", ""));
-            for (const models::JsonValue* r : {req, lim}) {
-                if (r && r->is_object()) psram = std::max<uint64_t>(psram, models::parse_quantity(r->get_string("esp32.io/psram", "")));
-            }
-        }
-        if (!mem) mem = 64 * 1024;
-        if (psram > mem) mem = psram;
+        const auto mem = models::linear_memory_budget(models::container_memory(c));
         uint32_t stack = mem <= 64 * 1024 ? 4 * 1024 : 16 * 1024;
         bool stack_set = false;
         if (const std::string v = annotation("kube32.io/wasm-stack"); !v.empty()) {
@@ -668,7 +656,7 @@ size_t set_pod_overhead(models::JsonValue& pod) {
             continue;   // an image this node cannot see: the kubelet's admission counts it
         }
         size_t linear = 0;
-        const size_t need = estimate_pod_memory(module, module_len, static_cast<uint32_t>(std::min<uint64_t>(mem, UINT32_MAX)), stack, !stack_set,
+        const size_t need = estimate_pod_memory(module, module_len, mem, stack, !stack_set,
                                                 EstimateSizes::BoardHeld, &linear, held);
         if (need > linear) overhead += need - linear;
     }

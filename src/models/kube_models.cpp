@@ -1,4 +1,5 @@
 #include "models/kube_models.hpp"
+#include "models/resources.hpp"
 #include "osal/system.hpp"
 #include <random>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #endif
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -16,66 +18,6 @@
 #include <algorithm>
 
 namespace kube32::models {
-
-uint64_t parse_quantity(const std::string& val) {
-    // <number><suffix> as k8s.io/apimachinery/pkg/api/resource parses it. The
-    // number is digits with an optional fraction (a leading '+' is allowed,
-    // negatives are not resources). Suffixes: binary Ki Mi Gi Ti Pi Ei, decimal
-    // n u m k M G T P E, or an exponent e<int>/E<int>. Like Quantity.Value(),
-    // the result is rounded up to a whole unit, so "500m" of memory is 1
-    // byte. Anything else is not a quantity and yields 0.
-    size_t i = 0;
-    if (i < val.size() && val[i] == '+') ++i;
-    const size_t num_start = i;
-    bool digits = false;
-    while (i < val.size() && std::isdigit(static_cast<unsigned char>(val[i]))) { ++i; digits = true; }
-    if (i < val.size() && val[i] == '.') {
-        ++i;
-        while (i < val.size() && std::isdigit(static_cast<unsigned char>(val[i]))) { ++i; digits = true; }
-    }
-    if (!digits) return 0;
-    double num = 0.0;
-    try { num = std::stod(val.substr(num_start, i - num_start)); } catch (...) { return 0; }
-    const std::string unit = val.substr(i);
-    double scale = 1.0;
-    if (unit.empty()) scale = 1.0;
-    else if (unit == "Ki") scale = 1024.0;
-    else if (unit == "Mi") scale = 1024.0 * 1024.0;
-    else if (unit == "Gi") scale = 1024.0 * 1024.0 * 1024.0;
-    else if (unit == "Ti") scale = 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    else if (unit == "Pi") scale = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    else if (unit == "Ei") scale = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    else if (unit == "n") scale = 1e-9;
-    else if (unit == "u") scale = 1e-6;
-    else if (unit == "m") scale = 1e-3;
-    else if (unit == "k") scale = 1e3;
-    else if (unit == "M") scale = 1e6;
-    else if (unit == "G") scale = 1e9;
-    else if (unit == "T") scale = 1e12;
-    else if (unit == "P") scale = 1e15;
-    else if (unit == "E") scale = 1e18;
-    else if ((unit[0] == 'e' || unit[0] == 'E') && unit.size() > 1) {
-        size_t j = 1;
-        bool neg = false;
-        if (unit[j] == '+' || unit[j] == '-') { neg = (unit[j] == '-'); ++j; }
-        if (j >= unit.size() || j + 3 < unit.size()) return 0;
-        int exp = 0;
-        for (; j < unit.size(); ++j) {
-            if (!std::isdigit(static_cast<unsigned char>(unit[j]))) return 0;
-            exp = exp * 10 + (unit[j] - '0');
-        }
-        scale = std::pow(10.0, neg ? -exp : exp);
-    } else {
-        return 0;
-    }
-    const double v = num * scale;
-    if (v >= 1.8e19) return UINT64_MAX;
-    // Round up, but let a product that lands a hair above an integer through
-    // floating point (1.1 * 1000) stay that integer.
-    const double whole = std::floor(v);
-    if (v - whole < 1e-9 * (whole > 1.0 ? whole : 1.0)) return static_cast<uint64_t>(whole);
-    return static_cast<uint64_t>(whole) + 1;
-}
 
 // =============================================================================
 // JsonValue Methods
@@ -182,10 +124,12 @@ static size_t escaped_size(std::string_view s) {
 
 static size_t format_number(double v, char* buf, size_t cap) {
     int n;
-    if (v == static_cast<int64_t>(v)) {
+    if (v >= -9223372036854775808.0 && v < 9223372036854775808.0 && v == std::trunc(v)) {
         n = snprintf(buf, cap, "%lld", static_cast<long long>(v));
     } else {
-        n = snprintf(buf, cap, "%.6g", v);
+        // A resource amount must have the same value after admission,
+        // storage and a later parse by the scheduler or kubelet.
+        n = snprintf(buf, cap, "%.17g", v);
     }
     return n > 0 ? static_cast<size_t>(n) : 0;
 }
@@ -592,7 +536,12 @@ private:
 
         std::string num_str(input_.substr(start, pos_ - start));
         char* end_p = nullptr;
+        errno = 0;
         double d = std::strtod(num_str.c_str(), &end_p);
+        if (!std::isfinite(d) || (d == 0 && errno == ERANGE) || *end_p) {
+            err = "number outside supported range";
+            return false;
+        }
         val.type = JsonType::Number;
         val.num_val = d;
         return true;
@@ -1078,14 +1027,13 @@ KubePod parse_pod_manifest(const std::string& json_str) {
                 const JsonValue* res = c.get("resources");
                 if (!res || !res->is_object()) continue;
                 const JsonValue* req = res->get("requests");
-                const JsonValue* lim = res->get("limits");
+                const auto mem = container_memory(c);
+                total_req += mem.request;
+                total_lim += mem.limit;
+                pod.psram_request_bytes += mem.psram;
                 if (req && req->is_object()) {
-                    total_req += parse_quantity(req->get_string("memory", ""));
-                    pod.psram_request_bytes += parse_quantity(req->get_string("esp32.io/psram", req->get_string("esp.io/psram", "")));
-                    pod.gpio_request += static_cast<uint32_t>(parse_quantity(req->get_string("esp32.io/gpio", req->get_string("esp.io/gpio", ""))));
-                }
-                if (lim && lim->is_object()) {
-                    total_lim += parse_quantity(lim->get_string("memory", ""));
+                    const auto* gpio = req->get("esp32.io/gpio");
+                    pod.gpio_request += static_cast<uint32_t>(quantity(gpio ? gpio : req->get("esp.io/gpio")).value);
                 }
             }
             if (total_req > 0) {
@@ -1093,9 +1041,6 @@ KubePod parse_pod_manifest(const std::string& json_str) {
                 pod.memory_request_set = true;
             }
             pod.memory_limit_bytes = total_lim;
-            if (pod.memory_request_bytes == 16 * 1024 && total_req == 0 && total_lim > 0) {
-                pod.memory_request_bytes = total_lim;
-            }
         }
     }
 

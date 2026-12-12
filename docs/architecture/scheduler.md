@@ -36,13 +36,15 @@ Candidate nodes must pass each filter in order:
 3. `nodeName` matches if specified.
 4. The Node matches `nodeSelector` and required node affinity. The Pod tolerates any `NoSchedule` and `NoExecute` taints.
 5. The node runs fewer pods than its allocatable `pods` ("Too many pods"); every bound pod that has not finished counts. The kubelet admits at most `pods` pods at once (64) and fails one more with reason `OutOfpods`, as the Kubernetes kubelet does past `maxPods`. 64 is the number of pods for which the runtime keeps a memory account on a board; memory fills a board long before.
-6. `requests.memory`, or `limits.memory` if requests are omitted, plus the pod's `spec.overhead.memory` fits within allocatable `memory` less what the pods bound to the node take. A pod without a memory declaration counts as 64 KiB, the one page of linear memory the kubelet gives it.
+6. The sum of memory requests and the Pod's `spec.overhead.memory` fits in the remaining allocatable `memory`. A Pod without a positive memory request or limit counts as 64 KiB, the one page of linear memory the kubelet gives it.
 7. `esp32.io/psram` or `esp.io/psram` fits within allocatable PSRAM less the PSRAM requests of the pods bound to the node.
 8. `esp32.io/gpio`, `esp32.io/i2c`, `esp32.io/uart`, `esp32.io/adc`, `esp32.io/rmt-tx`, and `esp32.io/rmt-rx` counts fit within allocatable limits. Named buses such as `esp32.io/i2c-bus-0` or `esp32.io/uart-1` each consume one bus from the node's count.
 9. For hardware-following pods (`kube32.io/placement: hardware` with `kube32.io/needs`), the node advertises every device required by the pod's current step.
 10. The placement satisfies every hard topology spread constraint.
 
-Quantities follow Kubernetes: `Ki`, `Mi`, `Gi` are binary, `k`, `M`, `G` decimal, and `m` is milli. Unrecognized suffixes count as 0.
+Memory and PSRAM accept byte counts as numbers or [Kubernetes quantities](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/). `Ki`, `Mi` and `Gi` are binary, `k`, `M` and `G` decimal, and `m` is milli. A fraction of a byte rounds up. Each missing request defaults to its corresponding limit, even if another resource has a request. For example, a Pod with `requests.esp32.io/gpio: 1` and `limits.memory: 96Ki` reserves 96 KiB plus overhead.
+
+Pod and workload writes return `422 Invalid` for malformed or negative quantities, a zero memory limit, a memory request above its limit, unequal PSRAM requests and limits, or a memory budget above the 32-bit Wasm range. A valid request that exceeds every board's capacity leaves the Pod Pending.
 
 Allocatable resources come from `status.allocatable` or `capacity`. Allocatable `memory` and `esp32.io/psram` are fixed: what the kubelet's [memory admission](wasm-runtime.md#memory-admission) can give pods with no pod running.
 
