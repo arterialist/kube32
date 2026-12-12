@@ -341,8 +341,11 @@ public:
             const PersistClass pclass = persist_class(key);
             uint64_t new_ver = current_version_ + 1;
             // FlashOnly values are opaque bytes, stored as given
-            auto value = std::make_shared<const std::string>(
-                pclass == PersistClass::FlashOnly ? json : inject_resource_version(json, new_ver));
+            // Mixing a const lvalue and a temporary string in a conditional
+            // expression materializes another full copy of an upload chunk.
+            auto value = pclass == PersistClass::FlashOnly
+                ? std::make_shared<const std::string>(json)
+                : std::make_shared<const std::string>(inject_resource_version(json, new_ver));
             const auto& stored = *value;
 
             // A key in the journal stays there: a write that skips persistence
