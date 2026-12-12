@@ -48,7 +48,8 @@ public:
 
     // A change under `prefix` (one `filter` accepts, when given) is due
     void watch(const std::string& prefix, Filter filter = nullptr);
-    // A change under `prefix` is due when `fingerprint` of the object changed
+    // A change under `prefix` is due when `fingerprint` of the object changed.
+    // At startup it runs under Store::visit and must not call the store.
     void watch_fields(const std::string& prefix, Fingerprint fingerprint);
 
     // A pass is due at `due_ms` (monotonic clock) at the latest. A pass

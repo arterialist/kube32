@@ -69,16 +69,17 @@ uint64_t ReconcileTrigger::hash(std::initializer_list<std::string> parts) {
 }
 
 void ReconcileTrigger::prime_fields() {
-    primed_ = true;
+    // Several controllers start together when a board recovers its journal.
+    // Retain the fingerprints, never a second copy of every Node document.
     for (auto& f : fields_) {
-        std::vector<std::string> jsons, keys;
-        store_.list_extended(f.prefix, jsons, &keys);
-        for (size_t i = 0; i < jsons.size(); ++i) {
+        store_.visit(f.prefix, [&](const std::string& key, const std::string& json) {
             models::JsonValue doc;
             std::string err;
-            if (models::parse_json(jsons[i], doc, err) && doc.is_object()) f.seen[keys[i]] = f.fingerprint(doc);
-        }
+            if (models::parse_json(json, doc, err) && doc.is_object()) f.seen[key] = f.fingerprint(doc);
+            return true;
+        });
     }
+    primed_ = true;
 }
 
 bool ReconcileTrigger::fields_changed() {

@@ -15,6 +15,7 @@
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
 #include "controller/node_lifecycle_controller.hpp"
+#include "controller/reconcile_trigger.hpp"
 #include "controller/workload_controller.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "models/kube_models.hpp"
@@ -982,6 +983,21 @@ static board::Window placement_memory(int nodes, bool spread = false) {
                              R"(},"status":{"phase":"Running"}})";
             assert(store->put("/registry/pods/default/" + id, pod, false).ok());
         }
+    }
+    if (nodes == 32 && !spread) {
+        controller::ReconcileTrigger trigger(*store);
+        size_t seen = 0;
+        trigger.watch_fields("/registry/nodes/", [&](const models::JsonValue& node) {
+            ++seen;
+            return controller::ReconcileTrigger::hash({node.get("metadata")->get("labels")->to_string()});
+        });
+        const auto before = board::mark();
+        assert(trigger.due(1000) == controller::ReconcileTrigger::kChange);
+        const auto startup = board::since(before);
+        std::printf("Controller startup (%zu Nodes): %zu bytes peak, %zu largest\n",
+                    seen, startup.peak_total, startup.largest);
+        assert(seen == 32);
+        assert(startup.peak_total <= 16 * 1024 && startup.largest <= 4096);
     }
     const std::string constraints = spread ? R"("topologySpreadConstraints":[
         {"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{}},
