@@ -23,6 +23,11 @@ public:
     std::string last_pod_status_patch;
     std::string finalized_uid;
     int register_count{0};
+    bool complete_list{true};
+
+    bool for_each_node_pod(kube32::mem::FunctionRef<void(const PodListEntry&)> visit) override {
+        return KubeApiClient::for_each_node_pod(visit) && complete_list;
+    }
 
     bool register_node(std::string_view node_json, bool& out_conflict) override {
         (void)node_json;
@@ -406,6 +411,49 @@ void test_kubelet_max_pods() {
     assert(c->last_pod_status_patch.empty());   // rejected once
     assert(k.get_pod_record("default/d", rec) && rec.execution_phase == PodExecutionPhase::Failed);
     std::cout << "[PASS] test_kubelet_max_pods" << std::endl;
+}
+
+void test_kubelet_releases_stale_before_admission() {
+    KubeletConfig cfg;
+    cfg.node_name = "test-node-01";
+    cfg.max_pods = 1;
+    cfg.max_starts_per_sync = 1;
+    auto rt = kube32::runtime::create_wasm_runtime();
+    auto client = std::make_unique<MockKubeClient>();
+    auto* c = client.get();
+    Kubelet k(cfg, *rt, std::move(client));
+    auto add = [&](const std::string& name, const std::string& uid) {
+        const auto json = R"({"metadata":{"name":")" + name + R"(","uid":")" + uid + R"(","namespace":"default"},
+            "spec":{"nodeName":"test-node-01","containers":[{"name":"c","image":"wasm://sensor"}]}})";
+        c->mock_pods.emplace_back(parse_pod_manifest(json), json);
+    };
+    LocalPodRecord rec;
+    add("sensor", "original");
+    k.sync_assigned_pods();
+    assert(k.get_pod_record("default/sensor", rec) && rec.execution_phase == PodExecutionPhase::Running);
+    c->mock_pods.clear();
+    add("new", "arrival");
+    c->complete_list = false;  // The last chunk was lost after the new Pod.
+    k.sync_assigned_pods();
+    assert(k.get_pod_record("default/sensor", rec) && !k.get_pod_record("default/new", rec));
+    c->complete_list = true;
+    k.sync_assigned_pods();
+    assert(!k.get_pod_record("default/sensor", rec));
+    assert(k.get_pod_record("default/new", rec) && rec.execution_phase == PodExecutionPhase::Running);
+    // The old UID must release the slot even if its successor is last in
+    // the list and this board can only start one Pod per sync.
+    c->mock_pods.clear();
+    add("first", "one");
+    add("new", "replacement");
+    k.sync_assigned_pods();
+    assert(!k.get_pod_record("default/new", rec));
+    assert(k.get_pod_record("default/first", rec) && rec.execution_phase == PodExecutionPhase::Running);
+    c->mock_pods.clear();
+    add("first", "finished");
+    c->mock_pods.front().first.phase = "Succeeded";
+    k.sync_assigned_pods();
+    assert(k.get_active_pod_keys().empty());
+    std::cout << "[PASS] test_kubelet_releases_stale_before_admission" << std::endl;
 }
 
 void test_kubelet_thread_lifecycle() {
@@ -820,6 +868,7 @@ int main() {
     test_kubelet_recreated_pod_replaces_old();
     test_kubelet_restart_history_after_node_restart();
     test_kubelet_max_pods();
+    test_kubelet_releases_stale_before_admission();
     test_kubelet_starts_per_sync();
     test_kubelet_thread_lifecycle();
     test_kubelet_capability_admission_rejection();

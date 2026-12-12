@@ -754,9 +754,10 @@ void Kubelet::sync_assigned_pods() {
         {
             osal::LockGuard guard(state_mutex_);
             auto it = active_pods_.find(key);
-            if (it == active_pods_.end()) {
-                // A pod that already Succeeded or Failed is never started
-                // again, also not after this node or the control plane restarted
+            if (it == active_pods_.end() || (!it->second.uid.empty() && !e.uid.empty() && it->second.uid != e.uid)) {
+                // A new UID does not keep the old instance alive, even if
+                // this pass cannot start the replacement. Never relaunch
+                // a completed Pod after a reboot or a name change.
                 start = !(e.phase == "Succeeded" || e.phase == "Failed");
             } else {
                 LocalPodRecord& rec = it->second;
@@ -767,11 +768,9 @@ void Kubelet::sync_assigned_pods() {
                     // restoring a Ready condition the control plane withdrew.
                     rec.running_status_synced = false;
                 }
-                if (!rec.uid.empty() && !e.uid.empty() && rec.uid != e.uid) {
-                    start = true;   // deleted and created again under the same name
-                } else if ((phase == PodExecutionPhase::CrashLoopBackOff || phase == PodExecutionPhase::CreateContainerConfigError ||
-                            phase == PodExecutionPhase::InsufficientMemory || phase == PodExecutionPhase::BusInUse) &&
-                           now_ms >= rec.next_restart_allowed_ms) {
+                if ((phase == PodExecutionPhase::CrashLoopBackOff || phase == PodExecutionPhase::CreateContainerConfigError ||
+                     phase == PodExecutionPhase::InsufficientMemory || phase == PodExecutionPhase::BusInUse) &&
+                    now_ms >= rec.next_restart_allowed_ms) {
                     // A pod waiting for memory is tried again once the room
                     // admission asked for exists; until then the wait goes on
                     // without parsing the pod
@@ -810,25 +809,29 @@ void Kubelet::sync_assigned_pods() {
 
     osal::LockGuard guard(state_mutex_);
 
-    repack_pool(now_ms);
-
-    // 0. Graceful deletions: stop the container, flush its log, then finalize
+    // Graceful deletions: stop the container, flush its log, then finalize.
     for (const auto& tp : terminating) {
         std::string key = tp.ns + "/" + tp.name;
         if (active_pods_.find(key) != active_pods_.end()) terminate_pod(key);
         api_client_->delete_pod(tp.ns, tp.name, tp.uid);
     }
 
-    // 1. Additions, and restarts of containers whose back-off has passed
+    // Only a complete list can retire local UIDs. Return their slots, pins
+    // and memory before admission, or even a one-for-one replacement can
+    // be rejected as OutOfpods or fail to acquire its predecessor's GPIO.
+    for (auto it = active_pods_.begin(); it != active_pods_.end();) {
+        const auto current = it++;
+        if (current->second.listed_pass != pass) {
+            const std::string key = current->first;
+            terminate_pod(key);
+        }
+    }
+    repack_pool(now_ms);
+
+    // Additions and restarts of containers whose back-off has passed.
     for (const auto& st : starts) {
         const std::string key = st.pod.namespace_name + "/" + st.pod.name;
         auto it = active_pods_.find(key);
-        if (it != active_pods_.end() && !it->second.uid.empty() && !st.pod.uid.empty() && it->second.uid != st.pod.uid) {
-            // Deleted and created again under the same name while this node
-            // still had the old pod: the old one stops, the new one starts
-            terminate_pod(key);
-            it = active_pods_.end();
-        }
         if (it == active_pods_.end()) {
             LocalPodRecord history;
             if (admitted_pods() >= config_.max_pods) reject_out_of_pods(st.pod);
@@ -845,15 +848,6 @@ void Kubelet::sync_assigned_pods() {
             start_pod_guarded(st.pod, st.manifest, &previous);
         }
         if (auto started = active_pods_.find(key); started != active_pods_.end()) started->second.listed_pass = pass;
-    }
-
-    // 2. Deletions: local pods the list no longer holds
-    std::vector<std::string> to_remove;
-    for (const auto& kv : active_pods_) {
-        if (kv.second.listed_pass != pass) to_remove.push_back(kv.first);
-    }
-    for (const auto& key : to_remove) {
-        terminate_pod(key);
     }
 
     // A completed pass is what the node's Ready condition reports on; the
