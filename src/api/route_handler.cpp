@@ -321,6 +321,11 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         return match;
     }
 
+    if (path == "/metrics") {
+        match.category = RouteCategory::Prometheus;
+        return match;
+    }
+
     // 1. Discovery Endpoints
     if (path == "/version") {
         match.category = RouteCategory::DiscoveryVersion;
@@ -934,16 +939,13 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     RouteMatch match = match_route(req.path);
 
     // Probes answer without credentials, as kube-apiserver's do
-    if (match.category == RouteCategory::Health) {
-        HttpResponse resp;
-        resp.status_code = 200;
-        resp.content_type = "text/plain";
-        resp.body = (req.method == HttpMethod::Head) ? "" : "ok";
-        return resp;
-    }
+    if (match.category == RouteCategory::Health)
+        return diagnostics_.probe(req, store_.journal_state(), osal::System::get_uptime_ms());
     if (!authenticated(req) && match.category != RouteCategory::DiscoveryVersion) {
         return make_status(401, "Unauthorized", "Unauthorized");
     }
+    if (match.category == RouteCategory::Prometheus)
+        return diagnostics_.metrics(req, store_, watch_hub_ ? watch_hub_->active_streams() : 0, osal::System::get_uptime_ms());
     if (store_.journal_state() == storage::JournalState::Unrecovered && match.category != RouteCategory::DiscoveryVersion)
         return make_status(503, "ServiceUnavailable", "The object store journal could not be recovered");
 

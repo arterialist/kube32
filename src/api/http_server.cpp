@@ -252,11 +252,14 @@ struct HttpServer::Worker {
 };
 
 HttpServer::HttpServer(HttpServerOptions options, storage::Store& store, scheduler::Scheduler* scheduler)
-    : options_(std::move(options)), store_(&store), route_handler_(std::make_unique<RouteHandler>(store, scheduler)) {}
+    : HttpServer(std::move(options), &store, scheduler) {}
 
 HttpServer::HttpServer(HttpServerOptions options, storage::Store* store, scheduler::Scheduler* scheduler)
     : options_(std::move(options)), store_(store) {
-    if (store) route_handler_ = std::make_unique<RouteHandler>(*store, scheduler);
+    if (store) {
+        route_handler_ = std::make_unique<RouteHandler>(*store, scheduler);
+        route_handler_->diagnostics().set_http_metrics(&metrics_);
+    }
 }
 
 HttpServer::~HttpServer() {
@@ -298,7 +301,9 @@ bool HttpServer::start() {
         snprintf(hub_name, sizeof(hub_name), "%.10s_wh", options_.name);
         wo.thread_name = hub_name;
         watch_hub_ = std::make_unique<WatchHub>(*store_, wo);
-        if (watch_hub_->start()) {
+        const bool started = watch_hub_->start();
+        route_handler_->diagnostics().check(ReadyCheck::Watches, started);
+        if (started) {
             route_handler_->set_watch_hub(watch_hub_.get());
         } else {
             watch_hub_.reset();
@@ -327,8 +332,7 @@ bool HttpServer::start() {
                 auto* self = static_cast<Worker*>(p);
                 self->server->run_worker(*self);
             }, raw, cfg)) {
-            running_.store(false);
-            listen_sock_.close();
+            stop();
             return false;
         }
         workers_.push_back(std::move(w));
@@ -343,8 +347,8 @@ bool HttpServer::start() {
     if (!acceptor_thread_->start([](void* p) {
             static_cast<HttpServer*>(p)->run_acceptor();
         }, this, cfg)) {
-        running_.store(false);
-        listen_sock_.close();
+        acceptor_thread_.reset();
+        stop();
         return false;
     }
     return true;

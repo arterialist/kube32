@@ -2445,23 +2445,23 @@ void cluster_task(void* pv) {
         nl_cfg.not_ready_threshold_ms = 15000;
         nl_cfg.eviction_threshold_ms = 30000;
         node_lifecycle = std::make_unique<kube32::controller::NodeLifecycleController>(*store, nl_cfg);
-        node_lifecycle->start();
+        const bool node_lifecycle_started = node_lifecycle->start();
 
         kube32::scheduler::SchedulerConfig sched_cfg;
         sched_cfg.strategy = kube32::scheduler::ScoringStrategy::LeastAllocated;
         sched_cfg.reconcile_interval_ms = 3000;
         sched_cfg.node_heartbeat_timeout_ms = 30000;
         scheduler = kube32::scheduler::create_scheduler(*store, sched_cfg);
-        scheduler->start();
+        const bool scheduler_started = scheduler->start();
 
         deployments = std::make_unique<kube32::controller::DeploymentController>(*store, scheduler.get());
-        deployments->start();
+        const bool deployments_started = deployments->start();
 
         kube32::controller::WorkloadControllerConfig wc_cfg;
         wc_cfg.reconcile_interval_ms = 1000;
         wc_cfg.stack_in_psram = ident.has_psram;
         workloads = std::make_unique<kube32::controller::WorkloadController>(*store, scheduler.get(), wc_cfg);
-        workloads->start();
+        const bool workloads_started = workloads->start();
 
         // FirmwareRollouts: driven from the housekeeping loop below
         kube32::controller::FirmwareRolloutConfig fw_cfg;
@@ -2474,7 +2474,7 @@ void cluster_task(void* pv) {
         dev_cfg.reconcile_interval_ms = 2000;
         dev_cfg.stack_in_psram = ident.has_psram;
         devices = std::make_unique<kube32::controller::DeviceController>(*store, scheduler.get(), dev_cfg);
-        devices->start();
+        const bool devices_started = devices->start();
         // A use of an OnDemand Device, from this node's callers and the activate subresource
         kube32::app::DeviceDemand::Activate activate_device = [dc = devices.get()](const std::string& ns, const std::string& name) {
             dc->activate(ns, name);
@@ -2487,7 +2487,7 @@ void cluster_task(void* pv) {
         if (s_api_token_set) ck_cfg.token = api_token;
         ck_cfg.local_node = ident.name;
         checkpoints = std::make_unique<kube32::controller::CheckpointController>(*store, scheduler.get(), ck_cfg);
-        checkpoints->start();
+        const bool checkpoints_started = checkpoints->start();
 
         kube32::api::HttpServerOptions http_opts;
         http_opts.host = "0.0.0.0";
@@ -2527,6 +2527,15 @@ void cluster_task(void* pv) {
             }
         }
         api_server = std::make_unique<kube32::api::HttpServer>(http_opts, *store, scheduler.get());
+        using kube32::api::ReadyCheck;
+        auto& diagnostics = api_server->route_handler().diagnostics();
+        diagnostics.check(ReadyCheck::Startup, false);
+        diagnostics.check(ReadyCheck::NodeLifecycle, node_lifecycle_started);
+        diagnostics.check(ReadyCheck::Scheduler, scheduler_started);
+        diagnostics.check(ReadyCheck::Deployments, deployments_started);
+        diagnostics.check(ReadyCheck::Workloads, workloads_started);
+        diagnostics.check(ReadyCheck::Devices, devices_started);
+        diagnostics.check(ReadyCheck::Checkpoints, checkpoints_started);
         if (s_api_token_set) api_server->route_handler().set_bearer_token(api_token);
         api_server->route_handler().set_device_activator([dc = devices.get()](const std::string& ns, const std::string& name) { dc->activate(ns, name); });
         // Node proxy (/api/v1/nodes/<node>/proxy/...): this node's storage
@@ -2578,9 +2587,12 @@ void cluster_task(void* pv) {
         static std::unique_ptr<kube32::app::EgressGateway> egress_gateway;
         egress_gateway = std::make_unique<kube32::app::EgressGateway>(*service_client, *store, api_server->route_handler(), firmware_api.get());
         api_server->set_handler(egress_gateway.get());
-        if (!api_server->start()) ESP_LOGE(TAG, "API server failed to start");
-        s_api_server = api_server.get();
-        printf("[CONTROL-PLANE] API server http://%s:6443, scheduler + node lifecycle active\n", ip.c_str());
+        if (!api_server->start()) {
+            ESP_LOGE(TAG, "API server failed to start");
+        } else {
+            s_api_server = api_server.get();
+            printf("[CONTROL-PLANE] API server at %s:6443, see /readyz?verbose for service status\n", ip.c_str());
+        }
 
         // Pods here behind a Service are reached by service calls from other
         // nodes through the pod HTTP server; the ingress calls them in-process.
@@ -2596,13 +2608,15 @@ void cluster_task(void* pv) {
             po.stacks_in_psram = ident.has_psram;
             if (s_api_token_set) po.token = api_token;
             pod_server = std::make_unique<kube32::app::PodServer>(po);
-            if (pod_server->start()) kubelet_cfg.kubelet_port = po.port;
+            const bool started = pod_server->start();
+            diagnostics.check(ReadyCheck::PodServer, started);
+            if (started) kubelet_cfg.kubelet_port = po.port;
         }
 
         kubelet_cfg.api_server_host = "127.0.0.1";
         kubelet_cfg.api_server_port = 6443;
         kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
-        kubelet->start();
+        diagnostics.check(ReadyCheck::Kubelet, kubelet->start());
 
         // Ingress controller on port 80, routes from networking.k8s.io/v1
         // Ingress objects. It calls request-handling pods on this node
@@ -2624,7 +2638,9 @@ void cluster_task(void* pv) {
         io.stacks_in_psram = ident.has_psram;
         io.activate_device = activate_device;
         ingress = std::make_unique<kube32::app::IngressController>(io);
-        ingress->start();
+        diagnostics.check(ReadyCheck::Ingress, ingress->start());
+        diagnostics.tick(kube32::osal::System::get_uptime_ms(), deployments->passes(), workloads->passes(), devices->passes(), checkpoints->passes());
+        diagnostics.check(ReadyCheck::Startup, true);
     } else {
         kubelet_cfg.api_server_host = api_host;
         kubelet_cfg.api_server_port = 6443;
@@ -2696,7 +2712,7 @@ void cluster_task(void* pv) {
         kube32::app::install_service_client(service_client.get());
 
         kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
-        kubelet->start();
+        if (!kubelet->start()) ESP_LOGE(TAG, "Worker kubelet failed to start");
         // The control plane names this node when it binds or deletes a pod
         // here: list the pods now, not at the next poll
         kube32::ipc::ChannelManager::instance().subscribe(kube32::ipc::K32C_KUBELET_SYNC_TOPIC,
@@ -2827,6 +2843,8 @@ void cluster_task(void* pv) {
                 // Changes no API request waited for (controllers, Node
                 // heartbeats) reach the journal here
                 store->flush(false);
+                api_server->route_handler().diagnostics().tick(kube32::osal::System::get_uptime_ms(), deployments->passes(),
+                                                              workloads->passes(), devices->passes(), checkpoints->passes());
                 // Objects made before the clock was set get their timestamps once
                 // it is; one that could not be written is tried again a minute later
                 static bool backfilled = false;

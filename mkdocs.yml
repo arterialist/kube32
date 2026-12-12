@@ -57,6 +57,7 @@ nav:
       - Flashing and the serial console: flashing-troubleshooting.md
       - Firmware updates: firmware-updates.md
       - Cluster access: cluster-access.md
+      - Operating a cluster: operations.md
   - Building apps:
       - Writing pods: app-development.md
       - Deployments: deployments.md

@@ -29,7 +29,9 @@ Discovery endpoints accept `GET` and `HEAD`.
 | Path | Answer |
 | --- | --- |
 | `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler and platform: `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `linux/riscv64`, `freertos/xtensa`, or `freertos/riscv32`. `goVersion` is empty. `kube32Version` is the kube32 release, such as `0.4.0` |
-| `/healthz`, `/livez`, `/readyz` | `200 OK` with body `ok` |
+| `/livez` | Liveness ping |
+| `/readyz`, `/healthz` | [Readiness checks](operations.md#probes), 200 or 503. Use `?verbose` or a named check such as `/readyz/storage`. |
+| `/metrics` | [Prometheus metrics](operations.md#scraping-prometheus-metrics) with the same authentication as object requests |
 | `/api`, `/api/v1` | core `v1` |
 | `/apis`, `/apis/<group>`, `/apis/<group>/<version>` | `apps/v1`, `batch/v1`, `coordination.k8s.io/v1`, `discovery.k8s.io/v1`, `events.k8s.io/v1`, `networking.k8s.io/v1`, `authorization.k8s.io/v1`, `metrics.k8s.io/v1beta1`, `kube32.io/v1` |
 | `/openapi/v3`, `/openapi/v3/<group version>` | OpenAPI v3 index and per-group documents listing the `fieldValidation` parameter without schemas. `/openapi/v2` and unknown groups return 404 |

@@ -26,11 +26,11 @@ class Operations(unittest.TestCase):
         self.command = [find_sim(), "--role", "standalone", "--workers", "", "--port", str(self.port),
                         "--ipc-port", str(free_port()), "--pod-port", str(free_port()), "--reconcile-interval", "200",
                         "--enable-flash", "--data-dir", os.path.join(tmp.name, "data")]
+        self.addCleanup(self.stop)
         self.start()
 
     def start(self):
         self.sim = subprocess.Popen(self.command, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
-        self.addCleanup(self.stop)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and self.sim.poll() is None:
             try:
@@ -44,6 +44,8 @@ class Operations(unittest.TestCase):
         self.fail(self.log.read().decode(errors="replace")[-2000:])
 
     def stop(self):
+        if not hasattr(self, "sim") or self.sim.poll() is not None:
+            return
         self.sim.terminate()
         try:
             self.sim.wait(timeout=10)
@@ -56,6 +58,51 @@ class Operations(unittest.TestCase):
                                 capture_output=True, input=json.dumps(body) if body else None, timeout=35)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr if not success else result.stdout
+
+    def test_probes_metrics_and_durable_acknowledgement(self):
+        def inspect():
+            self.assertEqual(self.kubectl("get", "--raw", "/livez"), "ok")
+            checks = self.kubectl("get", "--raw", "/readyz?verbose")
+            for name in ("storage", "scheduler", "deployments", "kubelet", "watches", "startup"):
+                self.assertIn("[+]%s ok" % name, checks)
+            self.assertNotIn("[-]", checks)
+            with urllib.request.urlopen(self.api + "/metrics", timeout=2) as res:
+                self.assertIn("version=0.0.4", res.headers["Content-Type"])
+                text = res.read().decode("ascii")
+            self.assertTrue(text.endswith("\n"))
+            samples = [line.split() for line in text.splitlines() if not line.startswith("#")]
+            values = {key: float(value) for key, value in samples}
+            self.assertEqual(len(values), len(samples))
+            self.assertEqual(values["kube32_ready"], 1)
+            self.assertEqual(values['kube32_ready_check{check="storage"}'], 1)
+            self.assertGreater(values["kube32_api_request_duration_seconds_count"], 0)
+            self.assertNotIn("private-value", text)
+            return values
+
+        self.kubectl("create", "configmap", "restart", "--from-literal=key=private-value")
+        read = ("get", "configmap", "restart", "-o", "json")
+        before = json.loads(self.kubectl(*read))
+        # No graceful stop, housekeeping interval or shutdown flush to
+        # rescue an API request acknowledged before it became durable.
+        self.sim.kill()
+        self.sim.wait(timeout=10)
+        self.start()
+        after = json.loads(self.kubectl(*read))
+        for key in ("uid", "resourceVersion"):
+            self.assertEqual(before["metadata"][key], after["metadata"][key])
+        self.assertEqual(after["data"], {"key": "private-value"})
+        metrics = inspect()
+        self.assertEqual(metrics["kube32_journal_enabled"], 1)
+        self.assertGreaterEqual(metrics["kube32_store_revision"], int(after["metadata"]["resourceVersion"]))
+        self.assertGreater(metrics["kube32_journal_live_keys"], 0)
+        self.assertEqual(metrics["kube32_journal_write_errors_total"], 0)
+
+        self.stop()
+        self.command.remove("--enable-flash")
+        self.start()
+        metrics = inspect()
+        self.assertEqual(metrics["kube32_journal_enabled"], 0)
+        self.assertNotIn("kube32_journal_capacity_bytes", metrics)
 
     def test_stalled_revision_and_recovery(self):
         image = "wasm://embedded/echo:v1"

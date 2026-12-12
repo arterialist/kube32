@@ -169,6 +169,7 @@ else()
         src/api/event_recorder.cpp
         src/api/metrics_registry.cpp
         src/api/route_handler.cpp
+        src/api/diagnostics.cpp
         src/api/http_server.cpp
         src/api/version_info.cpp
         src/api/timestamp_backfill.cpp

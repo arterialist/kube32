@@ -535,6 +535,9 @@ static void test_unreadable_journal_is_left_alone() {
         assert(!store->commit().ok());
         assert(!store->flush(true).ok());
         api::RouteHandler h(*store);
+        assert(call(h, api::HttpMethod::Get, "/livez").status_code == 200);
+        assert(call(h, api::HttpMethod::Get, "/readyz/storage").status_code == 503);
+        assert(call(h, api::HttpMethod::Get, "/api/v1/pods").status_code == 503);
         assert(call(h, api::HttpMethod::Post, "/api/v1/namespaces/default/configmaps", config_map("refused", "1")).status_code == 503);
         std::string missing;
         assert(!store->get("/registry/configmaps/default/refused", missing).ok());
@@ -1004,6 +1007,11 @@ static void test_retry_sync() {
     assert(!store->commit().ok());
     assert(!store->commit().ok());
     assert(store->journal_state() == JournalState::WriteFailed);
+    api::Diagnostics diag;
+    api::HttpRequest probe;
+    probe.method = api::HttpMethod::Get;
+    probe.path = "/readyz";
+    assert(diag.probe(probe, store->journal_state(), 0).status_code == 503);
     PersistenceStats stats;
     assert(store->persistence_stats(stats));
     assert(stats.pending_keys == 1 && stats.write_errors == 2 && flash.sync_count() == syncs + 2);

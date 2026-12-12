@@ -1,6 +1,7 @@
 #pragma once
 
 #include "api/http_types.hpp"
+#include "api/diagnostics.hpp"
 #include "api/event_recorder.hpp"
 #include "api/inline_images.hpp"
 #include "api/metrics_registry.hpp"
@@ -105,6 +106,7 @@ enum class RouteCategory {
     WasmImage,
     // /healthz, /livez, /readyz
     Health,
+    Prometheus,
     NotFound
 };
 
@@ -150,6 +152,7 @@ public:
     using DeviceActivator = std::function<void(const std::string& ns, const std::string& name)>;
     void set_device_activator(DeviceActivator fn) { device_activator_ = std::move(fn); }
     EventRecorder& events() { return events_; }
+    Diagnostics& diagnostics() { return diagnostics_; }
     MetricsRegistry& metrics() { return metrics_; }
     InlineImages& inline_images() { return *images_; }
     // The filter a request body passes through as the server reads it, so
@@ -183,6 +186,7 @@ private:
     WatchHub* watch_hub_{nullptr};
     EventRecorder events_;
     MetricsRegistry metrics_;
+    Diagnostics diagnostics_;
     std::unique_ptr<InlineImages> images_;
     DeviceActivator device_activator_;
 

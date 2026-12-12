@@ -23,7 +23,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | `--tls` | off | Serve HTTPS alongside plain HTTP on `--port`; key and certificate are stored in `<data-dir>/kube32/tls/`. |
 | `--egress-ca <file>` | none | PEM roots that pods' `https://` calls trust besides the operating system's (a private CA). Control plane and standalone roles. |
 | `--data-dir <dir>` | `/tmp/kube32_<node>_data` | Object store and node storage root (unless `KUBE32_SD_ROOT` is set). Each node's firmware slots are files under this directory (`firmware/`, `firmware-<worker>/`). See [Firmware updates](firmware-updates.md#simulator). |
-| `--enable-flash` | off | Persist the object store journal in `<data-dir>/kube32/store/journal.img`. |
+| `--enable-flash` | off | Persist the object store journal in `<data-dir>/kube32/store/journal.img`. Startup fails if the file cannot be opened. Check [readiness and metrics](operations.md) after recovery. |
 | `--node-name <name>` | `esp32-master` | Control-plane, standalone, or worker (`--role worker`) node name. |
 | `--kubelet-name <name>` | `esp32-node-01` | Kubelet node name in `standalone` mode. |
 | `--workers <a,b,...>` | `esp32-node-02`, none on a [Linux board](#linux-boards) or with macOS CoreAudio active | In-process worker node names in `standalone` mode; pass `""` for a single control-plane node with no in-process workers (for a separate worker process or a physical board). |

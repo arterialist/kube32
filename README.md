@@ -194,6 +194,7 @@ Full documentation is published at [https://arterialist.github.io/kube32/](https
 - [Example: DOOM across two boards](docs/examples/doom.md)
 - [Example: wordsketch](docs/examples/wordsketch.md)
 - [Architecture overview](docs/architecture/index.md)
+- [Cluster health and Prometheus monitoring](docs/operations.md)
 - [Kubernetes API coverage](docs/api-reference.md)
 - [CLI and tools reference](docs/cli-reference.md)
 - [Releases](docs/releases.md)

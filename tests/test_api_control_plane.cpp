@@ -5,10 +5,12 @@
 // stamping and timestamp backfill.
 
 #include "api/route_handler.hpp"
+#include "api/http_server.hpp"
 #include "api/timestamp_backfill.hpp"
 #include "controller/deployment_controller.hpp"
 #include "mem/monotonic_arena.hpp"
 #include "models/kube_models.hpp"
+#include "osal/system.hpp"
 #include "storage/store.hpp"
 #include "storage/flash_log.hpp"
 
@@ -625,7 +627,52 @@ static void test_json_int_out_of_range() {
     assert(v.get_int("missing", 5) == 5);
 }
 
+static void test_probes_and_metrics() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    h.set_bearer_token("test-only");
+    auto& diag = h.diagnostics();
+    diag.check(ReadyCheck::Startup, false);
+    assert(call(h, HttpMethod::Get, "/livez").body == "ok");
+    assert(call(h, HttpMethod::Get, "/readyz").status_code == 503);
+    assert(call(h, HttpMethod::Get, "/readyz/startup").status_code == 503);
+    assert(call(h, HttpMethod::Get, "/healthz").status_code == 503);
+    assert(call(h, HttpMethod::Get, "/livez/startup").status_code == 404);
+    assert(call(h, HttpMethod::Get, "/readyz/unknown").status_code == 404);
+    assert(call(h, HttpMethod::Post, "/readyz").status_code == 405);
+    auto head = call(h, HttpMethod::Head, "/readyz", "", "verbose");
+    assert(head.status_code == 503 && head.body.empty());
+    auto verbose = call(h, HttpMethod::Get, "/readyz", "", "verbose");
+    assert(verbose.body.find("[-]startup failed") != std::string::npos);
+    assert(verbose.body.find("[+]storage ok") != std::string::npos && verbose.body.find("test-only") == std::string::npos);
+    diag.check(ReadyCheck::Startup, true);
+    diag.tick(50, 19, 3, 0, 4);
+    HttpRequest req;
+    req.path = "/readyz";
+    req.method = HttpMethod::Get;
+    assert(diag.probe(req, storage::JournalState::Ready, 30050).body == "ok");
+    assert(diag.probe(req, storage::JournalState::Ready, 30051).status_code == 503);
+    diag.tick(osal::System::get_uptime_ms(), 20, 4, 1, 5);
+    assert(call(h, HttpMethod::Get, "/readyz").status_code == 200);
+    HttpServerMetrics http;
+    http.record(1250);
+    diag.set_http_metrics(&http);
+    assert(call(h, HttpMethod::Get, "/metrics").status_code == 401);
+    const std::string auth = "Bearer test-only";
+    auto stats = call(h, HttpMethod::Get, "/metrics", "", "", auth);
+    assert(stats.status_code == 200 && stats.content_type.find("version=0.0.4") != std::string::npos);
+    assert(stats.body.find("test-only") == std::string::npos && stats.body.back() == '\n');
+    for (const auto* sample : {"kube32_ready 1", "kube32_journal_enabled 0", "kube32_api_requests_total 1",
+                               "kube32_api_request_duration_seconds_sum 0.001250",
+                               "kube32_controller_passes_total{controller=\"deployments\"} 20"})
+        assert(stats.body.find(std::string(sample) + "\n") != std::string::npos);
+    assert(call(h, HttpMethod::Head, "/metrics", "", "", auth).body.empty());
+    assert(call(h, HttpMethod::Post, "/metrics", "", "", auth).status_code == 405);
+    std::cout << "[PASS] readiness, liveness and authenticated metrics" << std::endl;
+}
+
 int main() {
+    test_probes_and_metrics();
     test_node_condition_times_through_api();
     test_bearer_token_authentication();
     test_dry_run_stores_nothing();

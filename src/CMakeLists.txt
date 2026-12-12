@@ -40,6 +40,7 @@ set(KUBE32_APP_SRCS
     bench/bench_kernels.c
     api/http_server.cpp
     api/route_handler.cpp
+    api/diagnostics.cpp
     api/table_serializer.cpp
     api/selectors.cpp
     api/watch_hub.cpp

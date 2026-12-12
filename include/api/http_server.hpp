@@ -149,7 +149,7 @@ struct HttpServerMetrics {
     std::atomic<uint64_t> total_us{0};
     // Latency reservoir for percentiles (microseconds), ring of 128 samples
     static constexpr size_t RESERVOIR = 128;
-    std::atomic<uint32_t> samples[RESERVOIR];
+    std::atomic<uint32_t> samples[RESERVOIR]{};
     std::atomic<uint32_t> sample_idx{0};
 
     void record(uint32_t us) {

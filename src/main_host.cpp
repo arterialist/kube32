@@ -1155,7 +1155,8 @@ int main(int argc, char* argv[]) {
             store_opts.enable_flash_persistence = true;
             store_opts.flash_region = journal.get();
         } else {
-            std::cerr << "[STORE] no journal: node storage is not mounted" << std::endl;
+            std::cerr << "[FATAL] --enable-flash requires a writable journal in the data directory" << std::endl;
+            return 1;
         }
     }
     auto store = kube32::storage::create_radix_store(store_opts);
@@ -1255,6 +1256,14 @@ int main(int argc, char* argv[]) {
     }
     auto server = std::make_unique<kube32::api::HttpServer>(http_opts, *store, scheduler.get());
 
+    using kube32::api::ReadyCheck;
+    auto& diagnostics = server->route_handler().diagnostics();
+    diagnostics.check(ReadyCheck::Startup, false);
+    diagnostics.check(ReadyCheck::NodeLifecycle, node_lifecycle->is_running());
+    diagnostics.check(ReadyCheck::Scheduler, scheduler->is_running());
+    diagnostics.check(ReadyCheck::Deployments, deployments->is_running());
+    diagnostics.check(ReadyCheck::Workloads, workloads->is_running());
+
     // Bearer token for every API request except the health probes and /version
     server->route_handler().set_bearer_token(opts.token);
 
@@ -1283,7 +1292,7 @@ int main(int argc, char* argv[]) {
     dev_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
     dev_cfg.stack_bytes = 65536;
     kube32::controller::DeviceController devices(*store, scheduler.get(), dev_cfg);
-    devices.start();
+    diagnostics.check(ReadyCheck::Devices, devices.start());
     // A use of an OnDemand Device, from this process's callers and the activate subresource
     kube32::app::DeviceDemand::Activate activate_device = [&devices](const std::string& ns, const std::string& name) {
         devices.activate(ns, name);
@@ -1298,7 +1307,7 @@ int main(int argc, char* argv[]) {
     ck_cfg.api_port = opts.port;
     ck_cfg.token = opts.token;
     kube32::controller::CheckpointController checkpoints(*store, scheduler.get(), ck_cfg);
-    checkpoints.start();
+    diagnostics.check(ReadyCheck::Checkpoints, checkpoints.start());
 
     // k32_http_call: Services and NetworkPolicies read from the store; https://
     // calls made here, for this process's pods and through the egress gateway
@@ -1381,6 +1390,7 @@ int main(int argc, char* argv[]) {
         po.token = opts.token;
         pod_server = std::make_unique<kube32::app::PodServer>(po);
         if (!pod_server->start()) pod_server.reset();
+        diagnostics.check(ReadyCheck::PodServer, pod_server != nullptr);
     }
     if (opts.role == "standalone") {
         wasm_runtime = kube32::runtime::create_wasm_runtime();
@@ -1411,8 +1421,7 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.firmware_slots = cp_slots;
         kubelet_cfg.firmware.local_staging = true;
         local_kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
-        local_kubelet->start();
-        std::cout << "[INIT] Kubelet running for simulated node " << opts.kubelet_name << " (control plane)." << std::endl;
+        if (!local_kubelet->start()) std::cerr << "[KUBELET] failed to start " << opts.kubelet_name << std::endl;
 
         for (const auto& worker : opts.workers) {
             kube32::kubelet::KubeletConfig wcfg = kubelet_cfg;
@@ -1427,8 +1436,7 @@ int main(int argc, char* argv[]) {
             wcfg.firmware.local_staging = false;
             worker_configs.push_back(wcfg);
             worker_kubelets.push_back(std::make_unique<kube32::kubelet::Kubelet>(wcfg, *wasm_runtime));
-            worker_kubelets.back()->start();
-            std::cout << "[INIT] Kubelet running for simulated node " << worker << " (worker)." << std::endl;
+            if (!worker_kubelets.back()->start()) std::cerr << "[KUBELET] failed to start " << worker << std::endl;
         }
         // The node's address and its apps' URL (the Ingress, else the API server)
         if (linux_board) {
@@ -1436,8 +1444,6 @@ int main(int argc, char* argv[]) {
             linux_board->show_ready(node_ip, "http://" + node_ip + (app_port == 80 ? "" : ":" + std::to_string(app_port)) + "/");
         }
     }
-
-    std::cout << "[READY] Ready for native kubectl and E2E test suite interactions." << std::endl;
 
     // Ingress controller: port --ingress-port, routes from Ingress objects
     std::unique_ptr<kube32::app::IngressController> ingress;
@@ -1454,8 +1460,19 @@ int main(int argc, char* argv[]) {
         io.worker_stack = 262144;
         io.activate_device = activate_device;
         ingress = std::make_unique<kube32::app::IngressController>(io);
-        ingress->start();
+        diagnostics.check(ReadyCheck::Ingress, ingress->start());
     }
+    auto sample_diagnostics = [&](uint64_t now) {
+        if (local_kubelet) {
+            bool running = local_kubelet->is_running();
+            for (const auto& worker : worker_kubelets) running = running && worker->is_running();
+            diagnostics.check(ReadyCheck::Kubelet, running);
+        }
+        diagnostics.tick(now, deployments->passes(), workloads->passes(), devices.passes(), checkpoints.passes());
+    };
+    sample_diagnostics(kube32::osal::System::get_uptime_ms());
+    diagnostics.check(ReadyCheck::Startup, true);
+    std::cout << "[INIT] Startup complete. Check /readyz?verbose for the status of each service." << std::endl;
 
     // Pod ticks as on the boards (10 ms while a pod reports work left, else
     // 1 Hz); ingress and store housekeeping once a second.
@@ -1469,6 +1486,7 @@ int main(int argc, char* argv[]) {
             last_tick = now;
             if (ingress) ingress->tick();
             store->flush(false);
+            sample_diagnostics(now);
             static uint32_t seconds = 0;
             if (++seconds % 3 == 0) firmware_rollouts.reconcile();
             if (seconds % 5 == 0) announce_api();
@@ -1490,6 +1508,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    diagnostics.check(ReadyCheck::Startup, false);
     std::cout << "\n[SHUTDOWN] Intercepted termination signal. Stopping services..." << std::endl;
     kube32::app::install_service_client(nullptr);
     if (ingress) ingress->stop();
