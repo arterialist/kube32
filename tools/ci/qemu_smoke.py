@@ -42,7 +42,8 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
         data = response.read()
         if starting and response.status in (404, 502, 503, 504):
             return None
-        if not (response.status == expected if expected else 200 <= response.status < 300):
+        accepted = (expected,) if isinstance(expected, int) else expected
+        if not (response.status in accepted if accepted else 200 <= response.status < 300):
             raise RuntimeError(f"{method} {path} returned {response.status}: {data[:600]!r}")
         if expected == 429 and response.getheader("Retry-After") != "1":
             raise RuntimeError("A blocked eviction must tell drain when to retry")
@@ -216,6 +217,31 @@ def wait_for(description, probe, *children, timeout=75):
 def ready(item):
     return any(c.get("type") == "Ready" and c.get("status") == "True"
                for c in item.get("status", {}).get("conditions", []))
+
+
+def delete_after_partition(collection, obj, *children):
+    """Resolve a lost DELETE response without ever deleting a replacement."""
+    name, uid = obj["metadata"]["name"], obj["metadata"]["uid"]
+    path = collection + "/" + name
+    options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}
+    try:
+        request(path, "DELETE", options)
+    except (OSError, http.client.HTTPException) as error:
+        print(f"Lost DELETE response for {path} ({error}), checking the original UID", flush=True)
+
+        def check():
+            for item in request(collection)["items"]:
+                if item["metadata"]["name"] != name:
+                    continue
+                if item["metadata"]["uid"] != uid:
+                    raise RuntimeError(f"Unexpected replacement at {path}")
+                if not item["metadata"].get("deletionTimestamp"):
+                    # The original may commit between this read and the retry.
+                    request(path, "DELETE", options, expected=(200, 202, 404))
+                return False
+            return True
+
+        wait_for(f"confirmed deletion of {path}", check, *children)
 
 
 def firmware_node(chip):
@@ -470,7 +496,7 @@ def exercise(control, worker, cp, monitor, partitions):
          "nodeTaintsPolicy": "Honor", "whenUnsatisfiable": "DoNotSchedule",
          "labelSelector": {"matchLabels": labels}}
     ]
-    request(DEPLOYMENTS, "POST", {
+    deployment = request(DEPLOYMENTS, "POST", {
         "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "distributed"},
         "spec": {"replicas": 2, "selector": {"matchLabels": labels}, "template": template},
     })
@@ -495,7 +521,7 @@ def exercise(control, worker, cp, monitor, partitions):
                 and {p["spec"].get("nodeName") for p in pods} == {cp, node})
 
     wait_for("two Ready replicas on separate boards", distributed, control, worker)
-    request(BUDGETS, "POST", {
+    protection = request(BUDGETS, "POST", {
         "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "distributed"},
         "spec": {"minAvailable": "100%", "selector": {"matchLabels": labels}},
     })
@@ -550,8 +576,8 @@ def exercise(control, worker, cp, monitor, partitions):
         if request(workload)["metadata"]["uid"] != uid or request("/after-link-loss", pod=name).get("requests") != cycle + 2:
             raise RuntimeError("A brief partition replaced the C3 Pod or lost its state")
         print(name, "retained its binding and echo counter after reconnect", cycle + 1, flush=True)
-    request(budget, "DELETE")
-    request(DEPLOYMENTS + "/distributed", "DELETE")
+    delete_after_partition(BUDGETS, protection, control, worker)
+    delete_after_partition(DEPLOYMENTS, deployment, control, worker)
     wait_for("both replicas to terminate", lambda: not request(PODS)["items"], control, worker)
 
     # A PSRAM limit remains a placement requirement when another key
