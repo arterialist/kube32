@@ -1239,6 +1239,7 @@ bool parse_rfc3339(std::string_view t, uint64_t& out_unix_ms) {
             if (digits < 3) { frac_ms = frac_ms * 10 + static_cast<uint64_t>(t[pos] - '0'); ++digits; }
             ++pos;
         }
+        if (digits == 0) return false;
         while (digits < 3) { frac_ms *= 10; ++digits; }
     }
     int64_t offset_s = 0;
@@ -1247,12 +1248,16 @@ bool parse_rfc3339(std::string_view t, uint64_t& out_unix_ms) {
     } else if (pos + 6 <= t.size() && (t[pos] == '+' || t[pos] == '-')) {
         int oh, om;
         if (!num(pos + 1, 2, oh) || t[pos + 3] != ':' || !num(pos + 4, 2, om)) return false;
+        if (oh > 23 || om > 59) return false;
         offset_s = (oh * 3600 + om * 60) * (t[pos] == '+' ? 1 : -1);
         pos += 6;
     } else {
         return false;
     }
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 60) return false;
+    if (pos != t.size() || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || s > 60) return false;
+    static constexpr int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    if (d > month_days[mo - 1] + (mo == 2 && leap)) return false;
     int64_t days = days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d));
     int64_t secs = days * 86400 + h * 3600 + mi * 60 + s - offset_s;
     if (secs < 0) return false;

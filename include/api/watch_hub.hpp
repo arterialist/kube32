@@ -54,9 +54,15 @@ struct WatchSpec {
 
 struct LogFollowSpec {
     std::string pod_key;              // "namespace/name"
-    uint64_t after_seq{0};            // records already sent by the handler
+    runtime::PodLogCursor cursor;
+    uint64_t remaining_bytes{UINT64_MAX};
+    uint64_t since_ms{0};
+    bool absolute_time{false};        // an uptime alone cannot satisfy sinceTime
     bool timestamps{false};
     uint32_t timeout_s{0};
+
+    // Apply one filter and byte allowance to the initial tail and live frames.
+    bool append(const runtime::PodLogRecord& line, std::string& payload);
 };
 
 class WatchHub {
@@ -103,7 +109,8 @@ private:
         bool primed{false};           // initial list / replay done
         uint64_t deadline_ms{0};
         uint64_t next_bookmark_ms{0};
-        bool log_seen{false};
+        std::atomic<bool> check_log_pod{true};
+        uint64_t log_finish_ms{0};
     };
 
     void run();

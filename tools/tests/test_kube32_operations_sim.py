@@ -180,6 +180,11 @@ class MultiBoard(Simulator):
             self.assertEqual(p["status"]["phase"], "Succeeded")
             self.assertIn(f"CHANNEL_{i} mean={answers[i]}", self.kubectl("logs", p["metadata"]["name"]))
         self.assertIn("CHANNEL_", self.kubectl("logs", target))
+        first = group[0]["metadata"]["name"]
+        output = self.kubectl("logs", first)
+        self.assertEqual(self.kubectl("logs", first, "--limit-bytes=7"), output[:7])
+        self.assertEqual(self.kubectl("logs", first, "--since-time=2100-01-01T00:00:00Z"), "")
+        self.assertEqual(self.kubectl("logs", first, "--tail=0", "--follow"), "")
         # Clear Pod history, restart from the same flash journal and
         # reconcile once more. A finished batch must stay finished.
         self.kubectl("delete", "pods", "-l", "app=sensor-batch", "--timeout=10s")

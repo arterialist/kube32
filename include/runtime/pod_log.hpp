@@ -41,6 +41,18 @@ struct PodLogRecord {
     std::string text;       // one line, without the trailing newline
 };
 
+// A stream belongs to one incarnation of a container, even if the same
+// Pod name is reused or the kubelet restarts between polls.
+struct PodLogCursor {
+    std::string pod_uid;
+    uint64_t after_seq{0};
+    uint64_t epoch{0};
+    uint32_t instance{0};
+    bool bound{false};
+};
+
+enum class LogRead { Missing, Current, Ended };
+
 class PodLogRing {
 public:
     explicit PodLogRing(size_t capacity_bytes, uint64_t first_seq = 1) : capacity_(capacity_bytes), next_seq_(first_seq) {}
@@ -105,6 +117,10 @@ public:
     bool tail(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out) const;
     // The previous container instance's log; false when there is none.
     bool tail_previous(const std::string& pod_key, size_t count, std::vector<PodLogRecord>& out) const;
+    // Read the initial tail and take its cursor under the same lock.
+    // A tail of zero starts at the end, SIZE_MAX includes the entire ring.
+    LogRead snapshot(const std::string& key, PodLogCursor& cursor, size_t tail, std::vector<PodLogRecord>& out) const;
+    LogRead follow(const std::string& key, PodLogCursor& cursor, size_t limit, std::vector<PodLogRecord>& out) const;
     uint64_t last_seq(const std::string& pod_key) const;
     uint64_t dropped(const std::string& pod_key) const;
     void remove(const std::string& pod_key);
@@ -141,6 +157,8 @@ private:
         uint32_t instance{0};
         std::string pod_uid;
         std::unique_ptr<PodLogRing> previous;
+        uint64_t previous_epoch{0};
+        uint32_t previous_instance{0};
         std::string container;             // file name of the persisted log
         std::string disk_pending;          // lines not yet handed to the writer
         uint64_t disk_pending_since_ms{0};

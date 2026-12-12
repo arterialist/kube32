@@ -363,7 +363,6 @@ void test_watch_hub_framing() {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv6) == 0);
     api::LogFollowSpec lf;
     lf.pod_key = "default/lp";
-    lf.after_seq = 0;
     assert(hub.add_log_follow(osal::Socket(sv6[0]), lf));
     got = read_until(sv6[1], "first\n", 10000);
     assert(got.find("first\n") != std::string::npos);
@@ -447,6 +446,17 @@ void test_router_watch_and_log_paths() {
     req.query_string = "tailLines=1&timestamps=true";
     lr = handler.handle_request(req, arena);
     assert(lr.body == "2023-11-14T22:13:21.000Z beta\n");
+    req.query_string = "tailLines=0";
+    assert(handler.handle_request(req, arena).body.empty());
+    req.query_string = "sinceTime=2023-11-15T06%3A13%3A21%2B08%3A00";
+    assert(handler.handle_request(req, arena).body == "beta\n");
+    for (auto invalid : {"tailLines=-1", "sinceSeconds=0", "limitBytes=0", "sinceSeconds=1.5",
+                         "limitBytes=18446744073709551617", "sinceTime=2025-02-29T00:00:00Z",
+                         "sinceTime=2024-02-29T00:00:00Zgarbage", "sinceTime=2024-02-29T00:00:00.Z",
+                         "sinceTime=2023-11-14T22:13:20Z&sinceSeconds=60"}) {
+        req.query_string = invalid;
+        assert(handler.handle_request(req, arena).status_code == 400);
+    }
     req.query_string = "follow=true";
     int sv3[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv3) == 0);
@@ -536,6 +546,11 @@ void test_previous_container_log() {
     store->put("/registry/pods/default/crash", "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"crash\",\"namespace\":\"default\",\"uid\":\"u-2\"},"
                "\"spec\":{\"containers\":[{\"name\":\"worker\"}]},\"status\":{\"phase\":\"Running\"}}", true);
     ship.body = "{\"epoch\":9,\"seq\":1,\"t\":0,\"u\":9,\"r\":0,\"m\":\"new pod\"}\n";
+    get.query_string.clear();
+    assert(handler.handle_request(get, arena).body.empty());
+    api::HttpRequest delayed = ship;
+    delayed.body = "{\"uid\":\"u-1\",\"epoch\":9,\"seq\":67,\"u\":8,\"m\":\"late from old pod\"}\n";
+    assert(handler.handle_request(delayed, arena).status_code == 409);
     r = handler.handle_request(ship, arena);
     assert(r.body.find("\"accepted\":1") != std::string::npos);
     get.query_string.clear();
@@ -553,6 +568,78 @@ void test_previous_container_log() {
 
     runtime::PodLogStore::apiserver().clear();
     std::cout << "[PASS] test_previous_container_log" << std::endl;
+}
+
+void test_log_follow_limits_and_identity() {
+    auto store = mem_store();
+    api::RouteHandler handler(*store);
+    api::WatchHubOptions opts;
+    opts.poll_interval_ms = 15;
+    api::WatchHub hub(*store, opts);
+    assert(hub.start());
+    handler.set_watch_hub(&hub);
+    auto& logs = runtime::PodLogStore::apiserver();
+    logs.clear();
+    mem::MonotonicArena arena;
+    api::HttpRequest req;
+    req.method = api::HttpMethod::Get;
+    req.path = "/api/v1/namespaces/default/pods/sensor/log";
+    auto set_pod = [&](std::string uid, std::string phase) {
+        const std::string pod = "{\"metadata\":{\"name\":\"sensor\",\"namespace\":\"default\",\"uid\":\"" + uid +
+            "\"},\"status\":{\"phase\":\"" + phase + "\"}}";
+        assert(store->put("/registry/pods/default/sensor", pod, true).ok());
+    };
+    auto follow = [&](const std::string& query) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        osal::Socket client(sv[0]);
+        req.query_string = "follow=true&" + query;
+        auto r = handler.handle_request(req, arena, &client);
+        assert(r.socket_taken && r.status_code == 200);
+        return sv[1];
+    };
+    auto finish = [&](int fd) {
+        auto data = read_until(fd, "0\r\n\r\n", 3500);
+        assert(data.find("0\r\n\r\n") != std::string::npos);
+        ::close(fd);
+        return data;
+    };
+    auto line = [&](unsigned seq, std::string text, unsigned restart = 0, std::string uid = "one") {
+        runtime::PodLogRecord r;
+        r.seq = seq;
+        r.unix_ms = 1700000000000ULL + 1000 * seq;
+        r.text = text;
+        assert(logs.accept_shipped("default/sensor", 1, r, restart, uid));
+    };
+    set_pod("one", "Running");
+    line(1, "noise");
+    int fd = follow("tailLines=0&limitBytes=7");
+    line(2, "hot");
+    auto data = read_until(fd, "hot\n", 2000);
+    assert(data.find("hot\n") != std::string::npos && data.find("noise") == std::string::npos);
+    line(3, "warming");
+    assert(finish(fd) == "3\r\nwar\r\n0\r\n\r\n");
+    fd = follow("sinceTime=2023-11-14T22:13:25Z&limitBytes=5");
+    line(4, "early");
+    line(5, "later");
+    data = finish(fd);
+    assert(data.find("later") != std::string::npos && data.find("early") == std::string::npos);
+    fd = follow("tailLines=0");
+    line(6, "final line");
+    line(7, "after restart", 1);
+    data = finish(fd);
+    assert(data.find("final line") != std::string::npos && data.find("after restart") == std::string::npos);
+    fd = follow("tailLines=0");
+    set_pod("two", "Running");
+    line(1, "different owner", 0, "two");
+    assert(finish(fd).find("different owner") == std::string::npos);
+    fd = follow("tailLines=0");
+    set_pod("two", "Succeeded");
+    line(2, "done", 0, "two");
+    assert(finish(fd).find("done\n") != std::string::npos);
+    hub.stop();
+    logs.clear();
+    std::cout << "[PASS] test_log_follow_limits_and_identity" << std::endl;
 }
 
 static std::string read_file(const std::string& path) {
@@ -655,6 +742,7 @@ int main() {
     test_watch_hub_framing();
     test_router_watch_and_log_paths();
     test_previous_container_log();
+    test_log_follow_limits_and_identity();
     test_persisted_container_logs();
     std::cout << "=== All API stream tests passed ===" << std::endl;
     return 0;

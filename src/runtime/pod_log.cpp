@@ -507,6 +507,8 @@ void PodLogStore::start_instance_locked(const std::string& pod_key, Entry& e, ui
     e.ring.read_after(0, recs);
     for (const auto& r : recs) prev->append(r.text, r.unix_ms, r.uptime_ms, r.seq);
     e.previous = std::move(prev);
+    e.previous_epoch = e.shipped_epoch;
+    e.previous_instance = e.instance;
     e.ring = PodLogRing(e.ring.capacity(), e.ring.last_seq() + 1);
     e.instance = instance;
 }
@@ -523,6 +525,7 @@ bool PodLogStore::accept_shipped(const std::string& pod_key, uint64_t epoch, con
             if (disk_) disk_->remove_dir(log_dir_name(pod_key));
             e.ring = PodLogRing(e.ring.capacity(), e.ring.last_seq() + 1);
             e.previous.reset();
+            e.container = std::string(container);
             e.shipped_epoch = 0;
             e.shipped_seq = 0;
             e.instance = 0;
@@ -586,6 +589,35 @@ bool PodLogStore::tail_previous(const std::string& pod_key, size_t count, std::v
     if (it == rings_.end() || !it->second.previous) return false;
     it->second.previous->tail(count, out);
     return true;
+}
+
+LogRead PodLogStore::snapshot(const std::string& key, PodLogCursor& cursor, size_t tail, std::vector<PodLogRecord>& out) const {
+    osal::LockGuard guard(mutex_);
+    auto it = rings_.find(key);
+    if (it == rings_.end()) return LogRead::Missing;
+    const auto& e = it->second;
+    if (!cursor.pod_uid.empty() && cursor.pod_uid != e.pod_uid) return LogRead::Ended;
+    cursor = {e.pod_uid, e.ring.last_seq(), e.shipped_epoch, e.instance, true};
+    if (tail) e.ring.tail(tail, out);
+    return LogRead::Current;
+}
+
+LogRead PodLogStore::follow(const std::string& key, PodLogCursor& cursor, size_t limit, std::vector<PodLogRecord>& out) const {
+    osal::LockGuard guard(mutex_);
+    auto it = rings_.find(key);
+    if (it == rings_.end()) return LogRead::Missing;
+    const auto& e = it->second;
+    if (!cursor.pod_uid.empty() && cursor.pod_uid != e.pod_uid) return LogRead::Ended;
+    if (!cursor.bound) cursor = {e.pod_uid, cursor.after_seq, e.shipped_epoch, e.instance, true};
+    if (cursor.epoch != e.shipped_epoch || cursor.instance != e.instance) {
+        // Include any last lines delivered just before the rotation.
+        if (e.previous && cursor.epoch == e.previous_epoch && cursor.instance == e.previous_instance)
+            e.previous->read_after(cursor.after_seq, out);
+        return LogRead::Ended;
+    }
+    e.ring.read_after(cursor.after_seq, out, limit);
+    if (!out.empty()) cursor.after_seq = out.back().seq;
+    return LogRead::Current;
 }
 
 uint64_t PodLogStore::last_seq(const std::string& pod_key) const {

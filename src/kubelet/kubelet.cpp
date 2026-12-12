@@ -1824,7 +1824,11 @@ void Kubelet::ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& r
         // "r": the container instance (restart count) that wrote the line,
         // which is what the API server keeps a previous log by
         const uint32_t instance = (r.seq <= rec.log_instance_start_seq && rec.restart_count > 0) ? rec.restart_count - 1 : rec.restart_count;
-        body += "{\"epoch\":" + std::to_string(log_epoch_) + ",\"seq\":" + std::to_string(r.seq) +
+        // Bind the whole batch to its Pod without repeating the UID in
+        // every line. Older mirrors ignore the extra field.
+        if (body.empty() && !rec.uid.empty()) body += "{\"uid\":\"" + json_escape(rec.uid) + "\",";
+        else body += '{';
+        body += "\"epoch\":" + std::to_string(log_epoch_) + ",\"seq\":" + std::to_string(r.seq) +
                 ",\"t\":" + std::to_string(r.unix_ms) + ",\"u\":" + std::to_string(r.uptime_ms) +
                 ",\"r\":" + std::to_string(instance) + ",\"m\":\"" + json_escape(r.text) + "\"}\n";
     }

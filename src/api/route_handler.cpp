@@ -3541,6 +3541,19 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
 // =============================================================================
 // Pod logs: served from the API server's mirror ring; kubelets ship into it
 // =============================================================================
+static bool log_count(std::string_view query, std::string_view key, uint64_t minimum, uint64_t& value) {
+    std::string raw;
+    if (!query_param(query, key, raw)) return true;
+    if (raw.empty()) return false;
+    uint64_t n = 0;
+    for (const char c : raw) {
+        if (c < '0' || c > '9' || n > (static_cast<uint64_t>(INT64_MAX) - (c - '0')) / 10) return false;
+        n = n * 10 + (c - '0');
+    }
+    value = n;
+    return n >= minimum;
+}
+
 HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock) {
     std::string ns = match.namespace_name.empty() ? "default" : std::string(match.namespace_name);
     std::string name(match.resource_name);
@@ -3550,24 +3563,27 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         return make_status(404, "NotFound", "pods \"" + name + "\" not found", name, "pods");
     }
     runtime::PodLogStore& logs = runtime::PodLogStore::apiserver();
-
-    if (req.method == HttpMethod::Post) {
-        // Kubelet shipping: one JSON record per line
-        // {"epoch":E,"seq":S,"t":<unix ms or 0>,"u":<uptime ms>,"r":<container instance>,"m":"text"}
-        // Lines are kept per pod object (metadata.uid), so a pod recreated
-        // under the same name starts with an empty log.
-        std::string pod_uid, container_name;
-        {
-            models::JsonValue pd;
-            std::string perr;
-            if (models::parse_json(pod_json, pd, perr)) {
-                const models::JsonValue* meta = pd.get("metadata");
-                if (meta) pod_uid = meta->get_string("uid", "");
-                const models::JsonValue* spec = pd.get("spec");
-                const models::JsonValue* cs = spec ? spec->get("containers") : nullptr;
-                if (cs && cs->is_array() && !cs->arr_val.empty()) container_name = cs->arr_val[0].get_string("name", "");
-            }
+    std::string pod_uid, container_name, phase;
+    {
+        models::JsonValue pod;
+        std::string why;
+        if (!models::parse_json(pod_json, pod, why)) return make_status(500, "InternalError", "Cannot parse stored Pod");
+        if (const auto* meta = pod.get("metadata")) pod_uid = meta->get_string("uid");
+        if (const auto* st = pod.get("status")) phase = st->get_string("phase");
+        const auto* spec = pod.get("spec");
+        const auto* cs = spec ? spec->get("containers") : nullptr;
+        if (cs && cs->is_array() && !cs->arr_val.empty()) container_name = cs->arr_val[0].get_string("name");
+        std::string requested;
+        if (req.method != HttpMethod::Post && query_param(req.query_string, "container", requested) && !requested.empty()) {
+            if (!cs || !cs->is_array() || std::none_of(cs->arr_val.begin(), cs->arr_val.end(),
+                                                       [&](const auto& c) { return c.get_string("name") == requested; }))
+                return make_status(400, "BadRequest", "container " + requested + " is not valid for pod " + name);
+            container_name = std::move(requested);
         }
+    }
+    if (req.method == HttpMethod::Post) {
+        // One JSON record per line. The first record carries the Pod UID
+        // for the whole batch. Legacy workers omit it.
         size_t accepted = 0, seen = 0;
         std::string_view body = req.body;
         while (!body.empty()) {
@@ -3578,6 +3594,8 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
             models::JsonValue rec;
             std::string err;
             if (!models::parse_json(line, rec, err) || !rec.is_object()) continue;
+            if (!seen && rec.get("uid") && rec.get_string("uid") != pod_uid)
+                return make_status(409, "Conflict", "Log batch belongs to another Pod UID", name, "pods");
             ++seen;
             runtime::PodLogRecord r;
             r.seq = static_cast<uint64_t>(rec.get_int("seq", 0));
@@ -3597,87 +3615,57 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
     }
 
-    // Validate ?container= against the pod spec
-    std::string container;
-    if (query_param(req.query_string, "container", container) && !container.empty()) {
-        models::JsonValue pd;
-        std::string perr;
-        bool found = false;
-        if (models::parse_json(pod_json, pd, perr)) {
-            const models::JsonValue* spec = pd.get("spec");
-            const models::JsonValue* cs = spec ? spec->get("containers") : nullptr;
-            if (cs && cs->is_array()) {
-                for (const auto& c : cs->arr_val) if (c.get_string("name", "") == container) found = true;
-            }
-        }
-        if (!found) return make_status(400, "BadRequest", "container " + container + " is not valid for pod " + name);
-    }
     const bool follow = query_flag(req.query_string, "follow");
-    const bool timestamps = query_flag(req.query_string, "timestamps");
-    uint64_t tail = 0, since_s = 0, limit_bytes = 0;
-    bool has_tail = query_uint(req.query_string, "tailLines", tail);
-    bool has_since = query_uint(req.query_string, "sinceSeconds", since_s);
-    bool has_limit = query_uint(req.query_string, "limitBytes", limit_bytes);
-    // ?previous=true: the log of the container instance before the last
-    // restart; it has ended, so it is never followed.
     const bool previous = query_flag(req.query_string, "previous");
-
-    std::string cname = container;
-    if (cname.empty()) {
-        models::JsonValue pd;
-        std::string perr;
-        if (models::parse_json(pod_json, pd, perr)) {
-            const models::JsonValue* spec = pd.get("spec");
-            const models::JsonValue* cs = spec ? spec->get("containers") : nullptr;
-            if (cs && cs->is_array() && !cs->arr_val.empty()) cname = cs->arr_val[0].get_string("name", "");
-        }
+    LogFollowSpec spec;
+    spec.pod_key = pod_key;
+    spec.cursor.pod_uid = std::move(pod_uid);
+    spec.timestamps = query_flag(req.query_string, "timestamps");
+    uint64_t tail = SIZE_MAX, since_s = 0;
+    if (!log_count(req.query_string, "tailLines", 0, tail))
+        return make_status(400, "BadRequest", "tailLines must be a non-negative integer");
+    if (!log_count(req.query_string, "sinceSeconds", 1, since_s))
+        return make_status(400, "BadRequest", "sinceSeconds must be a positive integer");
+    if (!log_count(req.query_string, "limitBytes", 1, spec.remaining_bytes))
+        return make_status(400, "BadRequest", "limitBytes must be a positive integer");
+    std::string since;
+    if (query_param(req.query_string, "sinceTime", since)) {
+        if (since_s) return make_status(400, "BadRequest", "only one of sinceTime and sinceSeconds may be set");
+        if (!models::parse_rfc3339(since, spec.since_ms))
+            return make_status(400, "BadRequest", "sinceTime must be an RFC 3339 timestamp");
+        spec.absolute_time = true;
+    } else if (since_s) {
+        const auto now = osal::System::get_unix_time_ms();
+        if (since_s <= now / 1000) spec.since_ms = now - since_s * 1000;
     }
+
     std::vector<runtime::PodLogRecord> recs;
-    bool have_ring = false;
-    const size_t tail_count = has_tail ? static_cast<size_t>(tail) : 0;
+    const size_t count = tail > SIZE_MAX ? SIZE_MAX : static_cast<size_t>(tail);
+    const auto ring = logs.snapshot(pod_key, spec.cursor, previous ? 0 : count, recs);
     if (previous) {
-        // The rotated file when the node keeps logs on disk, else the tail
-        // kept in RAM
-        if (!logs.read_persisted(pod_key, cname, true, tail_count, recs) && !logs.tail_previous(pod_key, tail_count, recs)) {
-            return make_status(400, "BadRequest", "previous terminated container \"" + (cname.empty() ? name : cname) +
+        // A previous container has ended, so its stream never follows.
+        if (ring == runtime::LogRead::Ended ||
+            (!logs.read_persisted(pod_key, container_name, true, count ? count : 1, recs) &&
+             !logs.tail_previous(pod_key, count ? count : 1, recs))) {
+            return make_status(400, "BadRequest", "previous terminated container \"" + (container_name.empty() ? name : container_name) +
                                "\" in pod \"" + name + "\" not found");
         }
-        have_ring = true;
-    } else {
-        have_ring = logs.tail(pod_key, tail_count, recs);
-        // Nothing in RAM (the API server restarted): the file, when there is one
-        if (!have_ring) have_ring = logs.read_persisted(pod_key, cname, false, tail_count, recs);
-    }
-    if (!have_ring) {
-        // Nothing shipped yet: a pod still waiting to start has no log
-        models::JsonValue pd;
-        std::string perr;
-        std::string phase;
-        if (models::parse_json(pod_json, pd, perr)) {
-            const models::JsonValue* st = pd.get("status");
-            if (st) phase = st->get_string("phase", "");
-        }
-        if (phase == "Pending" || phase.empty()) {
-            return make_status(400, "BadRequest", "container \"" + (container.empty() ? name : container) + "\" in pod \"" +
+    } else if (ring != runtime::LogRead::Current) {
+        // A file can supply the initial output after a reboot. Its local
+        // line numbers are unrelated to the live ring's sequence.
+        const bool on_disk = ring == runtime::LogRead::Missing && count &&
+                             logs.read_persisted(pod_key, container_name, false, count, recs);
+        if (!on_disk && (phase == "Pending" || phase.empty())) {
+            return make_status(400, "BadRequest", "container \"" + (container_name.empty() ? name : container_name) + "\" in pod \"" +
                                name + "\" is waiting to start: ContainerCreating");
         }
     }
-    if (has_since) {
-        uint64_t now = osal::System::get_unix_time_ms();
-        uint64_t cutoff = (now > since_s * 1000ULL) ? now - since_s * 1000ULL : 0;
-        std::vector<runtime::PodLogRecord> kept;
-        for (auto& r : recs) if (r.unix_ms == 0 || r.unix_ms >= cutoff) kept.push_back(std::move(r));
-        recs.swap(kept);
-    }
     std::string body;
-    uint64_t last_seq = logs.last_seq(pod_key);
-    for (const auto& r : recs) {
-        body += runtime::format_log_line(r, timestamps);
-        last_seq = r.seq;
+    if (count) {
+        for (const auto& r : recs) if (!spec.append(r, body)) break;
     }
-    if (has_limit && body.size() > limit_bytes) body.resize(static_cast<size_t>(limit_bytes));
 
-    if (!follow || previous || req.method == HttpMethod::Head) {
+    if (!follow || previous || !spec.remaining_bytes || req.method == HttpMethod::Head) {
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "text/plain";
@@ -3702,10 +3690,6 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         chunk += "\r\n";
         client_sock->send_all(chunk.data(), chunk.size());
     }
-    LogFollowSpec spec;
-    spec.pod_key = pod_key;
-    spec.after_seq = last_seq;
-    spec.timestamps = timestamps;
     uint64_t to = 0;
     if (query_uint(req.query_string, "timeoutSeconds", to)) spec.timeout_s = static_cast<uint32_t>(to);
     osal::Socket taken = std::move(*client_sock);

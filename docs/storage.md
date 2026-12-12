@@ -171,6 +171,8 @@ Each node keeps an in-RAM log ring per pod (**16 KiB** on boards with PSRAM, 1 K
 * On container restart, the current log rotates to `<container>.log.1`. `kubectl logs --previous` serves that file.
 * Deleting a pod removes its `<namespace>_<pod>` log directory.
 
+To see only new lines from the current instance, run `kubectl --context kube32 logs -f --tail=0 <pod>`. Use `--since=5m` for a relative window or `--since-time=2026-01-01T08:00:00+08:00` for an absolute start time. An absolute filter skips records from boards that lacked wall-clock time when they wrote the line. Relative queries keep those records.
+
 ## Uploading files
 
 You can copy `.wasm` images to a mounted microSD card on your host with `kube32 sd-push <file.wasm> --to /Volumes/<card>` (or over the network with `--node <node>`), or manage files on a running node over the network.

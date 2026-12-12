@@ -202,7 +202,7 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 `fieldSelector` supports `=`, `==` and `!=` on any dotted path. `labelSelector` supports `=`, `==`, `!=`, `in`, `notin`, `key` and `!key`. List endpoints honour `limit` and `continue` and set `remainingItemCount` in the list metadata. Pod list endpoints accept `?inlineImages=omit` (used by the kubelet) to omit `kube32.io/wasm-base64` annotation payloads.
 
-`GET /api/v1/namespaces/{ns}/pods/{name}/log` supports `follow`, `previous`, `timestamps`, `tailLines`, `sinceSeconds`, `limitBytes` and `container`. Logs live in a `16 KiB` RAM ring per pod on boards with PSRAM (`4 KiB` for the previous instance on control planes), `1 KiB` without PSRAM, and `16 KiB` on the simulator. On ESP32 boards with a microSD card mounted (and on the simulator), nodes also write `<root>/kube32/logs/<ns>_<pod>/<container>.log`, capped at 32 KiB and rotated to `.log.1` on restart (internal SPI NOR flash is not written for logs).
+`GET /api/v1/namespaces/{ns}/pods/{name}/log` supports `follow`, `previous`, `timestamps`, `tailLines`, `sinceSeconds`, `sinceTime`, `limitBytes` and `container`. Use one time filter per request. A positive byte limit applies across both history and live output. A follow stream ends when the container exits, restarts, or is replaced. Logs live in a `16 KiB` RAM ring per pod on boards with PSRAM (`4 KiB` for the previous instance on control planes), `1 KiB` without PSRAM, and `16 KiB` on the simulator. On ESP32 boards with a microSD card mounted (and on the simulator), nodes also write `<root>/kube32/logs/<ns>_<pod>/<container>.log`, capped at 32 KiB and rotated to `.log.1` on restart (internal SPI NOR flash is not written for logs).
 
 ## Watches
 

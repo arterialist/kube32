@@ -1,4 +1,5 @@
 #include "api/watch_hub.hpp"
+#include "models/kube_models.hpp"
 #include "osal/system.hpp"
 
 #include <cerrno>
@@ -96,6 +97,15 @@ bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec) {
     return true;
 }
 
+bool LogFollowSpec::append(const runtime::PodLogRecord& line, std::string& payload) {
+    if (line.unix_ms ? line.unix_ms < since_ms : absolute_time) return true;
+    const std::string text = runtime::format_log_line(line, timestamps);
+    const size_t n = text.size() > remaining_bytes ? static_cast<size_t>(remaining_bytes) : text.size();
+    payload.append(text.data(), n);
+    remaining_bytes -= n;
+    return remaining_bytes != 0;
+}
+
 bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec) {
     auto s = std::make_unique<Stream>();
     s->sock = std::move(sock);
@@ -105,7 +115,7 @@ bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec) {
     uint64_t now = osal::System::get_uptime_ms();
     uint32_t timeout_s = s->log.timeout_s ? s->log.timeout_s : options_.default_timeout_s;
     s->deadline_ms = now + static_cast<uint64_t>(timeout_s) * 1000ULL;
-    s->log_seen = runtime::PodLogStore::apiserver().exists(s->log.pod_key);
+    s->watch.prefix = "/registry/pods/" + s->log.pod_key;
     s->sock.set_timeout(50, options_.send_timeout_ms);
     osal::LockGuard guard(mutex_);
     if (!running_.load() || streams_.size() >= options_.max_streams) {
@@ -162,7 +172,10 @@ void WatchHub::on_store_event(const storage::WatchEvent& ev) {
     // A resourceVersion watch from before this event cannot be served from the ring
     if (!ring_kept && ev.resource_version > oldest_evicted_version_) oldest_evicted_version_ = ev.resource_version;
     for (auto& s : streams_) {
-        if (s->is_log) continue;
+        if (s->is_log) {
+            if (s->watch.prefix == ev.key) s->check_log_pod.store(true);
+            continue;
+        }
         if (ev.key.compare(0, s->watch.prefix.size(), s->watch.prefix) != 0) continue;
         if (!qe || s->queue.size() >= options_.queue_depth) {
             s->overflow = true;
@@ -276,33 +289,32 @@ bool WatchHub::flush(Stream& s, std::vector<EventPtr>& batch) {
 }
 
 bool WatchHub::poll_log(Stream& s, uint64_t now_ms) {
-    (void)now_ms;
+    // The store hook wakes only this Pod's followers. Idle streams need
+    // no Pod copies, JSON parsing or flash reads on the poll interval.
+    bool gone = false;
+    if (s.check_log_pod.exchange(false)) {
+        std::string json, why;
+        models::JsonValue pod;
+        if (!store_.get(s.watch.prefix, json).ok()) {
+            gone = true;
+        } else {
+            if (!models::parse_json(json, pod, why)) return false;
+            const auto* meta = pod.get("metadata");
+            const auto* status = pod.get("status");
+            const auto phase = status ? status->get_string("phase") : "";
+            const auto& uid = s.log.cursor.pod_uid;
+            if (!uid.empty() && (!meta || meta->get_string("uid") != uid)) gone = true;
+            // A worker can send its last log batch just after terminal status.
+            if (!s.log_finish_ms && (phase == "Succeeded" || phase == "Failed")) s.log_finish_ms = now_ms + 1000;
+        }
+    }
+    const bool closing = gone || (s.log_finish_ms && now_ms >= s.log_finish_ms);
     std::vector<runtime::PodLogRecord> recs;
-    bool exists = runtime::PodLogStore::apiserver().read_after(s.log.pod_key, s.log.after_seq, recs, 32);
-    if (exists) s.log_seen = true;
-    if (!recs.empty()) {
-        std::string payload;
-        for (const auto& r : recs) {
-            payload += runtime::format_log_line(r, s.log.timestamps);
-            s.log.after_seq = r.seq;
-        }
-        if (!send_frame(s, payload)) return false;
-    }
-    // Like the kubelet closing a log stream: once the pod object is gone and
-    // its last lines are delivered, the follow ends.
-    size_t slash = s.log.pod_key.find('/');
-    std::string pod_store_key = "/registry/pods/" + s.log.pod_key.substr(0, slash) + "/" + s.log.pod_key.substr(slash + 1);
-    std::string unused;
-    if (!store_.get(pod_store_key, unused).ok()) {
-        std::vector<runtime::PodLogRecord> rest;
-        if (runtime::PodLogStore::apiserver().read_after(s.log.pod_key, s.log.after_seq, rest, 0) && !rest.empty()) {
-            std::string payload;
-            for (const auto& r : rest) { payload += runtime::format_log_line(r, s.log.timestamps); s.log.after_seq = r.seq; }
-            send_frame(s, payload);
-        }
-        return false;
-    }
-    return true;
+    const auto state = runtime::PodLogStore::apiserver().follow(s.log.pod_key, s.log.cursor, closing ? 0 : 32, recs);
+    std::string payload;
+    for (const auto& r : recs) if (!s.log.append(r, payload)) break;
+    if (!payload.empty() && !send_frame(s, payload)) return false;
+    return !closing && state != runtime::LogRead::Ended && s.log.remaining_bytes != 0;
 }
 
 // One pass over one stream: false when it ends

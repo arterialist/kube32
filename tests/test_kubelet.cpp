@@ -817,6 +817,7 @@ void test_kubelet_restart_policy() {
         auto client = std::make_unique<MockKubeClient>();
         MockKubeClient* c = client.get();
         KubePod pod; pod.name = "crasher"; pod.namespace_name = "default"; pod.node_name = "test-node-01";
+        pod.uid = "first-crasher";
         c->mock_pods.emplace_back(pod, pod_manifest_with_policy("crasher", "OnFailure"));
         Kubelet k(cfg, rt, std::move(client));
         k.sync_assigned_pods();
@@ -845,6 +846,7 @@ void test_kubelet_restart_policy() {
         // Shipped lines name the container instance that wrote them
         kube32::runtime::PodLogStore::runtime().append("default/crasher", "new container");
         k.ship_pod_logs();
+        assert(c->shipped_logs.find("\"uid\":\"first-crasher\"") != std::string::npos);
         assert(c->shipped_logs.find("\"r\":0,\"m\":\"old container's last line\"") != std::string::npos);
         assert(c->shipped_logs.find("\"r\":1,\"m\":\"new container\"") != std::string::npos);
         p = c->last_pod_status_patch;
