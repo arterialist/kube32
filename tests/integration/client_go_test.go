@@ -185,6 +185,37 @@ func TestIndexedJobOverProtobuf(t *testing.T) {
 	}
 }
 
+func TestCronJobOverProtobuf(t *testing.T) {
+	schedules := typedClient(t).BatchV1().CronJobs("default")
+	ctx := context.Background()
+	zone, hold := "Asia/Kuala_Lumpur", true
+	var success, failed, completions int32 = 0, 2, 3
+	deadline := int64(0)
+	mode := batchv1.IndexedCompletion
+	tmpl := placement()
+	tmpl.Spec.RestartPolicy = v1.RestartPolicyNever
+	cron := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "typed-cron"}, Spec: batchv1.CronJobSpec{
+		Schedule: "15 8 * * MON-FRI", TimeZone: &zone, ConcurrencyPolicy: batchv1.ForbidConcurrent,
+		Suspend: &hold, StartingDeadlineSeconds: &deadline, SuccessfulJobsHistoryLimit: &success,
+		FailedJobsHistoryLimit: &failed, JobTemplate: batchv1.JobTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"site": "north"}},
+			Spec:       batchv1.JobSpec{Template: tmpl, Completions: &completions, CompletionMode: &mode},
+		},
+	}}
+	dry := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
+	result, err := schedules.Create(ctx, cron, dry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(cron.Spec, result.Spec) {
+		t.Errorf("CronJob spec changed on the wire (-want +got)\n%s", diff.Diff(cron.Spec, result.Spec))
+	}
+	zone = "Not/A_Zone"
+	if _, err = schedules.Create(ctx, cron, dry); !apierrors.IsInvalid(err) {
+		t.Fatalf("unknown time zone accepted or wrong error: %v", err)
+	}
+}
+
 func TestLocalVolumeOverProtobuf(t *testing.T) {
 	client := typedClient(t).CoreV1()
 	ctx := context.Background()

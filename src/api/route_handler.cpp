@@ -9,6 +9,7 @@
 #include "api/version_info.hpp"
 #include "controller/disruption_budget.hpp"
 #include "controller/local_volume.hpp"
+#include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
@@ -282,6 +283,8 @@ bool carries_pod_template(RouteCategory c) {
         case RouteCategory::DaemonSetItem:
         case RouteCategory::JobsNsCollection:
         case RouteCategory::JobItem:
+        case RouteCategory::CronJobsNsCollection:
+        case RouteCategory::CronJobItem:
             return true;
         default:
             return false;
@@ -843,15 +846,16 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
             match.namespace_name = sub.substr(0, slash1);
             std::string_view rest = sub.substr(slash1 + 1);
 
-            if (rest == "jobs") {
-                match.category = RouteCategory::JobsNsCollection;
+            const bool cron = rest == "cronjobs" || rest.rfind("cronjobs/", 0) == 0;
+            if (rest == "jobs" || rest == "cronjobs") {
+                match.category = cron ? RouteCategory::CronJobsNsCollection : RouteCategory::JobsNsCollection;
                 return match;
-            } else if (rest.rfind("jobs/", 0) == 0) {
-                std::string_view job_rest = rest.substr(5);
+            } else if (cron || rest.rfind("jobs/", 0) == 0) {
+                std::string_view job_rest = rest.substr(cron ? 9 : 5);
                 size_t slash2 = job_rest.find('/');
                 if (!valid_resource_segment(job_rest.substr(0, slash2), 63)) return match;
-                if (slash2 == std::string_view::npos) match.category = RouteCategory::JobItem;
-                else if (job_rest.substr(slash2) == "/status") match.category = RouteCategory::JobStatus;
+                if (slash2 == std::string_view::npos) match.category = cron ? RouteCategory::CronJobItem : RouteCategory::JobItem;
+                else if (job_rest.substr(slash2) == "/status") match.category = cron ? RouteCategory::CronJobStatus : RouteCategory::JobStatus;
                 else return match;
                 match.resource_name = job_rest.substr(0, slash2);
                 return match;
@@ -870,6 +874,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     }
     if (path == "/apis/batch/v1/jobs") {
         match.category = RouteCategory::JobsNsCollection;
+        return match;
+    }
+    if (path == "/apis/batch/v1/cronjobs") {
+        match.category = RouteCategory::CronJobsNsCollection;
         return match;
     }
 
@@ -1386,12 +1394,20 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DaemonSetStatus:
         case RouteCategory::JobsNsCollection:
         case RouteCategory::JobStatus:
+        case RouteCategory::CronJobsNsCollection:
+        case RouteCategory::CronJobItem:
+        case RouteCategory::CronJobStatus:
         case RouteCategory::JobItem: {
             ResourceInfo info;
             resource_info(match.category, info);
-            if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus) &&
+            if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus ||
+                 match.category == RouteCategory::CronJobStatus) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "The workload controller owns status");
+            osal::UniqueLock<osal::Mutex> lock;
+            if ((match.category == RouteCategory::CronJobsNsCollection || match.category == RouteCategory::CronJobItem) &&
+                req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+                lock = osal::UniqueLock<osal::Mutex>(controller::cronjob_mutex());
             return handle_generic(req, match, info, client_sock);
         }
 
@@ -1621,7 +1637,10 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
             resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"batch/v1\",\"resources\":["
                         "{\"name\":\"jobs\",\"singularName\":\"job\",\"namespaced\":true,\"kind\":\"Job\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"job\"],\"categories\":[\"all\"]},"
-                        R"({"name":"jobs/status","singularName":"","namespaced":true,"kind":"Job","verbs":["get"]})"
+                        R"({"name":"jobs/status","singularName":"","namespaced":true,"kind":"Job","verbs":["get"]},)"
+                        R"({"name":"cronjobs","singularName":"cronjob","namespaced":true,"kind":"CronJob",)"
+                        R"("verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cj"],"categories":["all"]},)"
+                        R"({"name":"cronjobs/status","singularName":"","namespaced":true,"kind":"CronJob","verbs":["get"]})"
                         "]}";
             break;
 
@@ -2904,6 +2923,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"DaemonSet", "apps/v1", "DaemonSetList", "daemonsets", "/registry/daemonsets/", true}; return true;
         case RouteCategory::JobsNsCollection: case RouteCategory::JobItem: case RouteCategory::JobStatus:
             out = {"Job", "batch/v1", "JobList", "jobs", "/registry/jobs/", true}; return true;
+        case RouteCategory::CronJobsNsCollection: case RouteCategory::CronJobItem: case RouteCategory::CronJobStatus:
+            out = {"CronJob", "batch/v1", "CronJobList", "cronjobs", models::kCronPrefix, true}; return true;
         case RouteCategory::EventsCollection: case RouteCategory::EventItem:
             out = {"Event", "v1", "EventList", "events", "/registry/events/", true}; return true;
         case RouteCategory::ConfigMapsCollection: case RouteCategory::ConfigMapItem:
@@ -2948,6 +2969,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
+        {"apis/batch/v1", "batch", "v1", "CronJob", "cronjobs", true},
         {"apis/policy/v1", "policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", true},
         {"apis/coordination.k8s.io/v1", "coordination.k8s.io", "v1", "Lease", "leases", true},
         {"apis/networking.k8s.io/v1", "networking.k8s.io", "v1", "Ingress", "ingresses", true},
@@ -3244,9 +3266,15 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
 // ingresses, networkpolicies, daemonsets, jobs
 // =============================================================================
 // Validate the full result of a patch, including changes to restartPolicy.
-static std::string workload_error(models::JsonValue& doc, bool job, const models::JsonValue* old = nullptr) {
+static std::string workload_error(models::JsonValue& doc, std::string_view kind, const models::JsonValue* old = nullptr) {
+    if (kind == "CronJob") {
+        if (auto why = models::prepare_cronjob(doc); !why.empty()) return why;
+        const auto& tmpl = *doc.get("spec")->get("jobTemplate");
+        if (auto why = pod_spec_error(tmpl, true); !why.empty()) return "spec.jobTemplate." + why;
+        return {};
+    }
     if (auto why = pod_spec_error(doc, true); !why.empty()) return why;
-    if (job) return models::prepare_job(doc, old);
+    if (kind == "Job") return models::prepare_job(doc, old);
     models::DaemonSetPolicy policy;
     return models::daemonset_policy(doc, policy, old);
 }
@@ -3295,6 +3323,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::DaemonSetStatus ||
                           match.category == RouteCategory::JobItem ||
                           match.category == RouteCategory::JobStatus ||
+                          match.category == RouteCategory::CronJobItem ||
+                          match.category == RouteCategory::CronJobStatus ||
                           match.category == RouteCategory::ServiceItem ||
                           match.category == RouteCategory::IngressItem ||
                           match.category == RouteCategory::NetworkPolicyItem ||
@@ -3339,7 +3369,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(422, "Invalid", "Invalid Namespace name");
             if (match.category == RouteCategory::ClaimsCollection || match.category == RouteCategory::PodDisruptionBudgetsCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
-                match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::DaemonSetsNsCollection) {
+                match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::CronJobsNsCollection ||
+                match.category == RouteCategory::DaemonSetsNsCollection) {
                 if (!valid_resource_segment(name) || meta->get_string("namespace", ns) != ns)
                     return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
                 if (match.category == RouteCategory::FirmwareRolloutsCollection) {
@@ -3369,8 +3400,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 if (auto why = models::admit_claim(doc); !why.empty()) return make_status(422, "Invalid", why);
             }
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
-            if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection) {
-                if (auto why = workload_error(doc, match.category == RouteCategory::JobsNsCollection); !why.empty())
+            if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection ||
+                match.category == RouteCategory::CronJobsNsCollection) {
+                if (auto why = workload_error(doc, info.kind); !why.empty())
                     return make_status(422, "Invalid", why);
             }
             if (match.category == RouteCategory::DevicesCollection) {
@@ -3493,7 +3525,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         if (match.category == RouteCategory::ClaimItem || match.category == RouteCategory::PodDisruptionBudgetItem ||
             match.category == RouteCategory::FirmwareRolloutItem ||
-            match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem) {
+            match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem ||
+            match.category == RouteCategory::CronJobItem) {
             const auto* old_meta = old_doc.get("metadata");
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
                 return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
@@ -3515,8 +3548,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (match.category == RouteCategory::ClaimItem) {
             if (auto why = models::admit_claim(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
         }
-        if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem) {
-            if (auto why = workload_error(target, match.category == RouteCategory::JobItem, &old_doc); !why.empty())
+        if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem ||
+            match.category == RouteCategory::CronJobItem) {
+            if (auto why = workload_error(target, info.kind, &old_doc); !why.empty())
                 return make_status(422, "Invalid", why);
         }
         std::string updated = target.to_string();

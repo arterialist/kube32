@@ -34,6 +34,8 @@
 #include "hal/capability_firewall.hpp"
 #include "hal/i2c_discovery.hpp"
 #include "models/device.hpp"
+#include "models/cronjob.hpp"
+#include <sys/time.h>
 #include "kubelet/metrics_provider.hpp"
 #include "esp_sntp.h"
 #if __has_include("soc/rtc_cntl_reg.h")
@@ -1170,6 +1172,7 @@ static void console_ipc(Console& con) {
 //   IMPROV...: Improv Wi-Fi serial packets (include/app/improv_serial.hpp)
 //   A CRC mismatch answers K32_ERR crc so the gateway can resend.
 //   K32_CMD:STATUS                                       -> telemetry line
+//   K32_CMD:TIME[:<RFC3339>]                             -> read UTC, optionally seed an unset clock
 //   K32_CMD:STORE                                        -> object store journal figures
 //   K32_CMD:WIFI:<ssid>:<password>                       -> stored in NVS, reboot
 //   K32_CMD:NAME:<node name>|auto                        -> stored in NVS, reboot
@@ -1306,6 +1309,28 @@ void console_task(void* arg) {
                     chip.c_str(), kube32::api::build_info().arch,
                     (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
                 con.write(buf, std::min(static_cast<size_t>(l), sizeof(buf) - 1));
+            } else if (line == "K32_CMD:TIME" || line.rfind("K32_CMD:TIME:", 0) == 0) {
+                // A cluster without an uplink still needs real calendar time.
+                // The console can initialize an unset clock once. SNTP stays
+                // active and can correct drift when the uplink returns.
+                std::string reply;
+                if (line != "K32_CMD:TIME") {
+                    uint64_t ms = 0;
+                    if (!kube32::models::parse_rfc3339(std::string_view(line).substr(13), ms) ||
+                        !kube32::models::CronSchedule::clock_supported(ms)) {
+                        reply = "K32_ERR expected RFC3339 time in 2020-2100\n";
+                    } else if (!kube32::osal::System::get_unix_time_ms()) {
+                        struct timeval tv{};
+                        tv.tv_sec = static_cast<time_t>(ms / 1000);
+                        tv.tv_usec = static_cast<suseconds_t>(ms % 1000 * 1000);
+                        if (settimeofday(&tv, nullptr) != 0) reply = "K32_ERR cannot set time\n";
+                    }
+                }
+                if (reply.empty()) {
+                    const auto now = kube32::osal::System::get_unix_time_ms();
+                    reply = "K32_TIME " + (now ? kube32::models::format_rfc3339(now) : std::string("unset")) + "\n";
+                }
+                con.write(reply.data(), reply.size());
             } else if (line == "K32_CMD:STORE") {
                 kube32::storage::PersistenceStats ps;
                 char buf[448];

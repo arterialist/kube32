@@ -1,4 +1,5 @@
 #include "controller/workload_controller.hpp"
+#include "controller/cronjob_controller.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
 #include "models/daemonset.hpp"
@@ -78,6 +79,7 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
     trigger_.watch("/registry/daemonsets/");
     trigger_.watch("/registry/jobs/");
+    trigger_.watch(models::kCronPrefix);
     trigger_.watch(kBudgetPrefix);
     auto has_budget = [this](const storage::WatchEvent&) { return budgets_.load(); };
     trigger_.watch("/registry/deployments/", has_budget);
@@ -289,6 +291,8 @@ void WorkloadController::reconcile() {
 void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     passes_.fetch_add(1);
     budgets_.store(reconcile_disruption_budgets(store_));
+    CronJobPass cron(store_, events_, trigger_);
+    cron.reconcile(now_ms, unix_ms);
     // Pods a DaemonSet or a Job owns, read in place: only they are parsed and copied
     std::vector<PodView> pods;
     bool complete = true;
@@ -362,7 +366,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
                 !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
             live.insert(obj.get("metadata")->get_string("uid"));
             if (daemon) reconcile_daemonset(key, obj, version, pods, now_ms);
-            else reconcile_job(key, obj, version, pods, now_ms, unix_ms);
+            else if (cron.runnable(key, obj, version)) reconcile_job(key, obj, version, pods, now_ms, unix_ms);
         }
     }
 

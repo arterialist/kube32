@@ -20,6 +20,7 @@ BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 PODS = "/api/v1/namespaces/default/pods"
 CLAIMS = "/api/v1/namespaces/default/persistentvolumeclaims"
 JOBS = "/apis/batch/v1/namespaces/default/jobs"
+CRONJOBS = "/apis/batch/v1/namespaces/default/cronjobs"
 DAEMONSETS = "/apis/apps/v1/namespaces/default/daemonsets"
 
 
@@ -222,6 +223,43 @@ def indexed_job(board):
     print("Indexed Rust Job, suspension, outputs and TTL cleanup passed", flush=True)
 
 
+def scheduled_job(board):
+    # On isolated networks DHCP can work without a route to an NTP server.
+    # Seed the board once from the host. An already-set clock stays put.
+    board.sock.sendall(time.strftime("K32_CMD:TIME:%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()).encode())
+    now = board.until(b"K32_TIME ").strip()
+    if not now.endswith(b"Z"):
+        raise RuntimeError(f"No usable wall clock: {now!r}")
+    board.sock.sendall(b"K32_CMD:TIME:2020-01-01T00:00:00Z\n")
+    if board.until(b"K32_TIME ").strip().startswith(b"2020-"):
+        raise RuntimeError("The serial console overwrote a running clock")
+    cron = json.loads((Path(__file__).resolve().parents[2] / "examples" / "scheduled-job.json").read_text())
+    cron["spec"]["schedule"] = "* * * * *"
+    created = board.request(CRONJOBS, "POST", cron, expected=201)["metadata"]
+    path = CRONJOBS + "/" + created["name"]
+    result = board.wait("a scheduled Job at the next minute", path,
+                        lambda obj: obj.get("status", {}).get("lastScheduleTime"))
+    board.request(path, "PATCH", {"spec": {"suspend": True}})
+    board.wait("CronJob completion while suspended", path,
+               lambda obj: obj["status"].get("lastSuccessfulTime") and not obj["status"].get("active"))
+    jobs = board.request(JOBS)["items"]
+    if len(jobs) != 1:
+        raise RuntimeError(f"Expected one scheduled Job, got {len(jobs)}")
+    meta = jobs[0]["metadata"]
+    scheduled = result["status"]["lastScheduleTime"]
+    if (meta["ownerReferences"][0]["uid"] != created["uid"] or
+            meta["annotations"]["batch.kubernetes.io/cronjob-scheduled-timestamp"] != scheduled):
+        raise RuntimeError("Wrong scheduled time or CronJob owner")
+    pod = board.request(PODS)["items"][0]
+    log = board.request(PODS + "/" + pod["metadata"]["name"] + "/log", text=True)
+    if "CHANNEL_0 mean=13 peak=16" not in log:
+        raise RuntimeError(f"Unexpected scheduled sample: {log[:200]}")
+    board.request(path, "DELETE")
+    board.wait("CronJob cascade to Jobs", JOBS, lambda obj: not obj["items"])
+    board.wait("CronJob cascade to Pods", PODS, lambda obj: not obj["items"])
+    print(f"Scheduled Rust sample at {scheduled}, suspension and cascade passed", flush=True)
+
+
 def failed_probe(board):
     # Echo returns 404 for a missing asset. The board itself remains healthy.
     path = PODS + "/unhealthy"
@@ -324,6 +362,7 @@ def exercise(board, initial, upgrade):
     if node["annotations"]["kube32.io/firmware-sha256"] != hashlib.sha256(initial.read_bytes()).hexdigest():
         raise RuntimeError("Unexpected initial firmware")
     interrupt_guest(board)
+    scheduled_job(board)
     indexed_job(board)
     failed_probe(board)
     temperature_daemonset(board, node["name"])

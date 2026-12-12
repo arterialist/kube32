@@ -405,6 +405,12 @@ constexpr Field job_spec[] = {
     {12, "backoffLimitPerIndex", F::Int}, {13, "maxFailedIndexes", F::Int}, {14, "podReplacementPolicy", F::Text},
     {15, "managedBy", F::Text}, {16, "successPolicy", F::Message, presence_only}, {17, "scheduling", F::Message, presence_only}, {}
 };
+constexpr Field job_template[] = {{1, "metadata", F::Message, metadata}, {2, "spec", F::Message, job_spec}, {}};
+constexpr Field cronjob_spec[] = {
+    {1, "schedule", F::Text}, {2, "startingDeadlineSeconds", F::Int}, {3, "concurrencyPolicy", F::Text},
+    {4, "suspend", F::Bool}, {5, "jobTemplate", F::Message, job_template},
+    {6, "successfulJobsHistoryLimit", F::Int}, {7, "failedJobsHistoryLimit", F::Int}, {8, "timeZone", F::OptionalText}, {}
+};
 constexpr Field budget_spec[] = {
     {1, "minAvailable", F::IntOrString}, {2, "selector", F::Message, selector},
     {3, "maxUnavailable", F::IntOrString}, {4, "unhealthyPodEvictionPolicy", F::Text}, {}
@@ -425,6 +431,7 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
     if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
     if (version == "batch/v1" && kind == "Job") return job_spec;
+    if (version == "batch/v1" && kind == "CronJob") return cronjob_spec;
     if (version == "v1" && kind == "Service") return service_spec;
     if (version == "v1" && kind == "Namespace") return namespace_spec;
     if (version == "policy/v1" && kind == "PodDisruptionBudget") return budget_spec;

@@ -85,6 +85,7 @@ The control plane persists cluster objects in a log-structured journal. When the
 * When the journal is full, any persisted create or update that cannot fit returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`). Shrinking updates and deletes continue to work.
 * Leases and Events stay in RAM.
 * Node heartbeat status writes at most every 10 minutes. Controller writes batch and flush within 1 s. Unchanged content is skipped.
+* A [CronJob](architecture/scheduler.md#cronjob) commits its Job and schedule time before the Job starts Pods. Keep history limits small on flash. Finished Jobs and Pods occupy journal space until the controller removes them.
 * `resourceVersion` never goes backwards across restarts. Watch streams opened before a restart receive `410 Gone` and relist. Pods already in `Succeeded` or `Failed` phase do not restart after boot.
 * Send `K32_CMD:STORE` over the serial console to inspect journal usage and counters.
 

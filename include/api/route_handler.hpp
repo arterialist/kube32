@@ -58,6 +58,9 @@ enum class RouteCategory {
     JobsNsCollection,
     JobItem,
     JobStatus,
+    CronJobsNsCollection,
+    CronJobItem,
+    CronJobStatus,
     // Added for kubectl/k9s parity
     DiscoveryApisAppsGroup,
     DiscoveryApisEventsGroup,

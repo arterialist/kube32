@@ -10,7 +10,7 @@ Seven control loops run on the control plane next to the API server:
 - `src/controller/checkpoint_controller.cpp`
 - `src/controller/firmware_rollout_controller.cpp` (ticked every 3 s from the housekeeping loop)
 
-The Deployment, DaemonSet and Job, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
+The Deployment, DaemonSet, Job, CronJob, Device and Checkpoint controllers watch the object store, as Kubernetes controllers watch the API server. A controller runs a pass when an object that it reads changes, when a wait that it set ends, and every 30 s without a change, which repairs what a missed change would leave. Changes to Node objects count only when they touch a field that the controller reads, so node heartbeats cause no passes. Passes are at least 1 s apart (2 s for the Device controller), or `--reconcile-interval` on the simulator.
 
 ## Scheduler
 
@@ -189,9 +189,9 @@ The controller manages pods directly by owner UID and labels each revision with 
 
 See [Deployments](../deployments.md) for an example, pausing, and recovery.
 
-## DaemonSet and Job controller
+## DaemonSet, Job and CronJob controller
 
-One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets and Jobs after a DaemonSet, a Job, a pod that they own, or the labels or taints of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
+One loop in `src/controller/workload_controller.cpp` reconciles DaemonSets, CronJobs and Jobs when they or their Pods change, when a schedule is due or when the labels or taints of a Node change. Pods carry an owner reference to their DaemonSet or Job and are deleted when the owner is deleted.
 
 ### DaemonSet
 
@@ -258,6 +258,41 @@ The shared workload loop wakes for deadlines and retry delays. Timers use board 
 The controller creates at most eight Pods and records up to sixteen results per Job per pass. A finished Pod keeps its `batch.kubernetes.io/job-tracking` finalizer until the Job records its UID in `status.uncountedTerminatedPods`. After releasing the finalizer, the controller adds the result to the counters and clears the pending UID. This lets clients collect finished Pods even during a controller restart. The controller maintains `kube32.io/job-index-retries` on the Job for unfinished indexes with prior failures. Deleting a failed Pod during backoff preserves its retry budget. Size each batch to leave flash journal space for the Pod records you retain.
 
 The Pod template, completion mode and per-index retry limit are immutable. An Indexed Job with equal `parallelism` and `completions` can scale by changing both together. kube32 generates a selector from the Job UID. Custom controllers, manual selectors, `podFailurePolicy`, `successPolicy`, gang scheduling and replacement before termination are unsupported.
+
+### CronJob
+
+The [scheduled sensor example](https://github.com/arterialist/kube32/blob/main/examples/scheduled-job.json) runs a Rust module every five minutes in `Asia/Kuala_Lumpur`. It reads a fixed series of samples so the same manifest works without a sensor. Try the template immediately, then inspect the scheduled runs.
+
+```sh
+kubectl create -f examples/scheduled-job.json
+kubectl create job sample-now --from=cronjob/sensor-schedule
+kubectl wait --for=condition=Complete job/sample-now --timeout=200s
+kubectl logs job/sample-now
+kubectl get cj -o wide
+kubectl get jobs -l schedule=sensor-schedule
+```
+
+The log includes `CHANNEL_0 mean=13 peak=16`. `status.active` lists running Jobs. `status.lastScheduleTime` records the intended UTC start of the latest scheduled Job. A manual run leaves that time unchanged. `status.lastSuccessfulTime` records the latest successful completion. Changing `spec.jobTemplate` affects future Jobs.
+
+The control plane needs a wall clock. It tries SNTP with an uplink. On an isolated network, use `K32_CMD:TIME` in the serial console to read UTC. If it returns `K32_TIME unset`, send `K32_CMD:TIME:` followed by the current RFC 3339 time, for example `K32_CMD:TIME:2026-12-13T01:30:00+08:00`. The command leaves an initialized clock alone. Check again after power loss. Without time the controller waits. A new schedule without a creation time starts tracking minutes when a clock becomes available.
+
+| Field in `spec` | On the control plane |
+| --- | --- |
+| `schedule` | Five fields for minute, hour, day of month, month and weekday (Sunday 0 to Saturday 6). Supports lists, ranges, steps, `*`, `?`, named months and weekdays, and `@hourly` through `@yearly`. |
+| `timeZone` | An IANA name, default `Etc/UTC`. Set it separately from the expression. A skipped local minute has no start. A repeated minute has two possible starts. |
+| `concurrencyPolicy` | `Allow` (default) permits overlap. `Forbid` waits for active Jobs to finish and considers the latest eligible missed start. `Replace` deletes active Jobs before creating the replacement. Old Pods can still be shutting down. |
+| `suspend` | Stops new scheduled Jobs. Active work continues. On resume the controller checks missed starts. |
+| `startingDeadlineSeconds` | Limits how late a start can be. Set a window long enough for the board's reconciliation interval. Without a deadline the latest missed start remains eligible after downtime. |
+| `successfulJobsHistoryLimit` and `failedJobsHistoryLimit` | Keep three successful and one failed Job by default. Zero drops that history. A Job's own TTL can remove it sooner. |
+
+After downtime kube32 creates at most the latest eligible Job. More than 100 missed times produce a `TooManyMissedTimes` warning Event. Each scheduled Job gets a name derived from the CronJob and UTC minute, a `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation and an owner reference to the CronJob UID. The board commits the Job before advancing `lastScheduleTime`, then commits the time before starting Pods. On reboot it can recover an interrupted update from the Job. As with [Kubernetes CronJobs](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/), make external writes idempotent because a task may retry.
+
+```sh
+kubectl patch cj sensor-schedule --type=merge -p '{"spec":{"suspend":true}}'
+kubectl delete cj sensor-schedule
+```
+
+The firmware includes [IANA time zone data](https://www.iana.org/time-zones) for 2020 through 2100 (release 2026f). Schedule evaluation reads the tables from flash. When time zone rules change, update the pinned `tzdata` version in `tools/generate_cron_zones.py`, run `uv run tools/generate_cron_zones.py` and rebuild the control plane. `--check` verifies the generated tables.
 
 ## Checkpoint controller
 

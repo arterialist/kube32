@@ -222,6 +222,45 @@ class MultiBoard(Simulator):
         self.kubectl("wait", "--for=delete", "pod", "-l", "app=board-temperature", "--timeout=15s")
         self.assertFalse(pods())
 
+    def test_cronjob(self):
+        with open(os.path.join(REPO, "examples", "scheduled-job.json"), encoding="utf-8") as f:
+            cron = json.load(f)
+        # Run the same template on demand first. A manual run must not
+        # advance the parent's schedule, even after a controller restart.
+        cron["spec"]["suspend"] = True
+        target = "cronjob/sensor-schedule"
+        self.kubectl("create", "-f", "-", body=cron)
+        table = self.kubectl("get", "cj", "-o", "wide")
+        for field in ("sensor-schedule", "Asia/Kuala_Lumpur", "*/5 * * * *", "True", "wasm://inline/sensor-batch"):
+            self.assertIn(field, table)
+        self.kubectl("create", "job", "manual-sample", "--from=" + target)
+        self.kubectl("wait", "--for=condition=Complete", "job/manual-sample", "--timeout=30s")
+        self.assertIn("CHANNEL_0 mean=13 peak=16", self.kubectl("logs", "job/manual-sample"))
+        self.stop()
+        self.start()
+        restored = json.loads(self.kubectl("get", target, "-o", "json"))
+        self.assertNotIn("lastScheduleTime", restored["status"])
+        self.kubectl("patch", target, "--type=merge", "-p", '{"spec":{"schedule":"* * * * *","suspend":false}}')
+        deadline = time.monotonic() + 95
+        while True:
+            status = json.loads(self.kubectl("get", target, "-o", "json"))["status"]
+            if status.get("lastScheduleTime"):
+                break
+            self.assertLess(time.monotonic(), deadline, status)
+            time.sleep(0.6)
+        self.kubectl("patch", target, "--type=merge", "-p", '{"spec":{"suspend":true}}')
+        jobs = json.loads(self.kubectl("get", "jobs", "-o", "json"))["items"]
+        scheduled, = [j for j in jobs if j["metadata"]["name"] != "manual-sample"]
+        meta = scheduled["metadata"]
+        self.assertEqual(meta["annotations"]["batch.kubernetes.io/cronjob-scheduled-timestamp"], status["lastScheduleTime"])
+        self.assertEqual(meta["ownerReferences"][0]["uid"], restored["metadata"]["uid"])
+        job = "job/" + meta["name"]
+        self.kubectl("wait", "--for=condition=Complete", job, "--timeout=30s")
+        self.assertIn("CHANNEL_0 mean=13 peak=16", self.kubectl("logs", job))
+        self.kubectl("delete", target, "--timeout=10s")
+        self.kubectl("wait", "--for=delete", job, "--timeout=10s")
+        self.kubectl("wait", "--for=delete", "job/manual-sample", "--timeout=10s")
+
     def test_indexed_job(self):
         with open(os.path.join(REPO, "examples", "indexed-job.json")) as f:
             batch = json.load(f)

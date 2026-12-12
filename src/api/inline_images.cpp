@@ -1,4 +1,5 @@
 #include "api/inline_images.hpp"
+#include "models/cronjob.hpp"
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
 #include "storage/persist_policy.hpp"
@@ -20,7 +21,9 @@ constexpr size_t kRefLen = sizeof(kRef) - 1;
 constexpr char kDigestKey[] = "\"kube32.io/wasm-sha256\":";
 constexpr char kNotBase64[] = "metadata.annotations[kube32.io/wasm-base64]: Invalid value: the module is not base64";
 constexpr const char* kImagePrefix = "/images/";
-constexpr const char* kTemplateKinds[] = {"/registry/pods/", "/registry/deployments/", "/registry/daemonsets/", "/registry/jobs/"};
+constexpr const char* kTemplateKinds[] = {
+    "/registry/pods/", "/registry/deployments/", "/registry/daemonsets/", "/registry/jobs/", models::kCronPrefix
+};
 
 std::string image_key(const std::string& digest) { return kImagePrefix + digest; }
 
@@ -434,6 +437,7 @@ bool InlineImages::resolve(models::JsonValue& obj, bool dry_run, std::string& wh
     models::JsonValue* meta = obj.get_mut("metadata");
     if (meta && !settle(meta->get_mut("annotations"))) return false;
     models::JsonValue* spec = obj.get_mut("spec");
+    if (auto* job = spec ? spec->get_mut("jobTemplate") : nullptr) spec = job->get_mut("spec");
     models::JsonValue* tmpl = spec ? spec->get_mut("template") : nullptr;
     models::JsonValue* tmeta = tmpl ? tmpl->get_mut("metadata") : nullptr;
     if (tmeta && !settle(tmeta->get_mut("annotations"))) return false;

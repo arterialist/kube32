@@ -150,6 +150,7 @@ else()
         src/models/deployment.cpp
         src/models/daemonset.cpp
         src/models/job.cpp
+        src/models/cronjob.cpp
         src/models/probe.cpp
         src/models/volume.cpp
         src/models/json_patch.cpp
@@ -170,6 +171,7 @@ else()
         src/controller/deployment_controller.cpp
         src/controller/workload_controller.cpp
         src/controller/job_controller.cpp
+        src/controller/cronjob_controller.cpp
         src/controller/local_volume.cpp
         src/controller/disruption_budget.cpp
         src/controller/firmware_rollout_controller.cpp
@@ -425,6 +427,10 @@ else()
     add_executable(test_job tests/test_job.cpp)
     target_link_libraries(test_job PRIVATE kube32_core)
     add_test(NAME test_job COMMAND test_job)
+
+    add_executable(test_cronjob tests/test_cronjob.cpp)
+    target_link_libraries(test_cronjob PRIVATE kube32_core)
+    add_test(NAME test_cronjob COMMAND test_cronjob)
 
     add_executable(test_daemonset tests/test_daemonset.cpp)
     target_link_libraries(test_daemonset PRIVATE kube32_core)

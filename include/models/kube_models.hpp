@@ -185,6 +185,7 @@ struct KubeDeployment {
 // =============================================================================
 
 // RFC 3339 UTC timestamp ("2026-10-28T09:12:33Z") from Unix milliseconds.
+void civil_from_days(int64_t days_since_epoch, int& year, unsigned& month, unsigned& day);
 std::string format_rfc3339(uint64_t unix_ms);
 // The same into `out` (21 bytes with the terminator); returns the length.
 size_t format_rfc3339(uint64_t unix_ms, char* out, size_t cap);

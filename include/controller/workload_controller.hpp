@@ -1,6 +1,6 @@
 #pragma once
 
-// DaemonSet, Job and PodDisruptionBudget reconciliation on the control plane.
+// DaemonSet, Job, CronJob and PodDisruptionBudget reconciliation.
 //
 // DaemonSet: one pod per node eligible by selector, node affinity and taints.
 // Each pod carries a nodeSelector on kubernetes.io/hostname, so the scheduler
@@ -13,9 +13,10 @@
 //
 // Jobs run fixed completions, an indexed set, or a work queue. The same
 // loop handles suspension, delayed retries, deadlines and TTL cleanup.
-// Pods whose owner is gone are deleted.
+// CronJobs reconcile first so they can record completion even for Jobs
+// with a zero TTL. Pods whose owner is gone are deleted.
 //
-// start() runs a pass after a DaemonSet, a Job, a pod one of them owns or a
+// start() runs a pass after a DaemonSet, a CronJob, a Job, an owned Pod or a
 // Node's labels or taints change, at most every reconcile_interval_ms, and every
 // resync_interval_ms without a change.
 

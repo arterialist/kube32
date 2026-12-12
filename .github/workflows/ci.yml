@@ -34,6 +34,12 @@ jobs:
         # A per-test timeout turns a hang into a failure instead of a stalled job.
         # The macOS runners have three cores, and several tests assert on timing.
         run: ctest --test-dir build --output-on-failure --timeout 300 --parallel ${{ matrix.os == 'macos-15' && '2' || '4' }}
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: runner.os == 'Linux'
+      - name: Compare the firmware CronJob calendar with ZoneInfo
+        if: runner.os == 'Linux'
+        shell: bash
+        run: uv run --python 3.12 tools/generate_cron_zones.py --check --samples | build/test_cronjob --samples
 
   tessera:
     name: Tessera native tests (db, api, web)

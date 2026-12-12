@@ -55,6 +55,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | [One Pod per eligible board](architecture/scheduler.md#daemonset). Supports RollingUpdate with maxUnavailable or maxSurge, minReadySeconds and OnDelete. |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
 | `batch/v1` | Job | `job` | get, list, watch, create, update, patch, delete, read `status` | [Indexed tasks, work queues, suspension, deadlines, retries and cleanup](architecture/scheduler.md#job) |
+| `batch/v1` | CronJob | `cj` | get, list, watch, create, update, patch, delete, read `status` | [Recurring Jobs, time zones, missed starts, concurrency and history](architecture/scheduler.md#cronjob) |
 | `coordination.k8s.io/v1` | Lease | | get, list, watch, create, update, patch, delete | Kept in RAM for node heartbeats with duration `max(15 s, 3 * heartbeat)`. `POST` and `PUT` upsert. When a lease expires, the node is marked `Ready=Unknown` (`NodeStatusUnknown`) with `node.kubernetes.io/unreachable:NoSchedule`. Its Ready Pods become `Ready=False` with reason `NodeNotReady`. After the eviction timeout (30 s by default) `node.kubernetes.io/unreachable:NoExecute` is added and pods are unbound and rescheduled once their matching `tolerationSeconds` elapses |
 | `networking.k8s.io/v1` | Ingress | `ing` | get, list, watch, create, update, patch, delete | Routes HTTP traffic on port 80 |
 | `networking.k8s.io/v1` | NetworkPolicy | `netpol` | get, list, watch, create, update, patch, delete | Validated and defaulted as by kube-apiserver. Egress rules restrict `k32_http_call` on the calling pod's node ([NetworkPolicy](networking.md#networkpolicy)); ingress rules are stored and not enforced |
@@ -133,7 +134,7 @@ See [Pod migration](migration.md) for the phases and the retention of Checkpoint
 
 `POST /apis/kube32.io/v1/egress` is the egress gateway: it makes the `https://` calls of pods on workers, for nodes only. See [Networking](networking.md#egress-gateway).
 
-`GET /apis/kube32.io/v1/images/<sha256>` returns a module that a Pod or pod template carried inline (`application/wasm`, with `Content-Length`). A Pod, Deployment, DaemonSet or Job written with the annotation `kube32.io/wasm-base64` is stored with `kube32.io/wasm-sha256` and `kube32.io/wasm-size` in its place, and the module is stored under the digest. See [Writing app pods](app-development.md#inline-image-kube32-deploy).
+`GET /apis/kube32.io/v1/images/<sha256>` returns a module that a Pod or pod template carried inline (`application/wasm`, with `Content-Length`). A Pod, Deployment, DaemonSet, Job or CronJob written with the annotation `kube32.io/wasm-base64` is stored with `kube32.io/wasm-sha256` and `kube32.io/wasm-size` in its place, and the module is stored under the digest. On a CronJob put the annotation in `spec.jobTemplate.spec.template.metadata.annotations`. See [Writing app pods](app-development.md#inline-image-kube32-deploy).
 
 ## Node annotations
 
@@ -186,7 +187,7 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
-The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, Job, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
+The client can send `Accept: as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, Event, Namespace, Service, ConfigMap, Secret, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
 
 OpenAPI v3 documents advertise `fieldValidation`. When `kubectl` sends `fieldValidation=Strict`, the server rejects unknown top-level and `metadata` fields with `400 BadRequest`:
 
@@ -220,7 +221,7 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
 
 Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 

@@ -1,4 +1,4 @@
-"""Keep the runnable Indexed Job example in sync with the release build."""
+"""Keep both runnable batch examples in sync with the release build."""
 
 import argparse
 import base64
@@ -15,9 +15,16 @@ def main():
     sdk = Path(__file__).resolve().parents[2]
     target = Path(os.getenv("CARGO_TARGET_DIR", sdk / "target"))
     wasm = (target / "wasm32-unknown-unknown/release/sensor_batch.wasm").read_bytes()
-    path = sdk.parents[1] / "examples/indexed-job.json"
+    for name in ("indexed-job.json", "scheduled-job.json"):
+        embed(sdk.parents[1] / "examples" / name, wasm, args.check)
+
+
+def embed(path, wasm, check):
     original = path.read_text()
-    template = json.loads(original)["spec"]["template"]
+    spec = json.loads(original)["spec"]
+    if "jobTemplate" in spec:
+        spec = spec["jobTemplate"]["spec"]
+    template = spec["template"]
     module = template["metadata"]["annotations"]["kube32.io/wasm-base64"]
     image = template["spec"]["containers"][0]["image"]
     digest = hashlib.sha256(wasm).hexdigest()
@@ -25,7 +32,7 @@ def main():
     updated = original.replace(json.dumps(module), json.dumps(base64.b64encode(wasm).decode("ascii")))
     updated = updated.replace(json.dumps(image), json.dumps("wasm://inline/sensor-batch-" + digest[:12]))
     if updated != original:
-        if args.check:
+        if check:
             raise SystemExit("Rebuild the sensor-batch example and run python3 examples/sensor-batch/embed.py")
         path.write_text(updated)
     print(f"{path.name} contains {len(wasm)} bytes, sha256 {digest}")

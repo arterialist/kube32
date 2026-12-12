@@ -1169,7 +1169,7 @@ KubeDeployment parse_deployment_manifest(const std::string& json_str) {
 // Time and identity helpers
 // =============================================================================
 
-static void civil_from_days(int64_t z, int& y, unsigned& m, unsigned& d) {
+void civil_from_days(int64_t z, int& y, unsigned& m, unsigned& d) {
     // Howard Hinnant's days-from-civil inverse (proleptic Gregorian, UTC)
     z += 719468;
     const int64_t era = (z >= 0 ? z : z - 146096) / 146097;

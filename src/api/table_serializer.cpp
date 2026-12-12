@@ -611,17 +611,25 @@ bool TableSerializer::has_generic_table(std::string_view kind) {
     return kind == "Event" || kind == "Namespace" || kind == "Service" || kind == "ConfigMap" || kind == "Secret" || kind == "Lease" ||
            kind == "Ingress" || kind == "NetworkPolicy" || kind == "Endpoints" || kind == "EndpointSlice" || kind == "FirmwareRollout" ||
            kind == "Device" || kind == "Checkpoint" || kind == "PodDisruptionBudget" || kind == "Job" || kind == "DaemonSet" ||
-           kind == "PersistentVolumeClaim";
+           kind == "PersistentVolumeClaim" || kind == "CronJob";
 }
 
-static void workload_cells(std::vector<std::string>& cells, bool job, const models::JsonValue& doc,
+static void workload_cells(std::vector<std::string>& cells, std::string_view kind, const models::JsonValue& doc,
                            const std::string& name, const std::string& age) {
     const auto* spec = doc.get("spec");
     const auto* st = doc.get("status");
-    const auto* tmpl = spec ? spec->get("template") : nullptr;
+    const auto* cron = kind == "CronJob" && spec ? spec->get("jobTemplate") : nullptr;
+    const auto* workload = cron ? cron->get("spec") : spec;
+    const auto* tmpl = workload ? workload->get("template") : nullptr;
     const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
     auto count = [&](const char* key) { return std::to_string(st ? st->get_int(key) : 0); };
-    if (job) {
+    if (kind == "CronJob") {
+        const auto* active = st ? st->get("active") : nullptr;
+        const auto last = st ? st->get_string("lastScheduleTime") : "";
+        cells = {name, spec ? spec->get_string("schedule") : "", spec ? spec->get_string("timeZone", "Etc/UTC") : "",
+                 spec && spec->get_bool("suspend") ? "True" : "False", std::to_string(active ? active->arr_val.size() : 0),
+                 last.empty() ? "<none>" : TableSerializer::format_age(models::age_seconds_since(last)), age};
+    } else if (kind == "Job") {
         std::string phase = spec && spec->get_bool("suspend") ? "Suspended" : "Running";
         std::string end;
         const auto* conditions = st ? st->get("conditions") : nullptr;
@@ -672,7 +680,7 @@ static void workload_cells(std::vector<std::string>& cells, bool job, const mode
     }
     cells.push_back(std::move(containers));
     cells.push_back(std::move(images));
-    cells.push_back(format_label_selector(spec ? spec->get("selector") : nullptr));
+    cells.push_back(format_label_selector(workload ? workload->get("selector") : nullptr));
 }
 
 std::string TableSerializer::build_generic_table_json(std::string_view kind, const std::vector<std::string>& jsons, uint64_t resource_version) {
@@ -701,8 +709,11 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
                col("PORTS", 0) + "," + col("AGE", 0);
     } else if (kind == "NetworkPolicy") {
         out += col("NAME", 0) + "," + col("POD-SELECTOR", 0) + "," + col("AGE", 0);
-    } else if (kind == "Job" || kind == "DaemonSet") {
-        if (kind == "Job") {
+    } else if (kind == "Job" || kind == "DaemonSet" || kind == "CronJob") {
+        if (kind == "CronJob") {
+            out += col("NAME", 0) + "," + col("SCHEDULE", 0) + "," + col("TIMEZONE", 0) + "," + col("SUSPEND", 0) + "," +
+                   col("ACTIVE", 0) + "," + col("LAST SCHEDULE", 0) + "," + col("AGE", 0);
+        } else if (kind == "Job") {
             out += col("NAME", 0) + "," + col("STATUS", 0) + "," + col("COMPLETIONS", 0) + "," + col("DURATION", 0) + "," + col("AGE", 0);
         } else {
             out += col("NAME", 0) + "," + col("DESIRED", 0) + "," + col("CURRENT", 0) + "," + col("READY", 0) + "," +
@@ -845,8 +856,8 @@ std::string TableSerializer::build_generic_table_json(std::string_view kind, con
         } else if (kind == "NetworkPolicy") {
             const models::JsonValue* spec = doc.get("spec");
             cells = {name, format_label_selector(spec ? spec->get("podSelector") : nullptr), age};
-        } else if (kind == "Job" || kind == "DaemonSet") {
-            workload_cells(cells, kind == "Job", doc, name, age);
+        } else if (kind == "Job" || kind == "DaemonSet" || kind == "CronJob") {
+            workload_cells(cells, kind, doc, name, age);
         } else if (kind == "PodDisruptionBudget") {
             const auto* spec = doc.get("spec");
             const auto* st = doc.get("status");
