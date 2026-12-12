@@ -111,7 +111,7 @@ void test_admission() {
         assert(c.call(HttpMethod::Post, claims, invalid).status_code == 422);
     assert(c.call(HttpMethod::Post, "/api/v1/namespaces/bad_ns/persistentvolumeclaims", volume("samples")).status_code == 422);
     auto custom_finalizer = volume("samples");
-    custom_finalizer.insert(custom_finalizer.find("\"name\":"), R"("finalizers":["not.example.com/cleanup"],)");
+    custom_finalizer.insert(custom_finalizer.find("\"name\":"), R"("finalizers":["unqualified"],)");
     assert(c.call(HttpMethod::Post, claims, custom_finalizer).status_code == 422);
     assert(c.call(HttpMethod::Post, claims + "?dryRun=All", volume("samples")).status_code == 201);
     assert(c.call(HttpMethod::Get, path).status_code == 404);
@@ -218,6 +218,38 @@ void test_exclusive_and_deletion() {
     assert(c.call(HttpMethod::Delete, path, R"({"preconditions":{"uid":")" + uid + R"("}})").status_code == 409);
 }
 
+void test_independent_finalizers() {
+    Cluster c;
+    c.node("a");
+    const auto path = claims + "/log";
+    const auto hold = R"({"metadata":{"finalizers":["lab.example/archive"]}})";
+    const auto release = R"({"metadata":{"finalizers":[]}})";
+    for (bool archive_first : {true, false}) {
+        c.create("log", "ReadWriteOncePod");
+        assert(c.call(HttpMethod::Patch, path, hold).status_code == 200);
+        c.consumer("writer", "log");
+        assert(c.scheduler->schedule_pod("writer", "default").scheduled);
+        assert(c.board("writer") == "a");
+        assert(c.call(HttpMethod::Delete, path).status_code == 202);
+        assert(c.get(path).get("metadata")->get("finalizers")->arr_val.size() == 2);
+        if (archive_first) {
+            assert(c.call(HttpMethod::Patch, path, release).status_code == 200);
+            auto meta = *c.get(path).get("metadata");
+            assert(meta.get("finalizers")->arr_val.at(0).str_val == "kubernetes.io/pvc-protection");
+            assert(c.call(HttpMethod::Patch, path, hold).status_code == 422);
+        }
+        assert(c.call(HttpMethod::Delete, pods + "/writer?gracePeriodSeconds=0").status_code == 200);
+        c.scheduler->reconcile_cluster();
+        if (!archive_first) {
+            auto meta = *c.get(path).get("metadata");
+            assert(meta.get("finalizers")->arr_val.size() == 1);
+            assert(meta.get("finalizers")->arr_val.at(0).str_val == "lab.example/archive");
+            assert(c.call(HttpMethod::Patch, path, release).status_code == 200);
+        }
+        assert(c.call(HttpMethod::Get, path).status_code == 404);
+    }
+}
+
 void test_claim_before_consumer() {
     Flash flash;
     std::string uid;
@@ -260,6 +292,7 @@ int main() {
     test_constraints();
     test_card_constraint();
     test_exclusive_and_deletion();
+    test_independent_finalizers();
     test_claim_before_consumer();
     std::cout << "Local volume claims passed\n";
 }

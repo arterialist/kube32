@@ -3,6 +3,7 @@
 #include "controller/resource_quota.hpp"
 #include "controller/limit_range.hpp"
 #include "models/job.hpp"
+#include "models/finalizers.hpp"
 #include "models/label_selector.hpp"
 #include "osal/thread.hpp"
 
@@ -41,34 +42,6 @@ bool contains(const JsonValue* list, const std::string& value) {
     if (!list) return false;
     for (const auto& item : list->arr_val) if (item.str_val == value) return true;
     return false;
-}
-
-bool qualified_finalizer(std::string_view name) {
-    const auto slash = name.find('/');
-    if (slash == std::string_view::npos || slash > 253) return false;
-    auto domain = name.substr(0, slash);
-    for (;;) {
-        const auto dot = domain.find('.');
-        if (!models::valid_namespace_name(domain.substr(0, dot))) return false;
-        if (dot == std::string_view::npos) break;
-        domain.remove_prefix(dot + 1);
-    }
-    name.remove_prefix(slash + 1);
-    constexpr auto chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
-    constexpr std::string_view punctuation = "._-";
-    return !name.empty() && name.size() <= 63 && name.find_first_not_of(chars) == std::string_view::npos &&
-           punctuation.find(name.front()) == std::string_view::npos && punctuation.find(name.back()) == std::string_view::npos;
-}
-
-std::string validate_finalizers(const JsonValue* list) {
-    if (!list || list->is_null()) return {};
-    if (!list->is_array()) return "finalizers must be an array";
-    for (const auto& f : list->arr_val) {
-        const auto& s = f.str_val;
-        if (!f.is_string() || (s != kFinalizer && !qualified_finalizer(s)))
-            return "expected a qualified finalizer name";
-    }
-    return {};
 }
 
 Status ensure_one(Store& store, const std::string& name) {
@@ -162,12 +135,12 @@ Status initialize_namespaces(Store& store) {
 std::string prepare_namespace(JsonValue& doc) {
     if (const auto* spec = doc.get("spec"); spec && !spec->is_null() && !spec->is_object()) return "spec must be an object";
     auto& meta = child(doc, "metadata");
-    if (auto error = validate_finalizers(meta.get("finalizers")); !error.empty()) return error;
+    if (auto error = models::validate_finalizers(meta.get("finalizers")); !error.empty()) return error;
     meta.remove("namespace");
     meta.remove("deletionTimestamp");
     meta.remove("deletionGracePeriodSeconds");
     auto& spec = child(doc, "spec");
-    if (auto error = validate_finalizers(spec.get("finalizers")); !error.empty()) return error;
+    if (auto error = models::validate_finalizers(spec.get("finalizers"), nullptr, true); !error.empty()) return error;
     auto& list = child(spec, "finalizers", JsonType::Array);
     if (!contains(&list, kFinalizer)) list.arr_val.push_back(text(kFinalizer));
     doc.remove("status");
@@ -191,7 +164,7 @@ std::string update_namespace(const JsonValue& old, JsonValue& next, bool finaliz
         const auto* desired = next.get("spec");
         const auto* pending = desired ? desired->get("finalizers") : nullptr;
         if (!desired || !desired->is_object()) return "spec must be an object";
-        if (auto error = validate_finalizers(pending); !error.empty()) return error;
+        if (auto error = models::validate_finalizers(pending, nullptr, true); !error.empty()) return error;
         JsonValue kept;
         kept.type = JsonType::Array;
         if (pending && pending->is_array()) kept = *pending;
@@ -205,7 +178,7 @@ std::string update_namespace(const JsonValue& old, JsonValue& next, bool finaliz
     }
 
     auto& meta = child(next, "metadata");
-    if (auto error = validate_finalizers(meta.get("finalizers")); !error.empty()) return error;
+    if (auto error = models::validate_finalizers(meta.get("finalizers")); !error.empty()) return error;
     if (terminating_namespace(old)) {
         if (const auto* requested = meta.get("finalizers")) {
             for (const auto& f : requested->arr_val)
@@ -235,14 +208,9 @@ struct Action {
 // Owners are gone before Pod cleanup, so an orphan Job result can no
 // longer be consumed. The last Pod goes before PVC protection is released.
 bool external_finalizer(const NamespacedResource& c, const JsonValue& meta) {
-    if (const auto* list = meta.get("finalizers")) {
-        for (const auto& f : list->arr_val) {
-            if (c.stage == SweepStage::Pods && f.str_val == models::kJobTracking) continue;
-            if (std::string_view(c.prefix) == models::kClaimPrefix && f.str_val == "kubernetes.io/pvc-protection") continue;
-            return true;
-        }
-    }
-    return false;
+    if (c.stage == SweepStage::Pods) return models::has_finalizers(&meta, models::kJobTracking);
+    if (std::string_view(c.prefix) == models::kClaimPrefix) return models::has_finalizers(&meta, models::kClaimProtection);
+    return models::has_finalizers(&meta);
 }
 
 struct Sweep {
@@ -318,7 +286,11 @@ struct Sweep {
                 failed = true;
                 continue;
             }
-            models::mark_deleting(*doc.get_mut("metadata"), item.grace);
+            auto* meta = doc.get_mut("metadata");
+            // Sweeping owners precedes Pods. No Job is left to release
+            // its own result tracker on an externally held orphan.
+            if (item.key.rfind("/registry/pods/", 0) == 0) models::release_finalizer(*meta, models::kJobTracking);
+            models::mark_deleting(*meta, item.grace);
             auto result = store.put_extended(item.key, doc.to_string(), true, true, version);
             if (!result.ok() && result.code != StatusCode::VersionConflict) failed = true;
         }

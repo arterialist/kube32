@@ -63,16 +63,18 @@ bool set_job_retries(JsonValue& job, const std::string& encoded) {
     return true;
 }
 
-bool job_tracking(const JsonValue& metadata) {
+std::string_view tracked_job_uid(const JsonValue& metadata) {
     const auto* finalizers = metadata.get("finalizers");
     const auto* refs = metadata.get("ownerReferences");
-    if (!finalizers || !refs) return false;
+    if (!finalizers || !refs) return {};
     for (const auto& f : finalizers->arr_val) {
         if (!f.is_string() || f.str_val != kJobTracking) continue;
-        for (const auto& r : refs->arr_val)
-            if (r.get_bool("controller") && r.get_string("kind") == "Job" && !r.get_string("uid").empty()) return true;
+        for (const auto& r : refs->arr_val) {
+            const auto* uid = r.get("uid");
+            if (r.get_bool("controller") && r.get_string("kind") == "Job" && uid && uid->is_string()) return uid->str_val;
+        }
     }
-    return false;
+    return {};
 }
 
 std::string job_policy(const JsonValue& doc, JobPolicy& out) {

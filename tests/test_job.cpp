@@ -235,6 +235,36 @@ void deadline_and_cleanup() {
     assert(c.call(HttpMethod::Get, job).status_code == 404);
 }
 
+void external_cleanup() {
+    Cluster c;
+    assert(c.add(R"("ttlSecondsAfterFinished":0)") == 201);
+    const std::string hold = R"({"metadata":{"finalizers":["lab.example/archive"]}})";
+    const std::string release = R"({"metadata":{"finalizers":[]}})";
+    assert(c.call(HttpMethod::Patch, job, hold).status_code == 200);
+    c.tick(0);
+    auto p = c.pods().front();
+    const auto url = "/api/v1/namespaces/default/pods/" + p.get("metadata")->get_string("name");
+    assert(c.call(HttpMethod::Patch, url, hold).status_code == 422);
+    assert(c.call(HttpMethod::Patch, url, R"({"metadata":{"ownerReferences":[{"uid":"wrong","kind":"Job","controller":true}]}})").status_code == 422);
+    assert(c.call(HttpMethod::Patch, url,
+        R"({"metadata":{"finalizers":["batch.kubernetes.io/job-tracking","lab.example/archive"]}})").status_code == 200);
+    c.phase(c.pods().front(), "Succeeded");
+    assert(c.call(HttpMethod::Delete, url).status_code == 202);
+    assert(c.call(HttpMethod::Patch, url, release).status_code == 422);
+    c.tick(1);
+    c.tick(2);
+    c.tick(3);
+    auto terminal = c.pods("Succeeded");
+    assert(terminal.size() == 1 && !models::job_tracking(*terminal[0].get("metadata")));
+    assert(terminal[0].get("metadata")->get("finalizers")->arr_val.at(0).str_val == "lab.example/archive");
+    assert(models::deleting(c.get().get("metadata")) && c.status().get_int("succeeded") == 1);
+    assert(c.call(HttpMethod::Patch, job, release).status_code == 200);
+    c.tick(4);
+    assert(c.pods().size() == 1);
+    assert(c.call(HttpMethod::Patch, url, release).status_code == 200);
+    assert(c.pods().empty() && c.call(HttpMethod::Get, job).status_code == 404);
+}
+
 void result_tracking() {
     Cluster c;
     assert(c.add(R"("completions":3,"parallelism":1,"backoffLimit":1)") == 201);
@@ -412,6 +442,7 @@ int main() {
     indexed();
     deadline_and_cleanup();
     result_tracking();
+    external_cleanup();
     result_burst();
     retry_after_cleanup();
     retries();

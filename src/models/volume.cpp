@@ -1,5 +1,6 @@
 #include "models/volume.hpp"
 #include "models/kube_models.hpp"
+#include "models/finalizers.hpp"
 #include "models/label_selector.hpp"
 #include "models/peripherals.hpp"
 #include "models/resources.hpp"
@@ -152,15 +153,19 @@ std::string admit_claim(JsonValue& doc, const JsonValue* previous) {
     auto* meta = doc.get_mut("metadata");
     if (!meta || !valid_namespace_name(meta->get_string("name")) || !valid_volume_claim(meta->get_string("name")))
         return "metadata.name must be a DNS label of at most 32 characters";
-    if (const auto* list = meta->get("finalizers"); list && !list->is_null()) {
-        if (!list->is_array()) return "metadata.finalizers must be an array";
-        for (const auto& f : list->arr_val)
-            if (f.str_val != "kubernetes.io/pvc-protection") return "custom finalizers are unsupported on local volume claims";
+    if (auto why = validate_finalizers(meta->get("finalizers")); !why.empty()) return why;
+    if (!previous || !claim_deleting(*previous) || has_finalizer(previous->get("metadata"), kClaimProtection)) {
+        if (!has_finalizer(meta, kClaimProtection)) {
+            auto* list = meta->get_mut("finalizers");
+            if (!list || list->is_null()) {
+                JsonValue empty;
+                empty.type = JsonType::Array;
+                meta->set("finalizers", std::move(empty));
+                list = meta->get_mut("finalizers");
+            }
+            list->arr_val.push_back(text(kClaimProtection));
+        }
     }
-    JsonValue finalizers;
-    finalizers.type = JsonType::Array;
-    finalizers.arr_val.push_back(text("kubernetes.io/pvc-protection"));
-    meta->set("finalizers", std::move(finalizers));
     for (const auto* key : {kSelectedNode, kClaimMedium})
         set_volume_annotation(doc, key, previous ? volume_annotation(*previous, key) : "");
     if (previous && previous->get("status")) doc.set("status", *previous->get("status"));

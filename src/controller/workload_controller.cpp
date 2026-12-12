@@ -1,4 +1,5 @@
 #include "controller/workload_controller.hpp"
+#include "controller/finalization.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "controller/namespace_controller.hpp"
 #include "controller/resource_quota.hpp"
@@ -166,7 +167,7 @@ void WorkloadController::record(const std::string& kind, const std::string& api,
 }
 
 bool WorkloadController::remove_pod(const PodView& pod) {
-    return pod.version && store_.remove(pod.key, pod.version).ok();
+    return collect_resource(store_, pod.key, pod.version);
 }
 
 bool WorkloadController::delete_pod(const PodView& pod) {
@@ -325,6 +326,15 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         if (v.target_node.empty()) v.target_node = v.node;
         const models::JsonValue* st = p.get("status");
         v.phase = st ? st->get_string("phase", "") : "";
+        if (v.terminating && models::pod_stopped(p)) {
+            // Retain only real Job results for accounting. A held record
+            // cannot drain a board or occupy an unfinished Job index.
+            if (v.owner_kind != "Job" || (v.phase != "Succeeded" && v.phase != "Failed")) return true;
+            if (v.phase == "Failed" && !models::job_tracking(*meta)) {
+                const auto reason = st->get_string("reason");
+                if (reason == "Terminated" || reason == "NodeLost") return true;
+            }
+        }
         if (const auto* ready = models::pod_ready_condition(p)) {
             v.ready = true;
             if (v.owner_kind == "DaemonSet") v.ready_id = PodAvailability::identity(key, *meta, *ready, v.version);
@@ -368,6 +378,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
             if (!store_.get_extended(key, json, &version).ok() || !version ||
                 !models::parse_json(json, obj, err) || !obj.get("metadata")) return;
             live.insert(obj.get("metadata")->get_string("uid"));
+            if (models::deleting(obj.get("metadata"))) continue;
             if (daemon) reconcile_daemonset(key, obj, version, pods, now_ms);
             else if (cron.runnable(key, obj, version)) reconcile_job(key, obj, version, pods, now_ms, unix_ms);
         }

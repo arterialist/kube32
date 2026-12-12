@@ -1,4 +1,5 @@
 #include "controller/node_lifecycle_controller.hpp"
+#include "controller/finalization.hpp"
 #include "controller/checkpoint_controller.hpp"
 #include "models/job.hpp"
 #include "models/migration.hpp"
@@ -499,7 +500,7 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         if (terminal && (!deleting || models::job_tracking(*meta))) continue;
         // A pod already being deleted has no kubelet left to finalize it
         if (deleting) {
-            store_.remove(pod_keys[i], version);
+            remove_or_hold(store_, pod_keys[i], version, doc, nullptr, "NodeLost");
             continue;
         }
 

@@ -1,4 +1,5 @@
 #include "controller/device_controller.hpp"
+#include "controller/finalization.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "controller/limit_range.hpp"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 
@@ -318,7 +320,7 @@ void DeviceController::reconcile(uint64_t now) {
             live.insert(meta->get_string("uid", ""));
             live_names.insert(meta->get_string("namespace", "default") + "/" + meta->get_string("name", ""));
         }
-        reconcile_device(keys[i], doc, nodes, pods, subscribed, now);
+        if (!models::deleting(meta)) reconcile_device(keys[i], doc, nodes, pods, subscribed, now);
     }
     {
         osal::LockGuard guard(uses_mutex_);
@@ -341,7 +343,7 @@ void DeviceController::reconcile(uint64_t now) {
         if (version && !owner.empty() && !live.count(owner)) orphans.emplace_back(key, version);
         return true;
     });
-    for (const auto& [key, version] : orphans) store_.remove(key, version);
+    for (const auto& [key, version] : orphans) collect_resource(store_, key, version);
     for (auto it = retries_.begin(); it != retries_.end();) {
         it = live.count(it->first) ? std::next(it) : retries_.erase(it);
     }
@@ -351,6 +353,7 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
     // The I2C parts the Devices name, each Device parsed once
     struct Part {
         size_t index;
+        uint64_t version;
         bool auto_made;
         std::string node;
         models::I2cLocation where;
@@ -364,7 +367,8 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
         const models::JsonValue* meta = doc.get("metadata");
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         const models::JsonValue* st = doc.get("status");
-        parts.push_back(Part{i, labels && labels->get_string(models::kLabelDiscovered, "") == "true",
+        const auto version = meta ? std::strtoull(meta->get_string("resourceVersion").c_str(), nullptr, 10) : 0;
+        parts.push_back(Part{i, version, labels && labels->get_string(models::kLabelDiscovered, "") == "true",
                              !spec.node_name.empty() ? spec.node_name : (st ? st->get_string("nodeName", "") : ""), spec.i2c});
     }
     // What the Devices cover: (node, I2C location), hand-written ones first
@@ -376,7 +380,7 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
             const bool known = std::any_of(covered.begin(), covered.end(), [&](const auto& c) { return c.first == p.node && c.second == p.where; });
             // A hand-written Device takes the place of the one discovery made for its part
             if (p.auto_made && known) {
-                store_.remove(keys[p.index]);
+                if (!collect_resource(store_, keys[p.index], p.version)) continue;
                 printf("[DEVICE] %s: replaced by a Device written for the same part\n", keys[p.index].c_str());
                 replaced.push_back(p.index);
                 continue;
@@ -823,7 +827,7 @@ void DeviceController::delete_pod(const PodView& pod) {
     const auto* spec = doc.get("spec");
     const auto node = spec ? spec->get_string("nodeName") : "";
     if (node.empty() || node == "<none>") {
-        store_.remove(pod.key, pod.version);
+        remove_or_hold(store_, pod.key, pod.version, doc);
     } else if (auto* meta = doc.get_mut("metadata")) {
         models::mark_deleting(*meta, models::pod_grace_period(spec));
         store_.put_extended(pod.key, doc.to_string(), true, true, pod.version);

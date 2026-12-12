@@ -338,7 +338,9 @@ def record_boot(board, node, earlier=None):
     # Only the claim and its file remain while the OTA tests reboot the board.
     example = Path(__file__).resolve().parents[2] / "examples" / "local-volume"
     if not earlier:
-        board.request(CLAIMS, "POST", json.loads((example / "claim.json").read_text(encoding="utf-8")), expected=201)
+        manifest = json.loads((example / "claim.json").read_text(encoding="utf-8"))
+        manifest["metadata"]["finalizers"] = ["sampling.example.org/archive"]
+        board.request(CLAIMS, "POST", manifest, expected=201)
     board.request(PODS, "POST", json.loads((example / "writer.json").read_text(encoding="utf-8")), expected=201)
     claim = board.wait("a bound local flash volume", CLAIMS + "/notes",
                        lambda obj: obj["status"]["phase"] == "Bound")
@@ -457,7 +459,13 @@ def exercise(board, initial, upgrade):
         raise RuntimeError("The bootloader did not restore the confirmed firmware")
     check_pod()
     record_boot(board, node["name"], boots)
-    board.request(CLAIMS + "/notes", "DELETE")
+    path = CLAIMS + "/notes"
+    board.request(path, "DELETE", expected=202)
+    meta = board.request(path)["metadata"]
+    if meta.get("finalizers") != ["sampling.example.org/archive"]:
+        raise RuntimeError(f"PVC protection and external cleanup were not independent: {meta}")
+    board.request(path, "PATCH", {"metadata": {"uid": meta["uid"], "finalizers": []}})
+    board.request(path, expected=404)
     print("ESP32-S3 rollout, confirmation, rollback and Pod recovery passed", flush=True)
 
 

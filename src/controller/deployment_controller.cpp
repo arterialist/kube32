@@ -1,4 +1,5 @@
 #include "controller/deployment_controller.hpp"
+#include "controller/finalization.hpp"
 #include "models/kube_models.hpp"
 #include "models/deployment.hpp"
 #include "models/tolerations.hpp"
@@ -171,7 +172,7 @@ storage::Status DeploymentController::delete_pod(const PodView& pod, bool& termi
     const std::string node = spec ? spec->get_string("nodeName", "") : "";
     auto* meta = doc.get_mut("metadata");
     terminating = !pod.terminal && !node.empty() && node != "<none>" && meta;
-    if (!terminating) return store_.remove(pod.key, version);
+    if (!terminating) return remove_or_hold(store_, pod.key, version, doc);
     models::mark_deleting(*meta, models::pod_grace_period(spec));
     return store_.put_extended(pod.key, doc.to_string(), true, true, version);
 }
@@ -198,6 +199,8 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         v.ns = pm->get_string("namespace", "default");
         v.version = version ? version : std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
         v.terminating = models::deleting(pm);
+        // A cleanup record has no live task to reserve surge capacity for.
+        if (v.terminating && models::pod_stopped(p)) return true;
         const auto* st = p.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
         v.terminal = phase == "Failed" || phase == "Succeeded";
@@ -231,6 +234,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         const auto uid = meta ? meta->get_string("uid", "") : "";
         if (uid.empty()) { complete = false; continue; }
         live.insert(uid);
+        if (models::deleting(meta)) continue;
         reconcile_one(key, version, d, pods, now_ms);
     }
     // Never infer a deleted owner from a partial scan.

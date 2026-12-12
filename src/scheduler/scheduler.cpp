@@ -498,6 +498,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
         }
     }
     return controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
+                                               models::deleting(meta) ? "deleting" : "",
                                                models::firmware_update_pending(node) ? "updating" : "",
                                                allocatable ? allocatable->to_string() : std::string(),
                                                ann ? ann->get_string(models::kFreePeripherals) : std::string(),
@@ -855,6 +856,10 @@ private:
             if (!store_.get(prefix + name, n_json).ok() || !models::parse_json(n_json, n_doc, err) ||
                 !n_doc.get("metadata") || n_doc.get("metadata")->get_string("name") != name) {
                 ++reasons["node(s) could not be read"];
+                continue;
+            }
+            if (models::deleting(n_doc.get("metadata"))) {
+                ++reasons["node(s) are terminating"];
                 continue;
             }
             std::string reason;

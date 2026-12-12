@@ -12,6 +12,7 @@
 #include "controller/namespace_controller.hpp"
 #include "controller/resource_quota.hpp"
 #include "controller/limit_range.hpp"
+#include "models/finalizers.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
 #include "models/device.hpp"
@@ -264,6 +265,21 @@ private:
     int attempt_{0};
 };
 
+// A finalizer release and the resulting removal are one conditional
+// operation. A racing edit or a same-name replacement wins the CAS.
+storage::Status save_or_finalize(storage::Store& store, const std::string& key,
+                                 const models::JsonValue& doc, const models::FinalizerGuard& guard,
+                                 const std::string& json, uint64_t version, uint64_t* written,
+                                 bool can_finalize = true) {
+    const auto* meta = doc.get("metadata");
+    if (auto why = guard.validate(meta); !why.empty()) return storage::Status::InvalidArgument(why);
+    if (can_finalize && guard.released(meta)) {
+        *written = version;
+        return store.remove(key, version);
+    }
+    return store.put_extended(key, json, true, true, version, written);
+}
+
 HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const std::string& key,
                            const std::string& plural, const std::string& name) {
     models::JsonValue opts;
@@ -291,12 +307,14 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
             resp.body = storage::inject_resource_version(doc.to_string(), write.version);
             return resp;
         }
-        if (plural == "persistentvolumeclaims" && controller::claim_in_use(store, doc)) {
-            // A pending deletion closes the claim to new consumers. The
-            // scheduler completes it after the last active Pod goes away.
-            if (!models::claim_deleting(doc)) {
-                auto* meta = doc.get_mut("metadata");
-                models::mark_deleting(*meta, 0);
+        auto* meta = doc.get_mut("metadata");
+        const bool claim = plural == "persistentvolumeclaims";
+        const bool in_use = claim && controller::claim_in_use(store, doc);
+        if (in_use || models::has_finalizers(meta, claim ? models::kClaimProtection : "")) {
+            const bool released = claim && !in_use && models::release_finalizer(*meta, models::kClaimProtection);
+            const bool pending = models::deleting(meta);
+            if (!pending || released) {
+                if (!pending) models::mark_deleting(*meta, 0);
                 auto ps = store.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
                 if (write.retry(ps)) continue;
                 if (!ps.ok()) return store_failure(ps, plural, name);
@@ -1846,6 +1864,12 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
         const auto* tmpl = spec->get("template");
         if (tmpl && models::deleting(tmpl->get("metadata")))
             return "spec.template.metadata: cannot create a terminating Pod";
+        if (auto* m = tmpl ? tmpl->get("metadata") : nullptr) {
+            if (auto why = models::validate_finalizers(m->get("finalizers")); !why.empty())
+                return "spec.template.metadata." + why;
+            if (models::has_finalizer(m, models::kJobTracking))
+                return "spec.template.metadata.finalizers: Job result tracking is managed by the controller";
+        }
         spec = tmpl ? tmpl->get("spec") : nullptr;
     }
     if (!spec) {
@@ -1915,6 +1939,8 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             }
 
             if (!valid_resource_segment(node_name)) return make_status(422, "Invalid", "Invalid Node metadata.name");
+            if (auto why = models::validate_finalizers(meta->get("finalizers")); !why.empty())
+                return make_status(422, "Invalid", why);
             if (auto why = node_placement_error(doc); !why.empty()) return make_status(422, "Invalid", "spec." + why);
             const std::string key = "/registry/nodes/" + node_name;
 
@@ -1925,6 +1951,8 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
 
             ResourceInfo ninfo;
             resource_info(RouteCategory::NodesCollection, ninfo);
+            doc.get_mut("metadata")->remove("deletionTimestamp");
+            doc.get_mut("metadata")->remove("deletionGracePeriodSeconds");
             stamp_new_object(doc, "", ninfo);
             if (const models::JsonValue* sent = models::node_conditions(doc)) {
                 const models::JsonValue conditions = *sent;
@@ -1990,6 +2018,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         } else {
             carry_server_fields(old_doc, doc, true);
             if (doc.get("metadata")->get_string("name") != name) return make_status(422, "Invalid", "Node name is immutable");
+            restore_identity(old_doc, *doc.get_mut("metadata"), name, "");
         }
         if (auto why = node_placement_error(doc); !why.empty()) return make_status(422, "Invalid", "spec." + why);
         if (const models::JsonValue* sent = models::node_conditions(doc)) {
@@ -1998,7 +2027,9 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         }
         const std::string updated = doc.to_string();
         uint64_t written = 0;
-        if (storage::Status ps = store_.put_extended(key, updated, true, true, version, &written); !ps.ok()) return store_failure(ps, "nodes", name);
+        const models::FinalizerGuard guard(old_doc.get("metadata"));
+        if (auto ps = save_or_finalize(store_, key, doc, guard, updated, version, &written); !ps.ok())
+            return store_failure(ps, "nodes", name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
@@ -2029,6 +2060,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             const auto* meta = target_doc.get("metadata");
             const auto uid = meta ? meta->get_string("uid") : "";
             const bool status_only = match.category == RouteCategory::NodeStatus;
+            const models::FinalizerGuard guard(meta);
             models::JsonValue saved;
             if (status_only) saved = target_doc;
             const models::JsonValue* stored = models::node_conditions(target_doc);
@@ -2048,7 +2080,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
                                                 osal::System::get_unix_time_ms());
             updated_json = target_doc.to_string();
             uint64_t written = 0;
-            storage::Status ps = store_.put_extended(key, updated_json, true, true, version, &written);
+            auto ps = save_or_finalize(store_, key, target_doc, guard, updated_json, version, &written);
             if (turn.retry(ps, attempt)) continue;
             if (!ps.ok()) return store_failure(ps, "nodes", name);
             if (!req.return_minimal && !dry_run()) updated_json = storage::inject_resource_version(updated_json, written);
@@ -2108,8 +2140,9 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         }
         return resp;
     } else if (req.method == HttpMethod::Delete) {
-        store_.remove(key);
-        return make_status(200, "Success", "nodes \"" + name + "\" deleted");
+        if (match.category == RouteCategory::NodeStatus)
+            return make_status(405, "MethodNotAllowed", "Cannot delete Node status");
+        return delete_object(store_, req, key, "nodes", name);
     }
 
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -2273,6 +2306,10 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             }
 
             if (auto why = pod_spec_error(doc); !why.empty()) return make_status(422, "Invalid", why);
+            if (auto why = models::validate_finalizers(meta->get("finalizers")); !why.empty())
+                return make_status(422, "Invalid", why);
+            if (models::has_finalizer(meta, models::kJobTracking))
+                return make_status(422, "Invalid", "Job result tracking is managed by the controller");
             if (!valid_resource_segment(pod_name) ||
                 (!meta->get_string("namespace", "").empty() && meta->get_string("namespace", "") != ns))
                 return make_status(422, "Invalid", "Pod metadata must match the request path");
@@ -2358,9 +2395,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 (status_only && !matches_node(req, target))) {
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
             }
-            const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
-            const auto* prior_grace = meta ? meta->get("deletionGracePeriodSeconds") : nullptr;
-            const double grace_value = prior_grace && prior_grace->is_number() ? prior_grace->num_val : -1;
+            const bool deleting = models::deleting(meta);
+            if (deleting && status_only && models::pod_stopped(target))
+                return store_failure(storage::Status::VersionConflict(), "pods", name);
+            const auto assigned = deleting && target.get("spec") ? target.get("spec")->get_string("nodeName") : "";
+            const models::FinalizerGuard guard(meta, true);
             std::shared_ptr<const models::ProbePlan> before_probes;
             models::PodVolume before_volume;
             models::VolumeBinding binding;
@@ -2396,12 +2435,9 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 target = std::move(replacement);
             }
             const auto* updated_meta = target.get("metadata");
-            const auto* new_grace = updated_meta ? updated_meta->get("deletionGracePeriodSeconds") : nullptr;
-            const bool grace_changed = new_grace && !new_grace->is_null()
-                ? (!new_grace->is_number() || grace_value < 0 || new_grace->num_val != grace_value) : grace_value >= 0;
             if (!updated_meta || updated_meta->get_string("name") != name || updated_meta->get_string("namespace", ns) != ns ||
-                grace_changed || updated_meta->get_string("deletionTimestamp") != deleting) {
-                return make_status(422, "Invalid", "Pod name, namespace and deletion fields are immutable");
+                (deleting && (!target.get("spec") || target.get("spec")->get_string("nodeName") != assigned))) {
+                return make_status(422, "Invalid", "Pod name, namespace and terminating Pod binding are immutable");
             }
             if (updated_meta->get_string("uid") != uid || !identity_matches(updated_meta, uid, version))
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
@@ -2420,7 +2456,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             }
             const std::string updated = target.to_string();
             uint64_t written = 0;
-            auto ps = store_.put_extended(key, updated, true, true, version, &written);
+            auto ps = save_or_finalize(store_, key, target, guard, updated, version, &written, models::pod_stopped(target));
             if (turn.retry(ps, attempt)) continue;
             if (!ps.ok()) return store_failure(ps, "pods", name);
 
@@ -2479,7 +2515,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds"));
             }
         }
-        return delete_pod(name, key, std::move(existing_json), existing_version, grace, opts.get("preconditions"));
+        std::string node;
+        if (query_param(req.query_string, "nodeName", node) &&
+            (node.empty() || grace || !opts.get("preconditions") || opts.get("preconditions")->get_string("uid").empty()))
+            return make_status(422, "Invalid", "A kubelet deletion acknowledgment requires nodeName, zero grace and the Pod UID");
+        return delete_pod(name, key, std::move(existing_json), existing_version, grace, opts.get("preconditions"), node);
     }
 
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -2488,7 +2528,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 // A bound Pod remains visible until its kubelet has stopped the container.
 // The grace field alone carries the intent if the board has no wall clock.
 HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string& key, std::string existing_json,
-                                      uint64_t existing_version, uint64_t requested_grace, const models::JsonValue* preconditions) {
+                                      uint64_t existing_version, uint64_t requested_grace, const models::JsonValue* preconditions,
+                                      std::string_view stopping_node) {
     const std::string now = models::now_rfc3339();
     WriteTurn turn;
     std::string original_uid;
@@ -2506,6 +2547,8 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         const auto* spec = pdoc.get("spec");
         const auto grace = requested_grace == UINT64_MAX ? models::pod_grace_period(spec) : requested_grace;
         const auto node_name = spec ? spec->get_string("nodeName") : "";
+        if (!stopping_node.empty() && (node_name != stopping_node || !models::deleting(meta)))
+            return store_failure(storage::Status::VersionConflict(), "pods", name);
         const auto* status = pdoc.get("status");
         const auto phase = status ? status->get_string("phase") : "";
         const bool finished = phase == "Succeeded" || phase == "Failed";
@@ -2513,20 +2556,28 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         // to count. On a board without UTC the zero grace field carries
         // the pending deletion until the controller releases the finalizer.
         const bool tracking = finished && models::job_tracking(*meta);
-        const bool remove = !tracking && (finished || !grace || node_name.empty() || node_name == "<none>");
+        const bool held = models::has_finalizers(meta, models::kJobTracking);
+        const bool stopped = models::pod_stopped(pdoc);
+        const bool remove = !tracking && !held && (stopped || !grace);
+        const bool acknowledge = !stopping_node.empty() && held && !stopped;
         uint64_t written = 0;
         std::string updated;
         storage::Status ps;
         if (remove) {
             ps = store_.remove(key, existing_version);
-        } else if (models::deleting(meta)) {
+        } else if (models::deleting(meta) && !acknowledge) {
             // A retried graceful DELETE must not finalize a running Pod.
             HttpResponse resp;
-            resp.status_code = 200;
+            resp.status_code = held ? 202 : 200;
             resp.body = std::move(existing_json);
             return resp;
         } else {
-            models::mark_deleting(*meta, tracking ? 0 : grace, now);
+            if (acknowledge) {
+                models::mark_pod_stopped(pdoc, "Terminated");
+            } else {
+                if (stopped && !finished) models::release_finalizer(*meta, models::kJobTracking);
+                models::mark_deleting(*meta, stopped ? 0 : grace, now);
+            }
             updated = pdoc.to_string();
             ps = store_.put_extended(key, updated, true, true, existing_version, &written);
         }
@@ -2541,7 +2592,7 @@ HttpResponse RouteHandler::delete_pod(const std::string& name, const std::string
         if (!ps.ok()) return store_failure(ps, "pods", name);
         if (remove) break;
         HttpResponse resp;
-        resp.status_code = 200;
+        resp.status_code = held ? 202 : 200;
         resp.content_type = "application/json";
         resp.body = storage::inject_resource_version(updated, dry_run() ? existing_version : written);
         return resp;
@@ -2606,7 +2657,10 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             // A restored manifest must never adopt another controller's
             // pods by copying its UID or observed generation.
             auto* new_meta = doc.get_mut("metadata");
-            for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion"}) new_meta->remove(field);
+            if (auto why = models::validate_finalizers(new_meta->get("finalizers")); !why.empty())
+                return make_status(422, "Invalid", why);
+            for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion",
+                                      "deletionTimestamp", "deletionGracePeriodSeconds"}) new_meta->remove(field);
             stamp_new_object(doc, ns, dinfo);
 
             // No pods exist yet: status reflects that until the deployment
@@ -2750,6 +2804,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
         HttpResponse failure;
         if (!write.read(store_, key, "deployments.apps", name, old_doc, failure)) return failure;
+        const models::FinalizerGuard guard(old_doc.get("metadata"));
         models::JsonValue doc;
         if (req.method == HttpMethod::Patch) {
             doc = old_doc;
@@ -2770,19 +2825,12 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             carry_server_fields(old_doc, doc, true);
             if (const auto* st = old_doc.get("status")) doc.set("status", *st);
             auto* meta = doc.get_mut("metadata");
-            const auto* old_meta = old_doc.get("metadata");
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
                 return make_status(422, "Invalid", "Deployment metadata must match the request path");
-            meta->set("name", jstr(name));
-            meta->set("namespace", jstr(ns));
-            if (old_meta) {
-                meta->set("uid", jstr(old_meta->get_string("uid", "")));
-                if (const auto* created = old_meta->get("creationTimestamp")) meta->set("creationTimestamp", *created);
-                else meta->remove("creationTimestamp");
-            }
+            restore_identity(old_doc, *meta, name, ns);
         }
         const std::string updated = doc.to_string();
-        auto ps = store_.put_extended(key, updated, true, true, write.version, &write.version);
+        auto ps = save_or_finalize(store_, key, doc, guard, updated, write.version, &write.version);
         if (write.retry(ps)) continue;
         if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
         HttpResponse resp;
@@ -3319,6 +3367,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(422, "Invalid", "Invalid Namespace name");
             if (!valid_resource_segment(name) || !matches_path(*meta, name, ns))
                 return make_status(422, "Invalid", "Invalid " + std::string(info.kind) + " name or namespace");
+            if (auto why = models::validate_finalizers(meta->get("finalizers")); !why.empty())
+                return make_status(422, "Invalid", why);
+            if (match.category == RouteCategory::LeasesNsCollection && models::has_finalizers(meta))
+                return make_status(422, "Invalid", "ephemeral Leases do not support finalizers");
             if (match.category == RouteCategory::NamespacesCollection || match.category == RouteCategory::ClaimsCollection ||
                 match.category == RouteCategory::PodDisruptionBudgetsCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
@@ -3529,7 +3581,12 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         std::string updated = target.to_string();
         uint64_t written = 0;
-        auto ps = store_.put_extended(key, updated, exists, !lease, write.version, &written);
+        if (lease && models::has_finalizers(target.get("metadata")))
+            return make_status(422, "Invalid", "ephemeral Leases do not support finalizers");
+        const models::FinalizerGuard guard(old_doc.get("metadata"));
+        auto ps = lease ? store_.put_extended(key, updated, exists, false, write.version, &written) :
+            save_or_finalize(store_, key, target, guard, updated, write.version, &written,
+                             match.category != RouteCategory::NamespaceItem && !finalize);
         if (write.retry(ps)) continue;
         if (!ps.ok()) return store_failure(ps, plural, name);
         HttpResponse resp;
@@ -3675,6 +3732,8 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
                 (!involved->get_string("namespace").empty() && involved->get_string("namespace") != ns))
                 return make_status(422, "Invalid", "Invalid Event name, namespace or involvedObject");
             restore_identity(old, *meta, name, ns);
+            if (models::has_finalizers(meta))
+                return make_status(422, "Invalid", "ephemeral Events do not support finalizers");
             target.set("kind", jstr("Event"));
             target.set("apiVersion", jstr("v1"));
             std::string updated = target.to_string();
@@ -4117,7 +4176,8 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     models::JsonValue observed = jobject();
     observed.set("resourceVersion", jstr(std::to_string(version)));
     HttpResponse resp = delete_pod(name, key, std::move(json), version, grace, &observed);
-    return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
+    return resp.status_code == 200 || resp.status_code == 202 ?
+        make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }
 
 HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock) {

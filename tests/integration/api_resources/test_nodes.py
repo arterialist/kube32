@@ -41,6 +41,17 @@ class TestNodes(BaseTestCase):
         conditions = status["conditions"]
         ready_cond = next((c for c in conditions if c.get("type") == "Ready"), None)
         self.assertTrue(ready_cond is not None, "Node must report Ready condition")
+        # /readyz can succeed between Node registration and the first Pod
+        # sync. Require the same Node to become Ready within one startup.
+        if ready_cond.get("status") == "False" and ready_cond.get("reason") == "KubeletNotReady":
+            def first_sync():
+                current = self.http.get(f"/api/v1/nodes/{meta['name']}").json()
+                if current["metadata"]["uid"] != meta["uid"]:
+                    return False
+                return next((c for c in current["status"]["conditions"]
+                             if c["type"] == "Ready" and c["status"] == "True"), None)
+
+            ready_cond = self.wait_for_condition(first_sync, timeout=10, description=f"first Pod sync on {meta['name']}")
         self.assertEqual(ready_cond.get("status"), "True")
 
     def test_node_capacity_and_allocatable(self):

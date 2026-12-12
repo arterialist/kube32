@@ -1,4 +1,5 @@
 #include "controller/local_volume.hpp"
+#include "models/finalizers.hpp"
 #include "models/kube_models.hpp"
 #include "models/resources.hpp"
 
@@ -62,8 +63,12 @@ void finalize_volume_claims(storage::Store& store) {
         osal::LockGuard lock(volume_mutex());
         JsonValue claim;
         uint64_t version = 0;
-        if (load(store, key, claim, version) && models::claim_deleting(claim) && !claim_in_use(store, claim))
-            store.remove(key, version);
+        if (!load(store, key, claim, version) || !models::claim_deleting(claim)) continue;
+        auto* meta = claim.get_mut("metadata");
+        if (!meta || !models::has_finalizer(meta, models::kClaimProtection) || claim_in_use(store, claim)) continue;
+        models::release_finalizer(*meta, models::kClaimProtection);
+        if (models::has_finalizers(meta)) store.put_extended(key, claim.to_string(), true, true, version);
+        else store.remove(key, version);
     }
 }
 

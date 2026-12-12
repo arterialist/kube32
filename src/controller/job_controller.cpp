@@ -1,4 +1,5 @@
 #include "controller/workload_controller.hpp"
+#include "controller/finalization.hpp"
 #include "models/job.hpp"
 
 #include <algorithm>
@@ -156,7 +157,6 @@ struct Uncounted {
 
 bool WorkloadController::release_job_result(const PodView& pod) {
     if (!pod.version || pod.tracked_uid.empty()) return false;
-    if (pod.terminating) return remove_pod(pod);
     std::string json, err;
     uint64_t version = 0;
     JsonValue doc;
@@ -164,11 +164,8 @@ bool WorkloadController::release_job_result(const PodView& pod) {
         !models::parse_json(json, doc, err)) return false;
     auto* meta = doc.get_mut("metadata");
     if (!meta || meta->get_string("uid") != pod.tracked_uid || !models::job_tracking(*meta)) return false;
-    auto& list = meta->get_mut("finalizers")->arr_val;
-    list.erase(std::remove_if(list.begin(), list.end(), [](const JsonValue& v) {
-        return v.str_val == models::kJobTracking;
-    }), list.end());
-    if (list.empty()) meta->remove("finalizers");
+    models::release_finalizer(*meta, models::kJobTracking);
+    if (pod.terminating && !models::has_finalizers(meta)) return store_.remove(pod.key, version).ok();
     return store_.put_extended(pod.key, doc.to_string(), true, true, version).ok();
 }
 
@@ -212,7 +209,7 @@ void WorkloadController::reconcile_job(const std::string& key, JsonValue& job, u
         const uint64_t ttl = static_cast<uint64_t>(policy.ttl_seconds) * 1000;
         if (age < ttl) {
             trigger_.wake_at(now_ms + (ttl - age));
-        } else if (store_.remove(key, version).ok()) {
+        } else if (collect_resource(store_, key, version)) {
             for (const auto& p : pods) if (owned(p) && !p.terminating) delete_pod(p);
             job_clocks_.erase(uid);
         } else {

@@ -698,6 +698,12 @@ public:
                     if (k == "namespace") return string(e.namespace_name);
                     if (k == "uid") return string(e.uid);
                     if (k == "labels") return raw(e.labels);
+                    if (k == "finalizers") {
+                        std::string_view v;
+                        if (!raw(v)) return false;
+                        e.has_finalizers = v.find('"') != std::string_view::npos;
+                        return true;
+                    }
                     if (k == "deletionTimestamp") {
                         std::string_view v;
                         if (!string(v)) return false;
@@ -934,9 +940,13 @@ bool KubeApiClient::for_each_node_pod(mem::FunctionRef<void(const PodListEntry&)
         e.phase = pod.phase;
         e.deleting = pod.deleting();
         e.manifest = item.second;
-        if (e.manifest.find("NodeNotReady") != std::string_view::npos) {
+        if (e.manifest.find("NodeNotReady") != std::string_view::npos ||
+            (e.deleting && e.manifest.find("finalizers") != std::string_view::npos)) {
             PodListEntry scanned;
-            if (ObjectScanner(e.manifest).scan(scanned)) e.readiness_withdrawn = scanned.readiness_withdrawn;
+            if (ObjectScanner(e.manifest).scan(scanned)) {
+                e.readiness_withdrawn = scanned.readiness_withdrawn;
+                e.has_finalizers = scanned.has_finalizers;
+            }
         }
         e.pod = &pod;
         visit(e);
@@ -1147,13 +1157,14 @@ int HttpKubeClient::get(const std::string& path, std::string& out_body) {
 bool HttpKubeClient::delete_pod(const std::string& ns, const std::string& name, const std::string& uid) {
     PathBuf path;
     path.add("/api/v1/namespaces/").add(ns).add("/pods/").add(name).add("?gracePeriodSeconds=0");
+    if (!node_filter_.empty() && !uid.empty()) path.add("&nodeName=").add(node_filter_);
     std::string body;
     if (!uid.empty()) {
         const models::JsonValue id{models::JsonType::String, false, 0, uid, {}, {}};
         body = "{\"preconditions\":{\"uid\":" + id.to_string() + "}}";
     }
     const int status = exchange("DELETE", path.view(), body);
-    return status == 200 || status == 404;
+    return status == 200 || status == 202 || status == 404;
 }
 
 bool HttpKubeClient::push_metrics(const std::string& node_name, std::string_view sample_json) {

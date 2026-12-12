@@ -1,4 +1,5 @@
 #include "controller/checkpoint_controller.hpp"
+#include "controller/finalization.hpp"
 #include "osal/thread.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "models/kube_models.hpp"
@@ -345,6 +346,7 @@ void CheckpointController::reconcile(uint64_t now) {
             std::string err;
             if (!models::parse_json(jsons[i], c.doc, err) || !c.doc.is_object() || !c.doc.get("metadata") || !c.doc.get("spec")) continue;
             const JsonValue& meta = *c.doc.get("metadata");
+            if (models::deleting(&meta)) continue;
             const JsonValue& spec = *c.doc.get("spec");
             c.key = keys[i];
             c.ns = meta.get_string("namespace", "default");
@@ -460,7 +462,7 @@ void CheckpointController::give_up(Ckpt& ck, const std::string& message, const s
             if (models::deleting(&meta)) break;
             storage::Status result;
             if (grace == 0 || field(doc, "spec", "nodeName").empty()) {
-                result = store_.remove(key, version);
+                result = remove_or_hold(store_, key, version, doc);
             } else {
                 models::mark_deleting(meta, grace);
                 result = store_.put_extended(key, doc.to_string(), true, true, version);
@@ -878,7 +880,7 @@ void CheckpointController::retention(Pods& pods, const std::vector<Ckpt>& cks, u
             drop = age >= config_.keep_ms;
             if (!drop) trigger_.wake_at(now + (config_.keep_ms - age));
         }
-        if (drop) store_.remove(ck.key);
+        if (drop) collect_resource(store_, ck.key, ck.version);
     }
     for (auto* m : {&done_seen_, &moving_since_}) {
         for (auto it = m->begin(); it != m->end();) it = live.count(it->first) ? std::next(it) : m->erase(it);

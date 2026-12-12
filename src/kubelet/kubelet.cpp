@@ -779,6 +779,9 @@ void Kubelet::sync_assigned_pods() {
         }
         // Stop before acknowledging deletion, including before time sync.
         if (e.deleting) {
+            // The controller holding a terminal Pod finishes its cleanup.
+            // Let the ordinary missing-UID pass retire any local instance.
+            if (e.has_finalizers && (e.phase == "Succeeded" || e.phase == "Failed")) return;
             terminating.push_back({std::string(e.namespace_name), std::string(e.name), std::string(e.uid)});
             return;
         }

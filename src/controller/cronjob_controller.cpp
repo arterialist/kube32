@@ -1,4 +1,5 @@
 #include "controller/cronjob_controller.hpp"
+#include "controller/finalization.hpp"
 #include "models/job.hpp"
 #include "osal/thread.hpp"
 
@@ -108,6 +109,7 @@ void CronJobPass::reconcile(uint64_t now_ms, uint64_t unix_ms) {
         JsonValue doc;
         if (store_.get_extended(key, raw, &version).ok() && version && models::parse_json(raw, doc, err) && doc.get("metadata")) {
             parent.uid = doc.get("metadata")->get_string("uid");
+            if (models::deleting(doc.get("metadata"))) continue;
             if (!parent.uid.empty()) parent.ready = reconcile_one(key, doc, version, now_ms, unix_ms);
         }
         if (!parent.ready) trigger_.wake_at(now_ms + 1000);
@@ -132,7 +134,7 @@ bool CronJobPass::runnable(const std::string& key, const JsonValue& job, uint64_
         if (!models::parse_json(raw, current, err) || !current.get("metadata") ||
             current.get("metadata")->get_string("uid") == uid) return false;
     } else if (read.code != storage::StatusCode::NotFound) return false;
-    if (version && !uid.empty() && !owner->get_string("name").empty()) store_.remove(key, version);
+    if (version && !uid.empty() && !owner->get_string("name").empty()) collect_resource(store_, key, version);
     return false;
 }
 
@@ -237,7 +239,7 @@ bool CronJobPass::reconcile_one(const std::string& key, JsonValue& doc, uint64_t
         } else {
             if (policy.concurrency == models::Concurrency::Replace) {
                 for (const auto& old : active) {
-                    if (!old.version || !store_.remove(prefix + old.name, old.version).ok()) return false;
+                    if (!collect_resource(store_, prefix + old.name, old.version)) return false;
                 }
                 active.clear();
             }
@@ -286,7 +288,7 @@ bool CronJobPass::reconcile_one(const std::string& key, JsonValue& doc, uint64_t
         if (old.success ? ++good <= policy.success_history : ++bad <= policy.failure_history) continue;
         if (!synced && !store_.commit().ok()) return false;
         synced = true;
-        if (!old.version || !store_.remove(prefix + old.name, old.version).ok()) trigger_.wake_at(now_ms + 1000);
+        if (!collect_resource(store_, prefix + old.name, old.version)) trigger_.wake_at(now_ms + 1000);
     }
     return true;
 }

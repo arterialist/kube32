@@ -150,6 +150,7 @@ else()
         src/models/deployment.cpp
         src/models/daemonset.cpp
         src/models/job.cpp
+        src/models/finalizers.cpp
         src/models/cronjob.cpp
         src/models/probe.cpp
         src/models/volume.cpp
@@ -171,6 +172,7 @@ else()
         src/controller/deployment_controller.cpp
         src/controller/workload_controller.cpp
         src/controller/namespace_controller.cpp
+        src/controller/finalization.cpp
         src/controller/resource_quota.cpp
         src/controller/limit_range.cpp
         src/controller/job_controller.cpp
@@ -434,6 +436,10 @@ else()
     add_executable(test_namespace tests/test_namespace.cpp)
     target_link_libraries(test_namespace PRIVATE kube32_core)
     add_test(NAME test_namespace COMMAND test_namespace)
+
+    add_executable(test_finalizers tests/test_finalizers.cpp)
+    target_link_libraries(test_finalizers PRIVATE kube32_core)
+    add_test(NAME test_finalizers COMMAND test_finalizers)
 
     add_executable(test_resource_quota tests/test_resource_quota.cpp)
     target_link_libraries(test_resource_quota PRIVATE kube32_core)

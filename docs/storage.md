@@ -161,7 +161,7 @@ The Wasm guest opens `boot.log` relative to its single mount. The runtime limits
 
 Local data stays on that board. A replacement Pod waits for the same board and medium to return. Keep the original card with the board and back up important files. A different card of the same type does not contain the original data. The controller does not replicate files or transfer them with a checkpoint.
 
-Deleting a mounted claim marks it for deletion and blocks new mounts. Once its consumers exit, the claim disappears. The directory `<root>/kube32/volumes/_pvc/<uid>/` stays on disk. Record the UID before deletion to [back up or remove the files](#uploading-files). Recreating the name gives the claim a fresh UID. Stop all consumers before administrative changes through the node proxy.
+Deleting a mounted claim marks it for deletion and blocks new mounts. Once its consumers exit, the scheduler releases `kubernetes.io/pvc-protection`. Any [external finalizers](api-reference.md#finalizers) still have to finish before the claim disappears. The directory `<root>/kube32/volumes/_pvc/<uid>/` stays on disk. Record the UID before deletion to [back up or remove the files](#uploading-files). Recreating the name gives the claim a fresh UID. Stop all consumers before administrative changes through the node proxy.
 
 ### Inline directories
 

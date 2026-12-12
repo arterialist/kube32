@@ -1,5 +1,6 @@
 #include "api/event_recorder.hpp"
 #include "models/kube_models.hpp"
+#include "models/finalizers.hpp"
 #include "models/label_selector.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
@@ -168,6 +169,7 @@ storage::Status EventRecorder::admit_in_namespace(const std::string& ns, const s
     if (!models::parse_json(event_json, doc, err) || !doc.is_object()) return storage::Status::InvalidArgument("expected an Event object");
     const models::JsonValue* inv = doc.get("involvedObject");
     const models::JsonValue* meta = doc.get("metadata");
+    if (models::has_finalizers(meta)) return storage::Status::InvalidArgument("ephemeral Events do not support finalizers");
     if (!inv || !inv->is_object()) return storage::Status::InvalidArgument("involvedObject is required");
     EventSpec spec;
     spec.involved.kind = inv->get_string("kind", "");

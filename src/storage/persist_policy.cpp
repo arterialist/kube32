@@ -51,6 +51,8 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
         }
         h = fnv(h, meta->get_string("uid", ""));
         h = fnv(h, meta->get_string("deletionTimestamp", ""));
+        if (const auto* grace = meta->get("deletionGracePeriodSeconds")) h = fnv(h, grace->to_string());
+        if (const auto* held = meta->get("finalizers")) h = fnv(h, held->to_string());
     }
     if (const models::JsonValue* spec = doc.get("spec")) h = fnv(h, spec->to_string());
     const models::JsonValue* st = doc.get("status");

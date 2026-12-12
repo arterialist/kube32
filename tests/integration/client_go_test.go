@@ -187,6 +187,56 @@ func TestIndexedJobOverProtobuf(t *testing.T) {
 	}
 }
 
+func TestFinalizerReleaseOverProtobuf(t *testing.T) {
+	maps := typedClient(t).CoreV1().ConfigMaps("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const name, hold = "typed-cleanup", "sampling.example.org/archive"
+	created, err := maps.Create(ctx, &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Finalizers: []string{hold},
+	}}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created.Finalizers) != 1 || created.Finalizers[0] != hold {
+		t.Fatalf("lost finalizers on create: %+v", created)
+	}
+	if err := maps.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := maps.Get(ctx, name, metav1.GetOptions{})
+	if err != nil || current.DeletionTimestamp == nil || current.UID != created.UID {
+		t.Fatalf("wrong pending deletion: %+v, %v", current, err)
+	}
+	release := current.DeepCopy()
+	release.Finalizers = nil
+	if _, err := maps.Update(ctx, release, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := maps.Update(ctx, release, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := maps.Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected a removed ConfigMap, got %v", err)
+	}
+	events, err := maps.Watch(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + name, ResourceVersion: created.ResourceVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Stop()
+	for _, kind := range []watch.EventType{watch.Modified, watch.Deleted} {
+		select {
+		case evt := <-events.ResultChan():
+			cm, ok := evt.Object.(*v1.ConfigMap)
+			if !ok || evt.Type != kind || cm.UID != created.UID || cm.DeletionTimestamp == nil {
+				t.Fatalf("expected %s for %s, got %v", kind, created.UID, evt)
+			}
+		case <-ctx.Done():
+			t.Fatalf("missing %s", kind)
+		}
+	}
+}
+
 func TestConsistentListAndWatch(t *testing.T) {
 	maps := typedClient(t).CoreV1().ConfigMaps("default")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -79,6 +79,8 @@ def check_quota(control, recovered=False):
     pods = path + "/pods"
     quotas = path + "/resourcequotas"
     gpio = "requests.esp32.io/gpio"
+    record = path + "/configmaps/session"
+    hold = ["sampling.example.org/archive"]
 
     def sample(name, resource):
         return {"kind": "Pod", "apiVersion": "v1", "metadata": {"name": name}, "spec": {
@@ -88,6 +90,8 @@ def check_quota(control, recovered=False):
 
     if not recovered:
         request(NAMESPACES, "POST", {"metadata": {"name": "sampling"}})
+        request(path + "/configmaps", "POST", {"metadata": {"name": "session", "finalizers": hold}})
+        request(record, "DELETE", expected=202)
         request(path + "/limitranges", "POST", {"metadata": {"name": "tiny"}, "spec": {
             "limits": [{"type": "Container", "max": {"memory": "32Ki"}, "defaultRequest": {"memory": "16Ki"}}]}})
         request(quotas, "POST", {"metadata": {"name": "board"}, "spec": {
@@ -106,6 +110,12 @@ def check_quota(control, recovered=False):
         raise RuntimeError(f"Unexpected quota response: {blocked}")
     wait_for("one reserved GPIO on the S3", lambda: request(quotas + "/board")["status"]["used"][gpio] == "1", control)
     if recovered:
+        saved = request(record)["metadata"]
+        if saved.get("finalizers") != hold or saved.get("deletionGracePeriodSeconds") != 0:
+            raise RuntimeError(f"Lost a pending deletion across power loss: {saved}")
+        request(record, "PATCH", {"metadata": {"uid": saved["uid"], "finalizers": []}})
+        request(record, expected=404)
+        print("S3 recovered and completed a pending finalizer after power loss", flush=True)
         request(pods + "/first", "DELETE")
         request(pods, "POST", sample("next", "esp.io/gpio"), expected=201)
         request(path, "DELETE", expected=202)
@@ -514,15 +524,17 @@ def exercise(control, worker, cp, monitor, partitions):
     # With the worker disconnected it cannot have stopped its task. Even
     # a control plane still waiting for UTC must retain the old binding.
     owner = PODS + "/pin-owner"
+    hold = ["sampling.example.org/archive"]
+    request(owner, "PATCH", {"metadata": {"finalizers": hold}})
     worker_link(monitor, False)
     try:
-        request(owner, "DELETE")
+        request(owner, "DELETE", expected=202)
         stopping = request(owner)
         meta = stopping["metadata"]
         if (meta["uid"] != first["metadata"]["uid"] or stopping["spec"].get("nodeName") != node
                 or meta.get("deletionGracePeriodSeconds") != 1):
             raise RuntimeError(f"Lost the terminating C3 owner: {meta}")
-        request(owner, "DELETE")
+        request(owner, "DELETE", expected=202)
         if request(PODS + "/pin-next")["spec"].get("nodeName"):
             raise RuntimeError("Reassigned GPIO 0 before the C3 stopped the original task")
         if not meta.get("deletionTimestamp"):
@@ -536,6 +548,13 @@ def exercise(control, worker, cp, monitor, partitions):
                 and current["spec"].get("nodeName") == node and ready(current))
 
     wait_for("pending GPIO 0 owner to acquire the C3 pin", transferred, control, worker)
+    old = request(owner)
+    if (old["status"].get("reason") != "Terminated" or old["status"].get("phase") != "Failed"
+            or old["metadata"].get("finalizers") != hold):
+        raise RuntimeError(f"The C3 did not acknowledge termination under a finalizer: {old}")
+    request(owner, "PATCH", {"metadata": {"uid": first["metadata"]["uid"], "finalizers": []}})
+    request(owner, expected=404)
+    print("C3 stopped the old task and reassigned GPIO 0 before external cleanup finished", flush=True)
     request(PODS + "/pin-next", "DELETE")
     wait_for("the C3 to release its pin owner", lambda: not request(PODS)["items"], control, worker)
 

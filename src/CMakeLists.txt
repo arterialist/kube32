@@ -57,6 +57,7 @@ set(KUBE32_APP_SRCS
     controller/deployment_controller.cpp
     controller/workload_controller.cpp
     controller/namespace_controller.cpp
+    controller/finalization.cpp
     controller/resource_quota.cpp
     controller/limit_range.cpp
     controller/job_controller.cpp
@@ -102,6 +103,7 @@ set(KUBE32_APP_SRCS
     models/deployment.cpp
     models/daemonset.cpp
     models/job.cpp
+    models/finalizers.cpp
     models/cronjob.cpp
     models/probe.cpp
     models/volume.cpp

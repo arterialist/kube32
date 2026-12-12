@@ -159,9 +159,35 @@ New Pods start in `Pending`. The main Pod endpoint ignores `status` on create, u
 
 The API server timestamps `Ready` transitions on its own clock when synchronized. Repeated reports of the same state preserve the transition time. Controllers measure `minReadySeconds` with monotonic time, starting when they observe readiness. A control-plane restart starts a new observation. Before time sync, a write to that Pod also restarts the observation because a brief readiness loss could have occurred between controller passes.
 
+## Finalizers
+
+Use `metadata.finalizers` when an external controller needs time to clean up a resource. For example, an archive controller can keep a Pod record until it has copied the last sensor readings. Give each controller a qualified name such as `sampling.example.org/archive`. kube32 checks that names are unique and rejects new entries once deletion starts. The controller that adds a finalizer must also handle its release. RAM-only Events and Leases cannot carry finalizers.
+
+A `DELETE` with an outstanding external finalizer returns `202 Accepted`. The name and UID stay reserved. A watch reports the pending deletion as `MODIFIED`. Once cleanup and any required worker shutdown finish, the watch reports `DELETED`. The control board recovers pending cleanup from the registry after reboot. Namespace cleanup has its own [finalize endpoint](#namespace-lifecycle).
+
+The following example acts as the only cleanup controller for a disposable ConfigMap. The JSON Patch tests both the UID and the entry it removes, so a retry cannot remove a different controller's finalizer or act on a replacement.
+
+```sh
+kubectl create configmap session --from-literal=sample=42
+kubectl patch configmap session --type=merge -p '{"metadata":{"finalizers":["sampling.example.org/archive"]}}'
+uid=$(kubectl get configmap session -o jsonpath='{.metadata.uid}')
+kubectl delete configmap session --wait=false
+kubectl get configmap session -o json > session.json
+kubectl patch configmap session --type=json -p "[
+  {\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"$uid\"},
+  {\"op\":\"test\",\"path\":\"/metadata/finalizers/0\",\"value\":\"sampling.example.org/archive\"},
+  {\"op\":\"remove\",\"path\":\"/metadata/finalizers/0\"}
+]"
+kubectl wait --for=delete configmap/session --timeout=10s
+```
+
+The Job controller owns `batch.kubernetes.io/job-tracking` on its Pods. It releases that entry after recording a result. The scheduler releases `kubernetes.io/pvc-protection` after the last writer stops. Other finalizers remain in both cases.
+
 ## Pod deletion
 
-The default grace period comes from `spec.terminationGracePeriodSeconds` and falls back to 30 seconds. A `DeleteOptions.gracePeriodSeconds` override takes precedence. For a running Pod with positive grace, the control board marks the Pod as terminating. The kubelet stops the task and acknowledges deletion with the Pod UID. Until then the scheduler continues to account for its binding and normal Service traffic no longer goes to it.
+The default grace period comes from `spec.terminationGracePeriodSeconds` and falls back to 30 seconds. A `DeleteOptions.gracePeriodSeconds` override takes precedence. For a running Pod with positive grace, the control board marks the Pod as terminating. The kubelet stops the task and acknowledges deletion with the Pod UID and node name. Until then the scheduler continues to account for its binding and normal Service traffic no longer goes to it.
+
+Upgrade the control board and workers before using Pod finalizers. Older kubelets omit the node name on shutdown. With an external finalizer, even a zero-grace request keeps the record. Once the kubelet confirms a running task has stopped, the Pod shows `Failed` with reason `Terminated`. It no longer reserves memory or pins. A task that had already completed keeps its result. A Job cancellation does not consume a retry.
 
 Before UTC sync, `metadata.deletionGracePeriodSeconds` records the deletion request even when `metadata.deletionTimestamp` is absent. Both fields belong to the API server. Once the clock synchronizes, kube32 can fill in the time of a deletion observed during the same boot. It leaves unknown creation times from older boots unset.
 

@@ -8,7 +8,8 @@ inline constexpr char kJobIndex[] = "batch.kubernetes.io/job-completion-index";
 inline constexpr char kJobFailures[] = "batch.kubernetes.io/job-index-failure-count";
 inline constexpr char kJobTracking[] = "batch.kubernetes.io/job-tracking";
 
-bool job_tracking(const JsonValue& metadata);
+std::string_view tracked_job_uid(const JsonValue& metadata);
+inline bool job_tracking(const JsonValue& metadata) { return !tracked_job_uid(metadata).empty(); }
 // Preserve per-index attempts when a client removes failed Pods during
 // backoff. Only unfinished indexes that have failed need an entry.
 std::string job_retries(const JsonValue& job);

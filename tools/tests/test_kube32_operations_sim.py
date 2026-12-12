@@ -481,6 +481,28 @@ class MultiBoard(Simulator):
         self.assertIn("must specify", lab("run", "missing", image, "--dry-run=server", success=False))
         self.assertEqual(len(json.loads(lab("get", "pods", "-o", "json"))["items"]), 2)
 
+    def test_finalizers(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
+        hold = "sampling.example.org/archive"
+        pod = "pod/recorder"
+        initial = json.loads(self.kubectl("create", "-f", "-", "-o", "json", body={
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "recorder", "finalizers": [hold]},
+            "spec": {"nodeSelector": {"kubernetes.io/hostname": "board-b"}, "terminationGracePeriodSeconds": 1,
+                     "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1"}]}}))
+        self.kubectl("wait", "--for=condition=Ready", pod, "--timeout=20s")
+        self.kubectl("delete", pod, "--wait=false")
+        self.kubectl("wait", "--for=jsonpath={.status.reason}=Terminated", pod, "--timeout=20s")
+        stopped = json.loads(self.kubectl("get", pod, "-o", "json"))
+        self.assertEqual(stopped["metadata"]["uid"], initial["metadata"]["uid"])
+        self.assertEqual(stopped["metadata"]["finalizers"], [hold])
+        self.assertEqual(stopped["status"]["phase"], "Failed")
+        patch = json.dumps([{"op": "test", "path": "/metadata/uid", "value": initial["metadata"]["uid"]},
+                            {"op": "test", "path": "/metadata/finalizers/0", "value": hold},
+                            {"op": "remove", "path": "/metadata/finalizers/0"}])
+        self.kubectl("patch", pod, "--type=json", "-p", patch, "--dry-run=server")
+        self.kubectl("patch", pod, "--type=json", "-p", patch)
+        self.kubectl("wait", "--for=delete", pod, "--timeout=10s")
+
     def test_namespace_deletion(self):
         self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
         lab = json.loads(self.kubectl("create", "namespace", "lab", "-o", "json"))

@@ -144,6 +144,7 @@ bool active_firmware_rollout(storage::Store& store, std::string& name) {
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(json, doc, err) || !doc.get("metadata")) return valid = false;
+        if (models::deleting(doc.get("metadata"))) return true;
         const models::JsonValue* st = doc.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
         if (phase == "Complete" || phase == "Failed") return true;
