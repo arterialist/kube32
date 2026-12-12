@@ -41,6 +41,9 @@ constexpr Table kGeneric[] = {
     {"Service", {"NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE", {"SELECTOR", true}}},
     {"ConfigMap", {"NAME", "DATA", "AGE"}},
     {"Secret", {"NAME", "TYPE", "DATA", "AGE"}},
+    {"ServiceAccount", {"NAME", "SECRETS", "AGE"}},
+    {"Role", {"NAME", "CREATED AT"}},
+    {"RoleBinding", {"NAME", "ROLE", "AGE", {"SERVICEACCOUNTS", true}}},
     {"Lease", {"NAME", "HOLDER", "AGE"}},
     {"Ingress", {"NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"}},
     {"NetworkPolicy", {"NAME", "POD-SELECTOR", "AGE"}},
@@ -517,6 +520,21 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             cells = {name, phase, spec ? spec->get_string("volumeName") : "", cap ? cap->get_string("storage") : "",
                      cap ? (claim.single_pod ? "RWOP" : "RWO") : "", spec ? spec->get_string("storageClassName") : "", age,
                      models::volume_annotation(doc, models::kSelectedNode)};
+        } else if (kind == "ServiceAccount") {
+            cells = {name, "0", age};
+        } else if (kind == "Role") {
+            cells = {name, meta ? meta->get_string("creationTimestamp", "<unknown>") : "<unknown>"};
+        } else if (kind == "RoleBinding") {
+            const auto* role = doc.get("roleRef");
+            std::string accounts;
+            if (const auto* subjects = doc.get("subjects")) {
+                for (const auto& s : subjects->arr_val) {
+                    if (!accounts.empty()) accounts += ", ";
+                    const auto subject_ns = s.get_string("namespace");
+                    accounts += (subject_ns.empty() ? ns : subject_ns) + "/" + s.get_string("name");
+                }
+            }
+            cells = {name, role ? "Role/" + role->get_string("name") : "", age, accounts};
         } else if (kind == "ConfigMap" || kind == "Secret") {
             size_t n = 0;
             const models::JsonValue* data = doc.get("data");

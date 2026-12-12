@@ -10,8 +10,10 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -166,9 +168,9 @@ def finish_namespace_cleanup(control, uid):
 def process(name, command, work):
     log = work / (name + ".log")
     serial = work / (name + ".uart")
-    command = command + ["-serial", "file:" + serial.name]
-    with log.open("wb") as output:
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, cwd=work)
+    command = command + ["-serial", "stdio"]
+    with log.open("wb") as output, serial.open("wb") as uart:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=uart, stderr=output, cwd=work)
         try:
             yield child
             console = serial.read_text(errors="replace")
@@ -178,7 +180,7 @@ def process(name, command, work):
                 if "[FIRMWARE]" in line or "[BLOBS]" in line or "[STORE] journal" in line or "[TEST]" in line:
                     print(name, line, flush=True)
             for marker in ("Guru Meditation", "panic'ed", "abort() was called", "Rebooting...", "watchdog got triggered"):
-                if marker in console:
+                if marker in console and not (marker == "Rebooting..." and "K32_OK token stored, rebooting" in console):
                     raise RuntimeError(f"{name} reported {marker}")
         except BaseException:
             if serial.exists():
@@ -188,6 +190,7 @@ def process(name, command, work):
             print("\n".join(log.read_text(errors="replace").splitlines()[-65:]), file=sys.stderr)
             raise
         finally:
+            child.stdin.close()
             child.terminate()
             try:
                 child.wait(timeout=5)
@@ -308,6 +311,17 @@ def check_image_placement(control, worker, cp, node):
 
     if image in inventory(cp) or inventory(node).get(image) != len(module):
         raise RuntimeError("Unexpected S3/C3 embedded image profiles")
+
+    def both_schedulable():
+        # The kubelet publishes Ready and the lifecycle controller removes
+        # startup taints in separate writes. Check both boards in one list.
+        nodes = request("/api/v1/nodes")["items"]
+        return {n["metadata"]["name"] for n in nodes if ready(n)
+                and not n.get("spec", {}).get("unschedulable")
+                and not any(t.get("effect") in ("NoSchedule", "NoExecute")
+                            for t in n.get("spec", {}).get("taints", []))} == {cp, node}
+
+    wait_for("both boards to be schedulable before checking image digests", both_schedulable, control, worker)
 
     def create(pod, ref):
         return request(PODS, "POST", {"metadata": {"name": pod}, "spec": {
@@ -753,6 +767,77 @@ def emulator(chip, flash, work, qemu):
     return cmd + ["-nic", "user,model=open_eth," + nic]
 
 
+def console_command(child, serial, command, marker):
+    offset = serial.stat().st_size
+    child.stdin.write(("K32_CMD:" + command + "\n").encode())
+    child.stdin.flush()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        reply = serial.read_bytes()[offset:].decode(errors="replace")
+        if marker in reply:
+            return reply
+        if "K32_ERR" in reply or child.poll() is not None:
+            raise RuntimeError(f"UART command failed while waiting for {marker}")
+        time.sleep(0.1)
+    raise TimeoutError(f"UART did not return {marker}")
+
+
+def enable_credentials(child, serial):
+    # The firmware reboots after committing the administrator token.
+    # With -no-reboot this exits the emulator, preserving its flash.
+    admin = secrets.token_hex(24)
+    console_command(child, serial, "TOKEN:" + admin, "K32_OK token stored, rebooting")
+    if child.wait(timeout=20) != 0:
+        raise RuntimeError("S3 failed to reboot after setting the administrator token")
+    return admin
+
+
+def check_credentials(control, serial, admin):
+    wait_for("the protected API on the S3", lambda: request("/readyz", text=True, starting=True), control, timeout=150)
+    request("/api/v1/nodes", expected=401)
+    utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    console_command(control, serial, "TIME:" + utc, "K32_TIME ")
+    cert = console_command(control, serial, "CERT", "K32_OK cert")
+    pem = "".join(line.split("K32_CERT ", 1)[1].strip() + "\n" for line in cert.splitlines() if "K32_CERT " in line)
+    context = ssl.create_default_context(cadata=pem)
+    api = http.client.HTTPSConnection("127.0.0.1", API_PORT, context=context, timeout=25)
+
+    def call(path, token, status=200, method="GET", body=None):
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        api.request(method, path, json.dumps(body) if body is not None else None, headers)
+        reply = api.getresponse()
+        payload = reply.read()
+        if reply.status != status:
+            raise RuntimeError(f"{method} {path} expected {status}, got {reply.status}")
+        return json.loads(payload) if payload else None
+
+    try:
+        accounts = "/api/v1/namespaces/default/serviceaccounts"
+        rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default/"
+        name = "monitor"
+        call(accounts, admin, 201, "POST", {"metadata": {"name": name}})
+        call(rbac + "roles", admin, 201, "POST", {
+            "metadata": {"name": name}, "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}]})
+        call(rbac + "rolebindings", admin, 201, "POST", {
+            "metadata": {"name": name},
+            "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": "default"}],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}})
+        token = call(accounts + "/monitor/token", admin, 201, "POST", {
+            "kind": "TokenRequest", "apiVersion": "authentication.k8s.io/v1", "spec": {"expirationSeconds": 600}
+        })["status"]["token"]
+        if call(PODS, token)["kind"] != "PodList":
+            raise RuntimeError("ServiceAccount could not list Pods")
+        call("/api/v1/pods", token, 403)
+        call("/api/v1/namespaces/default/secrets", token, 403)
+        call(rbac + "rolebindings/monitor", admin, method="DELETE")
+        call(PODS, token, 403)
+        call(accounts + "/monitor", admin, method="DELETE")
+        call(PODS, token, 401)
+    finally:
+        api.close()
+    print("S3 verified TLS, scoped Pod access, RoleBinding removal and token revocation", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control-flash", type=Path, default=Path("build-qemu-s3/flash-merged.bin"))
@@ -804,6 +889,9 @@ def main():
             request(PODS + "/local/eviction", "POST", {"kind": "Eviction", "apiVersion": "policy/v1"}, expected=429)
             finish_namespace_cleanup(control, namespace_uid)
             check_quota(control, recovered=True)
+            admin = enable_credentials(control, work / "recovery.uart")
+        with process("access", control_cmd, work) as control:
+            check_credentials(control, work / "access.uart", admin)
     print("ESP32-S3 control plane, ESP32-C3 worker and flash recovery passed")
 
 

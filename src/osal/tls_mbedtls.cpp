@@ -192,6 +192,13 @@ TlsServer::~TlsServer() {
 }
 
 const std::string& TlsServer::certificate_pem() const { return impl_->pem; }
+bool TlsServer::random_bytes(unsigned char* out, size_t size) {
+#if MBEDTLS_VERSION_MAJOR >= 4
+    return psa_generate_random(out, size) == PSA_SUCCESS;
+#else
+    return locked_random(impl_.get(), out, size) == 0;
+#endif
+}
 
 bool tls_available() { return true; }
 
@@ -512,6 +519,7 @@ struct TlsServer::Impl {
 TlsServer::TlsServer() : impl_(std::make_unique<Impl>()) {}
 TlsServer::~TlsServer() = default;
 const std::string& TlsServer::certificate_pem() const { return impl_->pem; }
+bool TlsServer::random_bytes(unsigned char*, size_t) { return false; }
 bool tls_available() { return false; }
 
 std::unique_ptr<TlsServer> TlsServer::create(const std::vector<std::string>&, const std::vector<std::string>&,

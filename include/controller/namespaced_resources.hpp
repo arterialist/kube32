@@ -3,6 +3,7 @@
 #include "models/cronjob.hpp"
 #include "models/deployment.hpp"
 #include "models/migration.hpp"
+#include "models/rbac.hpp"
 #include "models/volume.hpp"
 
 #include <string_view>
@@ -27,6 +28,9 @@ inline constexpr NamespacedResource kNamespacedResources[] = {
     {"/registry/daemonsets/", "daemonsets.apps", SweepStage::Owners},
     {"/registry/deployments/", "deployments.apps", SweepStage::Owners},
     {models::kReplicaSets, "replicasets.apps", SweepStage::Owners},
+    {models::kRoleBindings, "rolebindings.rbac.authorization.k8s.io", SweepStage::Owners},
+    {models::kRoles, "roles.rbac.authorization.k8s.io", SweepStage::Owners},
+    {models::kServiceAccounts, "serviceaccounts", SweepStage::Owners},
     {"/registry/devices/", "devices.kube32.io", SweepStage::Owners},
     {models::kCheckpointPrefix, "checkpoints.kube32.io", SweepStage::Owners},
     {"/registry/pods/", "pods", SweepStage::Pods},

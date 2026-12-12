@@ -1,0 +1,5 @@
+# The emulated S3 reports SHA and AES GDMA read errors during TLS.
+# Exercise the same verified TLS connection with software primitives.
+# Builds for physical boards retain the ESP-IDF accelerator defaults.
+CONFIG_MBEDTLS_HARDWARE_SHA=n
+CONFIG_MBEDTLS_HARDWARE_AES=n

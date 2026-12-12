@@ -22,7 +22,9 @@ K32_CMD:TOKEN:<token>
 
 Tokens must be 16 to 128 printable ASCII characters without spaces. The command stores the token in the `k32` NVS namespace, returns `K32_OK token stored, rebooting`, and reboots the board.
 
-Control plane and worker nodes read the `token` NVS key at boot. The API server checks `Authorization: Bearer <token>` on incoming requests, and each kubelet sends that header when talking to the API server.
+Control plane and worker nodes read the `token` NVS key at boot. This token grants full administrative access. Each kubelet sends it when talking to the API server. Keep the cluster on a trusted, isolated network. A worker using HTTP sends this credential in clear text.
+
+If the board cannot open its settings or read a configured credential, it stops startup and reports the error on the serial console. Check the flash layout and NVS before resetting anything. An erased NVS partition loses the token, private key and certificate. An absent token starts the API with authentication disabled.
 
 To disable authentication on a board, run:
 
@@ -39,7 +41,7 @@ The following paths answer without credentials even when a token is configured:
 - `/healthz`, `/livez`, `/readyz`, and subpaths such as `/readyz/ping`
 - `/version`
 
-All other endpoints return `401 Unauthorized` with a Kubernetes `Status` body when the token is missing or does not match.
+With authentication enabled, other API requests return `401 Unauthorized` with a Kubernetes `Status` body when the credential is missing, expired or invalid. A valid identity without permission receives `403 Forbidden`.
 
 ## TLS on the API port
 
@@ -81,18 +83,66 @@ kubectl config set-context kube32 --cluster=kube32 --user=kube32
 kubectl config use-context kube32
 ```
 
-To skip certificate verification instead of exporting the CA certificate, pass `--insecure-skip-tls-verify`:
+Check `K32_CMD:STATUS` on the serial console to verify that `auth=token` and `tls=on` are active. Pin the certificate before sending credentials.
+
+## Namespace access for an operator
+
+An administrator can grant a ServiceAccount read access to workloads and logs in one namespace. The [example Role](https://github.com/arterialist/kube32/blob/main/examples/namespace-observer.yaml) also grants Pod metrics and core Events. The account cannot read Secrets or scale a Deployment. Check that logs and Pod specifications are safe for the reader.
+
+Start with the verified `kube32` context above and the board certificate in `kube32-ca.pem`. The control plane needs UTC to issue tokens. Check `K32_CMD:TIME` on the serial console. On an offline board with an unset clock, send `K32_CMD:TIME:<current RFC3339 UTC timestamp>` once after boot.
 
 ```sh
-kubectl config set-cluster kube32 \
-  --server=https://<control-plane-ip>:6443 \
-  --insecure-skip-tls-verify
-kubectl config set-credentials kube32 --token=<token>
-kubectl config set-context kube32 --cluster=kube32 --user=kube32
-kubectl config use-context kube32
+kubectl --context kube32 create namespace plant
+kubectl --context kube32 -n plant apply -f examples/namespace-observer.yaml
+
+umask 077
+dir=$(mktemp -d)
+cp kube32-ca.pem "$dir/ca.pem"
+kubectl --context kube32 -n plant create token board-observer --duration=15m > "$dir/token"
+server=$(kubectl config view --context kube32 --minify -o jsonpath='{.clusters[0].cluster.server}')
+cat > "$dir/config" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: board
+  cluster:
+    server: "$server"
+    tls-server-name: kube32-apiserver
+    certificate-authority: ca.pem
+users:
+- name: observer
+  user:
+    tokenFile: token
+contexts:
+- name: plant
+  context:
+    cluster: board
+    user: observer
+    namespace: plant
+current-context: plant
+EOF
+kubectl --kubeconfig "$dir/config" auth whoami
+kubectl --kubeconfig "$dir/config" auth can-i list pods
+kubectl --kubeconfig "$dir/config" get deployments,replicasets,pods
+kubectl --kubeconfig "$dir/config" auth can-i get secrets  # no, exit code 1
 ```
 
-Check `K32_CMD:STATUS` on the serial console to verify that `auth=token` and `tls=on` are active.
+Keep the three files together in a private directory. Relative paths in the kubeconfig resolve next to that file. To end the grant and then revoke the account's tokens, use the administrator context.
+
+```sh
+kubectl --context kube32 -n plant delete rolebinding board-observer
+kubectl --context kube32 -n plant delete serviceaccount board-observer
+kubectl --context kube32 -n plant delete role board-observer
+```
+
+### What the control plane checks
+
+- Only the administrator can issue tokens and change ServiceAccounts, Roles or RoleBindings. A RoleBinding grants a Role in its own namespace. A ServiceAccount subject defaults to that namespace. Set `subjects[].namespace` explicitly to grant access to an account from another namespace.
+- Rules use `apiGroups`, `resources`, `verbs` and optional `resourceNames`. A rule for `pods` alone excludes `pods/log`. Name-restricted lists and watches need an exact `metadata.name` field selector. A name restriction cannot grant top-level create. Avoid wildcards. Anyone who can write workload templates may be able to run code that reads Secrets or uses devices in that namespace.
+- Requests for all namespaces, cluster resources, node proxies, firmware, snapshot transfers and `/metrics` require the administrator. ServiceAccounts can read API discovery and check their own access. Use `kubectl auth can-i` for a specific operation. A wildcard in `--list` still has the restrictions above.
+- Tokens require HTTPS. They are opaque credentials for this control plane. Omit the audience or supply `https://kube32-apiserver`. The default lifetime is one hour and the maximum is 24 hours. The control plane holds at most 32 active token digests in RAM. Requesting another while all slots are occupied returns `429`. Rebooting invalidates every issued token. Roles, bindings and accounts survive a reboot with persistent storage.
+- A token follows the account UID. Deleting and recreating the same account cannot restore an old token. Optionally bind a credential to a Pod or Secret in the account namespace using `kubectl create token ... --bound-object-kind=Secret --bound-object-name=session`. Deleting that object revokes the token too.
+- Changing a Role or RoleBinding closes delegated watches and following log streams so clients can reconnect with current permissions. Deleting a RoleBinding removes that grant. Other bindings can still grant access.
 
 ## Using k9s
 
@@ -102,10 +152,10 @@ Check `K32_CMD:STATUS` on the serial console to verify that `auth=token` and `tl
 k9s --context kube32
 ```
 
-When authenticated, `SelfSubjectAccessReview` and `SelfSubjectRulesReview` requests made by `k9s` and `kubectl auth can-i` always return allowed.
+Use `KUBECONFIG="$dir/config" k9s --context plant -n plant` for the example account. Cluster views require the administrator.
 
 ## Limitations
 
 - Worker kubelets send the bearer token to the API server over plain HTTP on the LAN.
-- One bearer token applies to the whole cluster, with no per-user or ServiceAccount tokens.
-- Without RBAC, authenticated callers are allowed every action on every resource.
+- The board administrator credential is shared across workers. ServiceAccount permissions apply to the Kubernetes API only.
+- The supported subset excludes ClusterRoles, ClusterRoleBindings, user and group subjects, impersonation, automatic token mounts, external JWT validation and token attestations. Policies have no effect when authentication is disabled.

@@ -145,6 +145,7 @@ else()
         src/storage/persist_policy.cpp
         src/storage/store.cpp
         src/models/kube_models.cpp
+        src/models/rbac.cpp
         src/models/availability.cpp
         src/models/service.cpp
         src/models/deployment.cpp
@@ -192,6 +193,7 @@ else()
         src/api/event_recorder.cpp
         src/api/metrics_registry.cpp
         src/api/route_handler.cpp
+        src/api/access_control.cpp
         src/api/diagnostics.cpp
         src/api/http_server.cpp
         src/api/version_info.cpp
@@ -404,6 +406,9 @@ else()
     )
     target_link_libraries(test_api_control_plane PRIVATE kube32_core)
     add_test(NAME test_api_control_plane COMMAND test_api_control_plane)
+    add_executable(test_access_control tests/test_access_control.cpp)
+    target_link_libraries(test_access_control PRIVATE kube32_core)
+    add_test(NAME test_access_control COMMAND test_access_control)
 
     # 7. Scheduler and predicates
     add_executable(test_scheduler

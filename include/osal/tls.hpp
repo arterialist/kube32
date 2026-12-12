@@ -48,6 +48,9 @@ public:
 
     // The certificate as PEM, for kubeconfig certificate-authority-data.
     const std::string& certificate_pem() const;
+    // Draw from the initialized TLS random generator. Never fall back
+    // to a clock or a device identifier for authentication material.
+    bool random_bytes(unsigned char* out, size_t size);
 
     struct Impl;
     Impl& impl() { return *impl_; }

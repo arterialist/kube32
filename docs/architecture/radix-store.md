@@ -14,11 +14,18 @@ The control plane stores API objects as JSON strings in a single-process, in-mem
 | Service | `/registry/services/<namespace>/<name>` |
 | ConfigMap | `/registry/configmaps/<namespace>/<name>` |
 | Secret | `/registry/secrets/<namespace>/<name>` |
+| ServiceAccount | `/registry/serviceaccounts/<namespace>/<name>` |
+| Role | `/registry/roles/<namespace>/<name>` |
+| RoleBinding | `/registry/rolebindings/<namespace>/<name>` |
+| ResourceQuota | `/registry/resourcequotas/<namespace>/<name>` |
+| LimitRange | `/registry/limitranges/<namespace>/<name>` |
+| PersistentVolumeClaim | `/registry/persistentvolumeclaims/<namespace>/<name>` |
 | Event | `/registry/events/<namespace>/<name>` |
 | Deployment | `/registry/deployments/<namespace>/<name>` |
 | ReplicaSet | `/registry/replicasets/<namespace>/<name>` |
 | DaemonSet | `/registry/daemonsets/<namespace>/<name>` |
 | Job | `/registry/jobs/<namespace>/<name>` |
+| CronJob | `/registry/cronjobs/<namespace>/<name>` |
 | Lease | `/registry/leases/<namespace>/<name>` |
 | Ingress | `/registry/ingresses/<namespace>/<name>` |
 | PodDisruptionBudget | `/registry/poddisruptionbudgets/<namespace>/<name>` |
@@ -28,7 +35,9 @@ The control plane stores API objects as JSON strings in a single-process, in-mem
 | Checkpoint | `/registry/checkpoints/<namespace>/<name>` |
 | Inline image | `/images/<sha256>`, with the module in 8 KiB pieces under `/blobs/<id>/<n>` |
 
-Inline images are the modules that Pods and pod templates carry in `kube32.io/wasm-base64`. The API server stores them apart from the objects (`include/api/inline_images.hpp`), and the objects keep the digest in `kube32.io/wasm-sha256`. Keys under `/blobs/` are written to the journal like other keys. Once the journal holds a value, the value leaves RAM and reads come from flash. Without a journal, the values stay in RAM. An image is deleted with the last Pod, Deployment, DaemonSet or Job that refers to it. At boot, objects stored with their module inline give it to the image store.
+Inline images are the modules that Pods and pod templates carry in `kube32.io/wasm-base64`. The API server stores them apart from the objects (`include/api/inline_images.hpp`), and the objects keep the digest in `kube32.io/wasm-sha256`. Keys under `/blobs/` are written to the journal like other keys. Once the journal holds a value, the value leaves RAM and reads come from flash. Without a journal, the values stay in RAM. An image is deleted with the last Pod, Deployment, ReplicaSet, DaemonSet, Job or CronJob that refers to it. At boot, objects stored with their module inline give it to the image store.
+
+ServiceAccount token digests live in a bounded RAM list outside the journal. A revision observer invalidates delegated streams on policy edits and marks credentials revoked when their account or bound object starts terminating, disappears or changes UID.
 
 List requests run a prefix scan on the matching branch of the tree, such as `/registry/pods/default/`. `Endpoints` and `EndpointSlice` objects are computed from Services and Pods on read and are not stored in the tree.
 

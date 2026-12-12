@@ -35,6 +35,7 @@ set(KUBE32_APP_SRCS
     bench/bench_kernels.c
     api/http_server.cpp
     api/route_handler.cpp
+    api/access_control.cpp
     api/diagnostics.cpp
     api/table_serializer.cpp
     api/selectors.cpp
@@ -94,6 +95,7 @@ set(KUBE32_APP_SRCS
     mem/monotonic_arena.cpp
     models/kube_lease.cpp
     models/kube_models.cpp
+    models/rbac.cpp
     models/availability.cpp
     models/service.cpp
     models/deployment.cpp

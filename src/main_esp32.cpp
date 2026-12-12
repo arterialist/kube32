@@ -103,6 +103,7 @@
 #include <unistd.h>
 
 #include "esp_system.h"
+#include "esp_ota_ops.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
@@ -172,7 +173,7 @@ bool valid_token(const std::string& t) {
     return true;
 }
 
-std::string read_nvs_str(const char* key);
+std::string read_nvs_str(const char* key, esp_err_t* status = nullptr);
 bool valid_ap_password(const std::string& p);
 
 NodeIdentity detect_identity() {
@@ -215,14 +216,29 @@ NodeIdentity detect_identity() {
 }
 
 // Reads one string from the "k32" NVS namespace; empty when absent.
-std::string read_nvs_str(const char* key) {
+std::string read_nvs_str(const char* key, esp_err_t* status) {
     nvs_handle_t h;
-    if (nvs_open("k32", NVS_READONLY, &h) != ESP_OK) return {};
+    auto result = nvs_open("k32", NVS_READONLY, &h);
     char v[129] = {0};
     size_t vl = sizeof(v);
-    bool ok = nvs_get_str(h, key, v, &vl) == ESP_OK;
-    nvs_close(h);
-    return ok ? std::string(v) : std::string();
+    if (result == ESP_OK) {
+        result = nvs_get_str(h, key, v, &vl);
+        nvs_close(h);
+    }
+    if (status) *status = result;
+    return result == ESP_OK && vl ? std::string(v, vl - 1) : std::string();
+}
+
+// An unreadable settings partition might hold the board credential.
+// Preserve it for recovery. A trial firmware can still roll back to one
+// that understands the stored format.
+void settings_error(const char* setting, esp_err_t error) {
+    printf("[NVS] Cannot read %s (%s). Cluster services offline. Restore the board settings before boot.\n",
+           setting, esp_err_to_name(error));
+    const auto* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (running && esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY)
+        esp_restart();
 }
 
 // Reads one number from the "k32" NVS namespace; `fallback` when absent.
@@ -280,12 +296,15 @@ bool read_nvs_blob(const char* key, std::string& out) {
 }
 
 // Writes one string to the "k32" NVS namespace; "" erases the key.
-void write_nvs_str(const char* key, const std::string& value) {
+esp_err_t write_nvs_str(const char* key, const std::string& value) {
     nvs_handle_t h;
-    if (nvs_open("k32", NVS_READWRITE, &h) != ESP_OK) return;
-    if (value.empty()) nvs_erase_key(h, key); else nvs_set_str(h, key, value.c_str());
-    nvs_commit(h);
+    auto result = nvs_open("k32", NVS_READWRITE, &h);
+    if (result != ESP_OK) return result;
+    result = value.empty() ? nvs_erase_key(h, key) : nvs_set_str(h, key, value.c_str());
+    if (value.empty() && result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
+    if (result == ESP_OK) result = nvs_commit(h);
     nvs_close(h);
+    return result;
 }
 
 void write_nvs_blob(const char* key, const std::string& value) {
@@ -1402,17 +1421,17 @@ void console_task(void* arg) {
                                               : "K32_ERR token must be 16 to 128 printable characters without spaces\n";
                     con.write(why, std::strlen(why));
                 } else {
-                    nvs_handle_t h;
-                    if (nvs_open("k32", NVS_READWRITE, &h) == ESP_OK) {
-                        const char* key = is_name ? "name" : "token";
-                        if (clear) nvs_erase_key(h, key); else nvs_set_str(h, key, value.c_str());
-                        nvs_commit(h);
-                        nvs_close(h);
+                    if (clear) value.clear();
+                    auto result = write_nvs_str(is_name ? "name" : "token", value);
+                    if (result != ESP_OK) {
+                        auto error = std::string("K32_ERR NVS write failed: ") + esp_err_to_name(result) + "\n";
+                        con.write(error.data(), error.size());
+                    } else {
+                        const char* ok = is_name ? "K32_OK name stored, rebooting\n" : "K32_OK token stored, rebooting\n";
+                        con.write(ok, std::strlen(ok));
+                        vTaskDelay(pdMS_TO_TICKS(200));
+                        esp_restart();
                     }
-                    const char* ok = is_name ? "K32_OK name stored, rebooting\n" : "K32_OK token stored, rebooting\n";
-                    con.write(ok, std::strlen(ok));
-                    vTaskDelay(pdMS_TO_TICKS(200));
-                    esp_restart();
                 }
             } else if (line.rfind("K32_CMD:WIFI:", 0) == 0) {
                 std::string rest = line.substr(13);
@@ -1998,6 +2017,14 @@ void log_memory(const char* stage) {
 
 void cluster_task(void* pv) {
     (void)pv;
+    esp_err_t token_status;
+    const auto api_token = read_nvs_str("token", &token_status);
+    if (token_status == ESP_OK && !valid_token(api_token)) token_status = ESP_ERR_INVALID_ARG;
+    if (token_status != ESP_OK && token_status != ESP_ERR_NVS_NOT_FOUND) {
+        settings_error("API token", token_status);
+        return;
+    }
+    s_api_token_set = token_status == ESP_OK;
     static NodeIdentity ident = detect_identity();
     static Console console;
     heap_caps_register_failed_alloc_callback(on_alloc_failed);
@@ -2298,8 +2325,6 @@ void cluster_task(void* pv) {
     kubelet_cfg.core_affinity = ident.has_psram ? 0 : 1;
     kubelet_cfg.task_priority = ident.has_psram ? 4 : 5;
     // K32_CMD:TOKEN: the API server checks it, every kubelet sends it
-    const std::string api_token = read_nvs_str("token");
-    s_api_token_set = valid_token(api_token);
     if (s_api_token_set) kubelet_cfg.api_token = api_token;
     kubelet_cfg.node_labels["kube32.io/board"] = ident.board ? ident.board->name() : "generic";
     kubelet_cfg.node_labels["kube32.io/chip"] = CONFIG_IDF_TARGET;
@@ -3022,12 +3047,11 @@ extern "C" void app_main() {
 #if CONFIG_KUBE32_CONSOLE_USB_OTG
     kube32::hal::usb_otg_console::early_init();
 #endif
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+    const esp_err_t ret = nvs_flash_init();
+    if (ret != ESP_OK) {
+        settings_error("NVS partition", ret);
+        return;
     }
-    ESP_ERROR_CHECK(ret);
     // Through the thread trampoline, never as the task's entry function: on
     // Xtensa the unwinder stops at a frame whose return address is zero, and
     // the kernel starts a task with that return address, so a catch written

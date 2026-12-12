@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstddef>
 
+namespace kube32::osal { class TlsServer; }
+
 namespace kube32::api {
 
 enum class HttpMethod {
@@ -112,6 +114,8 @@ struct HttpRequest {
     std::string target_pod;   // X-Kube32-Pod, set by the ingress proxy
     std::string call_chain;   // X-Kube32-Call-Chain: pods serving the request that made this call
     std::string authorization;   // Authorization header, verbatim
+    osal::TlsServer* tls{nullptr}; // set only by the server after a successful handshake
+    bool impersonating{false};
     std::string client_ip;
 };
 
@@ -123,6 +127,7 @@ struct HttpResponse {
     // The handler moved the client socket to a long-lived owner (watch hub,
     // log follow); the server must not touch the connection again.
     bool socket_taken{false};
+    bool no_store{false};       // credentials must never be cached or omitted
 };
 
 // URL Normalization helper: strips query string and trailing slashes

@@ -433,7 +433,46 @@ constexpr Field limit_item[] = {
 constexpr Field limit_range_spec[] = {{1, "limits", F::Repeated, limit_item}, {}};
 constexpr Field namespace_spec[] = {{1, "finalizers", F::Strings}, {}};
 
+// ServiceAccount and namespaced RBAC resources have top-level fields
+// outside spec. Preserve empty apiGroups entries for the core API.
+constexpr Field service_account[] = {
+    {1, "metadata", F::Message, metadata}, {2, "secrets", F::Repeated, presence_only},
+    {3, "imagePullSecrets", F::Repeated, presence_only}, {4, "automountServiceAccountToken", F::Bool}, {}
+};
+constexpr Field policy_rule[] = {
+    {1, "verbs", F::Strings}, {2, "apiGroups", F::Strings}, {3, "resources", F::Strings},
+    {4, "resourceNames", F::Strings}, {5, "nonResourceURLs", F::Strings}, {}
+};
+constexpr Field role[] = {{1, "metadata", F::Message, metadata}, {2, "rules", F::Repeated, policy_rule}, {}};
+constexpr Field subject[] = {
+    {1, "kind", F::Text}, {2, "apiGroup", F::Text}, {3, "name", F::Text}, {4, "namespace", F::Text}, {}
+};
+constexpr Field role_ref[] = {{1, "apiGroup", F::Text}, {2, "kind", F::Text}, {3, "name", F::Text}, {}};
+constexpr Field role_binding[] = {
+    {1, "metadata", F::Message, metadata}, {2, "subjects", F::Repeated, subject}, {3, "roleRef", F::Message, role_ref}, {}
+};
+constexpr Field bound_object[] = {
+    {1, "kind", F::Text}, {2, "apiVersion", F::Text}, {3, "name", F::Text}, {4, "uid", F::Text}, {}
+};
+constexpr Field token_request[] = {
+    {1, "audiences", F::Strings}, {3, "boundObjectRef", F::Message, bound_object}, {4, "expirationSeconds", F::Int},
+    {5, "attestations", F::Repeated, presence_only}, {}
+};
+constexpr Field resource_attrs[] = {
+    {1, "namespace", F::Text}, {2, "verb", F::Text}, {3, "group", F::Text}, {4, "version", F::Text},
+    {5, "resource", F::Text}, {6, "subresource", F::Text}, {7, "name", F::Text}, {}
+};
+constexpr Field nonresource_attrs[] = {{1, "path", F::Text}, {2, "verb", F::Text}, {}};
+constexpr Field access_review[] = {
+    {1, "resourceAttributes", F::Message, resource_attrs}, {2, "nonResourceAttributes", F::Message, nonresource_attrs}, {}
+};
+constexpr Field rules_review[] = {{1, "namespace", F::Text}, {}};
+
 const Field* spec_fields(std::string_view version, std::string_view kind) {
+    if (version == "authentication.k8s.io/v1" && kind == "TokenRequest") return token_request;
+    if (version == "authentication.k8s.io/v1" && kind == "SelfSubjectReview") return presence_only;
+    if (version == "authorization.k8s.io/v1" && kind == "SelfSubjectAccessReview") return access_review;
+    if (version == "authorization.k8s.io/v1" && kind == "SelfSubjectRulesReview") return rules_review;
     if (version == "v1" && kind == "PersistentVolumeClaim") return claim_spec;
     if (version == "v1" && kind == "Pod") return pod_spec;
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
@@ -557,6 +596,21 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
         return false;
     }
     if (out_kind) *out_kind = kind;
+    const Field* root = nullptr;
+    if (api_version == "v1" && kind == "ServiceAccount") root = service_account;
+    if (api_version == "rbac.authorization.k8s.io/v1" && kind == "Role") root = role;
+    if (api_version == "rbac.authorization.k8s.io/v1" && kind == "RoleBinding") root = role_binding;
+    if (root) {
+        models::JsonValue doc;
+        if (!decode(root, raw, doc)) {
+            out_error = "malformed protobuf " + kind;
+            return false;
+        }
+        doc.set("apiVersion", jstring(api_version));
+        doc.set("kind", jstring(kind));
+        out_json = doc.to_string();
+        return true;
+    }
     if (api_version == "v1" && kind == "DeleteOptions") {
         models::JsonValue opts;
         if (!delete_options(raw, opts)) {

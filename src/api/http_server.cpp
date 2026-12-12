@@ -422,10 +422,14 @@ void HttpServer::park_idle(osal::Socket sock, const std::string& ip) {
 void HttpServer::run_acceptor() {
     int listen_fd = listen_sock_.native_handle();
     const int wake_fd = wake_sock_.native_handle();
+    const auto depth = std::max<uint32_t>(1, options_.accept_queue_depth);
     while (running_.load()) {
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(listen_fd, &rfds);
+        // A new connection on the mixed port may be a TLS ClientHello.
+        // Leave it in the TCP backlog while all admission slots are busy.
+        // A plaintext 503 here would be a malformed TLS record.
+        if (!options_.tls || queued() < depth) FD_SET(listen_fd, &rfds);
         int maxfd = listen_fd;
         if (wake_fd >= 0) {
             FD_SET(wake_fd, &rfds);
@@ -491,11 +495,14 @@ void HttpServer::run_acceptor() {
             }
             if (!resumed.empty()) {
                 osal::LockGuard guard(queue_mutex_);
-                for (auto& r : resumed) queue_.push_back(std::move(r));
+                for (auto& r : resumed) {
+                    if (r.sock.is_tls()) queue_.push_front(std::move(r));
+                    else queue_.push_back(std::move(r));
+                }
                 queue_cv_.notify_all();
             }
 
-            if (FD_ISSET(listen_fd, &rfds)) {
+            if (FD_ISSET(listen_fd, &rfds) && (!options_.tls || queued() < depth)) {
                 std::string client_ip;
                 osal::Socket client = listen_sock_.accept(&client_ip);
                 if (!client.is_valid()) {
@@ -508,7 +515,7 @@ void HttpServer::run_acceptor() {
                 metrics_.connections.fetch_add(1, std::memory_order_relaxed);
                 client.set_tcp_nodelay(true);   // responses are written in large coalesced chunks
                 osal::LockGuard guard(queue_mutex_);
-                if (queue_.size() >= options_.accept_queue_depth) {
+                if (!options_.tls && queue_.size() >= options_.accept_queue_depth) {
                     const char* busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
                     client.send_all(busy, std::strlen(busy));
                     client.close();
@@ -529,14 +536,17 @@ void HttpServer::run_acceptor() {
 void HttpServer::run_worker(Worker& w) {
     while (running_.load()) {
         QueuedConn qc{osal::Socket(), "", false};
+        bool wake_acceptor = false;
         {
             osal::UniqueLock<osal::Mutex> lock(queue_mutex_);
             queue_cv_.wait_for(lock, 500, [this]() { return !queue_.empty() || !running_.load(); });
             if (!running_.load()) break;
             if (queue_.empty()) continue;
             qc = std::move(queue_.front());
+            wake_acceptor = options_.tls && queue_.size() == std::max<uint32_t>(1, options_.accept_queue_depth);
             queue_.pop_front();
         }
+        if (wake_acceptor && wake_port_) wake_sock_.sendto("w", 1, "127.0.0.1", wake_port_);
         osal::Socket sock = std::move(qc.sock);
         if (options_.tls && !qc.resumed) {
             // A TLS ClientHello starts with a handshake record (0x16); anything
@@ -691,6 +701,8 @@ bool HttpServer::parse_request_headers(const char* buf, size_t len, HttpRequest&
             out_req.call_chain = std::string(val);
         } else if (header_is(key, "Authorization")) {
             out_req.authorization = std::string(val);
+        } else if (key.size() >= 12 && header_is(key.substr(0, 12), "Impersonate-")) {
+            out_req.impersonating = true;
         } else if (header_is(key, "Transfer-Encoding")) {
             if (val.find("chunked") != std::string_view::npos) out_req.chunked_body = true;
         }
@@ -749,6 +761,11 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
     if (t_start == 0) t_start = osal::Thread::get_time_us();
 
     if (req.invalid_content_length) { send_status_only(sock, 400, "Bad Request"); metrics_.errors.fetch_add(1); return static_cast<size_t>(-1); }
+    if (sock.is_tls()) req.tls = options_.tls;
+    if (req.impersonating && route_handler_) {
+        send_status_only(sock, 403, "Forbidden");
+        return static_cast<size_t>(-1);
+    }
     const bool stream_body = handler_ && (req.content_length > 0 || req.chunked_body) && handler_->streams_body(req);
     size_t body_in_buf = have - header_bytes;
     if (!stream_body && req.content_length > options_.max_body_size) {
@@ -902,6 +919,7 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
             // Streamed lists announce Connection: close themselves.
             if (!sock.is_tls() || !req.keep_alive || resp.is_chunked) conn.set_close();
             if (resp.is_chunked) conn.mark_responded(resp.status_code);
+            else if (resp.no_store) conn.send_simple(resp.status_code, resp.content_type, resp.body, "Cache-Control: no-store\r\n");
             else if (req.return_minimal && (resp.status_code == 200 || resp.status_code == 201)) {
                 // The handler has finished the journal commit. Keep its
                 // status and all failure bodies, omit successful write echoes.

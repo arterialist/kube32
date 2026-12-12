@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,6 +96,9 @@ TlsServer::~TlsServer() {
 }
 
 const std::string& TlsServer::certificate_pem() const { return impl_->pem; }
+bool TlsServer::random_bytes(unsigned char* out, size_t size) {
+    return size <= INT_MAX && RAND_bytes(out, static_cast<int>(size)) == 1;
+}
 
 bool tls_available() { return true; }
 

@@ -82,8 +82,9 @@ size_t WatchHub::active_streams() const {
     return streams_.size();
 }
 
-bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec) {
+bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec, StreamGrant grant) {
     auto s = std::make_unique<Stream>();
+    s->grant = std::move(grant);
     s->sock = std::move(sock);
     s->is_log = false;
     s->watch = std::move(spec);
@@ -109,8 +110,9 @@ bool LogFollowSpec::append(const runtime::PodLogRecord& line, std::string& paylo
     return remaining_bytes != 0;
 }
 
-bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec) {
+bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec, StreamGrant grant) {
     auto s = std::make_unique<Stream>();
+    s->grant = std::move(grant);
     s->sock = std::move(sock);
     s->is_log = true;
     s->log = std::move(spec);
@@ -202,6 +204,7 @@ bool WatchHub::history(const std::string& prefix, uint64_t after, uint64_t throu
 }
 
 bool WatchHub::send_frame(Stream& s, const std::string& payload) {
+    if (!s.grant.valid()) return false;
     char head[16];
     int n = snprintf(head, sizeof(head), "%zx\r\n", payload.size());
     std::string wire;
@@ -217,6 +220,7 @@ bool WatchHub::send_frame(Stream& s, const std::string& payload) {
 // One chunk {"type":"<type>","object":<object>}\n, sent in pieces: the
 // object is not copied for each stream
 bool WatchHub::send_watch_event(Stream& s, const char* type, const std::string& object_json, uint64_t version) {
+    if (!s.grant.valid()) return false;
     if (s.watch.wrap) return send_frame(s, frame(type, s.watch.wrap(object_json, version)));
     char head[64];
     const size_t type_len = std::strlen(type);
@@ -416,7 +420,7 @@ void WatchHub::run() {
             Stream& s = *active[i];
             bool alive = false;
             try {
-                alive = serve(s, now, pending[i], overflowed[i]);
+                alive = s.grant.valid() && serve(s, now, pending[i], overflowed[i]);
             } catch (const std::exception& e) {
                 // Out of memory: the stream ends and its client watches again
                 std::printf("[API] watch stream ended: %s\n", e.what());

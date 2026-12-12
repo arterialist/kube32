@@ -22,6 +22,7 @@ class Socket;
 namespace kube32::api {
 
 class WatchHub;
+class AccessControl;
 struct ListMetadata;
 
 enum class RouteCategory {
@@ -48,6 +49,18 @@ enum class RouteCategory {
     ReplicaSetStatus,
     DiscoveryApisCoordinationV1,
     DiscoveryApisAuthorizationV1,
+    DiscoveryAuthenticationGroup,
+    DiscoveryAuthenticationV1,
+    DiscoveryRbacGroup,
+    DiscoveryRbacV1,
+    ServiceAccountsCollection,
+    ServiceAccountItem,
+    ServiceAccountToken,
+    RolesCollection,
+    RoleItem,
+    RoleBindingsCollection,
+    RoleBindingItem,
+    SelfSubjectReviews,
     DiscoveryApisBatchV1,
     SelfSubjectAccessReviews,
     SelfSubjectRulesReviews,
@@ -158,12 +171,13 @@ public:
     ~RouteHandler();
 
     void set_scheduler(scheduler::Scheduler* scheduler) { scheduler_ = scheduler; }
-    // Bearer token every request must present (Authorization: Bearer <token>),
-    // except /healthz, /livez, /readyz and /version. Empty: authentication off.
+    // The board administrator token also enables delegated credentials on
+    // the HTTPS API. Empty keeps authentication off for local development.
     // Set before the server starts serving.
-    void set_bearer_token(std::string token) { bearer_token_ = std::move(token); }
+    void set_bearer_token(std::string token);
     bool authentication_enabled() const { return !bearer_token_.empty(); }
-    // The request carries the bearer token (always true with authentication off)
+    // Administrative access only. The firmware, snapshot, egress and
+    // node proxies must never accept delegated ServiceAccount tokens.
     bool authenticated(const HttpRequest& req) const;
     // Streams (?watch=true, pod log follow) are handed to this hub; without one
     // the endpoints answer 501.
@@ -208,6 +222,7 @@ private:
     uint32_t namespace_watch_{0};
     scheduler::Scheduler* scheduler_{nullptr};
     std::string bearer_token_;
+    std::unique_ptr<AccessControl> access_;
     WatchHub* watch_hub_{nullptr};
     EventRecorder events_;
     MetricsRegistry metrics_;

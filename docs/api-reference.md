@@ -11,7 +11,7 @@ Bearer token authentication is optional and off by default. Set or disable a tok
 - Unauthenticated requests receive `401 Unauthorized` with a Status body.
 - `/healthz`, `/livez`, `/readyz` and `/version` do not require authentication.
 - Worker kubelets read the same NVS `token` key and send it over plain HTTP on the LAN.
-- `SelfSubjectAccessReview` and `SelfSubjectRulesReview` always return allowed for authenticated callers, or for all callers when authentication is off.
+- With a board administrator token configured, [issue a scoped ServiceAccount token](cluster-access.md#namespace-access-for-an-operator) over HTTPS. `kubectl auth whoami` shows the identity. `kubectl auth can-i` evaluates its namespace permissions. With authentication off every caller has administrative access.
 
 On first boot, the control plane generates an ECDSA P-256 key and self-signed certificate in NVS for `kube32-apiserver`, `localhost`, the node name and the node IP. Run `K32_CMD:CERT` on the console to print the PEM certificate.
 
@@ -35,7 +35,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `/readyz`, `/healthz` | [Readiness checks](operations.md#probes), 200 or 503. Use `?verbose` or a named check such as `/readyz/storage`. |
 | `/metrics` | [Prometheus metrics](operations.md#scraping-prometheus-metrics) with the same authentication as object requests |
 | `/api`, `/api/v1` | core `v1` |
-| `/apis`, `/apis/<group>`, `/apis/<group>/<version>` | `apps/v1`, `batch/v1`, `coordination.k8s.io/v1`, `discovery.k8s.io/v1`, `events.k8s.io/v1`, `networking.k8s.io/v1`, `authorization.k8s.io/v1`, `metrics.k8s.io/v1beta1`, `kube32.io/v1` |
+| `/apis`, `/apis/<group>`, `/apis/<group>/<version>` | `apps/v1`, `batch/v1`, `policy/v1`, `coordination.k8s.io/v1`, `discovery.k8s.io/v1`, `events.k8s.io/v1`, `networking.k8s.io/v1`, `authentication.k8s.io/v1`, `authorization.k8s.io/v1`, `rbac.authorization.k8s.io/v1`, `metrics.k8s.io/v1beta1`, `kube32.io/v1` |
 | `/openapi/v3`, `/openapi/v3/<group version>` | OpenAPI v3 index and per-group documents listing the `fieldValidation` parameter without schemas. `/openapi/v2` and unknown groups return 404 |
 
 ## Resources
@@ -52,6 +52,7 @@ Discovery endpoints accept `GET` and `HEAD`.
 | core `v1` | ConfigMap | `cm` | get, list, watch, create, update, patch, delete | Stored in the object store |
 | core `v1` | PersistentVolumeClaim | `pvc` | get, list, watch, create, update, patch, delete, read `status` | [Local flash and microSD volumes](storage.md#bind-a-claim-to-a-board) bind on first use. The spec is immutable. `kubectl get pvc -o wide` shows the board. |
 | core `v1` | Secret | | get, list, watch, create, update, patch, delete | Stored in the object store |
+| core `v1` | ServiceAccount | `sa` | get, list, watch, create, update, patch, delete | `POST /api/v1/namespaces/<ns>/serviceaccounts/<name>/token` accepts an `authentication.k8s.io/v1` TokenRequest over HTTPS. [Lifetime, audience and UID binding](cluster-access.md#what-the-control-plane-checks) |
 | core `v1`, `events.k8s.io/v1` | Event | `ev` | get, list, watch, create, update, patch, delete | Kept in RAM, up to 64 events, and projected to both API groups |
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
 | `apps/v1` | ReplicaSet | `rs` | get, list, watch, read `status` | [Deployment rollout history and undo](deployments.md#inspect-and-undo-a-rollout). Managed by the Deployment controller |
@@ -64,7 +65,9 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `networking.k8s.io/v1` | NetworkPolicy | `netpol` | get, list, watch, create, update, patch, delete | Validated and defaulted as by kube-apiserver. Egress rules restrict `k32_http_call` on the calling pod's node ([NetworkPolicy](networking.md#networkpolicy)); ingress rules are stored and not enforced |
 | `discovery.k8s.io/v1` | EndpointSlice | | get, list | Read-only. Computed on read from Services and their pods |
 | `metrics.k8s.io/v1beta1` | NodeMetrics, PodMetrics | | get, list | Kubelet samples of every running pod, kept 30 s |
-| `authorization.k8s.io/v1` | SelfSubjectAccessReview, SelfSubjectRulesReview | | create | Always returns allowed |
+| `rbac.authorization.k8s.io/v1` | Role, RoleBinding | | get, list, watch, create, update, patch, delete | Namespaced. RoleBinding subjects are ServiceAccounts. The Role reference is immutable. Writes require the administrator. |
+| `authentication.k8s.io/v1` | SelfSubjectReview | | create | Current username, UID and groups |
+| `authorization.k8s.io/v1` | SelfSubjectAccessReview, SelfSubjectRulesReview | | create | Check an operation or list rules in a namespace |
 | `kube32.io/v1` | FirmwareRollout | `fwr` | get, list, watch, create, update, patch, delete | Cluster-scoped. `spec.sha256` names the staged firmware image. Select boards with `spec.nodeSelector` and hold assignments with `spec.paused`. The controller records Node UIDs in `status.targets` and checks disruption budgets before each update. The API server serves staged firmware at `GET`/`DELETE /apis/kube32.io/v1/firmware` and `GET`/`PUT /apis/kube32.io/v1/firmware/image`. See [Firmware updates](firmware-updates.md#api). |
 | `kube32.io/v1` | Device | `dev` | get, list, watch, create, update, patch, delete; `status`; `activate` (create) | A part wired to a node. `spec.driver` must be a driver of the catalog. The API server checks I2C addresses, multiplexer channels, pins, `activation` and `idleSeconds`, and stores addresses as `"0x77"`. A write to the object keeps `status`. A write to `status` changes nothing else. The Device controller runs the driver pod and Service and writes `status`. `POST .../devices/<name>/activate` reports a use of an `OnDemand` Device and stores nothing. See [Devices](devices.md). |
 | `kube32.io/v1` | Checkpoint | `ckpt` | get, list, watch, create, update, patch, delete; `status`, `data` | A pod's snapshot. `spec.podName` is required and `spec.action` is `Save`, `Move` or `Copy`; a `Copy` names the pod it restores into in `spec.target.podName`. A write to the object keeps `status`. `GET` and `PUT` of `checkpoints/<name>/data` read and store the snapshot (`application/octet-stream`), kept in memory outside the object store. See [Pod migration](migration.md#checkpoint-objects-and-data). |
@@ -349,7 +352,7 @@ With selectors, a matching object appears as `ADDED` when it enters the set, `MO
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `LimitRange`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `LimitRange`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. ServiceAccounts, TokenRequests, Roles, RoleBindings and self reviews also accept protobuf. Responses use JSON.
 
 Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 
@@ -359,9 +362,9 @@ The decoder covers the fields kube32 uses. In Pods and workload templates it pre
 
 - Server-side apply returns `415 UnsupportedMediaType`; use `kubectl apply` without `--server-side`.
 - A persisted create or update that exceeds the object store capacity returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`), checked before writing; shrinking writes always pass, and a lost create race returns `409 AlreadyExists`.
-- There is no RBAC; authenticated callers have full access to all resources.
+- RBAC supports namespaced Roles and RoleBindings for ServiceAccounts. Cluster access requires the administrator.
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.
-- Deployments manage Pods directly without `ReplicaSet` objects.
+- ReplicaSets are read-only Deployment revisions. Scale or update the owning Deployment.
 - `deletecollection`, `exec`, `attach` and `portforward` are not supported.
 - `fieldValidation=Strict` checks top-level and `metadata` fields only, so unknown fields nested inside `spec` are accepted.
 - Endpoints and EndpointSlices are computed from live backends. A continuation that requires rebuilding an older view returns `410 Expired`.

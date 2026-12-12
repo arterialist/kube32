@@ -1,4 +1,5 @@
 #include "api/route_handler.hpp"
+#include "api/access_control.hpp"
 #include "api/firmware_api.hpp"
 #include "models/firmware.hpp"
 #include "osal/sha256.hpp"
@@ -56,6 +57,7 @@ namespace {
 // thread. Nested requests restore the previous dry-run setting.
 struct RequestState {
     bool dry_run{false};
+    const Account* account{nullptr};
 };
 thread_local RequestState* t_request = nullptr;
 
@@ -67,6 +69,7 @@ struct RequestScope {
 };
 
 bool dry_run() { return t_request && t_request->dry_run; }
+StreamGrant stream_grant() { return t_request && t_request->account ? t_request->account->grant : StreamGrant{}; }
 
 bool valid_resource_segment(std::string_view name, size_t limit = 253) {
     if (name.empty() || name.size() > limit || name == "." || name == "..") return false;
@@ -616,6 +619,10 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::EventsCollection;
         return match;
     }
+    if (path == "/api/v1/serviceaccounts") {
+        match.category = RouteCategory::ServiceAccountsCollection;
+        return match;
+    }
     if (path == "/api/v1/configmaps") {
         match.category = RouteCategory::ConfigMapsCollection;
         return match;
@@ -673,11 +680,43 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         match.category = RouteCategory::DiscoveryApisBatchV1;
         return match;
     }
-    if (path.find("/selfsubjectaccessreviews") != std::string_view::npos) {
+    if (path == "/apis/authentication.k8s.io" || path == "/apis/authentication.k8s.io/v1") {
+        match.category = path.back() == '1' ? RouteCategory::DiscoveryAuthenticationV1 : RouteCategory::DiscoveryAuthenticationGroup;
+        return match;
+    }
+    if (path == "/apis/rbac.authorization.k8s.io" || path == "/apis/rbac.authorization.k8s.io/v1") {
+        match.category = path.back() == '1' ? RouteCategory::DiscoveryRbacV1 : RouteCategory::DiscoveryRbacGroup;
+        return match;
+    }
+    static constexpr std::string_view kRbac = "/apis/rbac.authorization.k8s.io/v1/";
+    if (path.rfind(kRbac, 0) == 0) {
+        auto rest = path.substr(kRbac.size());
+        if (rest.rfind("namespaces/", 0) == 0) {
+            rest.remove_prefix(11);
+            auto slash = rest.find('/');
+            if (slash == std::string_view::npos || !models::valid_namespace_name(rest.substr(0, slash))) return match;
+            match.namespace_name = rest.substr(0, slash);
+            rest.remove_prefix(slash + 1);
+        }
+        const auto slash = rest.find('/');
+        const auto resource = rest.substr(0, slash);
+        if (slash != std::string_view::npos) {
+            if (match.namespace_name.empty() || !valid_resource_segment(rest.substr(slash + 1))) return match;
+            match.resource_name = rest.substr(slash + 1);
+        }
+        if (resource == "roles") match.category = match.resource_name.empty() ? RouteCategory::RolesCollection : RouteCategory::RoleItem;
+        if (resource == "rolebindings") match.category = match.resource_name.empty() ? RouteCategory::RoleBindingsCollection : RouteCategory::RoleBindingItem;
+        return match;
+    }
+    if (path == "/apis/authentication.k8s.io/v1/selfsubjectreviews") {
+        match.category = RouteCategory::SelfSubjectReviews;
+        return match;
+    }
+    if (path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews") {
         match.category = RouteCategory::SelfSubjectAccessReviews;
         return match;
     }
-    if (path.find("/selfsubjectrulesreviews") != std::string_view::npos) {
+    if (path == "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews") {
         match.category = RouteCategory::SelfSubjectRulesReviews;
         return match;
     }
@@ -808,6 +847,20 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
                 match.resource_name = item.substr(0, slash);
                 if (slash == std::string_view::npos) match.category = RouteCategory::ClaimItem;
                 else if (item.substr(slash) == "/status") match.category = RouteCategory::ClaimStatus;
+                return match;
+            } else if (rest == "serviceaccounts" || rest.rfind("serviceaccounts/", 0) == 0) {
+                if (!models::valid_namespace_name(match.namespace_name)) return match;
+                if (rest == "serviceaccounts") {
+                    match.category = RouteCategory::ServiceAccountsCollection;
+                    return match;
+                }
+                auto item = rest.substr(sizeof("serviceaccounts/") - 1);
+                auto slash = item.find('/');
+                if (!valid_resource_segment(item.substr(0, slash))) return match;
+                if (slash == std::string_view::npos) match.category = RouteCategory::ServiceAccountItem;
+                else if (item.substr(slash) == "/token") match.category = RouteCategory::ServiceAccountToken;
+                else return match;
+                match.resource_name = item.substr(0, slash);
                 return match;
             } else if (rest == "configmaps") {
                 match.category = RouteCategory::ConfigMapsCollection;
@@ -1280,19 +1333,15 @@ HttpResponse RouteHandler::make_status(int status_code,
     return resp;
 }
 
+void RouteHandler::set_bearer_token(std::string token) {
+    access_ = token.empty() ? nullptr : std::make_unique<AccessControl>(store_);
+    bearer_token_ = std::move(token);
+}
+
 bool RouteHandler::authenticated(const HttpRequest& req) const {
+    if (req.impersonating) return false;
     if (bearer_token_.empty()) return true;
-    std::string_view h = req.authorization;
-    while (!h.empty() && h.front() == ' ') h.remove_prefix(1);
-    if (h.size() < 7) return false;
-    static const char kScheme[] = "bearer ";
-    for (size_t i = 0; i < 7; ++i) {
-        if (std::tolower(static_cast<unsigned char>(h[i])) != kScheme[i]) return false;
-    }
-    h.remove_prefix(7);
-    while (!h.empty() && (h.front() == ' ' || h.back() == ' ')) {
-        if (h.front() == ' ') h.remove_prefix(1); else h.remove_suffix(1);
-    }
+    const auto h = bearer_value(req);
     // Constant time in the token's length
     unsigned diff = static_cast<unsigned>(h.size() ^ bearer_token_.size());
     for (size_t i = 0; i < bearer_token_.size(); ++i) {
@@ -1307,8 +1356,16 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     // Probes answer without credentials, as kube-apiserver's do
     if (match.category == RouteCategory::Health)
         return diagnostics_.probe(req, store_.journal_state(), osal::System::get_uptime_ms());
+    std::unique_ptr<Account> account;
+    if (req.impersonating) return make_status(403, "Forbidden", "Impersonation is not enabled");
     if (!authenticated(req) && match.category != RouteCategory::DiscoveryVersion) {
-        return make_status(401, "Unauthorized", "Unauthorized");
+        if (!access_ || !req.tls) return make_status(401, "Unauthorized", "Unauthorized");
+        account = std::make_unique<Account>();
+        if (!access_->authenticate(req, *account)) return make_status(401, "Unauthorized", "Unauthorized");
+        if (!access_->permits(*account, req, match)) {
+            return make_status(403, "Forbidden", "ServiceAccount " + account->ns + "/" + account->name +
+                               " lacks permission for " + http_method_str(req.method) + " " + req.path);
+        }
     }
     if (match.category == RouteCategory::Prometheus)
         return diagnostics_.metrics(req, store_, watch_hub_ ? watch_hub_->active_streams() : 0, osal::System::get_uptime_ms());
@@ -1320,8 +1377,9 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     HttpRequest converted;
     const HttpRequest* effective = &req;
     const bool review = match.category == RouteCategory::SelfSubjectAccessReviews ||
-                        match.category == RouteCategory::SelfSubjectRulesReviews;
-    if (!review && !req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0) {
+                        match.category == RouteCategory::SelfSubjectRulesReviews ||
+                        match.category == RouteCategory::SelfSubjectReviews;
+    if (!req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0) {
         std::string json, why, kind;
         if (!protobuf_body_to_json(req.body, json, why, &kind))
             return make_status(415, "UnsupportedMediaType", "the body could not be decoded: " + why);
@@ -1334,6 +1392,7 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     }
 
     RequestScope scope;
+    scope.state.account = account.get();
     std::string dry;
     if (query_param(req.query_string, "dryRun", dry)) {
         if (dry != "All") {
@@ -1357,6 +1416,12 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
                 scope.state.dry_run = true;
             }
         }
+    }
+
+    if (review) return AccessControl::review(*effective, match.category, access_.get(), account.get());
+    if (match.category == RouteCategory::ServiceAccountToken) {
+        if (!access_) return make_status(403, "Forbidden", "Configure the board administrator token first");
+        return access_->issue(*effective, match, dry_run());
     }
 
     // Inline images go to the image store and the object keeps their digest
@@ -1455,6 +1520,10 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DiscoveryApisEventsV1:
         case RouteCategory::DiscoveryApisCoordinationV1:
         case RouteCategory::DiscoveryApisAuthorizationV1:
+        case RouteCategory::DiscoveryRbacGroup:
+        case RouteCategory::DiscoveryRbacV1:
+        case RouteCategory::DiscoveryAuthenticationGroup:
+        case RouteCategory::DiscoveryAuthenticationV1:
         case RouteCategory::DiscoveryApisBatchV1:
         case RouteCategory::DiscoveryApisPolicyGroup:
         case RouteCategory::DiscoveryApisPolicyV1:
@@ -1464,8 +1533,6 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DiscoveryApisDiscoveryV1:
         case RouteCategory::DiscoveryApisKube32Group:
         case RouteCategory::DiscoveryApisKube32V1:
-        case RouteCategory::SelfSubjectAccessReviews:
-        case RouteCategory::SelfSubjectRulesReviews:
         case RouteCategory::DiscoveryOpenApiV3:
             return handle_discovery(req, match.category);
 
@@ -1507,6 +1574,12 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::LeaseItem:
         case RouteCategory::ConfigMapsCollection:
         case RouteCategory::ConfigMapItem:
+        case RouteCategory::ServiceAccountsCollection:
+        case RouteCategory::ServiceAccountItem:
+        case RouteCategory::RolesCollection:
+        case RouteCategory::RoleItem:
+        case RouteCategory::RoleBindingsCollection:
+        case RouteCategory::RoleBindingItem:
         case RouteCategory::SecretsCollection:
         case RouteCategory::SecretItem:
         case RouteCategory::ServicesNsCollection:
@@ -1627,9 +1700,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
 }
 
 HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategory category) {
-    // SelfSubjectAccessReview / SelfSubjectRulesReview are created with POST (kubectl auth can-i, k9s)
-    bool is_review = (category == RouteCategory::SelfSubjectAccessReviews || category == RouteCategory::SelfSubjectRulesReviews);
-    if (req.method != HttpMethod::Get && req.method != HttpMethod::Head && !(is_review && req.method == HttpMethod::Post)) {
+    if (req.method != HttpMethod::Get && req.method != HttpMethod::Head) {
         if (category == RouteCategory::DiscoveryApis) {
             return make_status(405, "MethodNotAllowed", "DELETE not allowed on root APIGroupList /apis");
         }
@@ -1653,6 +1724,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
 
         case RouteCategory::DiscoveryApis:
             resp.body = "{\"kind\":\"APIGroupList\",\"apiVersion\":\"v1\",\"groups\":["
+                        R"({"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},)"
+                        R"({"name":"authentication.k8s.io","versions":[{"groupVersion":"authentication.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"authentication.k8s.io/v1","version":"v1"}},)"
                         "{\"name\":\"authorization.k8s.io\",\"versions\":[{\"groupVersion\":\"authorization.k8s.io/v1\",\"version\":\"v1\"}],"
                         "\"preferredVersion\":{\"groupVersion\":\"authorization.k8s.io/v1\",\"version\":\"v1\"}},"
                         "{\"name\":\"apps\",\"versions\":[{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}],"
@@ -1703,6 +1776,8 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
 
         case RouteCategory::DiscoveryApiV1:
             resp.body = "{\"kind\":\"APIResourceList\",\"apiVersion\":\"v1\",\"groupVersion\":\"v1\",\"resources\":["
+                        R"({"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]},)"
+                        R"({"name":"serviceaccounts/token","singularName":"","namespaced":true,"kind":"TokenRequest","group":"authentication.k8s.io","version":"v1","verbs":["create"]},)"
                         "{\"name\":\"nodes\",\"singularName\":\"node\",\"namespaced\":false,\"kind\":\"Node\","
                         "\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"update\",\"patch\",\"delete\"],\"shortNames\":[\"no\"]},"
                         "{\"name\":\"nodes/status\",\"singularName\":\"node\",\"namespaced\":false,\"kind\":\"Node\","
@@ -1853,18 +1928,24 @@ HttpResponse RouteHandler::handle_discovery(const HttpRequest& req, RouteCategor
                         "]}";
             break;
 
-        case RouteCategory::SelfSubjectAccessReviews:
-            resp.status_code = 201;
-            // Callers that reach this point are authenticated (or authentication
-            // is off); kube32 has one role, which may do everything
-            resp.body = std::string("{\"kind\":\"SelfSubjectAccessReview\",\"apiVersion\":\"authorization.k8s.io/v1\",\"status\":{\"allowed\":true,\"reason\":\"") +
-                        (bearer_token_.empty() ? "authentication is off: every caller may do everything"
-                                               : "the bearer token grants full access") + "\"}}";
+        case RouteCategory::DiscoveryAuthenticationGroup:
+        case RouteCategory::DiscoveryRbacGroup: {
+            std::string group = category == RouteCategory::DiscoveryRbacGroup ? models::kRbacGroup : "authentication.k8s.io";
+            const auto version = R"({"groupVersion":")" + group + R"(/v1","version":"v1"})";
+            resp.body = R"({"kind":"APIGroup","apiVersion":"v1","name":")" + group +
+                        R"(","versions":[)" + version + R"(],"preferredVersion":)" + version + "}";
+            break;
+        }
+
+        case RouteCategory::DiscoveryRbacV1:
+            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[)"
+                        R"({"name":"roles","singularName":"role","namespaced":true,"kind":"Role","verbs":["get","list","watch","create","update","patch","delete"]},)"
+                        R"({"name":"rolebindings","singularName":"rolebinding","namespaced":true,"kind":"RoleBinding","verbs":["get","list","watch","create","update","patch","delete"]}]})";
             break;
 
-        case RouteCategory::SelfSubjectRulesReviews:
-            resp.status_code = 201;
-            resp.body = "{\"kind\":\"SelfSubjectRulesReview\",\"apiVersion\":\"authorization.k8s.io/v1\",\"status\":{\"resourceRules\":[{\"verbs\":[\"*\"],\"apiGroups\":[\"*\"],\"resources\":[\"*\"]}],\"nonResourceRules\":[{\"verbs\":[\"*\"],\"nonResourceURLs\":[\"*\"]}],\"incomplete\":false}}";
+        case RouteCategory::DiscoveryAuthenticationV1:
+            resp.body = R"({"kind":"APIResourceList","apiVersion":"v1","groupVersion":"authentication.k8s.io/v1","resources":[)"
+                        R"({"name":"selfsubjectreviews","singularName":"selfsubjectreview","namespaced":false,"kind":"SelfSubjectReview","verbs":["create"]}]})";
             break;
 
         case RouteCategory::DiscoveryOpenApiV3:
@@ -2943,6 +3024,12 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Event", "v1", "EventList", "events", "/registry/events/", true}; return true;
         case RouteCategory::ConfigMapsCollection: case RouteCategory::ConfigMapItem:
             out = {"ConfigMap", "v1", "ConfigMapList", "configmaps", "/registry/configmaps/", true}; return true;
+        case RouteCategory::ServiceAccountsCollection: case RouteCategory::ServiceAccountItem:
+            out = {"ServiceAccount", "v1", "ServiceAccountList", "serviceaccounts", models::kServiceAccounts, true}; return true;
+        case RouteCategory::RolesCollection: case RouteCategory::RoleItem:
+            out = {"Role", "rbac.authorization.k8s.io/v1", "RoleList", "roles", models::kRoles, true}; return true;
+        case RouteCategory::RoleBindingsCollection: case RouteCategory::RoleBindingItem:
+            out = {"RoleBinding", "rbac.authorization.k8s.io/v1", "RoleBindingList", "rolebindings", models::kRoleBindings, true}; return true;
         case RouteCategory::QuotasCollection: case RouteCategory::QuotaItem: case RouteCategory::QuotaStatus:
             out = {"ResourceQuota", "v1", "ResourceQuotaList", "resourcequotas", controller::kQuotaRoot, true}; return true;
         case RouteCategory::LimitRangesCollection: case RouteCategory::LimitRangeItem:
@@ -2981,11 +3068,14 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"api/v1", "", "v1", "Namespace", "namespaces", false},
         {"api/v1", "", "v1", "Service", "services", true},
         {"api/v1", "", "v1", "ConfigMap", "configmaps", true},
+        {"api/v1", "", "v1", "ServiceAccount", "serviceaccounts", true},
         {"api/v1", "", "v1", "ResourceQuota", "resourcequotas", true},
         {"api/v1", "", "v1", "LimitRange", "limitranges", true},
         {"api/v1", "", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", true},
         {"api/v1", "", "v1", "Secret", "secrets", true},
         {"api/v1", "", "v1", "Event", "events", true},
+        {"apis/rbac.authorization.k8s.io/v1", models::kRbacGroup, "v1", "Role", "roles", true},
+        {"apis/rbac.authorization.k8s.io/v1", models::kRbacGroup, "v1", "RoleBinding", "rolebindings", true},
         {"apis/apps/v1", "apps", "v1", "Deployment", "deployments", true},
         {"apis/apps/v1", "apps", "v1", "DaemonSet", "daemonsets", true},
         {"apis/apps/v1", "apps", "v1", "ReplicaSet", "replicasets", true},
@@ -3058,6 +3148,9 @@ bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api
         bool ok = in(key, kCommon, 3);
         if (!ok) {
             if (kind == "ConfigMap") ok = in(key, kConfigMap, 3);
+            else if (kind == "ServiceAccount") ok = key == "secrets" || key == "imagePullSecrets" || key == "automountServiceAccountToken";
+            else if (kind == "Role") ok = key == "rules";
+            else if (kind == "RoleBinding") ok = key == "subjects" || key == "roleRef";
             else if (kind == "Secret") ok = in(key, kSecret, 4);
             else if (kind == "Event" && api_group == "events.k8s.io") ok = in(key, kEventV1, sizeof(kEventV1) / sizeof(kEventV1[0]));
             else if (kind == "Event") ok = in(key, kEvent, sizeof(kEvent) / sizeof(kEvent[0]));
@@ -3314,7 +3407,7 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
     osal::Socket taken = std::move(*client_sock);
     HttpResponse resp;
     resp.socket_taken = true;
-    resp.status_code = watch_hub_->add_watch(std::move(taken), std::move(spec)) ? 200 : 429;
+    resp.status_code = watch_hub_->add_watch(std::move(taken), std::move(spec), stream_grant()) ? 200 : 429;
     return resp;
 }
 
@@ -3380,6 +3473,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           finalize ||
                           match.category == RouteCategory::LeaseItem ||
                           match.category == RouteCategory::ConfigMapItem ||
+                          match.category == RouteCategory::ServiceAccountItem ||
+                          match.category == RouteCategory::RoleItem ||
+                          match.category == RouteCategory::RoleBindingItem ||
                           match.category == RouteCategory::QuotaItem ||
                           match.category == RouteCategory::QuotaStatus ||
                           match.category == RouteCategory::LimitRangeItem ||
@@ -3467,6 +3563,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(409, "AlreadyExists", plural + " \"" + name + "\" already exists", name, plural);
             }
             stamp_new_object(doc, ns, info);
+            if (match.category == RouteCategory::ServiceAccountsCollection || match.category == RouteCategory::RolesCollection ||
+                match.category == RouteCategory::RoleBindingsCollection) {
+                if (auto why = models::validate_access_object(doc); !why.empty()) return make_status(422, "Invalid", why);
+            }
             if (match.category == RouteCategory::QuotasCollection) {
                 auto status = controller::prepare_quota(store_, doc, true);
                 if (!status.ok()) return store_failure(status, plural, name);
@@ -3643,6 +3743,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         target.set("kind", jstr(info.kind));
         target.set("apiVersion", jstr(info.api_version));
+        if (match.category == RouteCategory::ServiceAccountItem || match.category == RouteCategory::RoleItem ||
+            match.category == RouteCategory::RoleBindingItem) {
+            if (auto why = models::validate_access_object(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
+        }
         if (lease) {
             if (!exists) stamp_new_object(target, ns, info);
             fill_renew_time(target);
@@ -3979,7 +4083,7 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
     osal::Socket taken = std::move(*client_sock);
     HttpResponse resp;
     resp.socket_taken = true;
-    resp.status_code = watch_hub_->add_log_follow(std::move(taken), std::move(spec)) ? 200 : 429;
+    resp.status_code = watch_hub_->add_log_follow(std::move(taken), std::move(spec), stream_grant()) ? 200 : 429;
     return resp;
 }
 

@@ -9,6 +9,7 @@
 // follow streams, and detects client hang-ups with select().
 
 #include "api/selectors.hpp"
+#include "api/access_control.hpp"
 #include "osal/mutex.hpp"
 #include "osal/socket.hpp"
 #include "osal/thread.hpp"
@@ -76,8 +77,8 @@ public:
 
     // The chunked HTTP head must already be on the wire. Returns false (socket
     // closed) when the hub is at capacity.
-    bool add_watch(osal::Socket sock, WatchSpec spec);
-    bool add_log_follow(osal::Socket sock, LogFollowSpec spec);
+    bool add_watch(osal::Socket sock, WatchSpec spec, StreamGrant grant = {});
+    bool add_log_follow(osal::Socket sock, LogFollowSpec spec, StreamGrant grant = {});
 
     bool has_capacity() const;
     size_t active_streams() const;
@@ -99,6 +100,7 @@ private:
 
     struct Stream {
         osal::Socket sock;
+        StreamGrant grant;
         bool is_log{false};
         WatchSpec watch;
         LogFollowSpec log;

@@ -73,7 +73,9 @@ For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout insid
 - The C3 rejects a PSRAM requirement and admits an echo Pod requesting GPIO 0, which the S3 reserves for input only. A second Pod waits for the C3 to release the pin. The test checks the heartbeat and both Pod identities. The echo module does no electrical I/O.
 - A companion waits for a Pod that requests PSRAM. Both must run on the S3. The companion blocks a later Pod through anti-affinity. After removing the companion, the test calls the PSRAM Pod through a Service and Ingress, writes a ConfigMap and kills the S3 emulator immediately after acknowledgement. A second boot from the same flash must recover the ConfigMap, Pod identity and working Ingress.
 
-Both CPUs run FreeRTOS. The test uses QEMU's OpenCores Ethernet interfaces and user-mode forwarding. Wi-Fi, ESP-NOW, real sensors, flash wear, power loss during a physical erase and timing under load still need hardware tests.
+- After recovery, the test sets an administrator credential on the S3 serial console and boots the same flash again. It reads the board certificate over UART, verifies HTTPS, issues a ServiceAccount token and checks namespace access, live RoleBinding removal and token revocation.
+
+Both CPUs run FreeRTOS. The test uses QEMU's OpenCores Ethernet interfaces and user-mode forwarding. The S3 emulator profile uses software SHA and AES because emulated GDMA failed during TLS. Physical builds retain hardware acceleration. Wi-Fi, ESP-NOW, real sensors, flash wear, power loss during a physical erase and timing under load still need hardware tests.
 
 ### Wi-Fi and firmware updates in esp-emu
 
