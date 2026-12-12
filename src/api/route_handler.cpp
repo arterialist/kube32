@@ -1138,6 +1138,24 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     if (store_.journal_state() == storage::JournalState::Unrecovered && match.category != RouteCategory::DiscoveryVersion)
         return make_status(503, "ServiceUnavailable", "The object store journal could not be recovered");
 
+    // Decode before looking for a DeleteOptions dryRun. A typed client
+    // carries both the preview flag and UID preconditions in that body.
+    HttpRequest converted;
+    const HttpRequest* effective = &req;
+    const bool review = match.category == RouteCategory::SelfSubjectAccessReviews ||
+                        match.category == RouteCategory::SelfSubjectRulesReviews;
+    if (!review && !req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0) {
+        std::string json, why, kind;
+        if (!protobuf_body_to_json(req.body, json, why, &kind))
+            return make_status(415, "UnsupportedMediaType", "the body could not be decoded: " + why);
+        if ((req.method == HttpMethod::Delete) != (kind == "DeleteOptions"))
+            return make_status(400, "BadRequest", "DeleteOptions must accompany a DELETE request");
+        converted = req;
+        converted.body = std::move(json);
+        converted.content_type = "application/json";
+        effective = &converted;
+    }
+
     RequestScope scope;
     std::string dry;
     if (query_param(req.query_string, "dryRun", dry)) {
@@ -1146,32 +1164,21 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
         }
         scope.state.dry_run = (req.method == HttpMethod::Post || req.method == HttpMethod::Put ||
                                req.method == HttpMethod::Patch || req.method == HttpMethod::Delete);
-    } else if (req.method == HttpMethod::Delete && !req.body.empty()) {
+    }
+    if (req.method == HttpMethod::Delete && !effective->body.empty()) {
         // kubectl delete --dry-run=server sends DeleteOptions {"dryRun":["All"]}
         models::JsonValue opts;
         std::string err;
-        if (models::parse_json(req.body, opts, err) && opts.is_object()) {
-            if (const models::JsonValue* d = opts.get("dryRun"); d && d->is_array()) {
-                for (const auto& v : d->arr_val) {
-                    if (!v.is_string() || v.str_val != "All") {
-                        return make_status(400, "BadRequest", "dryRun: Unsupported value: supported values: \"All\"");
-                    }
-                    scope.state.dry_run = true;
-                }
+        if (!models::parse_json(effective->body, opts, err) || !opts.is_object() ||
+            opts.get_string("kind", "DeleteOptions") != "DeleteOptions")
+            return make_status(400, "BadRequest", "Expected a DeleteOptions object");
+        if (const auto* d = opts.get("dryRun"); d && !d->is_null()) {
+            if (!d->is_array()) return make_status(400, "BadRequest", "dryRun must be an array");
+            for (const auto& v : d->arr_val) {
+                if (!v.is_string() || v.str_val != "All")
+                    return make_status(400, "BadRequest", "dryRun: Unsupported value: supported values: \"All\"");
+                scope.state.dry_run = true;
             }
-        }
-    }
-
-    // Typed clients can send objects as protobuf without retrying as JSON.
-    HttpRequest converted;
-    const HttpRequest* effective = &req;
-    if (!req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0) {
-        std::string json, why;
-        if (protobuf_body_to_json(req.body, json, why)) {
-            converted = req;
-            converted.body = std::move(json);
-            converted.content_type = "application/json";
-            effective = &converted;
         }
     }
 
@@ -1226,19 +1233,6 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
 }
 
 HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
-    // Bodies are JSON; protobuf ones of the kinds handle_request converts
-    // arrive here as JSON already. Access reviews are the exception: k9s posts
-    // them as protobuf on every view and does not retry, and the answer does
-    // not depend on the body (always allowed).
-    bool protobuf_body = !req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0;
-    bool body_free_review = (match.category == RouteCategory::SelfSubjectAccessReviews || match.category == RouteCategory::SelfSubjectRulesReviews);
-    if (protobuf_body && !body_free_review) {
-        std::string json, why;
-        protobuf_body_to_json(req.body, json, why);
-        HttpResponse resp = make_status(415, "UnsupportedMediaType", "the body could not be decoded: " + why);
-        return resp;
-    }
-
     // Patches are JSON patches, JSON merge patches or strategic merge patches
     // (models::apply_patch). Server-side apply needs field ownership tracking
     // and is refused with the media types that are accepted, as

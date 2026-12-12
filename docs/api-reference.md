@@ -220,7 +220,9 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, and `Eviction`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `Job`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create deployment` and `kubectl drain`. Access reviews also accept protobuf. Responses use JSON.
+
+Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 
 The decoder covers the fields kube32 uses. In Pods and workload templates it preserves placement rules, memory overhead, container resource requests and limits, environment sources, capabilities, HTTP probes, hostnames, service links, termination grace periods, PVC references and volume mounts. Unrecognized fields in the binary format are skipped. Use JSON when clients need to retain other fields. Unsupported protobuf kinds return `415 UnsupportedMediaType`.
 

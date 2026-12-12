@@ -206,6 +206,11 @@ func TestLocalVolumeOverProtobuf(t *testing.T) {
 	if _, err = pvcs.Get(ctx, claim.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("dry-run persisted a claim", err)
 	}
+	cls = ""
+	if _, err = pvcs.Create(ctx, claim, dry); !apierrors.IsInvalid(err) {
+		t.Fatal("an explicit empty storage class silently used the default", err)
+	}
+	cls = "kube32-sd"
 	claim.Spec.DataSource = &v1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "other"}
 	if _, err = pvcs.Create(ctx, claim, dry); !apierrors.IsInvalid(err) {
 		t.Fatal("unsupported data source was dropped", err)
@@ -233,5 +238,67 @@ func TestLocalVolumeOverProtobuf(t *testing.T) {
 	pod.Spec.Containers[0].VolumeMounts[0].SubPath = "restricted"
 	if _, err = pods.Create(ctx, pod, dry); !apierrors.IsInvalid(err) {
 		t.Fatal("unsupported volume subpath was dropped", err)
+	}
+}
+
+func TestPodStatusAndDeleteOptionsOverProtobuf(t *testing.T) {
+	ctx := context.Background()
+	pods := typedClient(t).CoreV1().Pods("default")
+	// No worker has this selector. A late writer cannot compete with a
+	// real kubelet or trigger the guest while the test posts status.
+	pod, err := pods.Create(ctx, &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "typed-status"},
+		Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"example.com/test": "typed-status"},
+			Containers:   []v1.Container{{Name: "reader", Image: "wasm://embedded/echo"}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	del := metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pod.UID}}
+	defer pods.Delete(ctx, pod.Name, del)
+	start := metav1.NewTime(time.Unix(1720000000, 0))
+	finish := metav1.NewTime(start.Add(23 * time.Second))
+	pod.ResourceVersion = ""
+	pod.Status = v1.PodStatus{
+		Phase: v1.PodSucceeded, StartTime: &start, PodIP: "10.0.0.17",
+		Conditions: []v1.PodCondition{{Type: v1.ContainersReady, Status: v1.ConditionFalse, Reason: "PodCompleted", LastTransitionTime: finish}},
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name: "reader", RestartCount: 2, State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+				ExitCode: 0, Reason: "Completed", StartedAt: start, FinishedAt: finish,
+			}},
+		}},
+	}
+	if _, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(got.Status, pod.Status) {
+		t.Fatal("stored Pod status changed on the wire", diff.Diff(pod.Status, got.Status))
+	}
+	wrong := pod.UID + "-other"
+	stale := del
+	stale.Preconditions = &metav1.Preconditions{UID: &wrong}
+	if err := pods.Delete(ctx, pod.Name, stale); !apierrors.IsConflict(err) {
+		t.Fatal("stale UID precondition", err)
+	}
+	preview := del
+	preview.DryRun = []string{metav1.DryRunAll}
+	if err := pods.Delete(ctx, pod.Name, preview); err != nil {
+		t.Fatal("delete preview", err)
+	}
+	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatal("dry run deleted a Pod", err)
+	}
+	if err := pods.Delete(ctx, pod.Name, del); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatal("Pod survived deletion", err)
 	}
 }

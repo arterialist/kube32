@@ -386,6 +386,16 @@ int main() {
     auto pod = pb(1, pb(1, "typed")) + pb(2, pb(2, pb(1, "app") + pb(2, "wasm://embedded/echo")));
     r = raw_http(o.port, "POST", "/api/v1/namespaces/default/pods", "application/vnd.kubernetes.protobuf", k8s_pb("Pod", pod));
     assert(r.find("HTTP/1.1 201") == 0 && r.find("wasm://embedded/echo") != std::string::npos);
+    const std::string typed = "/api/v1/namespaces/default/pods/typed";
+    const std::string proto = "application/vnd.kubernetes.protobuf";
+    r = raw_http(o.port, "DELETE", typed, proto, k8s_pb("DeleteOptions", pb(5, "All")));
+    assert(r.find("HTTP/1.1 200") == 0 && store->get("/registry/pods/default/typed", stored).ok());
+    for (const auto& bad : {k8s_pb("Pod", pod), k8s_pb("DeleteOptions", pb(5, "Unsupported"))}) {
+        r = raw_http(o.port, "DELETE", typed, proto, bad);
+        assert(r.find("HTTP/1.1 400") == 0 && store->get("/registry/pods/default/typed", stored).ok());
+    }
+    r = raw_http(o.port, "DELETE", typed, "application/json", R"({"dryRun":"All"})");
+    assert(r.find("HTTP/1.1 400") == 0 && store->get("/registry/pods/default/typed", stored).ok());
     // Other kinds are refused with a reason; malformed bodies too
     r = raw_http(o.port, "POST", "/api/v1/namespaces/default/pods", "application/vnd.kubernetes.protobuf", k8s_pb("ReplicationController", pb(1, pb(1, "x"))));
     assert(r.find("HTTP/1.1 415") == 0 && r.find("v1 ReplicationController in protobuf is not supported") != std::string::npos);

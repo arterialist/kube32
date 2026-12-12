@@ -158,7 +158,7 @@ bool delete_options(std::string_view in, models::JsonValue& out) {
     std::string_view s;
     while (r.more() && r.field(n, s, v)) {
         if (n == 1) {
-            if (r.wire != 0) return false;
+            if (r.wire != 0 || v > 9007199254740991ULL) return false;
             out.set("gracePeriodSeconds", jnumber(as_int(v)));
         } else if (n == 2) {
             if (r.wire != 2 || out.get("preconditions")) return false;
@@ -171,6 +171,12 @@ bool delete_options(std::string_view in, models::JsonValue& out) {
             }
             if (!p.ok) return false;
             out.set("preconditions", std::move(conditions));
+        } else if (n == 3 || n == 6) {
+            if (r.wire != 0) return false;
+            out.set(n == 3 ? "orphanDependents" : "ignoreStoreReadErrorWithClusterBreakingPotential", jbool(v != 0));
+        } else if (n == 4) {
+            if (r.wire != 2) return false;
+            out.set("propagationPolicy", jstring(s));
         } else if (n == 5) {
             if (r.wire != 2) return false;
             append_string(s, "dryRun", out);
@@ -225,7 +231,7 @@ bool quantity_entry(std::string_view entry, models::JsonValue& map) {
 // another level, so an unknown field cannot increase stack depth.
 enum class F : uint8_t {
     Text, OptionalText, Strings, Labels, Quantities, Int, Nonzero, Bool, TrueOnly,
-    IntOrString, Message, Repeated, Inline
+    IntOrString, Message, Repeated, Inline, Time
 };
 
 struct Field {
@@ -297,6 +303,35 @@ constexpr Field env[] = {{1, "name", F::Text}, {2, "value", F::Text}, {3, "value
 constexpr Field capabilities[] = {{1, "add", F::Strings}, {2, "drop", F::Strings}, {}};
 constexpr Field security_context[] = {{1, "capabilities", F::Message, capabilities}, {}};
 constexpr Field resources[] = {{1, "limits", F::Quantities}, {2, "requests", F::Quantities}, {}};
+constexpr Field waiting[] = {{1, "reason", F::Text}, {2, "message", F::Text}, {}};
+constexpr Field running[] = {{1, "startedAt", F::Time}, {}};
+constexpr Field terminated[] = {
+    {1, "exitCode", F::Int}, {2, "signal", F::Nonzero}, {3, "reason", F::Text}, {4, "message", F::Text},
+    {5, "startedAt", F::Time}, {6, "finishedAt", F::Time}, {7, "containerID", F::Text}, {}
+};
+constexpr Field container_state[] = {
+    {1, "waiting", F::Message, waiting}, {2, "running", F::Message, running}, {3, "terminated", F::Message, terminated}, {}
+};
+constexpr Field container_status[] = {
+    {1, "name", F::Text}, {2, "state", F::Message, container_state}, {3, "lastState", F::Message, container_state},
+    {4, "ready", F::Bool}, {5, "restartCount", F::Int}, {6, "image", F::Text}, {7, "imageID", F::Text},
+    {8, "containerID", F::Text}, {9, "started", F::Bool}, {10, "allocatedResources", F::Quantities},
+    {11, "resources", F::Message, resources}, {}
+};
+constexpr Field pod_condition[] = {
+    {1, "type", F::Text}, {2, "status", F::Text}, {3, "lastProbeTime", F::Time}, {4, "lastTransitionTime", F::Time},
+    {5, "reason", F::Text}, {6, "message", F::Text}, {7, "observedGeneration", F::Nonzero}, {}
+};
+constexpr Field ip[] = {{1, "ip", F::Text}, {}};
+constexpr Field pod_status[] = {
+    {1, "phase", F::Text}, {2, "conditions", F::Repeated, pod_condition}, {3, "message", F::Text}, {4, "reason", F::Text},
+    {5, "hostIP", F::Text}, {6, "podIP", F::Text}, {7, "startTime", F::Time},
+    {8, "containerStatuses", F::Repeated, container_status}, {9, "qosClass", F::Text},
+    {10, "initContainerStatuses", F::Repeated, container_status}, {11, "nominatedNodeName", F::Text},
+    {12, "podIPs", F::Repeated, ip}, {13, "ephemeralContainerStatuses", F::Repeated, container_status},
+    {14, "resize", F::Text}, {16, "hostIPs", F::Repeated, ip}, {17, "observedGeneration", F::Nonzero},
+    {19, "allocatedResources", F::Quantities}, {20, "resources", F::Message, resources}, {}
+};
 constexpr Field port[] = {
     {1, "name", F::Text}, {2, "hostPort", F::Nonzero}, {3, "containerPort", F::Int},
     {4, "protocol", F::Text}, {5, "hostIP", F::Text}, {}
@@ -422,6 +457,23 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
             case F::Text: case F::OptionalText:
                 if (!s.empty() || f->kind == F::OptionalText) out.set(key, jstring(s));
                 break;
+            case F::Time: {
+                // metav1.Time sends an empty message for the zero value,
+                // and uses whole UTC seconds on both its wire formats.
+                if (s.empty()) break;
+                auto time = reader(s);
+                std::string_view unused;
+                uint32_t field;
+                uint64_t seconds = 0, value;
+                while (time.more() && time.field(field, unused, value)) {
+                    if ((field == 1 || field == 2) && time.wire != 0) return false;
+                    if (field == 1) seconds = value;
+                    if (field == 2 && value >= 1000000000) return false;
+                }
+                if (!time.ok || seconds > 253402300799ULL) return false;
+                out.set(key, jstring(models::format_rfc3339(seconds * 1000)));
+                break;
+            }
             case F::Strings:
                 append_string(s, key, out);
                 break;
@@ -460,7 +512,7 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
 
 } // namespace
 
-bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::string& out_error) {
+bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::string& out_error, std::string* out_kind) {
     static const char kMagic[4] = {'k', '8', 's', '\0'};
     if (body.size() < 4 || body.compare(0, 4, std::string_view(kMagic, 4)) != 0) {
         out_error = "not a Kubernetes protobuf message";
@@ -486,6 +538,18 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
     if (!env.ok || !tm.ok || !raw.data() || kind.empty() || api_version.empty()) {
         out_error = "malformed protobuf envelope";
         return false;
+    }
+    if (out_kind) *out_kind = kind;
+    if (api_version == "v1" && kind == "DeleteOptions") {
+        models::JsonValue opts;
+        if (!delete_options(raw, opts)) {
+            out_error = "malformed protobuf DeleteOptions";
+            return false;
+        }
+        opts.set("apiVersion", jstring(api_version));
+        opts.set("kind", jstring(kind));
+        out_json = opts.to_string();
+        return true;
     }
     const bool core = api_version == "v1" && (kind == "ConfigMap" || kind == "Secret");
     const Field* fields = spec_fields(api_version, kind);
@@ -518,6 +582,10 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
         }
         if (fields) {   // metadata = 1, spec = 2
             if (n == 2 && (r.wire != 2 || !decode(fields, s, spec))) r.ok = false;
+            if (n == 3 && kind == "Pod") {
+                if (!obj.get("status")) obj.set("status", jobject());
+                if (r.wire != 2 || !decode(pod_status, s, *obj.get_mut("status"))) r.ok = false;
+            }
             continue;
         }
         // ConfigMap: data = 2, binaryData = 3, immutable = 4

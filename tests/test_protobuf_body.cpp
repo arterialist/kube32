@@ -167,6 +167,13 @@ int main() {
                     "resources":{"limits":{"cpu":"100m"},"requests":{"memory":"16Mi"}}}]}}}})");
 
     const std::string opts = pbv(1, 0) + pb(2, pb(1, "abc") + pb(2, "27")) + pb(5, "All");
+    expect(envelope("v1", "DeleteOptions", opts + pb(4, "Background")),
+           R"({"apiVersion":"v1","kind":"DeleteOptions","gracePeriodSeconds":0,"propagationPolicy":"Background",
+               "preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]})");
+    expect(envelope("v1", "Pod", pb(3, pb(1, "Running") + pb(7, pbv(1, 0)) +
+               pb(8, pb(1, "reader") + pbv(4, 0) + pb(2, pb(2, pb(1, pbv(1, 1))))))),
+           R"({"apiVersion":"v1","kind":"Pod","status":{"phase":"Running","startTime":"1970-01-01T00:00:00Z",
+               "containerStatuses":[{"name":"reader","ready":false,"state":{"running":{"startedAt":"1970-01-01T00:00:01Z"}}}]}})");
     const auto budget = pb(2, pb(1, pb(1, "app") + pb(2, "echo"))) + pb(3, pbv(1, 1) + pb(3, "50%")) + pb(4, "AlwaysAllow");
     expect(envelope("policy/v1", "PodDisruptionBudget", pb(1, pb(1, "echo")) + pb(2, budget)),
            R"({"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"echo"},
@@ -204,6 +211,10 @@ int main() {
     }
     for (const auto& bad : {pbv(2, 0), pb(2, pbv(5, 0)), pb(2, pb(2, pbv(1, 0))), pb(2, opts) + pb(2, "")})
         assert(!api::protobuf_body_to_json(envelope("policy/v1", "Eviction", bad), out, why));
+    for (const auto& bad : {pb(1, "0"), pbv(5, 1), pb(2, pbv(2, 7)), pb(2, "") + pb(2, "")})
+        assert(!api::protobuf_body_to_json(envelope("v1", "DeleteOptions", bad), out, why));
+    for (const auto& bad : {pbv(1, 253402300800ULL), pbv(2, 1000000000), pb(1, "1"), std::string("\x08\x80", 2)})
+        assert(!api::protobuf_body_to_json(envelope("v1", "Pod", pb(3, pb(7, bad))), out, why));
     assert(!api::protobuf_body_to_json(envelope("apps/v1", "StatefulSet", ""), out, why));
     assert(why.find("apps/v1 StatefulSet in protobuf is not supported") != std::string::npos);
     std::string full(kDeployment, sizeof kDeployment - 1);
