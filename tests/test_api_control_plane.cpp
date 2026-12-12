@@ -280,6 +280,45 @@ static void test_json_patch() {
     std::cout << "[PASS] test_json_patch" << std::endl;
 }
 
+static void test_pod_status_ownership() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    const std::string pods = "/api/v1/namespaces/default/pods";
+    const std::string path = pods + "/probe";
+    const auto pod = R"({"metadata":{"name":"probe","labels":{"app":"monitor"}},
+        "spec":{"containers":[{"name":"app","image":"wasm://embedded/echo"}]},
+        "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
+    auto added = call(h, HttpMethod::Post, pods, pod);
+    assert(added.status_code == 201);
+    assert(parse(added.body).get("status")->get_string("phase") == "Pending");
+    assert(!parse(added.body).get("status")->get("conditions"));
+    auto report = [&](const std::string& body) {
+        return call(h, HttpMethod::Patch, path + "/status", body, "", "", "application/merge-patch+json");
+    };
+    const auto running = R"({"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
+    const auto readiness = [&](const HttpResponse& reply) {
+        assert(reply.status_code == 200);
+        return parse(reply.body).get("status")->get("conditions")->arr_val.at(0);
+    };
+    const auto since = readiness(report(running)).get_string("lastTransitionTime");
+    uint64_t ms = 0;
+    assert(models::parse_rfc3339(since, ms));
+    // A repeat after a lost response must preserve the start of the window.
+    assert(readiness(report(running)).get_string("lastTransitionTime") == since);
+    assert(report(R"({"metadata":{"labels":{"app":"other"}}})").status_code == 422);
+    assert(report(R"({"metadata":{"ownerReferences":[]}})").status_code == 422);
+    assert(report(R"({"metadata":{"annotations":{"kube32.io/needs":"speaker"}}})").status_code == 200);
+    assert(jpatch_call(h, path + "/status", R"([{"op":"move","from":"/spec","path":"/status/x"}])").status_code == 422);
+    auto failed = readiness(report(R"({"status":{"conditions":[{"type":"Ready","status":"False"}]}})"));
+    assert(failed.get_string("status") == "False");
+    // Re-apply an exported object with stale status. Neither update path
+    // may put this Pod back in Service traffic.
+    assert(readiness(call(h, HttpMethod::Put, path, pod)).get_string("status") == "False");
+    assert(readiness(call(h, HttpMethod::Patch, path, running, "", "", "application/merge-patch+json"))
+               .get_string("status") == "False");
+    assert(readiness(jpatch_call(h, path, R"([{"op":"remove","path":"/status"}])")).get_string("status") == "False");
+}
+
 static void test_events_v1_strict_fields() {
     std::cout << "[RUN] test_events_v1_strict_fields" << std::endl;
     auto store = ram_store();
@@ -775,6 +814,7 @@ int main() {
     test_list_pagination();
     test_patch_media_types();
     test_json_patch();
+    test_pod_status_ownership();
     test_events_v1_strict_fields();
     test_endpoints_from_services();
     test_endpoints_at_node_pod_ports();

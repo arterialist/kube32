@@ -15,6 +15,7 @@
 #include "scheduler/scheduler.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
+#include "controller/pod_availability.hpp"
 #include "osal/thread.hpp"
 
 #include <atomic>
@@ -73,7 +74,7 @@ private:
         uint32_t delay_ms{2000};
     };
     std::map<std::string, Progress> progress_;
-    std::map<uint64_t, uint64_t> ready_since_;
+    PodAvailability availability_;
 
     storage::Store& store_;
     scheduler::Scheduler* scheduler_;

@@ -1843,6 +1843,76 @@ static void omit_inline_images(const HttpRequest& req, std::vector<std::string>&
     }
 }
 
+// The kubelet also reports hardware requests here. Ownership, labels and
+// the Pod's binding belong to the main resource. A JSON Patch move writes
+// its source too, whereas a test may read any field.
+static bool pod_status_patch(const models::JsonValue& input) {
+    if (input.is_array()) {
+        const auto allowed = [](std::string_view path) {
+            return path == "/status" || path.substr(0, 8) == "/status/" || path == "/metadata/annotations/kube32.io~1needs";
+        };
+        for (const auto& op : input.arr_val) {
+            const auto verb = op.get_string("op");
+            if (verb != "test" && !allowed(op.get_string("path"))) return false;
+            if (verb == "move" && !allowed(op.get_string("from"))) return false;
+        }
+        return true;
+    }
+    if (!input.is_object()) return false;
+    for (const auto& [key, value] : input.obj_val) {
+        if (key == "status" || (key == "kind" && value.str_val == "Pod") ||
+            (key == "apiVersion" && value.str_val == "v1")) continue;
+        if (key != "metadata" || !value.is_object()) return false;
+        for (const auto& [field, v] : value.obj_val) {
+            if (field == "uid" || field == "resourceVersion" || field == "name" || field == "namespace") continue;
+            if (field != "annotations" || !v.is_object()) return false;
+            for (const auto& [annotation, data] : v.obj_val) {
+                if (annotation != models::kAnnotationNeeds || (!data.is_string() && !data.is_null())) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// A probe can fail and recover between two controller passes. Retain the
+// transition across status retries and stamp each new window on the API
+// clock, even when the worker has yet to sync its own clock.
+struct PodReadyWindow {
+    std::string state;
+    std::string since;
+
+    void read(const models::JsonValue& pod) {
+        if (const auto* conditions = models::node_conditions(pod)) {
+            for (const auto& c : conditions->arr_val) {
+                if (c.get_string("type") != "Ready") continue;
+                state = c.get_string("status");
+                since = c.get_string("lastTransitionTime");
+                break;
+            }
+        }
+    }
+    void stamp(models::JsonValue& pod) const {
+        auto* status = pod.get_mut("status");
+        auto* conditions = status ? status->get_mut("conditions") : nullptr;
+        if (!conditions) return;
+        for (auto& c : conditions->arr_val) {
+            if (c.get_string("type") != "Ready") continue;
+            if (!since.empty() && c.get_string("status") == state) {
+                c.set("lastTransitionTime", jstr(since));
+            } else if (const auto ms = osal::System::get_unix_time_ms()) {
+                auto now = models::format_rfc3339(ms);
+                char fractional[6];
+                std::snprintf(fractional, sizeof fractional, ".%03uZ", static_cast<unsigned>(ms % 1000));
+                now.replace(now.size() - 1, 1, fractional);
+                c.set("lastTransitionTime", jstr(now));
+            } else {
+                c.remove("lastTransitionTime");
+            }
+            break;
+        }
+    }
+};
+
 HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
     (void)arena;
     if (match.category == RouteCategory::PodsClusterCollection) {
@@ -1974,14 +2044,13 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             ResourceInfo pinfo;
             resource_info(RouteCategory::PodsNsCollection, pinfo);
             auto* new_meta = doc.get_mut("metadata");
-            for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion"}) new_meta->remove(field);
+            for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion",
+                                      "deletionTimestamp", "deletionGracePeriodSeconds"}) new_meta->remove(field);
             stamp_new_object(doc, ns, pinfo);
-            if (!doc.get("status")) {
-                models::JsonValue st;
-                st.type = models::JsonType::Object;
-                st.set("phase", jstr("Pending"));
-                doc.set("status", std::move(st));
-            }
+            models::JsonValue st;
+            st.type = models::JsonType::Object;
+            st.set("phase", jstr("Pending"));
+            doc.set("status", std::move(st));
             // DefaultTolerationSeconds admission: 300 s on a not-ready or
             // unreachable node unless the pod sets its own toleration
             models::add_default_tolerations(*doc.get_mut("spec"));
@@ -2026,6 +2095,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
         }
 
+        if (patch && status_only && !pod_status_patch(input))
+            return make_status(422, "Invalid", "Pod status patches may change only status and kube32.io/needs");
         WriteTurn turn;
         std::string original_uid;
         for (int attempt = 0;; ++attempt) {
@@ -2047,19 +2118,22 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
             std::shared_ptr<const models::ProbePlan> before_probes;
             if (!status_only && target.get("spec")) models::parse_probes(*target.get("spec"), before_probes);
+            PodReadyWindow window;
+            models::JsonValue saved_status;
+            const bool had_status = target.get("status") != nullptr;
+            if (status_only) window.read(target);
+            else if (auto* status = target.get_mut("status")) {
+                // JSON Patch may test status, so only that path needs a copy.
+                if (patch && input.is_array()) saved_status = *status;
+                else saved_status = std::move(*status);
+            }
             if (patch) {
-                // A status patch also carries the kubelet's hardware-need
-                // annotation. It cannot reassign the Pod or rewrite its spec.
-                const bool check_spec = status_only && (input.is_array() || input.get("spec") || !input.is_object());
-                const auto before = check_spec && target.get("spec") ? target.get("spec")->to_string() : std::string();
                 if (int code = models::apply_patch(target, input, req.content_type, &err)) return patch_failure(code, err);
-                if (check_spec && before != (target.get("spec") ? target.get("spec")->to_string() : std::string()))
-                    return make_status(422, "Invalid", "A Pod status patch cannot modify spec");
             } else if (status_only) {
                 if (const auto* status = input.get("status")) target.set("status", *status);
             } else {
                 auto replacement = input;
-                carry_server_fields(target, replacement, true);
+                carry_server_fields(target, replacement, false);
                 if (meta) {
                     auto* dest = replacement.get_mut("metadata");
                     for (const char* field : {"name", "namespace", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
@@ -2075,7 +2149,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             }
             if (updated_meta->get_string("uid") != uid || !identity_matches(updated_meta, uid, version))
                 return store_failure(storage::Status::VersionConflict(), "pods", name);
-            if (!status_only) {
+            if (status_only) {
+                window.stamp(target);
+            } else {
+                if (had_status) target.set("status", std::move(saved_status));
+                else target.remove("status");
                 if (auto why = pod_spec_error(target, false, &before_probes); !why.empty()) return make_status(422, "Invalid", why);
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 runtime::set_pod_overhead(target);

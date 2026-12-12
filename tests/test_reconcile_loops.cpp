@@ -276,6 +276,63 @@ void test_trigger() {
     std::cout << "[PASS] test_trigger" << std::endl;
 }
 
+void test_ready_window_between_passes() {
+    auto store = ram_store();
+    api::RouteHandler h(*store);
+    controller::DeploymentController dc(*store);
+    const std::string key = "/registry/deployments/default/web";
+    auto available = [&] {
+        std::string doc;
+        assert(store->get(key, doc).ok());
+        return parse(doc).get("status")->get_int("availableReplicas");
+    };
+    assert(call(h, api::HttpMethod::Post, "/apis/apps/v1/namespaces/default/deployments",
+        R"({"metadata":{"name":"web"},"spec":{"replicas":1,"minReadySeconds":2,
+            "template":{"spec":{"containers":[{"name":"c","image":"wasm://v1"}]}}}})").status_code == 201);
+    dc.reconcile_at(0);
+    auto pod = pods(*store).at(0);
+    const auto name = pod.get("metadata")->get_string("name");
+    auto write = [&](const char* state) {
+        pod.set("status", parse(std::string(R"({"phase":"Running","conditions":[{"type":"Ready","status":")") +
+                                state + R"("}]})"));
+        assert(store->put("/registry/pods/default/" + name, pod.to_string(), true).ok());
+    };
+    // Before NTP sync, a worker sends neither timestamps nor transition
+    // IDs. A full not-ready cycle can fit inside one reconcile interval.
+    write("True");
+    dc.reconcile_at(100);
+    write("False");
+    write("True");
+    dc.reconcile_at(2100);
+    assert(!available());
+    dc.reconcile_at(4099);
+    assert(!available());
+    dc.reconcile_at(4100);
+    assert(available() == 1);
+
+    // After sync, repeat status reports and metadata writes keep the timer.
+    const std::string path = "/api/v1/namespaces/default/pods/" + name;
+    auto report = [&](const char* state) {
+        assert(call(h, api::HttpMethod::Patch, path + "/status",
+            std::string(R"({"status":{"conditions":[{"type":"Ready","status":")") + state + R"("}]}})",
+            "application/merge-patch+json").status_code == 200);
+    };
+    report("True");
+    dc.reconcile_at(5000);
+    report("True");
+    assert(call(h, api::HttpMethod::Patch, path, R"({"metadata":{"labels":{"site":"lab"}}})",
+                "application/merge-patch+json").status_code == 200);
+    dc.reconcile_at(7000);
+    assert(available() == 1);
+    osal::Thread::sleep_ms(5);
+    report("False");
+    report("True");
+    dc.reconcile_at(7100);
+    assert(!available());
+    dc.reconcile_at(9100);
+    assert(available() == 1);
+}
+
 void test_rollout() {
     auto store = ram_store();
     api::RouteHandler h(*store);
@@ -680,6 +737,7 @@ int main() {
     test_service_cache_revision();
     test_trigger();
     test_rollout();
+    test_ready_window_between_passes();
     test_rollout_store_refusal();
     test_rollout_backoff();
     test_deployment_loop();

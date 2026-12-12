@@ -64,6 +64,12 @@ Discovery endpoints accept `GET` and `HEAD`.
 | `kube32.io/v1` | Device | `dev` | get, list, watch, create, update, patch, delete; `status`; `activate` (create) | A part wired to a node. `spec.driver` must be a driver of the catalog. The API server checks I2C addresses, multiplexer channels, pins, `activation` and `idleSeconds`, and stores addresses as `"0x77"`. A write to the object keeps `status`. A write to `status` changes nothing else. The Device controller runs the driver pod and Service and writes `status`. `POST .../devices/<name>/activate` reports a use of an `OnDemand` Device and stores nothing. See [Devices](devices.md). |
 | `kube32.io/v1` | Checkpoint | `ckpt` | get, list, watch, create, update, patch, delete; `status`, `data` | A pod's snapshot. `spec.podName` is required and `spec.action` is `Save`, `Move` or `Copy`; a `Copy` names the pod it restores into in `spec.target.podName`. A write to the object keeps `status`. `GET` and `PUT` of `checkpoints/<name>/data` read and store the snapshot (`application/octet-stream`), kept in memory outside the object store. See [Pod migration](migration.md#checkpoint-objects-and-data). |
 
+## Pod status
+
+New Pods start in `Pending`. The main Pod endpoint ignores `status` on create, update and patch, so reapplying an exported manifest preserves the latest health report. The kubelet writes to `/api/v1/namespaces/<ns>/pods/<name>/status` with the Pod UID. A report from an earlier Pod with the same name returns `409`. A status patch can also update the kubelet's `kube32.io/needs` annotation. It cannot change ownership, labels or the node binding.
+
+The API server timestamps `Ready` transitions on its own clock when synchronized. Repeated reports of the same state preserve the transition time. Controllers measure `minReadySeconds` with monotonic time, starting when they observe readiness. A control-plane restart starts a new observation. Before time sync, a write to that Pod also restarts the observation because a brief readiness loss could have occurred between controller passes.
+
 ## Eviction
 
 `POST /api/v1/namespaces/<ns>/pods/<name>/eviction` takes a `policy/v1` `Eviction` and answers `201` with a `Status`. Discovery lists the subresource, so `kubectl drain` uses it.

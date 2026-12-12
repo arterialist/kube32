@@ -188,7 +188,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
     passes_.fetch_add(1);
     std::vector<PodView> pods;
     bool complete = true;
-    auto read = store_.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
+    auto read = store_.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
         if (json.find("\"Deployment\"") == std::string::npos) return true;
         models::JsonValue p;
         std::string err;
@@ -200,14 +200,14 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         const auto* labels = pm->get("labels");
         v.key = key;
         v.ns = pm->get_string("namespace", "default");
-        v.version = std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
+        v.version = version ? version : std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
         v.terminating = !pm->get_string("deletionTimestamp", "").empty();
         const auto* st = p.get("status");
         const std::string phase = st ? st->get_string("phase", "") : "";
         v.terminal = phase == "Failed" || phase == "Succeeded";
         if (const auto* cond = models::pod_ready_condition(p)) {
             v.ready = true;
-            v.ready_id = ReconcileTrigger::hash({key, pm->get_string("uid", ""), cond->get_string("lastTransitionTime", "")});
+            v.ready_id = PodAvailability::identity(key, *pm, *cond, v.version);
         }
         v.hash = labels ? labels->get_string("pod-template-hash", "") : "";
         pods.push_back(std::move(v));
@@ -249,12 +249,7 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
         if (!live.count(it->first)) it = progress_.erase(it);
         else ++it;
     }
-    for (auto it = ready_since_.begin(); it != ready_since_.end();) {
-        if (std::none_of(pods.begin(), pods.end(), [&](const PodView& p) {
-            return p.ready && !p.terminating && p.ready_id == it->first;
-        })) it = ready_since_.erase(it);
-        else ++it;
-    }
+    availability_.finish_pass();
 }
 
 void DeploymentController::reconcile_one(const std::string& key, uint64_t version, models::JsonValue& dep,
@@ -287,13 +282,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
         if (!p.ready) continue;
         ++ready;
         if (p.hash == hash) ++updated_ready;
-        if (policy.min_ready_ms) {
-            const uint64_t since = ready_since_.emplace(p.ready_id, now_ms).first->second;
-            if (now_ms < since + policy.min_ready_ms) {
-                trigger_.wake_at(since + policy.min_ready_ms);
-                continue;
-            }
-        }
+        if (!availability_.available(p.ready_id, now_ms, policy.min_ready_ms, trigger_)) continue;
         p.available = true;
         ++available;
         if (p.hash == hash) ++updated_available;
