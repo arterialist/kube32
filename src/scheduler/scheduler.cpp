@@ -1,6 +1,7 @@
 #include "scheduler/scheduler.hpp"
 #include "models/resources.hpp"
 #include "topology.hpp"
+#include "peripheral_placement.hpp"
 #include "api/event_recorder.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "models/kube_models.hpp"
@@ -27,7 +28,7 @@ static void add_bytes(uint64_t& total, uint64_t amount) {
     total += std::min(amount, UINT64_MAX - total);
 }
 
-static ResourceSpec pod_resource_requests(const models::JsonValue& doc);
+static ResourceSpec pod_resource_requests(const models::JsonValue& doc, PeripheralRequest& io);
 
 ResourceSpec extract_pod_resource_requests(const std::string& pod_json) {
     models::JsonValue doc;
@@ -37,10 +38,11 @@ ResourceSpec extract_pod_resource_requests(const std::string& pod_json) {
         spec.memory_bytes = models::kDefaultLinearMemory;
         return spec;
     }
-    return pod_resource_requests(doc);
+    PeripheralRequest request;
+    return pod_resource_requests(doc, request);
 }
 
-static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
+static ResourceSpec pod_resource_requests(const models::JsonValue& doc, PeripheralRequest& io) {
     ResourceSpec spec;
     const models::JsonValue* spec_val = doc.get("spec");
     if (!spec_val || !spec_val->is_object()) {
@@ -56,65 +58,12 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
 
     uint64_t total_mem = 0;
     uint64_t total_psram = 0;
-    uint32_t total_gpio = 0;
-    uint32_t total_i2c = 0;
-    uint32_t total_uart = 0;
-    uint32_t total_adc = 0;
-    uint32_t total_rmt_tx = 0;
-    uint32_t total_rmt_rx = 0;
-
     for (const auto& c : containers->arr_val) {
-        if (!c.is_object()) continue;
-        const models::JsonValue* res = c.get("resources");
-        if (!res || !res->is_object()) continue;
-
-        const models::JsonValue* req = res->get("requests");
-        if (!req || !req->is_object()) {
-            req = res->get("limits");
-        }
-        if (!req || !req->is_object()) continue;
-
         const auto memory = models::container_memory(c);
         add_bytes(total_mem, memory.request);
         add_bytes(total_psram, memory.psram);
-
-        // GPIO: esp.io/gpio or esp32.io/gpio
-        std::string gpio_str = req->get_string("esp.io/gpio", req->get_string("esp32.io/gpio", ""));
-        if (!gpio_str.empty()) {
-            total_gpio += static_cast<uint32_t>(parse_quantity(gpio_str));
-        }
-
-        // I2C: esp.io/i2c or esp32.io/i2c
-        std::string i2c_str = req->get_string("esp.io/i2c", req->get_string("esp32.io/i2c", ""));
-        if (!i2c_str.empty()) {
-            total_i2c += static_cast<uint32_t>(parse_quantity(i2c_str));
-        }
-
-        // ADC: esp.io/adc or esp32.io/adc
-        std::string adc_str = req->get_string("esp.io/adc", req->get_string("esp32.io/adc", ""));
-        if (!adc_str.empty()) {
-            total_adc += static_cast<uint32_t>(parse_quantity(adc_str));
-        }
-
-        // UART: esp.io/uart or esp32.io/uart; a named bus (esp32.io/i2c-bus-N,
-        // esp32.io/uart-N) needs one of the node's buses as well
-        std::string uart_str = req->get_string("esp.io/uart", req->get_string("esp32.io/uart", ""));
-        if (!uart_str.empty()) {
-            total_uart += static_cast<uint32_t>(parse_quantity(uart_str));
-        }
-        for (const auto& kv : req->obj_val) {
-            const std::string& k = kv.first;
-            if (k.rfind("esp32.io/i2c-bus-", 0) == 0 || k.rfind("esp.io/i2c-bus-", 0) == 0) total_i2c += 1;
-            else if (k.rfind("esp32.io/uart-", 0) == 0 || k.rfind("esp.io/uart-", 0) == 0) total_uart += 1;
-        }
-
-        // RMT (IR) channels: esp.io/rmt-tx or esp32.io/rmt-tx, and rmt-rx
-        std::string rmt_tx_str = req->get_string("esp.io/rmt-tx", req->get_string("esp32.io/rmt-tx", ""));
-        if (!rmt_tx_str.empty()) total_rmt_tx += static_cast<uint32_t>(parse_quantity(rmt_tx_str));
-        std::string rmt_rx_str = req->get_string("esp.io/rmt-rx", req->get_string("esp32.io/rmt-rx", ""));
-        if (!rmt_rx_str.empty()) total_rmt_rx += static_cast<uint32_t>(parse_quantity(rmt_rx_str));
     }
-
+    io.read(doc, spec);
     spec.memory_bytes = (total_mem > 0) ? total_mem : models::kDefaultLinearMemory;
     // Pod Overhead: what the runtime takes beyond the containers' requests
     // (set at admission), counted as Kubernetes' scheduler counts it
@@ -122,12 +71,6 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc) {
         add_bytes(spec.memory_bytes, models::quantity(overhead->get("memory")).value);
     }
     spec.psram_bytes = total_psram;
-    spec.gpio_pins = total_gpio;
-    spec.i2c_buses = total_i2c;
-    spec.uart_ports = total_uart;
-    spec.adc_channels = total_adc;
-    spec.rmt_tx_channels = total_rmt_tx;
-    spec.rmt_rx_channels = total_rmt_rx;
     return spec;
 }
 
@@ -152,16 +95,21 @@ static ResourceSpec node_allocatable(const models::JsonValue& doc) {
 
     // A resource the node does not list is a resource it does not have.
     spec.memory_bytes = models::quantity(alloc->get("memory")).value;
-    spec.gpio_pins = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/gpio", alloc->get_string("esp32.io/gpio", ""))));
-    spec.i2c_buses = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/i2c", alloc->get_string("esp32.io/i2c", ""))));
-    spec.uart_ports = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/uart", alloc->get_string("esp32.io/uart", ""))));
-    spec.adc_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/adc", alloc->get_string("esp32.io/adc", ""))));
-    spec.rmt_tx_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/rmt-tx", alloc->get_string("esp32.io/rmt-tx", ""))));
-    spec.rmt_rx_channels = static_cast<uint32_t>(parse_quantity(alloc->get_string("esp.io/rmt-rx", alloc->get_string("esp32.io/rmt-rx", ""))));
-    const auto* psram = alloc->get("esp32.io/psram");
-    spec.psram_bytes = models::quantity(psram ? psram : alloc->get("esp.io/psram")).value;
-    spec.pods = static_cast<uint32_t>(parse_quantity(alloc->get_string("pods", "")));
-
+    auto value = [&](const char* key, const char* alias = nullptr) {
+        const auto* v = alloc->get(key);
+        return models::quantity(!v && alias ? alloc->get(alias) : v).value;
+    };
+    auto count = [&](const char* key, const char* alias = nullptr) {
+        return static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, value(key, alias)));
+    };
+    spec.gpio_pins = count("esp32.io/gpio", "esp.io/gpio");
+    spec.i2c_buses = count("esp32.io/i2c", "esp.io/i2c");
+    spec.uart_ports = count("esp32.io/uart", "esp.io/uart");
+    spec.adc_channels = count("esp32.io/adc", "esp.io/adc");
+    spec.rmt_tx_channels = count("esp32.io/rmt-tx", "esp.io/rmt-tx");
+    spec.rmt_rx_channels = count("esp32.io/rmt-rx", "esp.io/rmt-rx");
+    spec.psram_bytes = value("esp32.io/psram", "esp.io/psram");
+    spec.pods = count("pods");
     return spec;
 }
 
@@ -191,6 +139,7 @@ static bool container_running(const models::JsonValue* status) {
 struct NodeUse {
     uint64_t version{0};
     ResourceSpec allocated;
+    std::unique_ptr<BoardPeripherals> hardware;
     size_t index{0};
 };
 using NodeUsage = std::map<std::string, NodeUse>;
@@ -239,21 +188,22 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
         if (topology && !topology->empty()) topology->account(node->second.index, doc);
         node->second.allocated.pods++;   // a pod count is not in any report: every bound pod counts
 
-        ResourceSpec req = pod_resource_requests(doc);
+        PeripheralRequest io;
+        ResourceSpec req = pod_resource_requests(doc, io);
         ResourceSpec& used = node->second.allocated;
         add_bytes(used.memory_bytes, req.memory_bytes);
         add_bytes(used.psram_bytes, req.psram_bytes);
 
-        if (phase != "Running" && phase != "Pending") return true;
         const bool reflected = phase == "Running" && container_running(status) && node_rv > 0 &&
                                (version ? version : resource_version_of(doc)) < node_rv;
+        if (node->second.hardware) node->second.hardware->account(io, reflected, req);
         if (reflected) return true;
-        used.gpio_pins += req.gpio_pins;
-        used.i2c_buses += req.i2c_buses;
-        used.uart_ports += req.uart_ports;
-        used.rmt_tx_channels += req.rmt_tx_channels;
-        used.rmt_rx_channels += req.rmt_rx_channels;
-        used.adc_channels += req.adc_channels;
+        used.gpio_pins += std::min(req.gpio_pins, UINT32_MAX - used.gpio_pins);
+        used.i2c_buses += std::min(req.i2c_buses, UINT32_MAX - used.i2c_buses);
+        used.uart_ports += std::min(req.uart_ports, UINT32_MAX - used.uart_ports);
+        used.rmt_tx_channels += std::min(req.rmt_tx_channels, UINT32_MAX - used.rmt_tx_channels);
+        used.rmt_rx_channels += std::min(req.rmt_rx_channels, UINT32_MAX - used.rmt_rx_channels);
+        used.adc_channels += std::min(req.adc_channels, UINT32_MAX - used.adc_channels);
         return true;
     });
 }
@@ -528,6 +478,7 @@ int64_t BestFitScorer::score(const std::string&,
 static uint64_t node_fingerprint(const models::JsonValue& node) {
     const models::JsonValue* meta = node.get("metadata");
     const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
+    const auto* ann = meta ? meta->get("annotations") : nullptr;
     const models::JsonValue* spec = node.get("spec");
     const models::JsonValue* status = node.get("status");
     const models::JsonValue* allocatable = status ? status->get("allocatable") : nullptr;
@@ -539,7 +490,8 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
         }
     }
     return controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
-                                               allocatable ? allocatable->to_string() : std::string()});
+                                               allocatable ? allocatable->to_string() : std::string(),
+                                               ann ? ann->get_string(models::kFreePeripherals) : std::string()});
 }
 
 class SchedulerImpl : public Scheduler {
@@ -815,7 +767,8 @@ private:
             return {false, "", "Invalid pod manifest"};
         }
 
-        ResourceSpec pod_req = pod_resource_requests(pod_doc);
+        PeripheralRequest peripheral_request;
+        ResourceSpec pod_req = pod_resource_requests(pod_doc, peripheral_request);
         // A hardware-following pod fits only nodes with its current need;
         // kube32.io/prefer-nodes ranks the nodes that fit any pod
         const uint32_t need = models::follows_hardware(pod_doc) ? models::pod_needs(pod_doc) : 0;
@@ -826,12 +779,15 @@ private:
         constexpr char prefix[] = "/registry/nodes/";
         NodeUsage nodes;
         store_.visit_versioned(prefix, [&](const std::string& key, const std::string& json, uint64_t version) {
-            if (!version) {
-                models::JsonValue doc;
-                if (models::parse_json(json, doc, err)) version = resource_version_of(doc);
-            }
             const size_t index = nodes.size();
             auto& usage = nodes[key.substr(sizeof(prefix) - 1)];
+            if (!version || !peripheral_request.empty()) {
+                models::JsonValue doc;
+                if (models::parse_json(json, doc, err)) {
+                    if (!version) version = resource_version_of(doc);
+                    if (!peripheral_request.empty()) usage.hardware = std::make_unique<BoardPeripherals>(doc, peripheral_request);
+                }
+            }
             usage.version = version;
             usage.index = index;
             return true;
@@ -882,6 +838,10 @@ private:
             }
             if (const auto* t = taints.blocking) {
                 ++reasons["node(s) had untolerated taint {" + t->get_string("key") + ": " + t->get_string("value") + "}"];
+                continue;
+            }
+            if (!peripheral_request.empty() && (!usage.hardware || !usage.hardware->fits(peripheral_request, reason))) {
+                ++reasons[reason.empty() ? "node(s) could not report peripherals" : reason];
                 continue;
             }
             const ResourceSpec node_alloc = node_allocatable(n_doc);

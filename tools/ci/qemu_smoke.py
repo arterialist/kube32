@@ -114,6 +114,8 @@ def firmware_node(chip):
             raise RuntimeError(f"Unexpected {chip} node info: {info}")
         if annotations.get("kube32.io/firmware-slot-bytes") != str(slot):
             raise RuntimeError(f"Incorrect {chip} update slot capacity")
+        if not annotations.get("kube32.io/free-peripherals", "").startswith("1/"):
+            raise RuntimeError(f"Missing {chip} peripheral inventory")
         return node["metadata"]["name"]
 
 
@@ -263,6 +265,41 @@ def exercise(control, worker, cp):
     ):
         raise RuntimeError(f"PSRAM requirement was lost on the C3: {limited['status']}")
     request(PODS + "/limited", "DELETE")
+
+    # GPIO 0 is an output on the C3. The S3 reserves it for input.
+    # Echo holds a grant without doing any electrical I/O in the emulator.
+    def reserve_pin(name):
+        return request(PODS, "POST", {
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+            "spec": {"terminationGracePeriodSeconds": 1,
+                     "containers": [{"name": "echo", "image": "wasm://embedded/echo:v1",
+                                     "resources": {"requests": {"esp32.io/gpio-0": 1, "memory": "16Ki"}}}]},
+        })
+
+    first = reserve_pin("pin-owner")
+    if first["spec"].get("nodeName") != node:
+        raise RuntimeError(f"GPIO 0 must bind to the C3: {first['status']}")
+    pending_pin = reserve_pin("pin-next")
+    if pending_pin["spec"].get("nodeName") or not any(
+        "2 Insufficient esp32.io/gpio-0" in c.get("message", "") for c in pending_pin["status"]["conditions"]
+    ):
+        raise RuntimeError(f"Expected both boards to reject a second GPIO 0 claim: {pending_pin['status']}")
+
+    def holding_pin():
+        inventory = request(worker_path)["metadata"]["annotations"]["kube32.io/free-peripherals"]
+        return not int(inventory.split("/")[1], 16) & 1 and ready(request(PODS + "/pin-owner"))
+
+    wait_for("C3 heartbeat to reflect GPIO 0 ownership", holding_pin, control, worker)
+    request(PODS + "/pin-owner", "DELETE")
+
+    def transferred():
+        current = request(PODS + "/pin-next")
+        return (current["metadata"]["uid"] == pending_pin["metadata"]["uid"]
+                and current["spec"].get("nodeName") == node and ready(current))
+
+    wait_for("pending GPIO 0 owner to acquire the C3 pin", transferred, control, worker)
+    request(PODS + "/pin-next", "DELETE")
+    wait_for("the C3 to release its pin owner", lambda: not request(PODS)["items"], control, worker)
 
 
 def serve_local(control, node):

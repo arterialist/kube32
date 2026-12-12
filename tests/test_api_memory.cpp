@@ -19,6 +19,7 @@
 #include "controller/workload_controller.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "models/kube_models.hpp"
+#include "models/peripherals.hpp"
 #include "osal/sha256.hpp"
 #include "osal/socket.hpp"
 #include "osal/thread.hpp"
@@ -964,18 +965,26 @@ static void test_deployment_on_fragmented_heap(uint16_t port) {
 
 // A small board must have room to schedule even when the Node documents
 // (including kubelet annotations) collectively exceed its free heap.
-static board::Window placement_memory(int nodes, bool spread = false) {
+static board::Window placement_memory(int nodes, bool spread = false, bool hardware = false) {
     storage::StoreOptions opts;
     opts.enable_flash_persistence = false;
     auto store = storage::create_radix_store(opts);
     auto sched = scheduler::create_scheduler(*store);
     const std::string detail(1024, 'a');
     const std::string contents = R"("containers":[{"resources":{"requests":{"memory":"16Ki"}}}])";
+    std::string inventory;
+    if (hardware) {
+        models::PeripheralInventory free;
+        free.gpio = 0xff;
+        char buf[models::PeripheralInventory::kEncodedBytes];
+        inventory = R"("kube32.io/free-peripherals":")" + std::string(buf, free.encode(buf)) + "\",";
+    }
     for (int i = 0; i < nodes; ++i) {
         auto name = "board-" + std::to_string(i);
         const auto host = spread ? R"(,"kubernetes.io/hostname":")" + name + "\"" : "";
-        const std::string node = R"({"metadata":{"name":")" + name + R"(","labels":{"zone":"plant")" + host + R"(},"annotations":{"detail":")" +
-                                 detail + R"("}},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"memory":"80Ki"}}})";
+        const std::string node = R"({"metadata":{"name":")" + name + R"(","labels":{"zone":"plant")" + host +
+            R"(},"annotations":{)" + inventory + R"("detail":")" + detail +
+            R"("}},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"memory":"80Ki","esp32.io/gpio":"8"}}})";
         assert(store->put("/registry/nodes/" + name, node, false).ok());
         for (int p = 0; p < 2; ++p) {
             auto id = "sensor-" + name + "-" + std::to_string(p);
@@ -1002,7 +1011,9 @@ static board::Window placement_memory(int nodes, bool spread = false) {
     const std::string constraints = spread ? R"("topologySpreadConstraints":[
         {"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{}},
         {"maxSkew":1,"topologyKey":"zone","whenUnsatisfiable":"ScheduleAnyway","labelSelector":{}}],)" : "";
-    const auto pod = R"({"metadata":{"name":"next"},"spec":{"nodeSelector":{"zone":"plant"},)" + constraints + contents + "}}";
+    const std::string requested = hardware ?
+        R"("containers":[{"resources":{"requests":{"memory":"16Ki","esp32.io/gpio-2":1}}}])" : contents;
+    const auto pod = R"({"metadata":{"name":"next"},"spec":{"nodeSelector":{"zone":"plant"},)" + constraints + requested + "}}";
     auto start = std::chrono::steady_clock::now();
     auto mark = board::mark();
     for (int i = 0; i < 10; ++i) {
@@ -1011,8 +1022,8 @@ static board::Window placement_memory(int nodes, bool spread = false) {
     }
     auto usage = board::since(mark);
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-    std::printf("Placement (nodes=%d, bound pods=%d, spread rules=%d): %zu bytes peak, %zu largest, %lld us/decision\n",
-                nodes, nodes * 2, spread ? 2 : 0, usage.peak_total, usage.largest, static_cast<long long>(elapsed.count() / 10));
+    std::printf("Placement (nodes=%d, bound pods=%d, spread rules=%d, hardware=%d): %zu bytes peak, %zu largest, %lld us/decision\n",
+                nodes, nodes * 2, spread ? 2 : 0, hardware, usage.peak_total, usage.largest, static_cast<long long>(elapsed.count() / 10));
     return usage;
 }
 
@@ -1026,6 +1037,8 @@ int main(int argc, char** argv) {
     assert(fleet.largest <= 4096);
     const auto spread = placement_memory(32, true);
     assert(spread.peak_total <= 32 * 1024 && spread.largest <= 4096);
+    const auto hardware = placement_memory(32, true, true);
+    assert(hardware.peak_total <= 32 * 1024 && hardware.largest <= 4096);
     if (argc == 2 && std::strcmp(argv[1], "--placement") == 0) return 0;
     std::cout << "=== API server memory with inline images ===" << std::endl;
     osal::Socket::init_networking();

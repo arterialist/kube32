@@ -1,6 +1,7 @@
 #include "hal/capability_firewall.hpp"
 #include "models/kube_models.hpp"
 #include "models/migration.hpp"
+#include "models/resources.hpp"
 #include "osal/thread.hpp"
 #if defined(ESP_PLATFORM)
 #include "esp_adc/adc_oneshot.h"
@@ -126,6 +127,44 @@ uint16_t CapabilityFirewall::claimable_adc1_mask() const {
     return claimable_adc1_mask_locked();
 }
 
+PeripheralSnapshot CapabilityFirewall::peripheral_snapshot() const {
+    using Inventory = models::PeripheralInventory;
+    osal::LockGuard guard(mutex_);
+    PeripheralSnapshot result;
+    result.gpio = claimable_gpio_mask_locked();
+    result.i2c = profile_.i2c_bus_mask;
+    result.uart = profile_.uart_port_mask;
+    auto& free = result.available;
+    free.gpio = result.gpio & ~allocated_gpio_mask_;
+    free.input = (KUBE32_INPUT_GPIO_MASK | profile_.input_only_gpio_mask) &
+                 ~profile_.reserved_gpio_mask & ~allocated_gpio_mask_;
+    free.rmt_tx = profile_.rmt_tx_pin_mask & ~allocated_gpio_mask_;
+    static_assert(KUBE32_ADC1_CHANNELS <= 16);
+    for (uint32_t ch = 0; ch < KUBE32_ADC1_CHANNELS; ++ch) {
+        const auto pin = adc1_channel_gpio(ch);
+        if (pin < 0 || pin >= 64 || !(result.gpio & (1ULL << pin))) continue;
+        free.pins[Inventory::kAdc + ch] = static_cast<uint8_t>(pin);
+        result.adc |= 1u << ch;
+        if (free.gpio & (1ULL << pin)) free.adc |= 1u << ch;
+    }
+    free.uart = result.uart & ~allocated_uart_mask_;
+    auto wire = [](int pin, bool fixed) {
+        return fixed ? Inventory::kFixed : pin < 0 ? Inventory::kAbsent : static_cast<uint8_t>(pin);
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        if (i2c_sharers_[i]) free.shared |= 1u << i;
+        const bool fixed = profile_.i2c_fixed_mask & (1u << i);
+        free.pins[Inventory::kI2c + 2 * i] = wire(profile_.i2c_pins[i].a, fixed);
+        free.pins[Inventory::kI2c + 2 * i + 1] = wire(profile_.i2c_pins[i].b, fixed);
+        free.pins[Inventory::kUart + 2 * i] = wire(profile_.uart_pins[i + 1].a, false);
+        free.pins[Inventory::kUart + 2 * i + 1] = wire(profile_.uart_pins[i + 1].b, false);
+    }
+    free.i2c = result.i2c & ~(allocated_i2c_mask_ | free.shared);
+    free.pins[Inventory::kRmt] = wire(profile_.rmt_tx_default_pin, profile_.rmt_fixed_mask & rmt_dir_bit(RmtDir::Tx));
+    free.pins[Inventory::kRmt + 1] = wire(profile_.rmt_rx_default_pin, profile_.rmt_fixed_mask & rmt_dir_bit(RmtDir::Rx));
+    return result;
+}
+
 uint8_t CapabilityFirewall::claimable_i2c_mask() const {
     osal::LockGuard guard(mutex_);
     return profile_.i2c_bus_mask;
@@ -176,7 +215,7 @@ bool CapabilityFirewall::allocate_generic_gpios(uint32_t count, DeviceGrant& gra
     std::vector<uint32_t> claimed_pins;
 
     const uint64_t claimable = claimable_gpio_mask_locked();
-    for (uint32_t pin = 1; pin < 64 && allocated < count; ++pin) {
+    for (uint32_t pin = 0; pin < 64 && allocated < count; ++pin) {
         if ((claimable & (1ULL << pin)) == 0) continue;
         if (!gpio_owners_[pin].empty()) continue;
 
@@ -534,27 +573,55 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
         if (containers && containers->is_array()) {
             for (const auto& c : containers->arr_val) {
                 if (!c.is_object()) continue;
-                const models::JsonValue* res = c.get("resources");
-                if (!res || !res->is_object()) continue;
-                const models::JsonValue* req = res->get("requests");
-                if (!req || !req->is_object()) req = res->get("limits");
+                const auto* req = models::grant_list(c);
                 if (!req || !req->is_object()) continue;
 
                 for (const auto& kv : req->obj_val) {
-                    const std::string& key = kv.first;
-                    std::string val_str = kv.second.is_string() ? kv.second.str_val : std::to_string(static_cast<long long>(kv.second.num_val));
+                    using Kind = models::PeripheralKind;
+                    const auto& key = kv.first;
+                    const auto claim = models::peripheral_key(key);
+                    if (claim.kind == Kind::Invalid) {
+                        cleanup_claimed();
+                        if (key.rfind("esp32.io/uart-", 0) == 0 || key.rfind("esp.io/uart-", 0) == 0)
+                            out_error = "Invalid UART port in " + key + " (UART0 is console; allowed 1, 2)";
+                        else out_error = "Security Violation: invalid peripheral index in " + key;
+                        return false;
+                    }
+                    if (claim.kind != Kind::Other) {
+                        const auto amount = models::quantity(&kv.second);
+                        if (!amount.valid || amount.fractional || amount.value > UINT32_MAX ||
+                            ((claim.index >= 0 || claim.channel()) && amount.value > 1)) {
+                            cleanup_claimed();
+                            out_error = "Invalid " + key + (claim.channel() ? " (a pod claims one channel)" : " quantity");
+                            return false;
+                        }
+                        if (!amount.value) continue;
+                        if (claim.channel()) {
+                            grant.capabilities_mask |= claim.kind == Kind::RmtTx ? KUBE32_CAP_RMT_TX : KUBE32_CAP_RMT_RX;
+                            continue;
+                        }
+                        if (claim.index < 0) {
+                            auto& count = claim.kind == Kind::Gpio ? generic_gpio_count : claim.kind == Kind::Adc ? generic_adc_count
+                                        : claim.kind == Kind::I2c ? generic_i2c_count : generic_uart_count;
+                            if (amount.value > UINT32_MAX - count) {
+                                cleanup_claimed();
+                                out_error = "Invalid " + key + " quantity";
+                                return false;
+                            }
+                            count += static_cast<uint32_t>(amount.value);
+                            continue;
+                        }
+                    }
 
-                    // Input pin: "esp32.io/gpio-input-0": "1", read and set up as an input only
-                    if (key.rfind("esp32.io/gpio-input-", 0) == 0 || key.rfind("esp.io/gpio-input-", 0) == 0) {
-                        const size_t prefix_len = (key.rfind("esp32.io/gpio-input-", 0) == 0) ? 20 : 18;
-                        uint32_t pin = 64;
-                        try {
-                            pin = static_cast<uint32_t>(std::stoul(key.substr(prefix_len)));
-                        } catch (...) {}
+                    // Additional device flags retain the legacy "true" spelling.
+                    const std::string_view val_str = kv.second.is_string() ? std::string_view(kv.second.str_val)
+                        : kv.second.is_number() && kv.second.num_val == 1 ? "1" : "0";
+                    if (claim.kind == Kind::Input) {
+                        const uint32_t pin = claim.index;
                         const uint64_t bit = pin < 64 ? (1ULL << pin) : 0;
                         if (!bit || ((KUBE32_SAFE_GPIO_MASK | KUBE32_INPUT_GPIO_MASK | profile_.input_only_gpio_mask) & bit) == 0) {
                             cleanup_claimed();
-                            out_error = "Security Violation: Pin GPIO " + key.substr(prefix_len) + " is reserved or unsafe.";
+                            out_error = "Security Violation: Pin GPIO " + std::to_string(pin) + " is reserved or unsafe.";
                             return false;
                         }
                         if ((profile_.reserved_gpio_mask & bit) != 0) {
@@ -572,17 +639,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         allocated_gpio_mask_ |= bit;
                         claimed_gpios.push_back(pin);
                     }
-                    // Specific GPIO Request: "esp32.io/gpio-2": "1" or "esp.io/gpio-2": "1"
-                    else if (key.rfind("esp32.io/gpio-", 0) == 0 || key.rfind("esp.io/gpio-", 0) == 0) {
-                        size_t prefix_len = (key.rfind("esp32.io/gpio-", 0) == 0) ? 14 : 12;
-                        uint32_t pin = 0;
-                        try {
-                            pin = std::stoul(key.substr(prefix_len));
-                        } catch (...) {
-                            cleanup_claimed();
-                            out_error = "Invalid GPIO pin key format: " + key;
-                            return false;
-                        }
+                    else if (claim.kind == Kind::Gpio) {
+                        const uint32_t pin = claim.index;
                         if (pin >= 64 || (KUBE32_SAFE_GPIO_MASK & (1ULL << pin)) == 0) {
                             cleanup_claimed();
                             out_error = "Security Violation: Pin GPIO " + std::to_string(pin) + " is reserved or unsafe.";
@@ -610,23 +668,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         allocated_gpio_mask_ |= (1ULL << pin);
                         claimed_gpios.push_back(pin);
                     }
-                    // Generic GPIO Request: "esp.io/gpio": "2" or "esp32.io/gpio": "2"
-                    else if (key == "esp.io/gpio" || key == "esp32.io/gpio") {
-                        try {
-                            generic_gpio_count += std::stoul(val_str);
-                        } catch (...) {}
-                    }
-                    // Specific ADC1 Channel: "esp32.io/adc1-channel-0": "1" or "esp.io/adc1-channel-0": "1"
-                    else if (key.rfind("esp32.io/adc1-channel-", 0) == 0 || key.rfind("esp.io/adc1-channel-", 0) == 0) {
-                        size_t prefix_len = (key.rfind("esp32.io/adc1-channel-", 0) == 0) ? 22 : 20;
-                        uint32_t ch = 0;
-                        try {
-                            ch = std::stoul(key.substr(prefix_len));
-                        } catch (...) {
-                            cleanup_claimed();
-                            out_error = "Invalid ADC1 channel key format: " + key;
-                            return false;
-                        }
+                    else if (claim.kind == Kind::Adc) {
+                        const uint32_t ch = claim.index;
                         if (ch >= KUBE32_ADC1_CHANNELS) {
                             cleanup_claimed();
                             out_error = "Invalid ADC1 channel: " + std::to_string(ch) + " (Max " + std::to_string(KUBE32_ADC1_CHANNELS - 1) + ")";
@@ -652,23 +695,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         allocated_adc1_mask_ |= (1U << ch);
                         claimed_adcs.push_back(ch);
                     }
-                    // Generic ADC: "esp.io/adc": "1" or "esp32.io/adc": "1"
-                    else if (key == "esp.io/adc" || key == "esp32.io/adc") {
-                        try {
-                            generic_adc_count += std::stoul(val_str);
-                        } catch (...) {}
-                    }
-                    // Specific I2C Bus: "esp32.io/i2c-bus-0": "1" or "esp.io/i2c-bus-0": "1"
-                    else if (key.rfind("esp32.io/i2c-bus-", 0) == 0 || key.rfind("esp.io/i2c-bus-", 0) == 0) {
-                        size_t prefix_len = (key.rfind("esp32.io/i2c-bus-", 0) == 0) ? 17 : 15;
-                        uint32_t bus = 0;
-                        try {
-                            bus = std::stoul(key.substr(prefix_len));
-                        } catch (...) {
-                            cleanup_claimed();
-                            out_error = "Invalid I2C bus key format: " + key;
-                            return false;
-                        }
+                    else if (claim.kind == Kind::I2c) {
+                        const uint32_t bus = claim.index;
                         if (bus >= 8 || (KUBE32_CHIP_I2C_MASK & (1U << bus)) == 0) {
                             cleanup_claimed();
                             out_error = "Invalid I2C bus: " + std::to_string(bus) + " (the chip has " + std::to_string(__builtin_popcount(KUBE32_CHIP_I2C_MASK)) + " I2C buses)";
@@ -697,34 +725,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         allocated_i2c_mask_ |= (1U << bus);
                         claimed_i2cs.push_back(bus);
                     }
-                    // Generic I2C: "esp.io/i2c": "1" or "esp32.io/i2c": "1"
-                    else if (key == "esp.io/i2c" || key == "esp32.io/i2c") {
-                        try {
-                            generic_i2c_count += std::stoul(val_str);
-                        } catch (...) {}
-                    }
-                    // Generic UART: "esp.io/uart": "1" or "esp32.io/uart": "1"
-                    else if (key == "esp.io/uart" || key == "esp32.io/uart") {
-                        try {
-                            generic_uart_count += std::stoul(val_str);
-                        } catch (...) {}
-                    }
-                    // Specific UART Port: "esp32.io/uart-1": "1" or "esp.io/uart-1": "1"
-                    else if (key.rfind("esp32.io/uart-", 0) == 0 || key.rfind("esp.io/uart-", 0) == 0) {
-                        size_t prefix_len = (key.rfind("esp32.io/uart-", 0) == 0) ? 14 : 12;
-                        uint32_t port = 0;
-                        try {
-                            port = std::stoul(key.substr(prefix_len));
-                        } catch (...) {
-                            cleanup_claimed();
-                            out_error = "Invalid UART port key format: " + key;
-                            return false;
-                        }
-                        if (port == 0 || port > 2) {
-                            cleanup_claimed();
-                            out_error = "Invalid UART port: " + std::to_string(port) + " (UART0 is console; allowed 1, 2)";
-                            return false;
-                        }
+                    else if (claim.kind == Kind::Uart) {
+                        const uint32_t port = claim.index;
                         if ((profile_.uart_port_mask & (1U << port)) == 0) {
                             cleanup_claimed();
                             out_error = "UART" + std::to_string(port) + " is not offered by the " + profile_.name + " board";
@@ -739,16 +741,6 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                         uart_owners_[port] = pod_id;
                         allocated_uart_mask_ |= (1U << port);
                         claimed_uarts.push_back(port);
-                    }
-                    // RMT (IR) channel: "esp32.io/rmt-tx": "1" or "esp32.io/rmt-rx": "1", one of each per pod
-                    else if (key == "esp32.io/rmt-tx" || key == "esp.io/rmt-tx" || key == "esp32.io/rmt-rx" || key == "esp.io/rmt-rx") {
-                        if (val_str == "0") continue;
-                        if (val_str != "1") {
-                            cleanup_claimed();
-                            out_error = "Invalid " + key + ": \"" + val_str + "\" (a pod claims one channel: \"1\")";
-                            return false;
-                        }
-                        grant.capabilities_mask |= (key.find("rmt-tx") != std::string::npos) ? KUBE32_CAP_RMT_TX : KUBE32_CAP_RMT_RX;
                     }
                     // Virtual Channel IPC: "kube32.io/ipc" / "hardware.kube32.io/ipc": "1" or "true"
                     else if (key == "kube32.io/ipc" || key == "hardware.kube32.io/ipc") {
@@ -1099,51 +1091,6 @@ bool CapabilityFirewall::grant_capabilities_locked(const std::string& pod_id, co
     return true;
 }
 
-// "sda=8,scl=9" or "pin=1,active=low" -> {name: value}, names in lower case;
-// false when an item is not <name>=<value>.
-static bool parse_settings(const std::string& spec, std::map<std::string, std::string>& out) {
-    auto trim = [](std::string v) {
-        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
-        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-        return v;
-    };
-    size_t start = 0;
-    while (start <= spec.size()) {
-        size_t end = spec.find(',', start);
-        if (end == std::string::npos) end = spec.size();
-        std::string item = trim(spec.substr(start, end - start));
-        start = end + 1;
-        if (item.empty()) continue;
-        size_t eq = item.find('=');
-        if (eq == std::string::npos) return false;
-        std::string key = trim(item.substr(0, eq));
-        std::string val = trim(item.substr(eq + 1));
-        if (key.empty() || val.empty()) return false;
-        for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        out[key] = val;
-    }
-    return true;
-}
-
-// A decimal number of at most 9 digits
-static bool parse_setting_uint(const std::string& val, uint32_t& out) {
-    if (val.empty() || val.size() > 9) return false;
-    for (char c : val) if (c < '0' || c > '9') return false;
-    out = static_cast<uint32_t>(std::stoul(val));
-    return true;
-}
-
-// "sda=8,scl=9,hz=400000" -> {sda: 8, scl: 9, hz: 400000}; false when an item
-// is not <name>=<decimal number>.
-static bool parse_bus_spec(const std::string& spec, std::map<std::string, uint32_t>& out) {
-    std::map<std::string, std::string> items;
-    if (!parse_settings(spec, items)) return false;
-    for (const auto& kv : items) {
-        if (!parse_setting_uint(kv.second, out[kv.first])) return false;
-    }
-    return true;
-}
-
 bool CapabilityFirewall::claim_pin(const std::string& pod_id, uint32_t pin, const std::string& what, uint64_t also_allowed,
                                    std::vector<uint32_t>& out_claimed_pins, std::string& out_error) {
     const bool offered = pin < 64 && (also_allowed & (1ULL << pin)) != 0;
@@ -1207,7 +1154,7 @@ bool CapabilityFirewall::claim_bus_pins(const std::string& pod_id, const DeviceG
             int32_t pa = k.defaults[n].a, pb = k.defaults[n].b;
             if (it != annotations.end()) {
                 std::map<std::string, uint32_t> v;
-                if (!parse_bus_spec(it->second, v) || !v.count(k.pin_a) || !v.count(k.pin_b)) {
+                if (!models::parse_bus_spec(it->second, v) || !v.count(k.pin_a) || !v.count(k.pin_b)) {
                     out_error = "Invalid " + key + " \"" + it->second + "\" (want \"" + k.pin_a + "=<pin>," + k.pin_b + "=<pin>[," + k.speed + "=<n>]\")";
                     return false;
                 }
@@ -1271,13 +1218,13 @@ bool CapabilityFirewall::claim_rmt_pins(const std::string& pod_id, const DeviceG
         if (it != annotations.end()) {
             std::map<std::string, std::string> v;
             uint32_t n = 0;
-            const bool parsed = parse_settings(it->second, v);
+            const bool parsed = models::parse_settings(it->second, v);
             if (parsed && fixed && v.count("pin")) {
                 out_error = label + " runs on the " + profile_.name + (tx ? " board's own transmitter" : " board's own receiver") + ": annotation " +
                             key + " cannot set a pin";
                 return false;
             }
-            if (!parsed || (!fixed && (!v.count("pin") || !parse_setting_uint(v["pin"], n)))) {
+            if (!parsed || (!fixed && (!v.count("pin") || !models::parse_setting_uint(v["pin"], n)))) {
                 out_error = "Invalid " + key + " \"" + it->second + "\" (want \"" + want + "\")";
                 return false;
             }
@@ -1286,14 +1233,14 @@ bool CapabilityFirewall::claim_rmt_pins(const std::string& pod_id, const DeviceG
                 const std::string& name = kv.first;
                 if (name == "pin") continue;
                 if (tx && name == "carrier") {
-                    if (!parse_setting_uint(kv.second, n) || (n != 0 && (n < kRmtMinCarrierHz || n > kRmtMaxCarrierHz))) {
+                    if (!models::parse_setting_uint(kv.second, n) || (n != 0 && (n < kRmtMinCarrierHz || n > kRmtMaxCarrierHz))) {
                         out_error = "Invalid " + key + ": carrier must be 0 (off) or " + std::to_string(kRmtMinCarrierHz) + ".." +
                                     std::to_string(kRmtMaxCarrierHz) + " Hz";
                         return false;
                     }
                     a.carrier_hz = n;
                 } else if (tx && name == "duty") {
-                    if (!parse_setting_uint(kv.second, n) || n < 1 || n > 99) {
+                    if (!models::parse_setting_uint(kv.second, n) || n < 1 || n > 99) {
                         out_error = "Invalid " + key + ": duty must be 1..99 percent";
                         return false;
                     }
@@ -1305,7 +1252,7 @@ bool CapabilityFirewall::claim_rmt_pins(const std::string& pod_id, const DeviceG
                     }
                     a.active_low = kv.second == "low";
                 } else if (!tx && name == "idle_us") {
-                    if (!parse_setting_uint(kv.second, n) || n < kRmtMinIdleUs || n > kRmtMaxIdleUs) {
+                    if (!models::parse_setting_uint(kv.second, n) || n < kRmtMinIdleUs || n > kRmtMaxIdleUs) {
                         out_error = "Invalid " + key + ": idle_us must be " + std::to_string(kRmtMinIdleUs) + ".." + std::to_string(kRmtMaxIdleUs);
                         return false;
                     }

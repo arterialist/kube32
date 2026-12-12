@@ -121,6 +121,7 @@ See [Pod migration](migration.md) for the phases and the retention of Checkpoint
 | `kube32.io/interp-mops` | Kubelet, once at boot | The interpreter's speed: millions of wasm3 operations per second on a fixed integer kernel, timed on the stack and memory the node gives pods: the fastest of 10 runs a random 25 to 75 ms apart, by the CPU time the interpreter ran, e.g. `"6.88"` on a Cardputer |
 | `kube32.io/interp-check` | Kubelet, once at boot | `ok` when the interpreter computes 64-bit integer values right on a fixed module: a global, `i64.load` in each form, locals and arguments over a call, and a host call's result. Otherwise `failed: <step>`, and pods on the node get wrong 64-bit values |
 | `kube32.io/memory-free`, `heap-free`, `psram-free`, `system-reserved` | Kubelet, per heartbeat | Free pod-allocatable bytes, free internal heap, free PSRAM, and system-reserved bytes |
+| `kube32.io/free-peripherals` | Kubelet, per heartbeat | Versioned masks of available pins, ADC channels, buses and ports, followed by the board's pin map. Used for [peripheral reservations](architecture/scheduler.md#peripheral-reservations). Use resource requests to reserve hardware. |
 | `kube32.io/i2c-devices` | Kubelet | JSON list of discovered I2C parts and multiplexer channels |
 | `kube32.io/firmware*` | Rollout / Kubelet | Target hash, running version/SHA-256/slot/state, and last failed image hash |
 | `kube32.io/left` | `kube32-sim` worker | Set to `"true"` while a simulator worker drains before exiting |

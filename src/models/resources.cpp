@@ -1,4 +1,5 @@
 #include "models/resources.hpp"
+#include "models/peripherals.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -135,7 +136,9 @@ std::string validate_pod_resources(const JsonValue& spec) {
     uint64_t budget = 0;
     for (size_t i = 0; i < containers->arr_val.size(); ++i) {
         std::string error;
-        const auto mem = container_memory(containers->arr_val[i], &error);
+        const auto& c = containers->arr_val[i];
+        const auto mem = container_memory(c, &error);
+        if (const auto* res = c.get("resources"); res && error.empty()) error = validate_peripherals(*res);
         if (!error.empty()) return "containers[" + std::to_string(i) + "].resources" + error;
         const auto bytes = std::max(mem.limit ? mem.limit : mem.request, mem.psram);
         if (bytes > UINT32_MAX - budget) return "containers exceed the 32-bit Wasm memory budget";

@@ -253,6 +253,7 @@ class BaseTestCase:
 
     @staticmethod
     def _bytes(q: str) -> int:
+        q = str(q)
         units = {"Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3}
         for u in ("Ki", "Mi", "Gi", "k", "M", "G"):
             if q.endswith(u):
@@ -265,7 +266,13 @@ class BaseTestCase:
         (a deleted pod counts until its kubelet removes it; one without a memory request counts
         as a 64 KiB page)."""
         def enough():
-            node = self.first_node()
+            nodes = self.http.get("/api/v1/nodes").json().get("items", [])
+            if not nodes:
+                return False
+            node = nodes[0]
+            if not any(c.get("type") == "Ready" and c.get("status") == "True"
+                       for c in node.get("status", {}).get("conditions", [])):
+                return False
             mem = node["status"].get("allocatable", {}).get("memory", "")
             if not mem:
                 return False
@@ -275,7 +282,11 @@ class BaseTestCase:
             for p in pods:
                 if p.get("status", {}).get("phase") in ("Succeeded", "Failed"):
                     continue
-                req = sum(self._bytes(c.get("resources", {}).get("requests", {}).get("memory", "")) for c in p["spec"].get("containers", []))
+                req = 0
+                for container in p["spec"].get("containers", []):
+                    res = container.get("resources", {})
+                    limit = res.get("limits", {}).get("memory", "")
+                    req += self._bytes(res.get("requests", {}).get("memory", limit))
                 used += (req or 64 << 10) + self._bytes(p["spec"].get("overhead", {}).get("memory", ""))
             return self._bytes(mem) - used >= min_ki << 10
         self.wait_for_condition(enough, timeout=timeout, interval=0.5, description=f"node memory left >= {min_ki}Ki")

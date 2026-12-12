@@ -4,6 +4,7 @@
 #include "hal/hal_types.hpp"
 #include "hal/pod_buses.hpp"
 #include "hal/pod_rmt.hpp"
+#include "models/peripherals.hpp"
 #include "osal/mutex.hpp"
 
 #include <string>
@@ -62,6 +63,14 @@ struct BoardProfile {
     // KUBE32_CAP_SPEAKER, KUBE32_CAP_LED): the Node advertises their
     // hardware.kube32.io/* grants
     uint32_t onboard_devices{0};
+};
+
+struct PeripheralSnapshot {
+    uint64_t gpio{0};
+    uint16_t adc{0};
+    uint8_t i2c{0};
+    uint8_t uart{0};
+    models::PeripheralInventory available;
 };
 
 struct PodSecurityRecord {
@@ -167,6 +176,7 @@ public:
     // Board profile; pins and buses outside it cannot be claimed.
     void set_board_profile(const BoardProfile& profile);
     BoardProfile board_profile() const;
+    PeripheralSnapshot peripheral_snapshot() const;
     // What pods can claim on this board, whether claimed or not: the node's
     // capacity for esp32.io/gpio, esp32.io/adc and esp32.io/i2c.
     uint64_t claimable_gpio_mask() const;

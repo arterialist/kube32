@@ -102,6 +102,35 @@ class MultiBoard(Simulator):
 
 
 class Operations(Simulator):
+    def test_pin_reservation_survives_restart(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/esp32-node-01", "--timeout=20s")
+
+        def claim(name, key):
+            pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+                   "spec": {"terminationGracePeriodSeconds": 1, "containers": [
+                       {"name": "echo", "image": "wasm://embedded/echo:v1",
+                        "resources": {"requests": {"memory": "16Ki", key: 1}}}]}}
+            return json.loads(self.kubectl("create", "-f", "-", "-o", "json", body=pod))
+
+        owner = claim("analog", "esp32.io/adc1-channel-1")
+        self.kubectl("wait", "--for=condition=Ready", "pod/analog", "--timeout=20s")
+        waiting = claim("digital", "esp.io/gpio-2")
+        self.assertFalse(waiting["spec"].get("nodeName"))
+        self.assertIn("Insufficient esp32.io/gpio-2", str(waiting["status"]["conditions"]))
+
+        self.sim.kill()
+        self.sim.wait(timeout=10)
+        self.start()
+        self.kubectl("wait", "--for=condition=Ready", "pod/analog", "--timeout=20s")
+        pods = json.loads(self.kubectl("get", "pods", "-o", "json"))["items"]
+        by_name = {p["metadata"]["name"]: p for p in pods}
+        self.assertEqual(by_name["analog"]["metadata"]["uid"], owner["metadata"]["uid"])
+        self.assertFalse(by_name["digital"]["spec"].get("nodeName"))
+        self.kubectl("delete", "pod/analog", "--timeout=20s")
+        self.kubectl("wait", "--for=condition=Ready", "pod/digital", "--timeout=25s")
+        after = json.loads(self.kubectl("get", "pod/digital", "-o", "json"))
+        self.assertEqual(after["metadata"]["uid"], waiting["metadata"]["uid"])
+
     def test_probes_metrics_and_durable_acknowledgement(self):
         def inspect():
             self.assertEqual(self.kubectl("get", "--raw", "/livez"), "ok")

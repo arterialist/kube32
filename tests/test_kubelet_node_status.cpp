@@ -626,7 +626,7 @@ void test_heartbeat_patch_in_fixed_buffer() {
     std::memset(t.firmware_message, 'm', sizeof(t.firmware_message) - 1);
     reporter.set_node_resources(NodeStatusReporter::resource_bits(t));
 
-    char storage[1536];   // Kubelet::report_heartbeat's buffer
+    char storage[NodeStatusReporter::kHeartbeatBufBytes];
     kube32::mem::FixedText patch(storage);
     g_allocs = 0;
     g_count_allocs = true;
@@ -644,8 +644,17 @@ void test_heartbeat_patch_in_fixed_buffer() {
     assert(buf.find("\"hardware.kube32.io/tft-display\":\"8\"") != std::string::npos);
     assert(buf.find("\"capacity\"") == std::string::npos);   // unchanged: allocatable only
     // What is free now rides along as annotations, exact bytes
-    assert(buf.find("{\"metadata\":{\"annotations\":{\"kube32.io/memory-free\":\"1048000\",\"kube32.io/heap-free\":\"61236\","
-                    "\"kube32.io/psram-free\":\"417532\",\"kube32.io/system-reserved\":\"16Ki\"}},\"status\":{") == 0);
+    kube32::models::JsonValue doc;
+    std::string why;
+    assert(kube32::models::parse_json(buf, doc, why));
+    const auto* annotations = doc.get("metadata")->get("annotations");
+    assert(annotations->get_string("kube32.io/memory-free") == "1048000");
+    assert(annotations->get_string("kube32.io/heap-free") == "61236");
+    assert(annotations->get_string("kube32.io/psram-free") == "417532");
+    assert(annotations->get_string("kube32.io/system-reserved") == "16Ki");
+    kube32::models::PeripheralInventory hw;
+    assert(hw.decode(annotations->get_string(kube32::models::kFreePeripherals)));
+    assert(hw.gpio == t.peripherals.gpio && hw.pins == t.peripherals.pins);
     char small[64];
     kube32::mem::FixedText cut(small);
     assert(!reporter.write_heartbeat_patch_json(cut, t, false) && cut.overflowed() && cut.size() <= sizeof(small));

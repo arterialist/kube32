@@ -8,7 +8,9 @@ On every call, guarded host functions check the calling pod's grant. An ungrante
 
 ## Resource grants
 
-The firewall reads `resources.requests`, or `resources.limits` if `requests` is absent. Every `esp32.io/` key also accepts the `esp.io/` prefix.
+The firewall reads `resources.requests`, or `resources.limits` if `requests` is absent. Every `esp32.io/` key also accepts the `esp.io/` prefix. Use one spelling per claim. A pin, channel or numbered bus takes one whole unit. Zero requests no grant. When a requests map exists, an ESP peripheral limit must have a matching request for the same amount. A memory or PSRAM limit can stand alone.
+
+The [scheduler](scheduler.md#peripheral-reservations) checks claims before binding. The firewall holds the physical pad of each ADC1 channel while the grant is active. Reading the ADC grants no digital access. A Pod that also needs digital input on that pad must request it explicitly.
 
 | Resource | `securityContext.capabilities.add` | Grants |
 | --- | --- | --- |

@@ -25,7 +25,7 @@ The scheduling loop handles unbound pods and pods whose node was deleted. It ski
 
 Passes are at least 3 s apart on hardware and `--reconcile-interval` apart on the simulator. An attempt that ends with the same verdict leaves the pod unchanged and records a `FailedScheduling` event.
 
-Each decision reads bound Pods in one pass, then parses and scores one Node at a time. For topology rules the scheduler keeps counts per board and domain. Run `build/test_api_memory --placement` after a host build to measure the temporary heap used by one decision. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods, or 32 KiB with two spread constraints. It excludes the storage for the cluster itself. Larger individual manifests or more rules can require more space.
+Each decision reads bound Pods in one pass, then parses and scores one Node at a time. For topology rules the scheduler keeps counts per board and domain. A Pod requesting peripherals also needs a temporary inventory per Node. Run `build/test_api_memory --placement` after a host build to measure temporary heap use. The test allows 24 KiB for 32 Nodes with 1 KiB of annotations each and 64 bound Pods, or 32 KiB with two spread constraints and a pin claim. It excludes storage for the cluster itself. Larger individual manifests or more rules can require more space.
 
 ### Filters
 
@@ -55,9 +55,16 @@ Allocatable resources come from `status.allocatable` or `capacity`. Allocatable 
 
 As kube-scheduler does, the scheduler subtracts the requests and Pod Overhead of every pod bound to the node that is not `Succeeded` or `Failed`, whether its kubelet has started it or not. Capacity `memory` is the board's internal RAM plus its PSRAM. What pods can be given now is in the Node's `kube32.io/memory-free` annotation ([memory figures](../hardware-spec.md#node-and-pod-memory-figures)).
 
-Pin, bus and channel counts are what the kubelet reports unclaimed, so running pods are already included in them. For these, the scheduler subtracts only bound pods the report does not include yet: `Pending` pods, containers waiting to restart, and pods modified after the node's last status write.
+### Peripheral reservations
 
-The kubelet [capability firewall](capability-firewall.md) validates hardware and pin claims at admission. Outside the hardware-following case, the scheduler leaves individual `hardware.kube32.io/*` devices and `esp32.io/gpio-<N>` pin claims to the kubelet. Inter-pod affinity is unsupported.
+Each board reports which pins, buses and channels are free, along with its own wiring. The scheduler checks that report and the claims of every bound, unfinished Pod, including Pending and terminating Pods. A second claimant waits for release or runs on another eligible board. A Pod with `spec.nodeName` bypasses these checks. Use `nodeSelector` to target a specific board and keep the reservation checks.
+
+- The scheduler checks `esp32.io/gpio-N`, `esp32.io/gpio-input-N`, `esp32.io/adc1-channel-N`, `esp32.io/i2c-bus-N` and `esp32.io/uart-N` by number. The `esp.io/` prefix is also accepted. On an S3, for example, a Pod using ADC1 channel 1 holds GPIO 2. Other Pods cannot claim that pin as a digital input or output.
+- Whole I²C buses, UART and RMT also reserve their pins, including routes set with [wiring annotations](capability-firewall.md). A fixed bus uses a board driver. A shared `kube32.io/i2c-device` grant reserves its address and multiplexer path. Other addresses on the same bus remain available. An [I²C scanner](https://github.com/arterialist/kube32/blob/main/examples/i2cscan.yaml) that requests the entire bus must wait for shared devices to release it.
+- For requests by count, the scheduler estimates outstanding allocations in the same order as the kubelet. Counts in `status.allocatable` already exclude live grants. A named pin present in both the heartbeat and a Pod reservation counts once.
+- For one replica that needs an exclusive resource on one board, use `Recreate` or a rolling update with `maxSurge: 0` and `maxUnavailable: 1` to release the old grant first.
+
+The kubelet [capability firewall](capability-firewall.md) validates every grant at admission. The board can reject a driver setup, an address reserved by the board, or a collision since the last report. During a rolling firmware upgrade, older boards without an inventory use aggregate counts and known Pod claims. Their pin restrictions and default routes are checked locally. The scheduler leaves individual `hardware.kube32.io/*` grants to the kubelet outside the hardware-following case.
 
 ### Spread replicas across boards
 
@@ -189,5 +196,5 @@ The API server computes read-only `core/v1` Endpoints and `discovery.k8s.io/v1` 
 
 ## Limitations
 
-- Any write to a Node object advances its `resourceVersion`, so the scheduler stops subtracting a pod started right before a label or taint update until the kubelet's next status report.
+- For grants by count, any Node write can advance its `resourceVersion` before the next heartbeat. A just-started Pod's allocation can therefore be estimated incorrectly until the next report. Named reservations persist independently of that version.
 

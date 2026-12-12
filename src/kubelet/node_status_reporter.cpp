@@ -84,18 +84,16 @@ NodeTelemetry NodeStatusReporter::collect_telemetry() const {
     // Peripheral capacity is what the board profile lets pods claim;
     // allocatable is that minus what running pods hold.
     const hal::CapabilityFirewall& fw = hal::CapabilityFirewall::instance();
-    const uint64_t gpio = fw.claimable_gpio_mask();
-    t.total_gpio_count = count_bits(gpio);
-    t.allocatable_gpio_count = count_bits(gpio & ~fw.get_allocated_gpio_mask());
-    const uint16_t adc = fw.claimable_adc1_mask();
-    t.total_adc_count = count_bits(adc);
-    t.allocatable_adc_count = count_bits(adc & static_cast<uint16_t>(~fw.get_allocated_adc1_mask()));
-    const uint8_t i2c = fw.claimable_i2c_mask();
-    t.total_i2c_count = count_bits(i2c);
-    t.allocatable_i2c_count = count_bits(i2c & static_cast<uint8_t>(~fw.get_allocated_i2c_mask()));
-    const uint8_t uart = fw.claimable_uart_mask();
-    t.total_uart_count = count_bits(uart);
-    t.allocatable_uart_count = count_bits(uart & static_cast<uint8_t>(~fw.get_allocated_uart_mask()));
+    const auto hw = fw.peripheral_snapshot();
+    t.peripherals = hw.available;
+    t.total_gpio_count = count_bits(hw.gpio);
+    t.allocatable_gpio_count = count_bits(hw.available.gpio);
+    t.total_adc_count = count_bits(hw.adc);
+    t.allocatable_adc_count = count_bits(hw.available.adc);
+    t.total_i2c_count = count_bits(hw.i2c);
+    t.allocatable_i2c_count = count_bits(hw.available.i2c);
+    t.total_uart_count = count_bits(hw.uart);
+    t.allocatable_uart_count = count_bits(hw.available.uart);
     t.total_rmt_tx_count = fw.claimable_rmt_tx_count();
     const uint32_t rmt_tx_held = fw.get_allocated_rmt_tx_count();
     t.allocatable_rmt_tx_count = t.total_rmt_tx_count > rmt_tx_held ? t.total_rmt_tx_count - rmt_tx_held : 0;
@@ -279,7 +277,13 @@ static void append_condition_times(Out& json, const NodeTelemetry& t, uint64_t t
 // is the memory the node keeps back for itself (the control plane's store, API
 // server and controllers): the part of capacity that allocatable leaves out.
 template <typename Out>
-static void append_memory_annotations(Out& json, const NodeTelemetry& t) {
+static void append_resource_annotations(Out& json, const NodeTelemetry& t) {
+    char pins[models::PeripheralInventory::kEncodedBytes];
+    json += "\"";
+    json += models::kFreePeripherals;
+    json += "\":\"";
+    json.append(pins, t.peripherals.encode(pins));
+    json += "\",";
     json += "\"kube32.io/memory-free\":\"";
     append_bytes_quantity(json, t.memory_free_bytes);
     json += "\",\"kube32.io/heap-free\":\"";
@@ -348,7 +352,7 @@ void NodeStatusReporter::append_registration(Out& json, const NodeTelemetry& tel
     }
     json += control_plane_ ? "\"node-role.kubernetes.io/control-plane\":\"\"}" : "\"node-role.kubernetes.io/worker\":\"\"}";
     json += ",\"annotations\":{";
-    append_memory_annotations(json, telemetry);
+    append_resource_annotations(json, telemetry);
     for (const auto& kv : annotations_) {
         json += ",\"";
         json += kv.first;
@@ -417,7 +421,7 @@ bool NodeStatusReporter::write_registration_json(mem::FixedText& out, const Node
 template <typename Out>
 void NodeStatusReporter::append_heartbeat_patch(Out& json, const NodeTelemetry& telemetry, bool memory_pressure) const {
     json += "{\"metadata\":{\"annotations\":{";
-    append_memory_annotations(json, telemetry);
+    append_resource_annotations(json, telemetry);
     json += "}},\"status\":{";
     json += "\"conditions\":[";
     append_ready_condition(json, telemetry);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/kube_models.hpp"
+#include "models/peripherals.hpp"
 #include "mem/fixed_text.hpp"
 #include <atomic>
 #include <map>
@@ -38,6 +39,7 @@ struct NodeTelemetry {
     uint32_t allocatable_i2c_count{0};
     uint32_t total_uart_count{0};    // UART ports the board profile offers (UART1, UART2)
     uint32_t allocatable_uart_count{0};
+    models::PeripheralInventory peripherals;
     uint32_t total_adc_count{0};     // ADC1 channels whose pin is claimable
     uint32_t allocatable_adc_count{0};
     uint32_t total_rmt_tx_count{0};  // RMT (IR) TX channels with a pin to run on
@@ -88,9 +90,9 @@ struct NodeTelemetry {
 
 class NodeStatusReporter {
 public:
-    // Includes the worker's firmware capabilities and condition timestamps.
-    static constexpr size_t kRegistrationBufBytes = 2368;
-    static constexpr size_t kHeartbeatBufBytes = 1536;
+    // Includes the worker's peripheral masks, firmware and condition times.
+    static constexpr size_t kRegistrationBufBytes = 2496;
+    static constexpr size_t kHeartbeatBufBytes = 1664;
 
     explicit NodeStatusReporter(const std::string& node_name, const std::string& node_ip, bool control_plane = false);
     ~NodeStatusReporter() = default;
