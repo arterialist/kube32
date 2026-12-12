@@ -156,14 +156,20 @@ uint64_t parse_duration_ms(const std::string& text) {
 }
 
 std::string checkpoint_json(const std::string& ns, const std::string& name, const std::string& pod, const std::string& action,
-                            const std::string& target_node, const std::string& trigger) {
+                            const std::string& target_node, const std::string& trigger,
+                            const std::string& pod_uid, uint32_t grace) {
     // Names are DNS labels: nothing in them needs escaping
     const std::string now = now_rfc3339();
+    std::string source;
+    if (!pod_uid.empty()) {
+        const JsonValue id{JsonType::String, false, 0, pod_uid, {}, {}};
+        source = str_cat({R"(,"podUID":)", id.to_string(), R"(,"gracePeriodSeconds":)", std::to_string(grace)});
+    }
     return str_cat({R"({"apiVersion":"kube32.io/v1","kind":"Checkpoint","metadata":{"name":")", name, R"(","namespace":")", ns, R"(","uid":")",
                     generate_uid(), "\"", now.empty() ? "" : R"(,"creationTimestamp":")", now, now.empty() ? "" : "\"",
                     trigger.empty() ? "" : R"(,"labels":{"kube32.io/trigger":")", trigger, trigger.empty() ? "" : "\"}",
                     R"(},"spec":{"podName":")", pod, R"(","action":")", action, "\"", target_node.empty() ? "" : R"(,"target":{"nodeName":")",
-                    target_node, target_node.empty() ? "" : "\"}", R"(},"status":{"phase":"Pending"}})"});
+                    target_node, target_node.empty() ? "" : "\"}", source, R"(},"status":{"phase":"Pending"}})"});
 }
 
 } // namespace kube32::models

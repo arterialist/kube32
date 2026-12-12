@@ -627,11 +627,25 @@ void test_eviction_api() {
     c.put("/registry/pods/default/keep", pod_json("keep", "node-a", R"("kube32.io/migration":"Never")"));
     CHECK(c.call(api::HttpMethod::Post, "/api/v1/namespaces/default/pods/nope/eviction").status_code == 404);
     CHECK(c.call(api::HttpMethod::Get, "/api/v1/namespaces/default/pods/echo/eviction").status_code == 405);
+    const auto evict = [&](const std::string& name, const std::string& options) {
+        return c.call(api::HttpMethod::Post, "/api/v1/namespaces/default/pods/" + name + "/eviction",
+                      R"({"deleteOptions":)" + options + "}").status_code;
+    };
+    CHECK(evict("echo", R"({"dryRun":["All"]})") == 201);
+    CHECK(evict("drv", R"({"dryRun":["All"],"gracePeriodSeconds":0})") == 201);
+    CHECK(evict("drv", R"({"dryRun":"All"})") == 400);
+    CHECK(evict("drv", R"({"dryRun":["None"]})") == 400);
+    CHECK(evict("echo", R"({"gracePeriodSeconds":-1})") == 422);
+    CHECK(evict("echo", R"({"gracePeriodSeconds":0.5})") == 422);
+    CHECK(evict("echo", R"({"preconditions":{"uid":"other"}})") == 409);
+    CHECK(!c.pod("drv").get("metadata")->get("deletionTimestamp"));
+    CHECK(c.checkpoints().empty());
     // Movable: a Move, once
-    CHECK(c.call(api::HttpMethod::Post, "/api/v1/namespaces/default/pods/echo/eviction").status_code == 201);
+    CHECK(evict("echo", R"({"gracePeriodSeconds":7,"preconditions":{"uid":"uid-echo"}})") == 201);
     CHECK(c.call(api::HttpMethod::Post, "/api/v1/namespaces/default/pods/echo/eviction").status_code == 201);
     CHECK(c.checkpoints().size() == 1);
     CHECK(c.checkpoints()[0].get("spec")->get_string("action", "") == "Move");
+    CHECK(c.checkpoints()[0].get("spec")->get_string("podUID") == "uid-echo");
     // Not movable: deleted as DELETE does, with the Eviction's grace period
     CHECK(c.call(api::HttpMethod::Post, "/api/v1/namespaces/default/pods/drv/eviction").status_code == 201);
     CHECK(!c.pod("drv").get("metadata")->get_string("deletionTimestamp", "").empty());
@@ -647,7 +661,31 @@ void test_eviction_api() {
     g_node->checkpoint_status = 200;
     CHECK(c.checkpoints()[0].get("status")->get_string("phase", "") == "Failed");
     CHECK(!c.pod("echo").get("metadata")->get_string("deletionTimestamp", "").empty());
+    CHECK(c.pod("echo").get("metadata")->get_int("deletionGracePeriodSeconds") == 7);
     std::cout << "[PASS] Eviction API: a Move for a movable pod, a deletion otherwise, a refused move evicts" << std::endl;
+}
+
+void test_eviction_replacement() {
+    Cluster c({node_json("node-a"), node_json("node-b")});
+    const std::string path = "/api/v1/namespaces/default/pods/echo/eviction";
+    c.put("/registry/pods/default/echo", pod_json("echo", "node-a"));
+    CHECK(c.call(api::HttpMethod::Post, path).status_code == 201);
+    // The first five characters of the UID are deliberately identical.
+    JsonValue successor = c.pod("echo");
+    successor.get_mut("metadata")->set("uid", parse(R"("uid-echo-2")"));
+    c.put("/registry/pods/default/echo", successor.to_string());
+    c.pass();
+    CHECK(c.checkpoints()[0].get("status")->get_string("phase") == "Failed");
+    CHECK(g_node->take().empty());
+    CHECK(c.pod("echo").get("metadata")->get_string("uid") == "uid-echo-2");
+    CHECK(!c.pod("echo").get("metadata")->get("deletionTimestamp"));
+    CHECK(c.call(api::HttpMethod::Post, path, R"({"deleteOptions":{"gracePeriodSeconds":0}})").status_code == 201);
+    CHECK(c.checkpoints().size() == 2);
+    g_node->checkpoint_status = 409;
+    c.pass();
+    g_node->checkpoint_status = 200;
+    CHECK(c.pod("echo").is_null());
+    std::cout << "[PASS] A queued eviction cannot act on a same-name replacement" << std::endl;
 }
 
 void test_retention() {
@@ -959,6 +997,7 @@ int main() {
     test_copy_restore_failure_starts_afresh();
     test_interrupted_saving();
     test_eviction_api();
+    test_eviction_replacement();
     test_retention();
     test_periodic();
     test_restore_after_node_loss();

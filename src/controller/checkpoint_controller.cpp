@@ -183,6 +183,12 @@ struct CheckpointController::Ckpt {
     uint64_t version{0};
     JsonValue doc;
     bool active() const { return phase.empty() || phase == "Pending" || phase == "Saving" || phase == "Moving" || phase == "Copying"; }
+    bool matches_source(const JsonValue& source) const {
+        const auto& expected = field(doc, "spec", "podUID");
+        // An old eviction without an identity cannot safely evict by name.
+        if (expected.empty()) return trigger != "eviction";
+        return expected == field(source, "metadata", "uid");
+    }
     // Pod `name` takes part: the pod saved, or the pod a Copy restores into
     bool involves(const std::string& name) const { return pod == name || (action == "Copy" && target_pod == name); }
 };
@@ -383,7 +389,7 @@ void CheckpointController::reconcile(uint64_t now) {
         // Only an earlier run leaves one: a pass ends each snapshot it starts
         if (ck.phase != "Saving") continue;
         const JsonValue* pod = pods.get(kPodPrefix + ck.ns + "/" + ck.pod);
-        if (ck.action == "Move" && pod) thaw(node(nodes, ck.node), ck.ns, ck.pod, container_of(ck, *pod));
+        if (ck.action == "Move" && pod && ck.matches_source(*pod)) thaw(node(nodes, ck.node), ck.ns, ck.pod, container_of(ck, *pod));
         fail(ck, "interrupted: the control plane restarted while the snapshot was taken");
     }
     finish_restores(pods, nodes, cks);
@@ -440,24 +446,31 @@ void CheckpointController::fail(Ckpt& ck, const std::string& message, const std:
 }
 
 void CheckpointController::give_up(Ckpt& ck, const std::string& message, const std::vector<std::string>& blockers) {
-    fail(ck, message, blockers);
-    if (ck.trigger != "eviction") return;
-    // A move the eviction API asked for that cannot happen is an eviction:
-    // deleted as DELETE does it, graceful when a kubelet runs the pod
-    const std::string key = kPodPrefix + ck.ns + "/" + ck.pod;
-    std::string json, err;
-    JsonValue doc;
-    if (!store_.get(key, json).ok() || !models::parse_json(json, doc, err) || !doc.is_object()) return;
-    JsonValue& meta = child(doc, "metadata");
-    const std::string now = models::now_rfc3339();
-    if (!meta.get_string("deletionTimestamp", "").empty()) return;
-    if (field(doc, "spec", "nodeName").empty() || now.empty()) {
-        store_.remove(key);
-        return;
+    // Keep the move active until the original Pod is terminating. Neither
+    // a stale queued move nor a late snapshot failure may delete a successor.
+    if (ck.trigger == "eviction") {
+        const std::string key = kPodPrefix + ck.ns + "/" + ck.pod;
+        const auto grace = ck.doc.get("spec")->get_int("gracePeriodSeconds", 30);
+        const std::string now = models::now_rfc3339();
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::string json, err;
+            uint64_t version = 0;
+            JsonValue doc;
+            if (!store_.get_extended(key, json, &version).ok() || !models::parse_json(json, doc, err) || !ck.matches_source(doc)) break;
+            JsonValue& meta = child(doc, "metadata");
+            if (!meta.get_string("deletionTimestamp").empty()) break;
+            storage::Status result;
+            if (grace == 0 || field(doc, "spec", "nodeName").empty() || now.empty()) {
+                result = store_.remove(key, version);
+            } else {
+                set_str(meta, "deletionTimestamp", now);
+                meta.set("deletionGracePeriodSeconds", JsonValue{models::JsonType::Number, false, static_cast<double>(grace), "", {}, {}});
+                result = store_.put_extended(key, doc.to_string(), true, true, version);
+            }
+            if (result.code != storage::StatusCode::VersionConflict) break;
+        }
     }
-    set_str(meta, "deletionTimestamp", now);
-    meta.set("deletionGracePeriodSeconds", JsonValue{models::JsonType::Number, false, 30, "", {}, {}});
-    store_.put(key, doc.to_string(), true);
+    fail(ck, message, blockers);
 }
 
 void CheckpointController::begin(Ckpt& ck, Pods& pods, const std::vector<Node>& nodes, uint64_t now) {
@@ -466,6 +479,7 @@ void CheckpointController::begin(Ckpt& ck, Pods& pods, const std::vector<Node>& 
     if (ck.action != "Save" && !move && !copy) return give_up(ck, "spec.action must be Save, Move or Copy");
     const JsonValue* pod = pods.get(pod_key);
     if (!pod) return give_up(ck, str_cat({"pod ", ck.pod, " not found"}));
+    if (!ck.matches_source(*pod)) return fail(ck, "the source Pod UID changed before the move");
     const std::string& source = field(*pod, "spec", "nodeName");
     const std::string& phase = field(*pod, "status", "phase");
     const std::string uid = field(*pod, "metadata", "uid");

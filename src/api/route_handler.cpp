@@ -1069,9 +1069,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
     // them as protobuf on every view and does not retry, and the answer does
     // not depend on the body (always allowed).
     bool protobuf_body = !req.body.empty() && req.content_type.rfind("application/vnd.kubernetes.protobuf", 0) == 0;
-    // An Eviction's body adds nothing to the path but a grace period
-    bool body_free_review = (match.category == RouteCategory::SelfSubjectAccessReviews || match.category == RouteCategory::SelfSubjectRulesReviews ||
-                             match.category == RouteCategory::PodEviction);
+    bool body_free_review = (match.category == RouteCategory::SelfSubjectAccessReviews || match.category == RouteCategory::SelfSubjectRulesReviews);
     if (protobuf_body && !body_free_review) {
         std::string json, why;
         protobuf_body_to_json(req.body, json, why);
@@ -3707,11 +3705,6 @@ void build_service_endpoints(const models::JsonValue& svc, const std::vector<End
 
 } // namespace
 
-// policy/v1 Eviction (kubectl drain). A running pod that can move, by its
-// spec and its kube32.io/migration policy, gets a Move Checkpoint
-// (docs/migration.md): the Checkpoint controller takes it to another node,
-// where it has a new uid, which is what kubectl drain waits for. Any other
-// pod is deleted as DELETE deletes it, with the Eviction's grace period.
 // A use of a Device: its driver runs (OnDemand activation) until
 // spec.idleSeconds pass without another. Nothing is stored: the Device
 // controller keeps the time of the last use.
@@ -3728,6 +3721,9 @@ HttpResponse RouteHandler::handle_device_activate(const HttpRequest& req, const 
     return make_status(200, "Success", models::str_cat({"devices.kube32.io \"", name, "\" in use"}), name, "devices");
 }
 
+// kubectl drain waits for the UID to go away. For a movable Pod the
+// Checkpoint controller replaces it on the target board. Otherwise delete
+// it as DELETE does, with the Eviction's grace period.
 HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const RouteMatch& match) {
     const std::string ns = match.namespace_name.empty() ? "default" : std::string(match.namespace_name);
     const std::string name(match.resource_name);
@@ -3739,31 +3735,65 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
         return make_status(404, "NotFound", models::str_cat({"pods \"", name, "\" not found"}), name, "pods");
     }
     models::JsonValue pod;
-    models::parse_json(json, pod, err);
+    if (!models::parse_json(json, pod, err) || !pod.get("metadata"))
+        return make_status(500, "InternalError", "Cannot parse stored Pod");
     const models::JsonValue* meta = pod.get("metadata");
+    const std::string uid = meta->get_string("uid");
     models::JsonValue eviction;
     if (!req.body.empty() && (!models::parse_json(req.body, eviction, err) || !eviction.is_object()))
         return make_status(400, "BadRequest", "Expected an Eviction object");
+    const auto* target = eviction.get("metadata");
+    if (eviction.get_string("kind", "Eviction") != "Eviction" || eviction.get_string("apiVersion", "policy/v1") != "policy/v1" ||
+        (target && (target->get_string("name", name) != name || target->get_string("namespace", ns) != ns)))
+        return make_status(400, "BadRequest", "Expected a policy/v1 Eviction for the Pod in the request URL");
     const auto* opts = eviction.get("deleteOptions");
+    if (opts && !opts->is_null() && !opts->is_object()) return make_status(400, "BadRequest", "Expected a DeleteOptions object");
+    if (const auto* dry = opts ? opts->get("dryRun") : nullptr; dry && !dry->is_null()) {
+        if (!dry->is_array()) return make_status(400, "BadRequest", "deleteOptions.dryRun must be an array");
+        for (const auto& value : dry->arr_val) {
+            if (!value.is_string() || value.str_val != "All")
+                return make_status(400, "BadRequest", "deleteOptions.dryRun supports only All");
+            t_request->dry_run = true;
+        }
+    }
+    uint32_t grace = 30;
+    if (const auto* g = opts ? opts->get("gracePeriodSeconds") : nullptr; g && !g->is_null()) {
+        if (!g->is_number() || !(g->num_val >= 0 && g->num_val <= UINT32_MAX) || static_cast<uint32_t>(g->num_val) != g->num_val)
+            return make_status(422, "Invalid", "deleteOptions.gracePeriodSeconds must be a non-negative integer in range");
+        grace = static_cast<uint32_t>(g->num_val);
+    }
     const auto* preconditions = opts ? opts->get("preconditions") : nullptr;
-    if (!identity_matches(preconditions, meta ? meta->get_string("uid") : "", version))
+    if (!identity_matches(preconditions, uid, version))
         return store_failure(storage::Status::VersionConflict(), "pods", name);
     const models::JsonValue* st = pod.get("status");
     const models::JsonValue* spec = pod.get("spec");
-    if (meta && st && spec && !spec->get_string("nodeName", "").empty() && st->get_string("phase", "") == "Running" &&
+    if (!uid.empty() && st && spec && !spec->get_string("nodeName", "").empty() && st->get_string("phase", "") == "Running" &&
         meta->get_string("deletionTimestamp", "").empty() && runtime::static_migration_blockers(json).empty()) {
-        // One Move per pod object, named after its uid: evicting it again finds the Move
-        std::string id;
-        for (char c : meta->get_string("uid", "")) {
-            if (std::isalnum(static_cast<unsigned char>(c)) && id.size() < 5) id += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string id = osal::Sha256::hex(osal::Sha256::of(uid.data(), uid.size())).substr(0, 20);
+        const std::string ck = name.substr(0, 42) + "-" + id;
+        const std::string ck_key = models::str_cat({models::kCheckpointPrefix, ns, "/", ck});
+        const std::string move = models::checkpoint_json(ns, ck, name, "Move", "", "eviction", uid, grace);
+        auto ps = store_.put(ck_key, move, false);
+        if (ps.code == storage::StatusCode::AlreadyExists) {
+            std::string existing;
+            models::JsonValue doc;
+            uint64_t rv = 0;
+            if (store_.get_extended(ck_key, existing, &rv).ok() && models::parse_json(existing, doc, err)) {
+                const auto* source = doc.get("spec");
+                const auto* status = doc.get("status");
+                const auto* m = doc.get("metadata");
+                const auto* labels = m ? m->get("labels") : nullptr;
+                if (source && status && labels && labels->get_string(models::kLabelTrigger) == "eviction" &&
+                    source->get_string("action") == "Move" && source->get_string("podName") == name && source->get_string("podUID") == uid) {
+                    const auto phase = status->get_string("phase");
+                    if (phase == "Pending" || phase == "Saving" || phase == "Moving") ps = storage::Status::Ok();
+                    else if (phase == "Failed") ps = store_.put_extended(ck_key, move, true, true, rv);
+                }
+            }
         }
-        const std::string ck = models::str_cat({name, "-", id});
-        const storage::Status ps = dry_run() ? storage::Status::Ok()
-            : store_.put(models::str_cat({models::kCheckpointPrefix, ns, "/", ck}), models::checkpoint_json(ns, ck, name, "Move", "", "eviction"), false);
-        if (!ps.ok() && ps.code != storage::StatusCode::AlreadyExists) return store_failure(ps, "checkpoints", ck);
+        if (!ps.ok()) return store_failure(ps, "checkpoints", ck);
         return make_status(201, "", models::str_cat({"pods \"", name, "\" moves to another node"}));
     }
-    const uint64_t grace = opts && opts->get("gracePeriodSeconds") ? static_cast<uint64_t>(opts->get_int("gracePeriodSeconds", 30)) : 30;
     HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace, preconditions);
     return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }

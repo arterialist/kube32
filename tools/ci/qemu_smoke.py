@@ -197,6 +197,16 @@ def exercise(control, worker, cp):
             print(name, "served", path, flush=True)
         previous = name
 
+    # A server-side drain preview must leave the Pod and its state alone.
+    path = f"{PODS}/{previous}"
+    uid = request(path)["metadata"]["uid"]
+    request(path + "/eviction", "POST", {
+        "kind": "Eviction", "apiVersion": "policy/v1", "metadata": {"name": previous},
+        "deleteOptions": {"gracePeriodSeconds": 0, "dryRun": ["All"], "preconditions": {"uid": uid}},
+    })
+    if request("/apis/kube32.io/v1/namespaces/default/checkpoints")["items"] or request(path)["metadata"]["uid"] != uid:
+        raise RuntimeError("The drain preview changed the workload")
+
     # A NoSchedule toleration cannot keep a Pod on a NoExecute node.
     request(worker_path, "PATCH", {"spec": {"taints": [dict(taint, effect="NoExecute")]}})
 

@@ -40,9 +40,11 @@ MigrationPolicy migration_policy(const JsonValue& pod);
 uint64_t parse_duration_ms(const std::string& text);
 
 // A Checkpoint object, phase Pending. `action` is "Save" or "Move";
-// `target_node` and `trigger` may be empty.
+// `target_node` and `trigger` may be empty. An eviction names the exact
+// source Pod and the grace period to use if the move cannot start.
 std::string checkpoint_json(const std::string& ns, const std::string& name, const std::string& pod, const std::string& action,
-                            const std::string& target_node, const std::string& trigger);
+                            const std::string& target_node, const std::string& trigger,
+                            const std::string& pod_uid = {}, uint32_t grace = 30);
 
 // Hardware-following pods (docs/migration.md#hardware-following-pods).
 // The on-board devices such a pod takes from node to node, as the

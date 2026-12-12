@@ -67,7 +67,8 @@ Discovery endpoints accept `GET` and `HEAD`.
 
 - A running pod that can move gets a `Move` Checkpoint with the label `kube32.io/trigger: eviction`. The Checkpoint controller moves the pod to another node. The replacement keeps the pod's name and has a new uid. A second eviction of the same pod finds the move under way and answers `201` again.
 - A pod that cannot move is deleted as `DELETE` deletes it, with `deleteOptions.gracePeriodSeconds` when the body gives one. A pod cannot move when its spec holds a blocker, when its policy is `Never`, or when it is not running.
-- When a move the eviction asked for fails before the replacement, the pod is deleted.
+- A queued move records the source Pod UID and grace period. If the move fails before replacement, the controller uses that grace period to delete the original Pod. A different Pod that reused its name is left alone.
+- Set `deleteOptions.preconditions.uid` or `resourceVersion` to reject changes to the target with HTTP 409. Both JSON and protobuf evictions support `deleteOptions.dryRun: ["All"]` and `?dryRun=All`. A preview creates no Checkpoint and deletes no Pod.
 - `404` for an unknown pod. There are no PodDisruptionBudgets, so the answer is never `429`.
 
 See [Pod migration](migration.md#drain-and-evictions).

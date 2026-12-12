@@ -169,8 +169,14 @@ int main() {
                     "ports":[{"name":"web","containerPort":8080}],
                     "resources":{"limits":{"cpu":"100m"},"requests":{"memory":"16Mi"}}}]}}}})");
 
+    const std::string opts = pbv(1, 0) + pb(2, pb(1, "abc") + pb(2, "27")) + pb(5, "All");
+    expect(envelope("policy/v1", "Eviction", pb(1, pb(1, "echo")) + pb(2, opts)),
+           R"({"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"echo"},
+               "deleteOptions":{"gracePeriodSeconds":0,"preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]}})");
     // Other kinds and malformed bodies are refused without a crash
     std::string out, why;
+    for (const auto& bad : {pbv(2, 0), pb(2, pbv(5, 0)), pb(2, pb(2, pbv(1, 0))), pb(2, opts) + pb(2, "")})
+        assert(!api::protobuf_body_to_json(envelope("policy/v1", "Eviction", bad), out, why));
     assert(!api::protobuf_body_to_json(envelope("apps/v1", "StatefulSet", ""), out, why));
     assert(why.find("apps/v1 StatefulSet in protobuf is not supported") != std::string::npos);
     std::string full(kDeployment, sizeof kDeployment - 1);

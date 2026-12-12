@@ -20,6 +20,7 @@ struct Reader {
     const uint8_t* p;
     const uint8_t* end;
     bool ok{true};
+    uint8_t wire{0};
 
     bool more() const { return ok && p < end; }
     uint64_t varint() {
@@ -41,7 +42,8 @@ struct Reader {
         uint64_t key = varint();
         if (!ok) return false;
         number = static_cast<uint32_t>(key >> 3);
-        switch (key & 7) {
+        wire = key & 7;
+        switch (wire) {
             case 0: value = varint(); out = {}; break;
             case 1: if (end - p < 8) { ok = false; break; } p += 8; break;
             case 5: if (end - p < 4) { ok = false; break; } p += 4; break;
@@ -207,6 +209,37 @@ bool append_string(std::string_view s, const char* name, models::JsonValue& out)
     }
     arr->arr_val.push_back(jstring(s));
     return true;
+}
+
+// A typed drain can carry a zero grace period, preconditions, or a server
+// dry run. Never discard those fields on a malformed request.
+bool delete_options(std::string_view in, models::JsonValue& out) {
+    out = jobject();
+    Reader r = reader(in);
+    uint32_t n;
+    uint64_t v;
+    std::string_view s;
+    while (r.more() && r.field(n, s, v)) {
+        if (n == 1) {
+            if (r.wire != 0) return false;
+            out.set("gracePeriodSeconds", jnumber(as_int(v)));
+        } else if (n == 2) {
+            if (r.wire != 2 || out.get("preconditions")) return false;
+            Reader p = reader(s);
+            models::JsonValue conditions = jobject();
+            while (p.more() && p.field(n, s, v)) {
+                if (n != 1 && n != 2) continue;
+                if (p.wire != 2) return false;
+                conditions.set(n == 1 ? "uid" : "resourceVersion", jstring(s));
+            }
+            if (!p.ok) return false;
+            out.set("preconditions", std::move(conditions));
+        } else if (n == 5) {
+            if (r.wire != 2) return false;
+            append_string(s, "dryRun", out);
+        }
+    }
+    return r.ok;
 }
 
 // map<string, string> field `n` of a message: merged into out[name]
@@ -479,8 +512,13 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
     }
     const bool core = (api_version == "v1" && (kind == "ConfigMap" || kind == "Secret" || kind == "Namespace" || kind == "Service"));
     const bool workload = (api_version == "apps/v1" && kind == "Deployment") || (api_version == "batch/v1" && kind == "Job");
-    if (!core && !workload) {
-        out_error = api_version + " " + kind + " in protobuf is not supported (ConfigMap, Secret, Namespace, Service, Deployment and Job are), send application/json";
+    const bool eviction = api_version == "policy/v1" && kind == "Eviction";
+    if (!core && !workload && !eviction) {
+        out_error = api_version + " " + kind + " in protobuf is not supported (ConfigMap, Secret, Namespace, Service, Deployment, Job and Eviction are), send application/json";
+        return false;
+    }
+    if (eviction && !raw.data()) {
+        out_error = "missing protobuf Eviction";
         return false;
     }
 
@@ -495,6 +533,14 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
             models::JsonValue meta;
             if (!object_meta(s, meta)) { r.ok = false; break; }
             obj.set("metadata", std::move(meta));
+            continue;
+        }
+        if (eviction) {
+            if (n == 2) {
+                models::JsonValue opts;
+                if (r.wire != 2 || obj.get("deleteOptions") || !delete_options(s, opts)) { r.ok = false; break; }
+                obj.set("deleteOptions", std::move(opts));
+            }
             continue;
         }
         if (workload || kind == "Service") {   // metadata = 1, spec = 2

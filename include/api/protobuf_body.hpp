@@ -6,7 +6,7 @@
 // secret`, `create namespace`, `create deployment`, `create job` and `create
 // service` send them and do not fall back to JSON.
 // Supported kinds: v1 ConfigMap, Secret, Namespace and Service, apps/v1
-// Deployment and batch/v1 Job.
+// Deployment, batch/v1 Job and policy/v1 Eviction.
 
 #include <string>
 #include <string_view>

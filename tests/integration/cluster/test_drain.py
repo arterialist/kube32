@@ -136,6 +136,13 @@ class TestDrain(BaseTestCase):
             self.assertEqual(self._count(web_name, src), n)
         self.assertEqual(self._count("solo", src), 1)
 
+        r = self._kubectl("drain", src, "--ignore-daemonsets", "--force", "--dry-run=server", "--timeout=20s")
+        self.assertEqual(r.returncode, 0, f"drain preview: {r.stdout}{r.stderr}")
+        self.assertFalse(self._unschedulable(src))
+        self.assertFalse(self.api.get("/apis/kube32.io/v1/namespaces/default/checkpoints").json().get("items"))
+        for name in (web_name, "solo", "keep"):
+            self.assertNotIn("deletionTimestamp", self._pod(name)["metadata"])
+
         t0 = time.time()
         r = self._kubectl("drain", src, "--ignore-daemonsets", "--force", "--timeout=120s")
         self.assertEqual(r.returncode, 0, f"kubectl drain {src}: {r.stdout}{r.stderr}")
