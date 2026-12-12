@@ -21,6 +21,7 @@ public:
     std::string last_node_patch;
     std::vector<std::pair<KubePod, std::string>> mock_pods;
     std::string last_pod_status_patch;
+    std::string finalized_uid;
     int register_count{0};
 
     bool register_node(std::string_view node_json, bool& out_conflict) override {
@@ -54,6 +55,11 @@ public:
         (void)ns;
         (void)name;
         last_pod_status_patch = status_patch_json;
+        return true;
+    }
+
+    bool delete_pod(const std::string&, const std::string&, const std::string& uid) override {
+        finalized_uid = uid;
         return true;
     }
 
@@ -306,6 +312,7 @@ void test_kubelet_recreated_pod_replaces_old() {
     kubelet.sync_assigned_pods();
     LocalPodRecord rec;
     assert(kubelet.get_pod_record("default/sensor-app", rec) && rec.uid == "uid-old" && rec.execution_phase == PodExecutionPhase::Running);
+    assert(client_ref->last_pod_status_patch.find(R"("uid":"uid-old")") != std::string::npos);
 
     client_ref->mock_pods.clear();
     client_ref->mock_pods.emplace_back(parse_pod_manifest(manifest("uid-new")), manifest("uid-new"));
@@ -314,6 +321,11 @@ void test_kubelet_recreated_pod_replaces_old() {
     assert(kubelet.get_pod_record("default/sensor-app", rec) && rec.uid == "uid-new" && rec.execution_phase == PodExecutionPhase::Running);
     assert(rec.restart_count == 0);
     assert(client_ref->last_pod_status_patch.find("\"phase\":\"Running\"") != std::string::npos);
+    assert(client_ref->last_pod_status_patch.find(R"("uid":"uid-new")") != std::string::npos);
+    client_ref->mock_pods.front().first.deletion_timestamp = "2026-10-05T09:12:50Z";
+    kubelet.sync_assigned_pods();
+    assert(client_ref->finalized_uid == "uid-new");
+    assert(!kubelet.get_pod_record("default/sensor-app", rec));
     std::cout << "[PASS] test_kubelet_recreated_pod_replaces_old" << std::endl;
 }
 

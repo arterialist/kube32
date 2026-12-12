@@ -1025,6 +1025,9 @@ bool HttpKubeClient::get_image(const std::string& sha256, runtime::ModuleBytes& 
 bool HttpKubeClient::patch_pod_status(const std::string& ns, const std::string& name, const std::string& status_patch_json) {
     PathBuf path;
     path.add("/api/v1/namespaces/").add(ns).add("/pods/").add(name).add("/status");
+    // A migrated Pod keeps its UID. Discard reports from the old worker
+    // once the checkpoint controller hands it to the next one.
+    if (!node_filter_.empty()) path.add("?nodeName=").add(node_filter_);
     const int status = exchange("PATCH", path.view(), status_patch_json);
     if (status == 200) {
         return true;
@@ -1069,10 +1072,15 @@ int HttpKubeClient::get(const std::string& path, std::string& out_body) {
     return status;
 }
 
-bool HttpKubeClient::delete_pod(const std::string& ns, const std::string& name) {
+bool HttpKubeClient::delete_pod(const std::string& ns, const std::string& name, const std::string& uid) {
     PathBuf path;
     path.add("/api/v1/namespaces/").add(ns).add("/pods/").add(name).add("?gracePeriodSeconds=0");
-    const int status = exchange("DELETE", path.view(), std::string_view());
+    std::string body;
+    if (!uid.empty()) {
+        const models::JsonValue id{models::JsonType::String, false, 0, uid, {}, {}};
+        body = "{\"preconditions\":{\"uid\":" + id.to_string() + "}}";
+    }
+    const int status = exchange("DELETE", path.view(), body);
     return status == 200 || status == 404;
 }
 

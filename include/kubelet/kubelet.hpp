@@ -183,6 +183,7 @@ public:
     // its Pod's annotation kube32.io/needs; one that fails is tried again
     // a second later
     void record_pod_needs();
+    bool patch_status(const std::string& ns, const std::string& name, const std::string& uid, std::string patch);
     void handle_pod_completion(LocalPodRecord& rec, const runtime::ContainerStatus& cs);
 
     // Query local state

@@ -404,6 +404,13 @@ void Kubelet::patch_node_annotations() {
     found_annotations_ = std::move(found);
 }
 
+bool Kubelet::patch_status(const std::string& ns, const std::string& name, const std::string& uid, std::string patch) {
+    // All status reports here start with {"status":...}. An old report
+    // must never mark a new Pod with the same name Ready or Failed.
+    if (!uid.empty()) patch.insert(1, "\"metadata\":{\"uid\":\"" + json_escape(uid) + "\"},");
+    return api_client_->patch_pod_status(ns, name, patch);
+}
+
 void Kubelet::record_pod_needs() {
     runtime::AppPodHost& host = runtime::AppPodHost::instance();
     std::string key;
@@ -412,9 +419,16 @@ void Kubelet::record_pod_needs() {
     for (int n = 0; n < 8 && host.unrecorded_need(key, devices); ++n) {
         const size_t slash = key.find('/');
         const std::string text = models::devices_text(devices);
+        std::string uid;
+        {
+            osal::LockGuard guard(state_mutex_);
+            auto it = active_pods_.find(key);
+            if (it != active_pods_.end()) uid = it->second.uid;
+        }
+        const std::string identity = uid.empty() ? "" : "\"uid\":\"" + json_escape(uid) + "\",";
         if (slash == std::string::npos ||
             !api_client_->patch_pod_status(key.substr(0, slash), key.substr(slash + 1),
-                                           "{\"metadata\":{\"annotations\":{\"kube32.io/needs\":\"" + text + "\"}}}")) {
+                                           "{\"metadata\":{" + identity + "\"annotations\":{\"kube32.io/needs\":\"" + text + "\"}}}")) {
             need_retry_ms_ = osal::System::get_uptime_ms() + 1000;
             return;
         }
@@ -716,7 +730,8 @@ void Kubelet::sync_assigned_pods() {
     };
     std::vector<PodStart> starts;
     bool deferred_start = false;
-    std::vector<std::pair<std::string, std::string>> terminating;   // (ns, name), deletionTimestamp set
+    struct Terminating { std::string ns, name, uid; };
+    std::vector<Terminating> terminating;
     char key_buf[320];
     net::NodeNetworkPolicies* policies = config_.network_policies.get();
     const bool listed = api_client_->for_each_node_pod([&](const PodListEntry& e) {
@@ -731,7 +746,7 @@ void Kubelet::sync_assigned_pods() {
         // Pods carrying a deletionTimestamp are to be stopped and then
         // finalized by us
         if (e.deleting) {
-            terminating.emplace_back(std::string(e.namespace_name), std::string(e.name));
+            terminating.push_back({std::string(e.namespace_name), std::string(e.name), std::string(e.uid)});
             return;
         }
         bool start = false;
@@ -798,9 +813,9 @@ void Kubelet::sync_assigned_pods() {
 
     // 0. Graceful deletions: stop the container, flush its log, then finalize
     for (const auto& tp : terminating) {
-        std::string key = tp.first + "/" + tp.second;
+        std::string key = tp.ns + "/" + tp.name;
         if (active_pods_.find(key) != active_pods_.end()) terminate_pod(key);
-        api_client_->delete_pod(tp.first, tp.second);
+        api_client_->delete_pod(tp.ns, tp.name, tp.uid);
     }
 
     // 1. Additions, and restarts of containers whose back-off has passed
@@ -867,7 +882,7 @@ void Kubelet::reject_out_of_pods(const models::KubePod& pod) {
                              std::to_string(admitted_pods()) + ", capacity: " + std::to_string(config_.max_pods);
     active_pods_[pod.namespace_name + "/" + pod.name] = rec;
     std::cout << "[KUBELET] " << rec.namespace_name << "/" << rec.name << ": " << rec.last_error_message << std::endl;
-    api_client_->patch_pod_status(pod.namespace_name, pod.name,
+    patch_status(pod.namespace_name, pod.name, pod.uid,
                                   "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfpods\",\"message\":\"" + json_escape(rec.last_error_message) +
                                   "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}");
     record_pod_event(rec, "OutOfpods", rec.last_error_message, true);
@@ -978,7 +993,7 @@ bool Kubelet::wait_for(const std::string& pod_key, LocalPodRecord& rec, PodExecu
                                "\",\"ready\":false,\"started\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + json_escape(message) + "\"}}" +
                                last_state_json(rec) + "}]}}";
-    api_client_->patch_pod_status(rec.namespace_name, rec.name, status_patch);
+    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
     record_pod_event(rec, reason, message, true);
     return false;
 }
@@ -1118,7 +1133,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
             active_pods_[pod_key] = rec;
             std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"OutOfmemory\",\"message\":\"" + json_escape(why) + "\"," +
                                        "\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"PodFailed\"}]}}";
-            api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+            patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
             record_pod_event(rec, "OutOfmemory", why, true);
             return false;
         }
@@ -1166,7 +1181,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "}]";
         status_patch += "}}";
 
-        api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: capability admission rejected: " + firewall_err, true);
         return false;
     }
@@ -1187,7 +1202,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"CapabilityAdmissionFailed\",\"message\":\"" + json_escape(why) +
                                    "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                    "\"state\":{\"terminated\":{\"exitCode\":1,\"reason\":\"CapabilityAdmissionFailed\"}}}]}}";
-        api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
         record_pod_event(rec, "Failed", "Error: " + why, true);
         return false;
     }
@@ -1229,7 +1244,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                                        "\",\"ready\":false,\"started\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                        "\"state\":{\"waiting\":{\"reason\":\"CreateContainerConfigError\",\"message\":\"" + json_escape(env_err) + "\"}}" +
                                        last_state_json(rec) + "}]}}";
-            api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+            patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
             record_pod_event(rec, "Failed", "Error: " + env_err, true);
             return false;
         }
@@ -1286,7 +1301,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
                 std::string status_patch = "{\"status\":{\"phase\":\"Failed\",\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) +
                                            "\",\"containerStatuses\":[{\"name\":\"" + pod.name + "\",\"image\":\"" + pod.image + "\",\"ready\":false,\"restartCount\":" + std::to_string(rec.restart_count) + ","
                                            "\"state\":{\"waiting\":{\"reason\":\"ErrImagePull\",\"message\":\"" + json_escape(why) + "\"}}}]}}";
-                api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+                patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
                 return false;
             }();
         }
@@ -1371,7 +1386,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         status_patch += "\"state\":{\"waiting\":{\"reason\":\"" + reason + "\",\"message\":\"" + message + "\"}}";
         status_patch += "}]";
         status_patch += "}}";
-        api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+        patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
         (void)exit_code;
         return false;
     };
@@ -1549,7 +1564,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     status_patch += "}]";
     status_patch += "}}";
 
-    const bool patched = api_client_->patch_pod_status(pod.namespace_name, pod.name, status_patch);
+    const bool patched = patch_status(pod.namespace_name, pod.name, pod.uid, std::move(status_patch));
     if (auto it = active_pods_.find(pod_key); it != active_pods_.end()) {
         it->second.running_status_synced = patched;
     }
@@ -1603,7 +1618,7 @@ void Kubelet::handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerSt
     status_patch += "}]";
     status_patch += "}}";
 
-    api_client_->patch_pod_status(rec.namespace_name, rec.name, status_patch);
+    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
     record_pod_event(rec, "Failed", "Container " + (rec.container_name.empty() ? rec.name : rec.container_name) +
                                     " terminated: " + reason + " (exit code " + std::to_string(exit_code) + "): " + rec.last_error_message, true);
 }
@@ -1632,7 +1647,7 @@ void Kubelet::handle_pod_completion(LocalPodRecord& rec, const runtime::Containe
     status_patch += "\"restartCount\":" + std::to_string(rec.restart_count) + ",";
     status_patch += "\"state\":{\"terminated\":{\"exitCode\":0,\"reason\":\"Completed\"" +
                     (now.empty() ? std::string() : ",\"finishedAt\":\"" + now + "\"") + "}}}]}}";
-    api_client_->patch_pod_status(rec.namespace_name, rec.name, status_patch);
+    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
     (void)cs;
     record_pod_event(rec, "Completed", "Container " + cname + " exited with code 0", false);
 }
@@ -1693,7 +1708,7 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
     status_patch += "\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"" + json_escape(backoff) + "\"}}";
     status_patch += last_state_json(rec);
     status_patch += "}]}}";
-    api_client_->patch_pod_status(rec.namespace_name, rec.name, status_patch);
+    patch_status(rec.namespace_name, rec.name, rec.uid, std::move(status_patch));
     std::cout << "[KUBELET] " << pod_key << ": container " << cname << " exited (" << reason << ", exit code " << exit_code
               << "), restartPolicy " << rec.restart_policy << ": restarting in " << delay / 1000 << " s" << std::endl;
     record_pod_event(rec, "BackOff", "Back-off restarting failed container " + cname + " in pod " + rec.name + "_" +
@@ -1751,7 +1766,7 @@ void Kubelet::monitor_and_report_pod_statuses() {
                 patch += last_state_json(rec);
                 patch += "}]";
                 patch += "}}";
-                if (api_client_->patch_pod_status(rec.namespace_name, rec.name, patch)) {
+                if (patch_status(rec.namespace_name, rec.name, rec.uid, std::move(patch))) {
                     rec.running_status_synced = true;
                     rec.frozen = frozen;
                 }
@@ -1763,7 +1778,7 @@ void Kubelet::monitor_and_report_pod_statuses() {
                 snprintf(patch, sizeof(patch), "{\"status\":{\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},"
                          "{\"type\":\"Initialized\",\"status\":\"True\"},{\"type\":\"ContainersReady\",\"status\":\"%s\"},"
                          "{\"type\":\"Ready\",\"status\":\"%s\"}]}}", st, st);
-                if (api_client_->patch_pod_status(rec.namespace_name, rec.name, patch)) rec.frozen = frozen;
+                if (patch_status(rec.namespace_name, rec.name, rec.uid, patch)) rec.frozen = frozen;
             }
         }
         ship_pod_logs_locked(pod_key, rec);

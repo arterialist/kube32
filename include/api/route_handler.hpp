@@ -212,7 +212,7 @@ private:
     HttpResponse handle_pod_eviction(const HttpRequest& req, const RouteMatch& match);
     HttpResponse handle_device_activate(const HttpRequest& req, const RouteMatch& match);
     HttpResponse delete_pod(const std::string& ns, const std::string& name, const std::string& key, std::string existing_json,
-                            uint64_t existing_version, uint64_t grace);
+                            uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions);
     HttpResponse handle_metrics(const HttpRequest& req, const RouteMatch& match);
     HttpResponse handle_image(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
 

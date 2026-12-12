@@ -60,6 +60,23 @@ bool valid_resource_segment(std::string_view name, size_t limit = 253) {
     return true;
 }
 
+// The same fields can occur on the object or in DeleteOptions.preconditions.
+bool pod_matches(const models::JsonValue* conditions, const std::string& uid, uint64_t version) {
+    if (!conditions || conditions->is_null()) return true;
+    if (!conditions->is_object()) return false;
+    const auto* id = conditions->get("uid");
+    if (id && (!id->is_string() || id->str_val != uid)) return false;
+    const auto* rv = conditions->get("resourceVersion");
+    return !rv || (rv->is_string() && rv->str_val == std::to_string(version));
+}
+
+bool matches_node(const HttpRequest& req, const models::JsonValue& pod) {
+    std::string node;
+    if (!query_param(req.query_string, "nodeName", node)) return true;
+    const auto* spec = pod.get("spec");
+    return spec && !node.empty() && spec->get_string("nodeName") == node;
+}
+
 // A store write that did not happen, as kube-apiserver reports it: a full
 // object store is a 500 with the reason, a lost race on create a 409.
 HttpResponse store_failure(const storage::Status& s, const std::string& plural, const std::string& name) {
@@ -1857,64 +1874,17 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
     if (!valid_resource_segment(name)) return make_status(422, "Invalid", "Invalid Pod name");
     const std::string key = "/registry/pods/" + ns + "/" + name;
 
-    if (req.method == HttpMethod::Put) {
-        if (req.body.empty()) {
-            return make_status(400, "BadRequest", "Failed to parse request body: empty body");
-        }
-        models::JsonValue doc;
+    if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
+        const bool patch = req.method == HttpMethod::Patch;
+        const bool status_only = match.category == RouteCategory::PodStatus;
+        models::JsonValue input;
         std::string err;
-        if (!models::parse_json(req.body, doc, err) || !doc.is_object()) {
+        if (!models::parse_json(req.body, input, err) || (!patch && !input.is_object())) {
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
         }
 
-        std::string existing_json;
-        if (!store_.get(key, existing_json).ok()) {
-            return make_status(404, "NotFound", "pods \"" + name + "\" not found", name, "pods");
-        }
-
-        if (match.category == RouteCategory::PodStatus) {
-            // Update only status block
-            models::JsonValue target_doc;
-            models::parse_json(existing_json, target_doc, err);
-            const models::JsonValue* in_status = doc.get("status");
-            if (in_status) {
-                target_doc.set("status", *in_status);
-            }
-            std::string updated = target_doc.to_string();
-            if (storage::Status ps = store_.put(key, updated, true); !ps.ok()) return store_failure(ps, "pods", name);
-            HttpResponse resp;
-            resp.status_code = 200;
-            resp.content_type = "application/json";
-            resp.body = updated;
-            return resp;
-        }
-
-        {
-            models::JsonValue old_doc;
-            if (models::parse_json(existing_json, old_doc, err)) carry_server_fields(old_doc, doc, true);
-        }
-        // Admission runs on updates too: a replaced spec keeps the default tolerations
-        if (models::JsonValue* pspec = doc.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
-        runtime::set_pod_overhead(doc);
-        const std::string updated_pod = doc.to_string();
-        if (storage::Status ps = store_.put(key, updated_pod, true); !ps.ok()) return store_failure(ps, "pods", name);
-        HttpResponse resp;
-        resp.status_code = 200;
-        resp.content_type = "application/json";
-        resp.body = updated_pod;
-        return resp;
-    } else if (req.method == HttpMethod::Patch) {
-        if (req.body.empty()) {
-            return make_status(400, "BadRequest", "Failed to parse request body: empty body");
-        }
-        models::JsonValue patch_doc;
-        std::string err;
-        if (!models::parse_json(req.body, patch_doc, err)) {
-            return make_status(400, "BadRequest", "Failed to parse request body: " + err);
-        }
-
-        std::string updated_json;
         WriteTurn turn;
+        std::string original_uid;
         for (int attempt = 0;; ++attempt) {
             turn.wait();
             std::string existing_json;
@@ -1922,27 +1892,60 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             if (!store_.get_extended(key, existing_json, &version).ok()) {
                 return make_status(404, "NotFound", "pods \"" + name + "\" not found", name, "pods");
             }
-            models::JsonValue target_doc;
-            if (!models::parse_json(existing_json, target_doc, err)) {
-                return make_status(500, "InternalError", "Failed to parse existing resource");
+            models::JsonValue target;
+            if (!models::parse_json(existing_json, target, err)) return make_status(500, "InternalError", "Cannot parse stored Pod");
+            const auto* meta = target.get("metadata");
+            const std::string uid = meta ? meta->get_string("uid") : "";
+            if (!attempt) original_uid = uid;
+            if (original_uid != uid || !pod_matches(input.get("metadata"), uid, version) ||
+                (status_only && !matches_node(req, target))) {
+                return store_failure(storage::Status::VersionConflict(), "pods", name);
             }
-            if (int code = models::apply_patch(target_doc, patch_doc, req.content_type, &err)) return patch_failure(code, err);
-            if (match.category != RouteCategory::PodStatus) {
-                if (models::JsonValue* pspec = target_doc.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
-                runtime::set_pod_overhead(target_doc);
+            const std::string deleting = meta ? meta->get_string("deletionTimestamp") : "";
+            if (patch) {
+                // A status patch also carries the kubelet's hardware-need
+                // annotation. It cannot reassign the Pod or rewrite its spec.
+                const bool check_spec = status_only && (input.is_array() || input.get("spec") || !input.is_object());
+                const auto before = check_spec && target.get("spec") ? target.get("spec")->to_string() : std::string();
+                if (int code = models::apply_patch(target, input, req.content_type, &err)) return patch_failure(code, err);
+                if (check_spec && before != (target.get("spec") ? target.get("spec")->to_string() : std::string()))
+                    return make_status(422, "Invalid", "A Pod status patch cannot modify spec");
+            } else if (status_only) {
+                if (const auto* status = input.get("status")) target.set("status", *status);
+            } else {
+                auto replacement = input;
+                carry_server_fields(target, replacement, true);
+                if (meta) {
+                    auto* dest = replacement.get_mut("metadata");
+                    for (const char* field : {"name", "namespace", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
+                        if (!dest->get(field) && meta->get(field)) dest->set(field, *meta->get(field));
+                    }
+                }
+                target = std::move(replacement);
             }
-            updated_json = target_doc.to_string();
-            storage::Status ps = put_if_unchanged(store_, key, updated_json, version);
+            const auto* updated_meta = target.get("metadata");
+            if (!updated_meta || updated_meta->get_string("name") != name || updated_meta->get_string("namespace", ns) != ns ||
+                updated_meta->get_string("deletionTimestamp") != deleting) {
+                return make_status(422, "Invalid", "Pod name, namespace and deletion timestamp are immutable");
+            }
+            if (updated_meta->get_string("uid") != uid || !pod_matches(updated_meta, uid, version))
+                return store_failure(storage::Status::VersionConflict(), "pods", name);
+            if (!status_only) {
+                if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
+                runtime::set_pod_overhead(target);
+            }
+            const std::string updated = target.to_string();
+            uint64_t written = 0;
+            auto ps = store_.put_extended(key, updated, true, true, version, &written);
             if (turn.retry(ps, attempt)) continue;
             if (!ps.ok()) return store_failure(ps, "pods", name);
-            break;
-        }
 
-        HttpResponse resp;
-        resp.status_code = 200;
-        resp.content_type = "application/json";
-        resp.body = std::move(updated_json);
-        return resp;
+            HttpResponse resp;
+            resp.status_code = 200;
+            resp.content_type = "application/json";
+            resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
+            return resp;
+        }
     }
 
     std::string existing_json;
@@ -1972,17 +1975,21 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
         }
         return resp;
     } else if (req.method == HttpMethod::Delete) {
+        if (match.category == RouteCategory::PodStatus) return make_status(405, "MethodNotAllowed", "Cannot delete Pod status");
         uint64_t grace = 30;
-        bool has_grace = query_uint(req.query_string, "gracePeriodSeconds", grace);
-        if (!has_grace && !req.body.empty()) {
-            models::JsonValue opts;
-            std::string oerr;
-            if (models::parse_json(req.body, opts, oerr) && opts.is_object() && opts.get("gracePeriodSeconds")) {
-                grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds", 30));
-                has_grace = true;
+        models::JsonValue opts;
+        std::string error;
+        if (!req.body.empty() && (!models::parse_json(req.body, opts, error) || !opts.is_object()))
+            return make_status(400, "BadRequest", "Expected a DeleteOptions object");
+        if (!query_uint(req.query_string, "gracePeriodSeconds", grace)) {
+            if (const auto* seconds = opts.get("gracePeriodSeconds"); seconds && !seconds->is_null()) {
+                if (!seconds->is_number() || opts.get_int("gracePeriodSeconds", -1) < 0 ||
+                    seconds->num_val != static_cast<double>(opts.get_int("gracePeriodSeconds", -1)))
+                    return make_status(422, "Invalid", "Expected non-negative integer gracePeriodSeconds");
+                grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds"));
             }
         }
-        return delete_pod(ns, name, key, std::move(existing_json), existing_version, grace);
+        return delete_pod(ns, name, key, std::move(existing_json), existing_version, grace, opts.get("preconditions"));
     }
 
     return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
@@ -1992,27 +1999,41 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 // metadata.deletionTimestamp and the kubelet finalizes it once the container
 // has stopped (grace period 0 or an unbound pod: removed now)
 HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& name, const std::string& key, std::string existing_json,
-                                      uint64_t existing_version, uint64_t grace) {
+                                      uint64_t existing_version, uint64_t grace, const models::JsonValue* preconditions) {
     const std::string now = models::now_rfc3339();
     WriteTurn turn;
+    std::string original_uid;
     for (int attempt = 0;; ++attempt) {
         turn.wait();
         models::JsonValue pdoc;
         std::string perr;
-        std::string node_name;
-        bool terminating = false;
-        if (models::parse_json(existing_json, pdoc, perr) && pdoc.is_object()) {
-            const models::JsonValue* spec = pdoc.get("spec");
-            node_name = spec ? spec->get_string("nodeName", "") : "";
-            const models::JsonValue* meta = pdoc.get("metadata");
-            terminating = meta && !meta->get_string("deletionTimestamp", "").empty();
+        if (!models::parse_json(existing_json, pdoc, perr) || !pdoc.get("metadata"))
+            return make_status(500, "InternalError", "Cannot parse stored Pod");
+        auto* meta = pdoc.get_mut("metadata");
+        const auto uid = meta->get_string("uid");
+        if (attempt == 0) original_uid = uid;
+        if (uid != original_uid || !pod_matches(preconditions, uid, existing_version))
+            return store_failure(storage::Status::VersionConflict(), "pods", name);
+        const auto* spec = pdoc.get("spec");
+        const auto node_name = spec ? spec->get_string("nodeName") : "";
+        const bool remove = !grace || node_name.empty() || node_name == "<none>" || now.empty();
+        uint64_t written = 0;
+        std::string updated;
+        storage::Status ps;
+        if (remove) {
+            ps = store_.remove(key, existing_version);
+        } else if (!meta->get_string("deletionTimestamp").empty()) {
+            // A retried graceful DELETE must not finalize a running Pod.
+            HttpResponse resp;
+            resp.status_code = 200;
+            resp.body = std::move(existing_json);
+            return resp;
+        } else {
+            meta->set("deletionTimestamp", jstr(now));
+            meta->set("deletionGracePeriodSeconds", jnum(static_cast<double>(grace)));
+            updated = pdoc.to_string();
+            ps = store_.put_extended(key, updated, true, true, existing_version, &written);
         }
-        if (grace == 0 || node_name.empty() || node_name == "<none>" || terminating || now.empty()) break;
-        models::JsonValue* meta = pdoc.get_mut("metadata");
-        meta->set("deletionTimestamp", jstr(now));
-        meta->set("deletionGracePeriodSeconds", jnum(static_cast<double>(grace)));
-        std::string updated = pdoc.to_string();
-        storage::Status ps = put_if_unchanged(store_, key, updated, existing_version);
         if (turn.retry(ps, attempt)) {
             // Written meanwhile (a status update): mark the newer pod
             if (!store_.get_extended(key, existing_json, &existing_version).ok()) {
@@ -2020,14 +2041,15 @@ HttpResponse RouteHandler::delete_pod(const std::string& ns, const std::string& 
             }
             continue;
         }
+        if (ps.code == storage::StatusCode::NotFound) return make_status(404, "NotFound", "Pod already deleted", name, "pods");
         if (!ps.ok()) return store_failure(ps, "pods", name);
+        if (remove) break;
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = std::move(updated);
+        resp.body = storage::inject_resource_version(updated, dry_run() ? existing_version : written);
         return resp;
     }
-    store_.remove(key);
     if (!dry_run()) metrics_.forget_pod(ns, name);
     // The log mirror stays readable for followers draining the last lines;
     // the store evicts it by LRU. Its files go with the pod.
@@ -3658,6 +3680,13 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     models::JsonValue pod;
     models::parse_json(json, pod, err);
     const models::JsonValue* meta = pod.get("metadata");
+    models::JsonValue eviction;
+    if (!req.body.empty() && (!models::parse_json(req.body, eviction, err) || !eviction.is_object()))
+        return make_status(400, "BadRequest", "Expected an Eviction object");
+    const auto* opts = eviction.get("deleteOptions");
+    const auto* preconditions = opts ? opts->get("preconditions") : nullptr;
+    if (!pod_matches(preconditions, meta ? meta->get_string("uid") : "", version))
+        return store_failure(storage::Status::VersionConflict(), "pods", name);
     const models::JsonValue* st = pod.get("status");
     const models::JsonValue* spec = pod.get("spec");
     if (meta && st && spec && !spec->get_string("nodeName", "").empty() && st->get_string("phase", "") == "Running" &&
@@ -3673,11 +3702,8 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
         if (!ps.ok() && ps.code != storage::StatusCode::AlreadyExists) return store_failure(ps, "checkpoints", ck);
         return make_status(201, "", models::str_cat({"pods \"", name, "\" moves to another node"}));
     }
-    models::JsonValue eviction;
-    const models::JsonValue* opts = req.content_type.rfind("application/json", 0) == 0 && models::parse_json(req.body, eviction, err)
-                                        ? eviction.get("deleteOptions") : nullptr;
     const uint64_t grace = opts && opts->get("gracePeriodSeconds") ? static_cast<uint64_t>(opts->get_int("gracePeriodSeconds", 30)) : 30;
-    HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace);
+    HttpResponse resp = delete_pod(ns, name, key, std::move(json), version, grace, preconditions);
     return resp.status_code == 200 ? make_status(201, "", models::str_cat({"pods \"", name, "\" evicted"})) : resp;
 }
 

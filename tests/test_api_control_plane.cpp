@@ -660,6 +660,49 @@ static void test_pod_admission() {
     assert(pending.status_code == 201 && pending.body.find("Insufficient memory") != std::string::npos);
 }
 
+static void test_pod_identity_and_delete_preconditions() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    const std::string collection = "/api/v1/namespaces/default/pods";
+    const std::string path = collection + "/worker";
+    const std::string manifest = R"({"metadata":{"name":"worker"},"spec":{"nodeName":"a","containers":[{"name":"web"}]}})";
+    const auto old = call(h, HttpMethod::Post, collection, manifest);
+    const auto old_id = parse(old.body).get("metadata")->get_string("uid");
+    const auto deleted = call(h, HttpMethod::Delete, path);
+    assert(deleted.status_code == 200 && deleted.body.find("deletionTimestamp") != std::string::npos);
+    assert(call(h, HttpMethod::Delete, path).body == deleted.body);
+    const std::string finish = R"({"preconditions":{"uid":")" + old_id + R"("}})";
+    assert(call(h, HttpMethod::Delete, path, finish, "gracePeriodSeconds=0").status_code == 200);
+    const auto created = call(h, HttpMethod::Post, collection, manifest);
+    assert(created.status_code == 201);
+    const auto current_id = parse(created.body).get("metadata")->get_string("uid");
+    assert(current_id != old_id);
+    const auto version = store->current_version();
+    auto report = [](const std::string& uid) {
+        return R"({"metadata":{"uid":")" + uid + R"("},"status":{"phase":"Running"}})";
+    };
+    // All four requests come from a kubelet or client of the previous Pod.
+    assert(call(h, HttpMethod::Put, path, old.body).status_code == 409);
+    assert(call(h, HttpMethod::Patch, path + "/status", report(old_id)).status_code == 409);
+    assert(call(h, HttpMethod::Delete, path, finish, "gracePeriodSeconds=0").status_code == 409);
+    assert(call(h, HttpMethod::Post, path + "/eviction", "{\"deleteOptions\":" + finish + "}").status_code == 409);
+    assert(call(h, HttpMethod::Delete, path, "{", "gracePeriodSeconds=0").status_code == 400);
+    assert(call(h, HttpMethod::Delete, path + "/status").status_code == 405);
+    assert(call(h, HttpMethod::Patch, path + "/status", report(current_id), "nodeName=old-node").status_code == 409);
+    assert(call(h, HttpMethod::Patch, path + "/status", R"({"spec":{"nodeName":"b"}})").status_code == 422);
+    assert(store->current_version() == version);
+    assert(call(h, HttpMethod::Get, path).body == created.body);
+    auto updated = call(h, HttpMethod::Patch, path + "/status", report(current_id), "nodeName=a");
+    assert(updated.status_code == 200 && updated.body == call(h, HttpMethod::Get, path).body);
+    assert(call(h, HttpMethod::Put, path, created.body).status_code == 409);
+    const auto stale = R"({"resourceVersion":")" + std::to_string(version) + R"("})";
+    assert(call(h, HttpMethod::Patch, path, "{\"metadata\":" + stale + "}").status_code == 409);
+    assert(call(h, HttpMethod::Delete, path, "{\"preconditions\":" + stale + "}").status_code == 409);
+    assert(call(h, HttpMethod::Get, path).body == updated.body);
+    auto current = call(h, HttpMethod::Put, path, updated.body);
+    assert(current.status_code == 200 && current.body == call(h, HttpMethod::Get, path).body);
+}
+
 static void test_probes_and_metrics() {
     auto store = ram_store();
     RouteHandler h(*store);
@@ -706,6 +749,7 @@ static void test_probes_and_metrics() {
 
 int main() {
     test_pod_admission();
+    test_pod_identity_and_delete_preconditions();
     test_probes_and_metrics();
     test_node_condition_times_through_api();
     test_bearer_token_authentication();

@@ -48,8 +48,8 @@ public:
     virtual bool push_pod_logs(const std::string& /*ns*/, const std::string& /*name*/, const std::string& /*ndjson*/) { return true; }
     // Pushes a measured node/pod usage sample (see api/metrics_registry.hpp for the body).
     virtual bool push_metrics(const std::string& /*node_name*/, std::string_view /*sample_json*/) { return true; }
-    // Finalizes a terminating pod (DELETE with gracePeriodSeconds=0).
-    virtual bool delete_pod(const std::string& /*ns*/, const std::string& /*name*/) { return true; }
+    // Finalize only the terminating Pod observed by this kubelet.
+    virtual bool delete_pod(const std::string& /*ns*/, const std::string& /*name*/, const std::string& /*uid*/) { return true; }
     // GET of an API path (ConfigMaps, Secrets, Services, pods by label for the
     // container environment). Returns the HTTP status, 0 when unreachable.
     virtual int get(const std::string& /*path*/, std::string& out_body) { out_body.clear(); return 0; }
@@ -108,7 +108,7 @@ public:
     bool create_event(const std::string& ns, const std::string& event_json) override;
     bool push_pod_logs(const std::string& ns, const std::string& name, const std::string& ndjson) override;
     bool push_metrics(const std::string& node_name, std::string_view sample_json) override;
-    bool delete_pod(const std::string& ns, const std::string& name) override;
+    bool delete_pod(const std::string& ns, const std::string& name, const std::string& uid) override;
     int get(const std::string& path, std::string& out_body) override;
     // Splits the list into items as it streams in: the whole response or a
     // JSON tree of it is never held.
