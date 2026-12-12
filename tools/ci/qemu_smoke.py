@@ -58,8 +58,10 @@ def process(name, command, work):
         try:
             yield child
             console = serial.read_text(errors="replace")
+            if "[TEST] FreeRTOS task handoff passed" not in console:
+                raise RuntimeError(f"Missing {name} task handoff result")
             for line in console.splitlines():
-                if "[FIRMWARE]" in line or "[BLOBS]" in line or "[STORE] journal" in line:
+                if "[FIRMWARE]" in line or "[BLOBS]" in line or "[STORE] journal" in line or "[TEST]" in line:
                     print(name, line, flush=True)
             for marker in ("Guru Meditation", "panic'ed", "abort() was called", "Rebooting...", "watchdog got triggered"):
                 if marker in console:

@@ -30,13 +30,15 @@ public:
     Thread(const Thread&) = delete;
     Thread& operator=(const Thread&) = delete;
 
-    // Start thread execution with specified entry point and configuration
+    // Each start requires the previous run to have been joined or detached.
+    // The caller keeps arg and any stack_buffer alive for the whole run.
     bool start(EntryFn entry, void* arg, const Config& config = Config());
 
     // Wait for thread termination (if joinable)
     bool join();
 
-    // Detach thread from this object
+    // Detach leaves the entry running. Destruction also detaches. Use join
+    // before reclaiming or reusing a caller-provided stack.
     void detach();
 
     // Check if thread can be joined

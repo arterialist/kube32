@@ -27,6 +27,55 @@ void test_thread_lifecycle() {
     std::cout << "[PASS] test_thread_lifecycle" << std::endl;
 }
 
+void test_thread_handoff() {
+    struct Batch {
+        std::atomic<int> finished{0};
+        std::atomic<int> named{0};
+    } batch;
+    auto run = [](void* arg) {
+        auto& b = *static_cast<Batch*>(arg);
+        if (std::strcmp(Thread::get_current_name(), "pod-restart") == 0) ++b.named;
+        ++b.finished;
+    };
+    Thread::Config cfg;
+    cfg.name = "pod-restart";
+    int expected = 0;
+    for (int i = 0; i < 48; ++i) {
+        {
+            Thread task;
+            assert(task.start(run, &batch, cfg));
+            ++expected;
+            if (i % 3 == 0) {
+                task.detach();
+                assert(!task.is_joinable() && !task.join());
+                assert(task.start(run, &batch, cfg));
+                ++expected;
+            }
+            else if (i % 3 == 1) task = Thread{};
+            // The owner is allowed to go away before the worker runs.
+        }
+        assert(Thread::create(run, &batch, cfg));
+        ++expected;
+        const auto deadline = Thread::get_time_ms() + 2000;
+        while (batch.finished.load() < expected && Thread::get_time_ms() < deadline) Thread::yield();
+        assert(batch.finished.load() == expected);
+    }
+    Thread reusable;
+    assert(!reusable.start(nullptr, nullptr));
+    assert(!Thread::create(nullptr, nullptr));
+    for (int i = 0; i < 24; ++i) {
+        assert(reusable.start(run, &batch, cfg));
+        ++expected;
+        assert(!reusable.start(run, &batch, cfg));
+        Thread moved(std::move(reusable));
+        assert(!reusable.is_joinable() && moved.is_joinable());
+        assert(moved.join());
+        assert(!moved.join());
+        reusable = std::move(moved);
+    }
+    assert(batch.finished.load() == expected && batch.named.load() == expected);
+}
+
 void test_thread_static_utilities() {
     std::cout << "[RUN] test_thread_static_utilities" << std::endl;
     uint64_t t1 = Thread::get_time_ms();
@@ -349,6 +398,7 @@ void test_thread_cpu_time() {
 int main() {
     std::cout << "=== Running Kube32 OSAL Tests ===" << std::endl;
     test_thread_lifecycle();
+    test_thread_handoff();
     test_thread_static_utilities();
     test_thread_cpu_time();
     test_mutex_basic();

@@ -2993,7 +2993,14 @@ void cluster_task(void* pv) {
 
 } // namespace
 
+#if KUBE32_QEMU_TESTS
+void test_osal_esp32();
+#endif
+
 extern "C" void app_main() {
+#if KUBE32_QEMU_TESTS
+    test_osal_esp32();
+#endif
 #if CONFIG_KUBE32_CONSOLE_USB_OTG
     kube32::hal::usb_otg_console::early_init();
 #endif

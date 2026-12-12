@@ -192,6 +192,11 @@ if(CONFIG_KUBE32_BOARD_ATOMS3R_CAM)
     set(QUIRC_INC_DIRS "${CMAKE_CURRENT_LIST_DIR}/../third_party/quirc")
 endif()
 
+if(KUBE32_QEMU_TESTS)
+    list(APPEND KUBE32_APP_SRCS "${CMAKE_CURRENT_LIST_DIR}/../tests/test_osal_esp32.cpp")
+    set_property(SOURCE main_esp32.cpp APPEND PROPERTY COMPILE_DEFINITIONS KUBE32_QEMU_TESTS=1)
+endif()
+
 idf_component_register(
     SRCS ${KUBE32_APP_SRCS} ${WASM3_SRCS} ${QUIRC_SRCS}
     INCLUDE_DIRS 

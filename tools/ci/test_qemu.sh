@@ -6,7 +6,7 @@ export IDF_COMPONENT_MANAGER=0
 
 build_board() {
     local chip=$1 out=$2 flash=$3
-    idf.py -B "$out" -DIDF_TARGET="$chip" -DSDKCONFIG="$out/sdkconfig" \
+    idf.py -B "$out" -DIDF_TARGET="$chip" -DSDKCONFIG="$out/sdkconfig" -DKUBE32_QEMU_TESTS=ON \
         '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu' build
     (cd "$out" && esptool --chip "$chip" merge-bin -o flash-merged.bin --pad-to-size "$flash" @flash_args)
 }
