@@ -190,6 +190,67 @@ private:
     bool holding_{false};
 };
 
+// Controllers write status while clients change desired state. Read each
+// attempt afresh, but bind the request to the first incarnation we saw.
+// A successful read supplies the version for the conditional write below.
+class ObjectWrite {
+public:
+    bool read(storage::Store& store, const std::string& key, const std::string& plural, const std::string& name,
+              models::JsonValue& doc, HttpResponse& failure) {
+        turn_.wait();
+        std::string stored, err;
+        auto s = store.get_extended(key, stored, &version);
+        if (!s.ok()) {
+            failure = s.code == storage::StatusCode::NotFound
+                ? RouteHandler::make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural)
+                : store_failure(s, plural, name);
+            return false;
+        }
+        if (!models::parse_json(stored, doc, err) || !doc.get("metadata")) {
+            failure = RouteHandler::make_status(500, "InternalError", "Cannot parse stored object");
+            return false;
+        }
+        auto current = doc.get("metadata")->get_string("uid");
+        if (!attempt_) uid = std::move(current);
+        else if (uid.empty() || uid != current) {
+            failure = store_failure(storage::Status::VersionConflict(), plural, name);
+            return false;
+        }
+        return true;
+    }
+    bool retry(const storage::Status& s) {
+        if (!turn_.retry(s, attempt_)) return false;
+        ++attempt_;
+        return true;
+    }
+
+    std::string uid;
+    uint64_t version{0};
+private:
+    WriteTurn turn_;
+    int attempt_{0};
+};
+
+HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const std::string& key,
+                           const std::string& plural, const std::string& name) {
+    models::JsonValue opts;
+    std::string err;
+    if (!req.body.empty() && (!models::parse_json(req.body, opts, err) || !opts.is_object()))
+        return RouteHandler::make_status(400, "BadRequest", "Expected a DeleteOptions object");
+    ObjectWrite write;
+    for (;;) {
+        models::JsonValue doc;
+        HttpResponse failure;
+        if (!write.read(store, key, plural, name, doc, failure)) return failure;
+        if (!identity_matches(opts.get("preconditions"), write.uid, write.version))
+            return store_failure(storage::Status::VersionConflict(), plural, name);
+        auto removed = store.remove(key, write.version);
+        if (write.retry(removed)) continue;
+        if (!removed.ok()) return store_failure(removed, plural, name);
+        return RouteHandler::make_status(200, "Success", plural + " \"" + name + "\" deleted", name, plural);
+    }
+}
+
 // Objects whose writes may carry inline images: Pods and the workloads that
 // hold a pod template (status and scale subresources do not)
 bool carries_pod_template(RouteCategory c) {
@@ -955,9 +1016,9 @@ static std::string escape_json(std::string_view input) {
 }
 
 // The Scale object of a Deployment's scale subresource
-static std::string scale_json(const std::string& name, std::string_view ns, int64_t replicas, int64_t observed) {
+static std::string scale_json(const std::string& name, const std::string& ns, const std::string& uid, int64_t replicas, int64_t observed) {
     return "{\"kind\":\"Scale\",\"apiVersion\":\"autoscaling/v1\","
-           "\"metadata\":{\"name\":\"" + escape_json(name) + "\",\"namespace\":\"" + escape_json(std::string(ns)) + "\"},"
+           "\"metadata\":{\"name\":\"" + escape_json(name) + "\",\"namespace\":\"" + escape_json(ns) + "\",\"uid\":\"" + escape_json(uid) + "\"},"
            "\"spec\":{\"replicas\":" + std::to_string(replicas) + "},"
            "\"status\":{\"replicas\":" + std::to_string(observed) + "}}";
 }
@@ -2411,92 +2472,111 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
 
     std::string name(match.resource_name);
     const std::string key = "/registry/deployments/" + ns + "/" + name;
-    // Guard every read-modify-write against changes from the controller and
-    // other clients. Explicit resourceVersion preconditions still apply.
-    uint64_t version = 0;
-    auto stale = [&](const models::JsonValue& object) {
-        const auto* meta = object.get("metadata");
-        const auto* rv = meta ? meta->get("resourceVersion") : nullptr;
-        return rv && !rv->is_null() && (!rv->is_string() || (!rv->str_val.empty() && rv->str_val != std::to_string(version)));
-    };
-
-    if (match.category == RouteCategory::DeploymentScale) {
-        // The scale subresource reads and writes spec.replicas only
+    if (req.method == HttpMethod::Delete) {
+        if (match.category != RouteCategory::DeploymentItem)
+            return make_status(405, "MethodNotAllowed", "DELETE not allowed on " + req.path);
+        return delete_object(store_, req, key, "deployments.apps", name);
+    }
+    if (match.category != RouteCategory::DeploymentScale && (req.method == HttpMethod::Head || req.method == HttpMethod::Get)) {
         std::string existing_json;
-        if (!store_.get_extended(key, existing_json, &version).ok()) {
+        auto lookup = store_.get(key, existing_json);
+        if (lookup.code == storage::StatusCode::NotFound)
             return make_status(404, "NotFound", "deployments.apps \"" + name + "\" not found", name, "deployments");
-        }
-        models::JsonValue doc;
-        std::string err;
-        if (!models::parse_json(existing_json, doc, err)) return make_status(500, "InternalError", "Cannot parse stored Deployment");
-        int64_t replicas = 1;
-        const models::JsonValue* spec = doc.get("spec");
-        if (spec && spec->is_object()) replicas = spec->get_int("replicas", 1);
-        const models::JsonValue* dstatus = doc.get("status");
-        int64_t observed = (dstatus && dstatus->is_object()) ? dstatus->get_int("replicas", 0) : 0;
-
-        if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
-            // kubectl scale: the desired count lands in spec.replicas; the
-            // deployment controller does the rest
-            models::JsonValue in;
-            std::string perr;
-            const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
-            if (req.body.empty() || !models::parse_json(req.body, in, perr) || !(in.is_object() || json_patch)) {
-                return make_status(400, "BadRequest", "Failed to parse request body: " + perr);
-            }
-            if (json_patch) {
-                // A JSON patch addresses the Scale object the client reads
-                models::JsonValue scale;
-                if (!models::parse_json(storage::inject_resource_version(scale_json(name, ns, replicas, observed), version), scale, perr)) {
-                    return make_status(500, "InternalError", "Failed to build the Scale object");
-                }
-                if (int code = models::apply_patch(scale, in, req.content_type, &perr)) return patch_failure(code, perr);
-                in = std::move(scale);
-            }
-            const models::JsonValue* in_spec = in.get("spec");
-            if (!in_spec || !in_spec->get("replicas")) {
-                return make_status(422, "Invalid", "Scale.spec.replicas: Required value");
-            }
-            if (!models::valid_replica_count(*in_spec->get("replicas")))
-                return make_status(422, "Invalid", "Scale.spec.replicas: expected a non-negative integer");
-            if (stale(in)) return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
-            replicas = in_spec->get_int("replicas", replicas);
-            models::JsonValue* dspec = doc.get_mut("spec");
-            if (!dspec || !dspec->is_object()) {
-                models::JsonValue ns_spec;
-                ns_spec.type = models::JsonType::Object;
-                doc.set("spec", std::move(ns_spec));
-                dspec = doc.get_mut("spec");
-            }
-            const models::JsonValue old_doc = doc;
-            dspec->set("replicas", jnum(static_cast<double>(replicas)));
-            carry_server_fields(old_doc, doc, false);
-            auto ps = store_.put_extended(key, doc.to_string(), true, true, version, &version);
-            if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
-        }
-
+        if (!lookup.ok()) return store_failure(lookup, "deployments.apps", name);
         HttpResponse resp;
         resp.status_code = 200;
-        resp.content_type = "application/json";
-        if (req.method == HttpMethod::Head) {
-            resp.body = "";
+        // kubectl get <kind> <name> asks for a Table; answer with one row
+        if (req.method == HttpMethod::Head) return resp;
+        if (req.as_table) {
+            resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
+            resp.body = TableSerializer::build_deployments_table_json(std::vector<std::string>{existing_json}, store_.current_version());
         } else {
-            resp.body = storage::inject_resource_version(scale_json(name, ns, replicas, observed), version);
+            resp.content_type = "application/json";
+            resp.body = existing_json;
         }
         return resp;
     }
 
-    std::string existing_json;
-    if (!store_.get_extended(key, existing_json, &version).ok()) {
-        return make_status(404, "NotFound", "deployments.apps \"" + name + "\" not found", name, "deployments");
+    ObjectWrite write;
+    if (match.category == RouteCategory::DeploymentScale) {
+        // Only mutate spec.replicas, without copying the whole Pod template.
+        for (;;) {
+            models::JsonValue doc;
+            HttpResponse failure;
+            if (!write.read(store_, key, "deployments.apps", name, doc, failure)) return failure;
+            int64_t replicas = 1;
+            const models::JsonValue* spec = doc.get("spec");
+            if (spec && spec->is_object()) replicas = spec->get_int("replicas", 1);
+            const models::JsonValue* dstatus = doc.get("status");
+            int64_t observed = (dstatus && dstatus->is_object()) ? dstatus->get_int("replicas", 0) : 0;
+
+            if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
+                // kubectl scale: the desired count lands in spec.replicas; the
+                // deployment controller does the rest
+                models::JsonValue in;
+                std::string perr;
+                const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
+                if (req.body.empty() || !models::parse_json(req.body, in, perr) || !(in.is_object() || json_patch)) {
+                    return make_status(400, "BadRequest", "Failed to parse request body: " + perr);
+                }
+                if (json_patch) {
+                    // A JSON patch addresses the Scale object the client reads
+                    models::JsonValue scale;
+                    auto json = scale_json(name, ns, write.uid, replicas, observed);
+                    if (!models::parse_json(storage::inject_resource_version(json, write.version), scale, perr)) {
+                        return make_status(500, "InternalError", "Failed to build the Scale object");
+                    }
+                    if (int code = models::apply_patch(scale, in, req.content_type, &perr)) return patch_failure(code, perr);
+                    in = std::move(scale);
+                }
+                const models::JsonValue* in_spec = in.get("spec");
+                if (!in_spec || !in_spec->get("replicas")) {
+                    return make_status(422, "Invalid", "Scale.spec.replicas: Required value");
+                }
+                if (!models::valid_replica_count(*in_spec->get("replicas")))
+                    return make_status(422, "Invalid", "Scale.spec.replicas: expected a non-negative integer");
+                if (!identity_matches(in.get("metadata"), write.uid, write.version))
+                    return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
+                replicas = in_spec->get_int("replicas", replicas);
+                models::JsonValue* dspec = doc.get_mut("spec");
+                if (!dspec || !dspec->is_object()) {
+                    models::JsonValue ns_spec;
+                    ns_spec.type = models::JsonType::Object;
+                    doc.set("spec", std::move(ns_spec));
+                    dspec = doc.get_mut("spec");
+                }
+                if (!dspec->get("replicas") || dspec->get_int("replicas") != replicas) {
+                    auto* meta = doc.get_mut("metadata");
+                    meta->set("generation", jnum(static_cast<double>(meta->get_int("generation", 1)) + 1));
+                }
+                dspec->set("replicas", jnum(static_cast<double>(replicas)));
+                auto ps = store_.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
+                if (write.retry(ps)) continue;
+                if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
+            }
+
+            HttpResponse resp;
+            resp.status_code = 200;
+            resp.content_type = "application/json";
+            if (req.method == HttpMethod::Head) {
+                resp.body = "";
+            } else {
+                resp.body = storage::inject_resource_version(scale_json(name, ns, write.uid, replicas, observed), write.version);
+            }
+            return resp;
+        }
     }
-    if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
+
+    if (req.method != HttpMethod::Put && req.method != HttpMethod::Patch)
+        return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
+
+    for (;;) {
         models::JsonValue input, old_doc;
         std::string err;
         if (req.body.empty() || !models::parse_json(req.body, input, err) || (req.method == HttpMethod::Put && !input.is_object()))
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
-        if (!models::parse_json(existing_json, old_doc, err)) return make_status(500, "InternalError", "Cannot parse stored Deployment");
-        std::string().swap(existing_json);
+        HttpResponse failure;
+        if (!write.read(store_, key, "deployments.apps", name, old_doc, failure)) return failure;
         models::JsonValue doc;
         if (req.method == HttpMethod::Patch) {
             doc = old_doc;
@@ -2504,7 +2584,8 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
         } else {
             doc = std::move(input);
         }
-        if (stale(doc)) return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
+        if (!identity_matches(doc.get("metadata"), write.uid, write.version))
+            return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
         if (match.category == RouteCategory::DeploymentStatus) {
             // The status endpoint cannot replace the template or scale a deployment.
             if (const auto* status = doc.get("status")) old_doc.set("status", *status);
@@ -2528,40 +2609,15 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             }
         }
         const std::string updated = doc.to_string();
-        auto ps = store_.put_extended(key, updated, true, true, version, &version);
+        auto ps = store_.put_extended(key, updated, true, true, write.version, &write.version);
+        if (write.retry(ps)) continue;
         if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = storage::inject_resource_version(updated, version);
+        resp.body = storage::inject_resource_version(updated, write.version);
         return resp;
     }
-
-    if (req.method == HttpMethod::Head) {
-        HttpResponse resp;
-        resp.status_code = 200;
-        resp.content_type = "application/json";
-        resp.body = "";
-        resp.is_chunked = false;
-        return resp;
-    } else if (req.method == HttpMethod::Get) {
-        HttpResponse resp;
-        resp.status_code = 200;
-        // kubectl get <kind> <name> asks for a Table; answer with one row
-        if (req.as_table) {
-            resp.content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
-            resp.body = TableSerializer::build_deployments_table_json(std::vector<std::string>{existing_json}, store_.current_version());
-        } else {
-            resp.content_type = "application/json";
-            resp.body = existing_json;
-        }
-        return resp;
-    } else if (req.method == HttpMethod::Delete) {
-        if (auto ps = store_.remove(key, version); !ps.ok()) return store_failure(ps, "deployments.apps", name);
-        return make_status(200, "Success", "deployments.apps \"" + name + "\" deleted");
-    }
-
-    return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
 }
 
 // A kubelet without a wall clock renews its lease without renewTime; the
@@ -3269,14 +3325,12 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
 
     std::string name(match.resource_name);
     std::string key = prefix + name;
-    std::string existing;
-    uint64_t version = 0;
-    auto lookup = store_.get_extended(key, existing, &version);
-    if (!lookup.ok() && lookup.code != storage::StatusCode::NotFound) return store_failure(lookup, plural, name);
-    const bool exists = lookup.ok();
-
     if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
-        if (!exists) return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
+        std::string existing;
+        auto lookup = store_.get(key, existing);
+        if (lookup.code == storage::StatusCode::NotFound)
+            return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
+        if (!lookup.ok()) return store_failure(lookup, plural, name);
         if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
             // kubectl get <kind> <name> prints the same columns as a list
             return list_response(req, info, {existing}, std::string(), store_.current_version());
@@ -3288,26 +3342,14 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         return resp;
     }
     if (req.method == HttpMethod::Delete) {
-        if (match.category == RouteCategory::DeviceStatus || match.category == RouteCategory::CheckpointStatus) {
+        if (match.category == RouteCategory::DeviceStatus || match.category == RouteCategory::CheckpointStatus)
             return make_status(405, "MethodNotAllowed", "DELETE not allowed on " + req.path);
-        }
-        if (!exists) return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
-        if (!req.body.empty()) {
-            models::JsonValue opts;
-            std::string err;
-            if (!models::parse_json(req.body, opts, err) || !opts.is_object()) return make_status(400, "BadRequest", "Expected a DeleteOptions object");
-            if (const auto* pre = opts.get("preconditions")) {
-                models::JsonValue doc;
-                if (!models::parse_json(existing, doc, err) || !doc.get("metadata"))
-                    return make_status(500, "InternalError", "Cannot parse stored object");
-                if (!identity_matches(pre, doc.get("metadata")->get_string("uid"), version))
-                    return store_failure(storage::Status::VersionConflict(), plural, name);
-            }
-        }
-        if (auto removed = store_.remove(key, version); !removed.ok()) return store_failure(removed, plural, name);
-        return make_status(200, "Success", plural + " \"" + name + "\" deleted", name, plural);
+        return delete_object(store_, req, key, plural, name);
     }
-    if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
+    if (req.method != HttpMethod::Put && req.method != HttpMethod::Patch)
+        return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
+    ObjectWrite write;
+    for (;;) {
         if (req.body.empty()) return make_status(400, "BadRequest", "Failed to parse request body: empty body");
         models::JsonValue in;
         std::string err;
@@ -3315,22 +3357,21 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (!models::parse_json(req.body, in, err) || !(in.is_object() || json_patch)) {
             return make_status(400, "BadRequest", "Failed to parse request body: " + err);
         }
-        if (!exists) return make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural);
-        models::JsonValue target;
-        if (!models::parse_json(existing, target, err)) return make_status(500, "InternalError", "Failed to parse existing resource");
-        const models::JsonValue old_doc = target;
+        models::JsonValue old_doc, target;
+        HttpResponse failure;
+        if (!write.read(store_, key, plural, name, old_doc, failure)) return failure;
         if (req.method == HttpMethod::Patch) {
+            target = old_doc;
             if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
             carry_server_fields(old_doc, target, false);
         } else {
             target = std::move(in);
             carry_server_fields(old_doc, target, true);
         }
+        auto* meta = target.get_mut("metadata");
+        if (!meta || !identity_matches(meta, write.uid, write.version))
+            return store_failure(storage::Status::VersionConflict(), plural, name);
         if (match.category == RouteCategory::NamespaceItem) {
-            auto* meta = target.get_mut("metadata");
-            const auto* old_meta = old_doc.get("metadata");
-            if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
-                return store_failure(storage::Status::VersionConflict(), plural, name);
             if (meta->get_string("name", name) != name) return make_status(422, "Invalid", "Namespace name is immutable");
             meta->set("name", jstr(name));
             stamp_namespace_name(*meta, name);
@@ -3359,9 +3400,6 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (match.category == RouteCategory::PodDisruptionBudgetItem || match.category == RouteCategory::FirmwareRolloutItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem) {
             const auto* old_meta = old_doc.get("metadata");
-            auto* meta = target.get_mut("metadata");
-            if (!old_meta || !meta || !identity_matches(meta, old_meta->get_string("uid"), version))
-                return store_failure(storage::Status::VersionConflict(), plural, name);
             if (meta->get_string("name", name) != name || meta->get_string("namespace", ns) != ns)
                 return make_status(422, "Invalid", std::string(info.kind) + " name and namespace are immutable");
             if (match.category == RouteCategory::FirmwareRolloutItem) {
@@ -3385,14 +3423,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         std::string updated = target.to_string();
         uint64_t written = 0;
-        if (auto ps = store_.put_extended(key, updated, true, true, version, &written); !ps.ok()) return store_failure(ps, plural, name);
+        auto ps = store_.put_extended(key, updated, true, true, write.version, &written);
+        if (write.retry(ps)) continue;
+        if (!ps.ok()) return store_failure(ps, plural, name);
         HttpResponse resp;
         resp.status_code = 200;
         resp.content_type = "application/json";
-        resp.body = storage::inject_resource_version(updated, dry_run() ? version : written);
+        resp.body = storage::inject_resource_version(updated, dry_run() ? write.version : written);
         return resp;
     }
-    return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
 }
 
 // =============================================================================

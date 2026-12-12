@@ -76,6 +76,7 @@ public:
     std::atomic<bool> muted{false};
     bool refuse_pods{false};
     std::function<void()> after_pods;
+    std::function<void()> before_cas;
     std::atomic<unsigned> scans{0};
 
     storage::Status visit(const std::string& prefix, storage::Visitor visit) override {
@@ -92,12 +93,16 @@ public:
         if (refuse_pods && k.rfind("/registry/pods/", 0) == 0) return storage::Status::StorageFull();
         return real_.put(k, j, ow);
     }
-    storage::Status remove(const std::string& k, uint64_t version = 0) override { return real_.remove(k, version); }
+    storage::Status remove(const std::string& k, uint64_t version = 0) override {
+        if (version && before_cas) before_cas();
+        return real_.remove(k, version);
+    }
     storage::Status list(const std::string& p, std::vector<std::string>& o) override { return real_.list(p, o); }
     storage::Status persist() override { return real_.persist(); }
     storage::Status recover() override { return real_.recover(); }
     storage::Status get_extended(const std::string& k, std::string& o, uint64_t* v) override { return real_.get_extended(k, o, v); }
     storage::Status put_extended(const std::string& k, const std::string& j, bool ow, bool p, uint64_t e, uint64_t* v) override {
+        if (e && before_cas) before_cas();
         return real_.put_extended(k, j, ow, p, e, v);
     }
     storage::Status list_extended(const std::string& p, std::vector<std::string>& o, std::vector<std::string>* k) override {
@@ -114,6 +119,93 @@ public:
 private:
     storage::Store& real_;
 };
+
+// Force a real controller write after the API has read the Deployment but
+// before it can commit a patch. No sleeps or thread scheduling assumptions.
+void test_controller_write_races() {
+    using api::HttpMethod;
+    auto real = ram_store();
+    MutedStore api_store(*real);
+    api::RouteHandler client(api_store);
+    api::RouteHandler other(*real);
+    const std::string path = "/apis/apps/v1/namespaces/default/deployments";
+    const std::string item = path + "/web";
+    const std::string manifest = R"({"metadata":{"name":"web"},"spec":{"replicas":1,
+        "template":{"spec":{"containers":[{"name":"app","image":"wasm://v1"}]}}}})";
+    auto create = call(client, HttpMethod::Post, path, manifest);
+    assert(create.status_code == 201);
+    const auto uid = parse(create.body).get("metadata")->get_string("uid");
+    auto get = [&] { return parse(call(client, HttpMethod::Get, item).body); };
+    auto patch = [&](const std::string& p, const std::string& body) {
+        return call(client, HttpMethod::Patch, p, body, "application/merge-patch+json");
+    };
+    int conflicts = 3;
+    api_store.before_cas = [&] {
+        if (conflicts > 0) {
+            --conflicts;
+            assert(call(other, HttpMethod::Patch, item + "/status",
+                        R"({"status":{"replicas":)" + std::to_string(3 - conflicts) + "}}").status_code == 200);
+        }
+    };
+    auto applied = patch(item, R"({"spec":{"replicas":4}})");
+    assert(applied.status_code == 200 && conflicts == 0);
+    auto doc = get();
+    assert(doc.get("spec")->get_int("replicas") == 4 && doc.get("status")->get_int("replicas") == 3);
+    assert(doc.get("metadata")->get_int("generation") == 2);
+    conflicts = 2;
+    auto scale = patch(item + "/scale", R"({"spec":{"replicas":5}})");
+    assert(scale.status_code == 200 && conflicts == 0);
+    assert(parse(scale.body).get("metadata")->get_string("uid") == uid);
+    assert(get().get("metadata")->get_int("generation") == 3);
+    for (auto p : {item, item + "/scale", item + "/status"}) {
+        const auto rv = get().get("metadata")->get_string("resourceVersion");
+        conflicts = 1;
+        assert(patch(p, R"({"metadata":{"resourceVersion":")" + rv + R"("},"spec":{"replicas":6}})").status_code == 409);
+        assert(conflicts == 0);
+        assert(patch(p, R"({"metadata":{"uid":"stale"},"spec":{"replicas":6}})").status_code == 409);
+        assert(get().get("spec")->get_int("replicas") == 5);
+    }
+    // Re-evaluate an RFC 6902 test against the latest object.
+    bool first = true;
+    api_store.before_cas = [&] {
+        if (std::exchange(first, false))
+            assert(call(other, HttpMethod::Patch, item + "/scale", R"({"spec":{"replicas":2}})").status_code == 200);
+    };
+    assert(call(client, HttpMethod::Patch, item, R"([{"op":"test","path":"/spec/replicas","value":5},
+        {"op":"replace","path":"/spec/replicas","value":7}])", "application/json-patch+json").status_code == 422);
+    assert(get().get("spec")->get_int("replicas") == 2);
+    // No implicit or explicit retries across deletion and name reuse.
+    for (auto method : {HttpMethod::Patch, HttpMethod::Delete}) {
+        first = true;
+        api_store.before_cas = [&] {
+            if (std::exchange(first, false)) {
+                assert(call(other, HttpMethod::Delete, item).status_code == 200);
+                assert(call(other, HttpMethod::Post, path, manifest).status_code == 201);
+            }
+        };
+        assert(call(client, method, item, method == HttpMethod::Delete ? "{}" : R"({"spec":{"replicas":9}})").status_code == 409);
+        assert(get().get("spec")->get_int("replicas") == 1);
+    }
+    assert(call(client, HttpMethod::Delete, item, R"({"preconditions":{"uid":")" + uid + R"("}})").status_code == 409);
+    api_store.before_cas = {};
+    assert(call(client, HttpMethod::Delete, item + "/status").status_code == 405);
+    assert(call(client, HttpMethod::Delete, item + "/scale").status_code == 405);
+
+    const std::string maps = "/api/v1/namespaces/default/configmaps";
+    assert(call(client, HttpMethod::Post, maps, R"({"metadata":{"name":"settings"}})").status_code == 201);
+    first = true;
+    api_store.before_cas = [&] {
+        if (std::exchange(first, false))
+            assert(call(other, HttpMethod::Patch, maps + "/settings", R"({"data":{"board":"s3"}})").status_code == 200);
+    };
+    auto settings = patch(maps + "/settings", R"({"data":{"rate":"2"}})");
+    assert(settings.status_code == 200);
+    auto data = *parse(settings.body).get("data");
+    assert(data.get_string("board") == "s3" && data.get_string("rate") == "2");
+    assert(patch(maps + "/settings", R"({"metadata":{"resourceVersion":"1"}})").status_code == 409);
+    first = true;
+    assert(call(client, HttpMethod::Delete, maps + "/settings").status_code == 200 && !first);
+}
 
 std::string node_json(const std::string& name, const std::string& labels, const std::string& message, const std::string& report = "") {
     const std::string ann = report.empty() ? "" : R"(,"annotations":{"kube32.io/i2c-devices":)" +
@@ -739,6 +831,7 @@ void test_daemonset_loop() {
 } // namespace
 
 int main() {
+    test_controller_write_races();
     test_service_cache_revision();
     test_trigger();
     test_rollout();
