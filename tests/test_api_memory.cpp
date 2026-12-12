@@ -10,8 +10,10 @@
 
 #include "api/event_recorder.hpp"
 #include "api/http_server.hpp"
+#include "api/route_handler.hpp"
 #include "api/watch_hub.hpp"
 #include "app/ingress_controller.hpp"
+#include "app/service_client.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
 #include "controller/disruption_budget.hpp"
@@ -19,6 +21,7 @@
 #include "controller/reconcile_trigger.hpp"
 #include "controller/workload_controller.hpp"
 #include "kubelet/kube_api_client.hpp"
+#include "mem/monotonic_arena.hpp"
 #include "models/kube_models.hpp"
 #include "models/peripherals.hpp"
 #include "osal/sha256.hpp"
@@ -1063,7 +1066,85 @@ static void disruption_memory() {
     assert(doc.get("status")->get_int("disruptionsAllowed") == 1);
 }
 
+// A single Service on a busy cluster selects just one Pod. None of
+// the other Pods' manifests should survive the visit that inspects them.
+static void routing_memory() {
+    storage::StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = storage::create_radix_store(opts);
+    const std::string detail(1024, 'a');
+    for (int i = 0; i < 32; ++i) {
+        const auto node = "node-" + std::to_string(i);
+        assert(store->put("/registry/nodes/" + node,
+            R"({"metadata":{"name":")" + node + R"(","annotations":{"detail":")" + detail +
+            R"("}},"status":{"daemonEndpoints":{"kubeletEndpoint":{"Port":7080}}}})", false).ok());
+    }
+    for (int i = 0; i < 64; ++i) {
+        const auto id = "pod-" + std::to_string(i);
+        // Every Pod also has an unrelated Service. An Ingress should
+        // retain only the Services it actually routes to.
+        assert(store->put("/registry/services/default/" + id,
+            R"({"metadata":{"name":")" + id + R"(","annotations":{"detail":")" + detail +
+            R"("}},"spec":{"selector":{"id":")" + id + R"("},"ports":[{"port":80}]}})", false).ok());
+        assert(store->put("/registry/pods/default/" + id,
+            R"({"metadata":{"name":")" + id + R"(","labels":{"id":")" + id + R"("},"annotations":{"detail":")" + detail +
+            R"("}},"spec":{"nodeName":"node-)" + std::to_string(i % 32) +
+            R"(","containers":[{"ports":[{"name":"http","containerPort":8000}]}]},)"
+            R"("status":{"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}]}})", false).ok());
+    }
+    assert(store->put("/registry/services/default/web",
+        R"({"metadata":{"name":"web"},"spec":{"selector":{"id":"pod-31"},"ports":[{"port":80,"targetPort":"http"}]}})", false).ok());
+    assert(store->put("/registry/ingresses/default/web",
+        R"({"metadata":{"name":"web"},"spec":{"defaultBackend":{"service":{"name":"web","port":{"number":80}}}}})", false).ok());
+    auto check = [](const char* what, const board::Usage& mark) {
+        const auto usage = board::since(mark);
+        std::printf("%s (32 Nodes, 64 Pods): %zu bytes peak, %zu largest\n", what, usage.peak_total, usage.largest);
+        // Allow for differing host STL layouts. Copying even just the
+        // serialized Node manifests would exceed this limit.
+        assert(usage.peak_total <= 20 * 1024 && usage.largest <= 4096);
+    };
+    app::IngressControllerOptions io;
+    io.store = store.get();
+    app::IngressController ingress(io);
+    auto mark = board::mark();
+    ingress.refresh_routes();
+    check("Ingress", mark);
+    const auto& eps = ingress.routes()->default_backend.endpoints;
+    assert(eps.size() == 1 && eps[0].pod == "default/pod-31" && eps[0].port == 7080 && eps[0].target_port == 8000);
+
+    auto resolver = app::make_store_service_resolver(*store);
+    app::ServiceTarget target;
+    mark = board::mark();
+    assert(resolver->resolve("default", "web", 80, target));
+    check("Service", mark);
+    assert(target.endpoints.size() == 1 && target.endpoints[0].pod == "default/pod-31" && target.endpoints[0].port == 7080);
+
+    api::RouteHandler handler(*store);
+    api::HttpRequest req;
+    req.method = api::HttpMethod::Get;
+    req.path = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web";
+    mem::MonotonicArena arena;
+    mark = board::mark();
+    auto reply = handler.handle_request(req, arena);
+    check("EndpointSlice", mark);
+    assert(reply.status_code == 200 && reply.body.find("pod-31") != std::string::npos && reply.body.find("7080") != std::string::npos);
+
+    req.path = "/apis/discovery.k8s.io/v1/endpointslices";
+    req.query_string = "labelSelector=kubernetes.io%2Fservice-name%3Dweb";
+    mark = board::mark();
+    reply = handler.handle_request(req, arena);
+    check("EndpointSlice label selector", mark);
+    assert(reply.status_code == 200 && reply.body.find("pod-31") != std::string::npos && reply.body.find("pod-32") == std::string::npos);
+    req.path = "/api/v1/namespaces/default/endpoints";
+    req.query_string = "fieldSelector=metadata.name%3Dweb";
+    mark = board::mark();
+    reply = handler.handle_request(req, arena);
+    check("Endpoints field selector", mark);
+    assert(reply.status_code == 200 && reply.body.find("pod-31") != std::string::npos && reply.body.find("pod-32") == std::string::npos);
+}
+
 int main(int argc, char** argv) {
+    routing_memory();
     disruption_memory();
     const auto single = placement_memory(1);
     const auto fleet = placement_memory(32);

@@ -54,6 +54,9 @@
 #include <string_view>
 #include <vector>
 
+namespace kube32::models { class ServiceIndex; }
+namespace kube32::storage { class Store; }
+
 namespace kube32::app {
 
 constexpr const char* kIngressClassName = "kube32";
@@ -121,6 +124,12 @@ public:
     // raw Host header, `path` the request target without the query.
     const IngressRoute* match(std::string_view host, std::string_view path) const;
 };
+
+// Store readers share the API server's selector and port resolution.
+std::shared_ptr<RouteTable> build_route_table(storage::Store& store, const RouteTable* previous);
+bool resolve_service_endpoints(const std::string& ns, const std::string& name, uint16_t port,
+                               const models::ServiceIndex& index, std::vector<IngressEndpoint>& out, std::string& why,
+                               std::vector<models::OnDemandDevice>& devices);
 
 // Builds a table from stored JSON objects. Counters of Ingresses present in
 // `previous` are carried over. A pod on one of `node_jsons` that reports its

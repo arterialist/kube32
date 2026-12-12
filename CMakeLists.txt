@@ -146,6 +146,7 @@ else()
         src/storage/store.cpp
         src/models/kube_models.cpp
         src/models/availability.cpp
+        src/models/service.cpp
         src/models/deployment.cpp
         src/models/json_patch.cpp
         src/models/kube_lease.cpp

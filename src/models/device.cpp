@@ -402,32 +402,34 @@ bool OnDemandDriver::selected_by(const std::vector<std::pair<std::string, std::s
     return true;
 }
 
+void append_on_demand_driver(const std::string& json, std::vector<OnDemandDriver>& out) {
+    JsonValue doc;
+    std::string err, why;
+    DeviceSpec spec;
+    if (!parse_json(json, doc, err) || !parse_device_spec(doc.get("spec"), spec, why)) return;
+    if (spec.activation != DeviceActivation::OnDemand) return;
+    const JsonValue* meta = doc.get("metadata");
+    if (!meta) return;
+    OnDemandDriver d;
+    d.ns = meta->get_string("namespace", "default");
+    d.device.name = meta->get_string("name", "");
+    const JsonValue* st = doc.get("status");
+    d.device.node = st ? st->get_string("nodeName", "") : "";
+    if (d.device.node.empty()) d.device.node = spec.node_name;
+    d.device.idle_seconds = spec.idle_seconds;
+    if (const JsonValue* labels = meta->get("labels"); labels && labels->is_object()) {
+        for (const auto& kv : labels->obj_val) {
+            if (kv.second.is_string() && kv.first != kLabelDevice && kv.first != kLabelDriver) d.labels.emplace_back(kv.first, kv.second.str_val);
+        }
+    }
+    d.labels.emplace_back(kLabelDevice, d.device.name);
+    d.labels.emplace_back(kLabelDriver, spec.driver->name);
+    out.push_back(std::move(d));
+}
+
 std::vector<OnDemandDriver> on_demand_drivers(const std::vector<std::string>& device_jsons) {
     std::vector<OnDemandDriver> out;
-    for (const auto& json : device_jsons) {
-        JsonValue doc;
-        std::string err, why;
-        DeviceSpec spec;
-        if (!parse_json(json, doc, err) || !parse_device_spec(doc.get("spec"), spec, why)) continue;
-        if (spec.activation != DeviceActivation::OnDemand) continue;
-        const JsonValue* meta = doc.get("metadata");
-        if (!meta) continue;
-        OnDemandDriver d;
-        d.ns = meta->get_string("namespace", "default");
-        d.device.name = meta->get_string("name", "");
-        const JsonValue* st = doc.get("status");
-        d.device.node = st ? st->get_string("nodeName", "") : "";
-        if (d.device.node.empty()) d.device.node = spec.node_name;
-        d.device.idle_seconds = spec.idle_seconds;
-        if (const JsonValue* labels = meta->get("labels"); labels && labels->is_object()) {
-            for (const auto& kv : labels->obj_val) {
-                if (kv.second.is_string() && kv.first != kLabelDevice && kv.first != kLabelDriver) d.labels.emplace_back(kv.first, kv.second.str_val);
-            }
-        }
-        d.labels.emplace_back(kLabelDevice, d.device.name);
-        d.labels.emplace_back(kLabelDriver, spec.driver->name);
-        out.push_back(std::move(d));
-    }
+    for (const auto& json : device_jsons) append_on_demand_driver(json, out);
     return out;
 }
 

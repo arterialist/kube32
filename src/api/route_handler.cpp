@@ -13,6 +13,7 @@
 #include "models/migration.hpp"
 #include "models/tolerations.hpp"
 #include "models/placement.hpp"
+#include "models/service.hpp"
 #include "runtime/wasm_runtime.hpp"
 #include "net/network_policy.hpp"
 #include "runtime/pod_log.hpp"
@@ -2816,17 +2817,6 @@ std::string RouteHandler::list_json(const ResourceInfo& info, const std::vector<
     return out;
 }
 
-bool RouteHandler::filter_list(const HttpRequest& req, std::vector<std::string>& jsons, HttpResponse& err_out) const {
-    ListSelector sel;
-    std::string err;
-    if (!ListSelector::from_query(req.query_string, sel, err)) {
-        err_out = make_status(400, "BadRequest", err);
-        return false;
-    }
-    filter_jsons(sel, jsons);
-    return page_list(req, jsons, err_out);
-}
-
 bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
                                HttpResponse& err_out) const {
     ListSelector sel;
@@ -3585,13 +3575,7 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
 // =============================================================================
 namespace {
 
-struct EndpointPod {
-    std::string ns, name, uid, ip, node;
-    std::map<std::string, std::string> labels;
-    std::map<std::string, int64_t> named_ports;
-    bool ready{false};
-    bool terminating{false};
-};
+using models::EndpointPod;
 
 struct ResolvedPort {
     std::string name;
@@ -3601,40 +3585,6 @@ struct ResolvedPort {
         return name != o.name ? name < o.name : (port != o.port ? port < o.port : protocol < o.protocol);
     }
 };
-
-bool parse_endpoint_pod(const std::string& json, EndpointPod& out) {
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    const models::JsonValue* meta = doc.get("metadata");
-    const models::JsonValue* spec = doc.get("spec");
-    const models::JsonValue* st = doc.get("status");
-    if (!meta || !st) return false;
-    out.ip = st->get_string("podIP", "");
-    if (out.ip.empty()) return false;
-    out.ns = meta->get_string("namespace", "default");
-    out.name = meta->get_string("name", "");
-    out.uid = meta->get_string("uid", "");
-    out.terminating = !meta->get_string("deletionTimestamp", "").empty();
-    if (const models::JsonValue* l = meta->get("labels"); l && l->is_object()) {
-        for (const auto& kv : l->obj_val) if (kv.second.is_string()) out.labels[kv.first] = kv.second.str_val;
-    }
-    if (spec) {
-        out.node = spec->get_string("nodeName", "");
-        if (const models::JsonValue* cs = spec->get("containers"); cs && cs->is_array()) {
-            for (const auto& c : cs->arr_val) {
-                const models::JsonValue* ports = c.get("ports");
-                if (!ports || !ports->is_array()) continue;
-                for (const auto& p : ports->arr_val) {
-                    std::string n = p.get_string("name", "");
-                    if (!n.empty()) out.named_ports[n] = p.get_int("containerPort", 0);
-                }
-            }
-        }
-    }
-    out.ready = models::pod_ready_condition(doc) != nullptr;
-    return true;
-}
 
 models::JsonValue jobject() { models::JsonValue o; o.type = models::JsonType::Object; return o; }
 models::JsonValue jarray() { models::JsonValue a; a.type = models::JsonType::Array; return a; }
@@ -3655,58 +3605,29 @@ models::JsonValue target_ref(const EndpointPod* p) {
 // differently land in separate subsets/slices. The Endpoints of a Service
 // that selects the driver pods of OnDemand Devices name them
 // (models::kAnnotationOnDemandDevices), whether their drivers run or not.
-void build_service_endpoints(const models::JsonValue& svc, const std::vector<EndpointPod>& pods, const std::map<std::string, uint16_t>& node_ports,
-                             bool slices, const std::string& rv, std::vector<std::string>& out,
+void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const std::string& rv, std::vector<std::string>& out,
                              const std::vector<models::OnDemandDriver>& drivers) {
-    const models::JsonValue* meta = svc.get("metadata");
-    const models::JsonValue* spec = svc.get("spec");
-    if (!meta || !spec) return;
-    const models::JsonValue* selector = spec->get("selector");
-    if (!selector || !selector->is_object() || selector->obj_val.empty()) return;   // selectorless: managed by the user
-    const std::string ns = meta->get_string("namespace", "default");
-    const std::string name = meta->get_string("name", "");
-
+    if (svc.selector.empty()) return;
+    const auto& ns = svc.ns;
+    const auto& name = svc.name;
     std::map<std::vector<ResolvedPort>, std::vector<const EndpointPod*>> groups;
-    for (const auto& pod : pods) {
-        if (pod.ns != ns) continue;
-        bool selected = true;
-        for (const auto& kv : selector->obj_val) {
-            auto it = pod.labels.find(kv.first);
-            if (it == pod.labels.end() || !kv.second.is_string() || it->second != kv.second.str_val) { selected = false; break; }
-        }
-        if (!selected) continue;
+    for (const auto* pod : svc.pods) {
         std::vector<ResolvedPort> ports;
-        auto node_port = node_ports.find(pod.node);
-        if (const models::JsonValue* sp = spec->get("ports"); sp && sp->is_array()) {
-            for (const auto& p : sp->arr_val) {
-                ResolvedPort rp;
-                rp.name = p.get_string("name", "");
-                rp.protocol = p.get_string("protocol", "TCP");
-                const models::JsonValue* tp = p.get("targetPort");
-                if (tp && tp->is_string()) {
-                    auto it = pod.named_ports.find(tp->str_val);
-                    if (it == pod.named_ports.end()) continue;
-                    rp.port = it->second;
-                } else {
-                    rp.port = tp ? p.get_int("targetPort", 0) : p.get_int("port", 0);
-                }
-                if (rp.port > 0 && node_port != node_ports.end()) rp.port = node_port->second;
-                if (rp.port > 0) ports.push_back(rp);
-            }
+        for (const auto& p : svc.ports) {
+            const auto target = p.target(*pod);
+            if (target) ports.push_back({p.name, pod->node_port ? pod->node_port : target, p.protocol});
         }
+        if (ports.empty() && !svc.ports.empty()) continue;
         std::sort(ports.begin(), ports.end());
-        groups[ports].push_back(&pod);
+        groups[ports].push_back(pod);
     }
-
-    models::JsonValue labels = jobject();
-    if (const models::JsonValue* l = meta->get("labels"); l && l->is_object()) labels = *l;
+    const auto& labels = svc.labels;
     auto base_meta = [&](const std::string& object_name) {
         models::JsonValue m = jobject();
         m.set("name", jstr(object_name));
         m.set("namespace", jstr(ns));
         m.set("resourceVersion", jstr(rv));
-        std::string created = meta->get_string("creationTimestamp", "");
-        if (!created.empty()) m.set("creationTimestamp", jstr(created));
+        if (!svc.created.empty()) m.set("creationTimestamp", jstr(svc.created));
         return m;
     };
     auto ports_json = [](const std::vector<ResolvedPort>& ports) {
@@ -3728,12 +3649,8 @@ void build_service_endpoints(const models::JsonValue& svc, const std::vector<End
         models::JsonValue m = base_meta(name);
         if (!labels.obj_val.empty()) m.set("labels", labels);
         if (!drivers.empty()) {
-            std::vector<std::pair<std::string, std::string>> sel;
-            for (const auto& kv : selector->obj_val) {
-                if (kv.second.is_string()) sel.emplace_back(kv.first, kv.second.str_val);
-            }
             std::vector<models::OnDemandDevice> on_demand;
-            models::select_on_demand(drivers, ns, sel, on_demand);
+            models::select_on_demand(drivers, ns, svc.selector, on_demand);
             if (!on_demand.empty()) {
                 models::JsonValue ann = jobject();
                 ann.set(models::kAnnotationOnDemandDevices, jstr(models::on_demand_annotation(on_demand)));
@@ -3771,11 +3688,11 @@ void build_service_endpoints(const models::JsonValue& svc, const std::vector<End
         sl.set("kind", jstr("EndpointSlice"));
         sl.set("apiVersion", jstr("discovery.k8s.io/v1"));
         models::JsonValue m = base_meta(index == 0 ? name : name + "-" + std::to_string(index));
-        models::JsonValue l = labels;
+        models::JsonValue l = labels.is_object() ? labels : jobject();
         l.set("kubernetes.io/service-name", jstr(name));
         l.set("endpointslice.kubernetes.io/managed-by", jstr("endpointslice-controller.k8s.io"));
         m.set("labels", std::move(l));
-        std::string uid = meta->get_string("uid", "");
+        const auto& uid = svc.uid;
         if (!uid.empty()) {
             models::JsonValue refs = jarray();
             models::JsonValue ref = jobject();
@@ -3931,37 +3848,34 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
         return make_status(405, "MethodNotAllowed", "watch is not supported for " + plural);
     }
     const std::string ns(match.namespace_name);
-    const std::string scope = ns.empty() ? std::string() : ns + "/";
-    std::vector<std::string> svc_jsons, pod_jsons, node_jsons, device_jsons;
-    store_.list("/registry/services/" + scope, svc_jsons);
-    store_.list("/registry/pods/" + scope, pod_jsons);
-    store_.list("/registry/nodes/", node_jsons);
-    if (!slices) store_.list("/registry/devices/" + scope, device_jsons);
-    const std::map<std::string, uint16_t> node_ports = models::node_pod_ports(node_jsons);
-    const std::vector<models::OnDemandDriver> drivers = models::on_demand_drivers(device_jsons);
-    std::vector<EndpointPod> pods;
-    pods.reserve(pod_jsons.size());
-    for (const auto& j : pod_jsons) {
-        EndpointPod p;
-        if (parse_endpoint_pod(j, p)) pods.push_back(std::move(p));
-    }
-    std::sort(pods.begin(), pods.end(), [](const EndpointPod& a, const EndpointPod& b) {
-        return a.ns != b.ns ? a.ns < b.ns : a.name < b.name;
-    });
-    const std::string rv = std::to_string(store_.current_version());
-    std::vector<std::string> objects;
-    for (const auto& sj : svc_jsons) {
-        models::JsonValue svc;
+    // A Service lookup via the standard EndpointSlice label should cost
+    // the same as a named read. Other requirements still filter the result.
+    ListSelector selector;
+    std::string service_name(match.resource_name);
+    if (!item) {
         std::string err;
-        if (!models::parse_json(sj, svc, err) || !svc.is_object()) continue;
-        if (item) {
-            const models::JsonValue* m = svc.get("metadata");
-            const std::string sname = m ? m->get_string("name", "") : "";
-            const std::string want(match.resource_name);
-            // A slice is named after its Service, with "-<n>" for extra slices
-            if (!(sname == want || (slices && want.rfind(sname + "-", 0) == 0))) continue;
+        if (!ListSelector::from_query(req.query_string, selector, err)) return make_status(400, "BadRequest", err);
+        for (const auto& field : selector.fields()) {
+            if (field.equals && field.path == "metadata.name") service_name = field.value;
         }
-        build_service_endpoints(svc, pods, node_ports, slices, rv, objects, drivers);
+        if (slices) {
+            for (const auto& label : selector.labels()) {
+                if (label.key == "kubernetes.io/service-name" && label.values.size() == 1 &&
+                    (label.op == LabelRequirement::Op::Equals || label.op == LabelRequirement::Op::In)) {
+                    service_name = label.values.front();
+                }
+            }
+        }
+    }
+    std::vector<std::string> objects;
+    const auto version = store_.current_version();
+    {
+        models::ServiceIndex index(slices ? models::ServiceView::EndpointSlices : models::ServiceView::Endpoints);
+        if (!index.load(store_, ns, service_name)) {
+            return make_status(503, "ServiceUnavailable", "could not read Service backends");
+        }
+        const auto rv = std::to_string(version);
+        for (const auto& svc : index.services) build_service_endpoints(svc, slices, rv, objects, index.drivers);
     }
 
     if (item) {
@@ -3973,7 +3887,7 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
             const models::JsonValue* m = doc.get("metadata");
             if (!m || m->get_string("name", "") != want) continue;
             if (req.as_table && TableSerializer::has_generic_table(info.kind)) {
-                return list_response(req, info, {o}, std::string(), store_.current_version());
+                return list_response(req, info, {o}, std::string(), version);
             }
             HttpResponse resp;
             resp.status_code = 200;
@@ -3984,8 +3898,9 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
         return make_status(404, "NotFound", plural + " \"" + want + "\" not found", want, slices ? "endpointslices" : "endpoints");
     }
     HttpResponse sel_err;
-    if (!filter_list(req, objects, sel_err)) return sel_err;
-    return list_response(req, info, objects, list_json(info, objects), store_.current_version());
+    filter_jsons(selector, objects);
+    if (!page_list(req, objects, sel_err)) return sel_err;
+    return list_response(req, info, objects, list_json(info, objects), version);
 }
 
 // =============================================================================

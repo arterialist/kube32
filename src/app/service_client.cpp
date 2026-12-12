@@ -1,9 +1,11 @@
 #include "net/http_retry.hpp"
 #include "app/service_client.hpp"
+#include "backend_watch.hpp"
 #include "runtime/k32_app_abi.h"
 #include "runtime/container_lifecycle.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "models/kube_models.hpp"
+#include "models/service.hpp"
 #include "storage/store.hpp"
 #include "osal/condition_variable.hpp"
 #include "osal/system.hpp"
@@ -148,75 +150,55 @@ struct CachedTarget {
     uint64_t at_ms{0};
 };
 
-// The selector of Service `name` among `service_jsons`, empty when there is none
-std::vector<std::pair<std::string, std::string>> service_selector(const std::vector<std::string>& service_jsons, const std::string& name) {
-    std::vector<std::pair<std::string, std::string>> out;
-    const std::string mark = "\"name\":\"" + name + "\"";
-    for (const auto& json : service_jsons) {
-        if (json.find(mark) == std::string::npos) continue;
-        models::JsonValue doc;
-        std::string err;
-        if (!models::parse_json(json, doc, err) || !doc.is_object()) continue;
-        const models::JsonValue* meta = doc.get("metadata");
-        if (!meta || meta->get_string("name", "") != name) continue;
-        const models::JsonValue* spec = doc.get("spec");
-        const models::JsonValue* sel = spec ? spec->get("selector") : nullptr;
-        if (sel && sel->is_object()) {
-            for (const auto& kv : sel->obj_val) {
-                if (kv.second.is_string()) out.emplace_back(kv.first, kv.second.str_val);
-            }
-        }
-        break;
-    }
-    return out;
-}
-
 class StoreResolver : public ServiceResolver {
 public:
-    explicit StoreResolver(storage::Store& store) : store_(store), dirty_(std::make_shared<std::atomic<bool>>(false)) {
-        for (const char* prefix : {"/registry/services/", "/registry/pods/", "/registry/devices/"}) {
-            std::shared_ptr<std::atomic<bool>> dirty = dirty_;
-            watches_.push_back(store_.watch(prefix, [dirty](const storage::WatchEvent&) { dirty->store(true); }));
-        }
-    }
-    ~StoreResolver() override {
-        for (uint32_t id : watches_) store_.unwatch(id);
-    }
-    // Kept until a Service, a Pod or a Device changes: always fresh
-    bool resolve(const std::string& ns, const std::string& name, uint16_t port, ServiceTarget& out, bool) override {
+    explicit StoreResolver(storage::Store& store) : store_(store) { changes_.start(store_); }
+
+    bool resolve(const std::string& ns, const std::string& name, uint16_t port, ServiceTarget& out, bool fresh) override {
         const std::string key = ns + "/" + name + ":" + std::to_string(port);
-        {
-            osal::LockGuard guard(mutex_);
-            if (dirty_->exchange(false)) cache_.clear();
-            auto it = cache_.find(key);
-            if (it != cache_.end()) {
-                out = it->second.target;
-                return !out.endpoints.empty();
+        // A readiness update during the scan can change an endpoint.
+        // Reuse a newer answer or retry once, with no waiting under mutex_.
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            uint32_t revision;
+            {
+                osal::LockGuard guard(mutex_);
+                revision = changes_.revision();
+                if (revision != cached_revision_) {
+                    cache_.clear();
+                    cached_revision_ = revision;
+                }
+                auto it = cache_.find(key);
+                if ((!fresh || attempt) && it != cache_.end()) {
+                    out = it->second.target;
+                    return !out.endpoints.empty();
+                }
             }
+            CachedTarget t;
+            {
+                models::ServiceIndex index;
+                if (!index.load(store_, ns, name)) {
+                    out = ServiceTarget{};
+                    out.why = "could not read Service backends";
+                    return false;
+                }
+                t.target.no_service = index.services.empty();
+                resolve_service_endpoints(ns, name, port, index, t.target.endpoints, t.target.why, t.target.devices);
+            }
+            osal::LockGuard guard(mutex_);
+            if (revision != changes_.revision()) continue;
+            out = t.target;
+            if (cache_.size() >= 32) cache_.clear();
+            cache_[key] = std::move(t);
+            return !out.endpoints.empty();
         }
-        std::vector<std::string> services, pods, nodes, devices;
-        store_.list("/registry/services/" + ns + "/", services);
-        store_.list("/registry/pods/" + ns + "/", pods);
-        store_.list("/registry/nodes/", nodes);
-        store_.list("/registry/devices/" + ns + "/", devices);
-        CachedTarget t;
-        if (!resolve_service_endpoints(ns, name, port, services, pods, t.target.endpoints, t.target.why, nodes)) {
-            std::string unused;
-            t.target.no_service = !store_.get("/registry/services/" + ns + "/" + name, unused).ok();
-        }
-        if (!devices.empty()) {
-            models::select_on_demand(models::on_demand_drivers(devices), ns, service_selector(services, name), t.target.devices);
-        }
-        out = t.target;
-        osal::LockGuard guard(mutex_);
-        if (cache_.size() > 32) cache_.clear();
-        cache_[key] = std::move(t);
-        return !out.endpoints.empty();
+        out = ServiceTarget{};
+        out.why = "Service backends changed during lookup";
+        return false;
     }
 private:
     storage::Store& store_;
-    std::shared_ptr<std::atomic<bool>> dirty_;
-    std::vector<uint32_t> watches_;
+    BackendWatch changes_;
+    uint32_t cached_revision_{0};
     osal::Mutex mutex_;
     std::map<std::string, CachedTarget> cache_;
 };

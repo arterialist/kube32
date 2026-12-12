@@ -8,6 +8,7 @@
 // driver pod is replaced when its wait ends, with nothing else changing.
 
 #include "api/route_handler.hpp"
+#include "app/service_client.hpp"
 #include "controller/deployment_controller.hpp"
 #include "controller/device_controller.hpp"
 #include "controller/reconcile_trigger.hpp"
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace kube32;
@@ -73,6 +75,17 @@ public:
     explicit MutedStore(storage::Store& real) : real_(real) {}
     std::atomic<bool> muted{false};
     bool refuse_pods{false};
+    std::function<void()> after_pods;
+    std::atomic<unsigned> scans{0};
+
+    storage::Status visit(const std::string& prefix, storage::Visitor visit) override {
+        auto status = real_.visit(prefix, visit);
+        if (prefix == "/registry/pods/default/") {
+            ++scans;
+            if (auto hook = std::exchange(after_pods, {})) hook();
+        }
+        return status;
+    }
 
     storage::Status get(const std::string& k, std::string& o) override { return real_.get(k, o); }
     storage::Status put(const std::string& k, const std::string& j, bool ow) override {
@@ -108,6 +121,50 @@ std::string node_json(const std::string& name, const std::string& labels, const 
     return R"({"kind":"Node","metadata":{"name":")" + name + R"(","labels":{"kubernetes.io/hostname":")" + name + "\"" + labels + "}" + ann +
            R"(},"status":{"conditions":[{"type":"Ready","status":"True","message":")" + message +
            R"("}],"allocatable":{"memory":"300Ki"},"daemonEndpoints":{"kubeletEndpoint":{"Port":7000}}}})";
+}
+
+// A request reads a Pod before its readiness changes, then finishes after
+// another request populated the cache. The old lookup must not overwrite it.
+void test_service_cache_revision() {
+    auto real = ram_store();
+    MutedStore store(*real);
+    auto resolver = app::make_store_service_resolver(store);
+    app::ServiceTarget target;
+    const std::string service = "/registry/services/default/web";
+    const std::string key = "/registry/pods/default/echo";
+    const std::string node = "/registry/nodes/board";
+    auto lookup = [&](app::ServiceTarget& result, bool fresh = false) {
+        return resolver->resolve("default", "web", 80, result, fresh);
+    };
+    assert(!lookup(target) && target.no_service);
+    assert(store.put(service, R"({"metadata":{"name":"web"},"spec":{"selector":{"app":"web"},"ports":[{"port":80,"targetPort":8080}]}})", true).ok());
+    auto pod = [&](const char* ready) {
+        const std::string json = R"({"metadata":{"name":"echo","labels":{"app":"web"}},"spec":{"nodeName":"board"},)"
+            R"("status":{"phase":"Running","podIP":"10.0.0.2","conditions":[{"type":"Ready","status":")" + std::string(ready) + R"("}]}})";
+        assert(store.put(key, json, true).ok());
+    };
+    pod("True");
+    assert(store.put(node, node_json("board", "", "up"), true).ok());
+    assert(lookup(target) && target.endpoints.at(0).port == 7000);
+    assert(store.put(node, node_json("board", "", "heartbeat"), true).ok());
+    assert(lookup(target) && store.scans == 1);
+    std::string changed = node_json("board", "", "new listener");
+    changed.replace(changed.find("7000"), 4, "17000");
+    assert(store.put(node, changed, true).ok());
+    assert(lookup(target) && target.endpoints.at(0).port == 17000 && target.endpoints.at(0).target_port == 8080);
+    assert(store.scans == 2);
+
+    store.after_pods = [&] {
+        pod("False");
+        app::ServiceTarget updated;
+        assert(!lookup(updated) && !updated.no_service && updated.endpoints.empty());
+    };
+    assert(!lookup(target, true) && target.endpoints.empty());
+    assert(!lookup(target) && target.endpoints.empty() && store.scans == 4);
+    pod("True");
+    assert(lookup(target) && target.endpoints.at(0).port == 17000);
+    assert(store.remove(node).ok());
+    assert(lookup(target) && target.endpoints.at(0).port == 8080);
 }
 
 // The writes a quiet cluster still makes: a Node heartbeat, its Lease, an Event
@@ -620,6 +677,7 @@ void test_daemonset_loop() {
 } // namespace
 
 int main() {
+    test_service_cache_revision();
     test_trigger();
     test_rollout();
     test_rollout_store_refusal();

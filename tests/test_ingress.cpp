@@ -488,6 +488,20 @@ static void test_controller_end_to_end() {
     assert(r.status == 200);
     assert(r.body == "pod=default/sim-0 uri=/kitchen");
 
+    // No polling or tick between writes and requests. A revoked
+    // endpoint cannot receive traffic from a recently built table.
+    std::string remote_ready;
+    assert(store->get("/registry/pods/default/remote-0", remote_ready).ok());
+    std::string remote_offline = remote_ready;
+    const std::string ready = R"("status":"True")";
+    remote_offline.replace(remote_offline.find(ready), ready.size(), R"("status":"False")");
+    put(*store, "/registry/pods/default/remote-0", remote_offline);
+    r = http(ingress_port, "GET", "/remote/no-route");
+    assert(r.status == 503 && r.body.find("no ready pod") != std::string::npos);
+    put(*store, "/registry/pods/default/remote-0", remote_ready);
+    r = http(ingress_port, "GET", "/remote/back");
+    assert(r.status == 200 && r.body == "pod=default/remote-0 uri=/remote/back");
+
     // Static bundle: gzip-encoded files keep their encoding
     r = http(ingress_port, "GET", "/", "Accept-Encoding: gzip\r\n");
     assert(r.status == 200 && r.has_header("Content-Encoding: gzip") && r.has_header("text/html"));

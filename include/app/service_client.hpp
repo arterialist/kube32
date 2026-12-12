@@ -104,8 +104,8 @@ private:
     std::map<std::string, uint64_t> next_;   // "<namespace>/<name>" -> earliest time of the next report
 };
 
-// From the object store (control plane); results are kept until a Service or
-// Pod changes.
+// From the object store on the control plane. A change to a Service,
+// Pod, Device or Node listener invalidates the cached result.
 std::unique_ptr<ServiceResolver> make_store_service_resolver(storage::Store& store);
 // From the API server (workers): the Service and its Endpoints, kept for
 // `ttl_ms`. `api_get(path, body)` returns the HTTP status.

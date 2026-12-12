@@ -15,9 +15,8 @@
 //   * cluster telemetry: JSON summary of nodes, pods, this server and the
 //     channel layer.
 //
-// The routing table is rebuilt when an Ingress, Service, Pod or Device
-// changes in the store (at most every 250 ms on the request path, and from
-// tick()).
+// A change to an Ingress, Service, Pod, Device or Node listener invalidates
+// the table. The next request or tick rebuilds it before routing traffic.
 //
 // OnDemand Devices (docs/devices.md#activation): a request to a service
 // backend that selects their drivers reports their use, and with no driver
@@ -150,6 +149,8 @@ struct IngressControllerOptions {
     uint32_t activation_wait_ms{10000};
 };
 
+class BackendWatch;
+
 class IngressController : public api::HttpHandler {
 public:
     explicit IngressController(IngressControllerOptions opts);
@@ -218,9 +219,8 @@ private:
     osal::Mutex table_mutex_;
     std::shared_ptr<const RouteTable> table_;
     osal::Mutex build_mutex_;
-    std::shared_ptr<std::atomic<bool>> dirty_;
-    std::atomic<uint64_t> built_at_ms_{0};
-    std::vector<uint32_t> store_watches_;
+    std::unique_ptr<BackendWatch> changes_;
+    std::atomic<uint32_t> built_revision_{0};
     std::map<std::string, uint32_t> topic_subs_;   // channel topic -> subscription id (build_mutex_)
 
     // Periodic work (tick)

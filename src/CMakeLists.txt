@@ -91,6 +91,7 @@ set(KUBE32_APP_SRCS
     models/kube_lease.cpp
     models/kube_models.cpp
     models/availability.cpp
+    models/service.cpp
     models/deployment.cpp
     models/json_patch.cpp
     models/label_selector.cpp

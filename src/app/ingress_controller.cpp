@@ -1,4 +1,5 @@
 #include "app/ingress_controller.hpp"
+#include "backend_watch.hpp"
 #include "app/pod_server.hpp"
 #include "embedded/embedded_blobs.hpp"
 #include "ipc/channel.hpp"
@@ -277,7 +278,7 @@ static std::string route_namespace(const RouteTable& table, const IngressRoute& 
 
 IngressController::IngressController(IngressControllerOptions opts)
     : opts_(std::move(opts)), demand_(opts_.activate_device), hub_(std::make_shared<SseHub>()),
-      dirty_(std::make_shared<std::atomic<bool>>(true)) {
+      changes_(std::make_unique<BackendWatch>()) {
     hub_->set_max_clients(opts_.max_stream_clients);
 }
 
@@ -286,12 +287,7 @@ IngressController::~IngressController() {
 }
 
 bool IngressController::start() {
-    if (opts_.store) {
-        for (const char* prefix : {"/registry/ingresses/", "/registry/services/", "/registry/pods/", "/registry/devices/"}) {
-            std::shared_ptr<std::atomic<bool>> dirty = dirty_;
-            store_watches_.push_back(opts_.store->watch(prefix, [dirty](const storage::WatchEvent&) { dirty->store(true); }));
-        }
-    }
+    if (opts_.store) changes_->start(*opts_.store, true);
 
     api::HttpServerOptions o;
     o.host = "0.0.0.0";
@@ -320,10 +316,7 @@ bool IngressController::start() {
 }
 
 void IngressController::stop() {
-    if (opts_.store) {
-        for (uint32_t id : store_watches_) opts_.store->unwatch(id);
-    }
-    store_watches_.clear();
+    changes_->stop();
     {
         osal::LockGuard guard(build_mutex_);
         for (const auto& kv : topic_subs_) ipc::ChannelManager::instance().unsubscribe(kv.second);
@@ -350,43 +343,28 @@ void IngressController::refresh_routes() {
 }
 
 std::shared_ptr<const RouteTable> IngressController::current_routes() {
-    std::shared_ptr<const RouteTable> t = routes();
-    uint64_t now = osal::System::get_uptime_ms();
-    if (!t || (dirty_->load() && now - built_at_ms_.load() >= 250)) {
-        // One worker rebuilds; the others keep using the table they have
-        if (build_mutex_.try_lock(t ? 0 : 2000)) {
-            if (!t || dirty_->load()) rebuild_locked();
-            build_mutex_.unlock();
-            t = routes();
-        }
+    if (built_revision_.load() == changes_->revision()) return routes();
+    // Never dispatch a new request on the previous table after readiness
+    // has changed. Other workers wait only for this in-memory rebuild.
+    osal::LockGuard guard(build_mutex_);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (built_revision_.load() == changes_->revision()) return routes();
+        rebuild_locked();
     }
-    return t;
+    return built_revision_.load() == changes_->revision() ? routes() : nullptr;
 }
 
 void IngressController::rebuild_locked() {
     if (!opts_.store) return;
-    dirty_->store(false);
+    const auto revision = changes_->revision();
     std::shared_ptr<RouteTable> table;
     try {
-        std::vector<std::string> ingresses, services, pods, nodes, devices;
-        opts_.store->list("/registry/ingresses/", ingresses);
-        // Backends exist only for Ingresses, and only Running pods can be Ready
-        if (!ingresses.empty()) {
-            opts_.store->list("/registry/services/", services);
-            opts_.store->visit("/registry/pods/", [&pods](const std::string&, const std::string& json) {
-                if (json.find("\"Running\"") != std::string::npos) pods.push_back(json);
-                return true;
-            });
-            opts_.store->list("/registry/nodes/", nodes);
-            opts_.store->list("/registry/devices/", devices);
-        }
         std::shared_ptr<const RouteTable> previous = routes();
-        table = build_route_table(ingresses, services, pods, previous.get(), nodes, devices);
+        table = build_route_table(*opts_.store, previous.get());
+        if (!table) return;
     } catch (const std::exception& e) {
-        // Out of memory: keep serving the previous table and retry later
+        // Leave the revision pending. The next request or tick retries.
         std::cout << "[INGRESS] routing table rebuild skipped: " << e.what() << std::endl;
-        dirty_->store(true);
-        built_at_ms_.store(osal::System::get_uptime_ms());
         return;
     }
     sync_subscriptions_locked(*table);
@@ -399,7 +377,7 @@ void IngressController::rebuild_locked() {
         osal::LockGuard guard(table_mutex_);
         table_ = table;
     }
-    built_at_ms_.store(osal::System::get_uptime_ms());
+    built_revision_.store(revision);
 }
 
 void IngressController::sync_subscriptions_locked(const RouteTable& table) {
@@ -461,7 +439,7 @@ void IngressController::sync_status() {
 
 void IngressController::tick() {
     if (!opts_.store) return;
-    if (dirty_->load()) refresh_routes();
+    if (built_revision_.load() != changes_->revision()) refresh_routes();
     sync_status();
     std::shared_ptr<const RouteTable> t = routes();
     if (!t) return;
@@ -516,7 +494,11 @@ bool IngressController::handle(api::HttpConnection& conn) {
     const api::HttpRequest& req = conn.request();
     std::string_view path = request_path(req);
     std::shared_ptr<const RouteTable> table = current_routes();
-    const IngressRoute* route = table ? table->match(req.host, path) : nullptr;
+    if (!table) {
+        return conn.send_simple(503, "application/json", R"({"error":"unavailable","message":"routes are refreshing"})",
+                                "Retry-After: 1\r\n");
+    }
+    const IngressRoute* route = table->match(req.host, path);
     if (!route) {
         stats_.not_found.fetch_add(1, std::memory_order_relaxed);
         return conn.send_simple(404, "application/json", "{\"error\":\"not_found\",\"message\":\"no Ingress rule matches this host and path\"}");

@@ -203,10 +203,8 @@ private:
     void seed_namespaces();
     // Shared helpers
     std::string list_json(const ResourceInfo& info, const std::vector<std::string>& jsons) const;
-    // The request's field and label selectors, then its page (limit, continue)
-    bool filter_list(const HttpRequest& req, std::vector<std::string>& jsons, HttpResponse& err_out) const;
-    // filter_list() over the objects under `prefix`, matched in place: only
-    // the objects the selectors keep are copied into `jsons`
+    // Apply field and label selectors in place, copy only matching
+    // objects into `jsons`, then select the requested page.
     bool select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons, HttpResponse& err_out) const;
     bool page_list(const HttpRequest& req, std::vector<std::string>& jsons, HttpResponse& err_out) const;
     void stamp_new_object(models::JsonValue& doc, const std::string& ns, const ResourceInfo& info) const;

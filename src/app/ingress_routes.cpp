@@ -1,12 +1,12 @@
 #include "app/ingress_routes.hpp"
 #include "ipc/channel.hpp"
-#include "models/availability.hpp"
+#include "models/service.hpp"
+#include "storage/store.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
-#include <map>
+#include <set>
 
 namespace kube32::app {
 
@@ -83,27 +83,7 @@ std::string bundle_relative_path(const IngressRoute& route, std::string_view req
 // ---------------------------------------------------------------------------
 namespace {
 
-struct ServiceInfo {
-    std::string ns;
-    std::string name;
-    std::vector<std::pair<std::string, std::string>> selector;
-    struct Port {
-        std::string name;
-        int64_t port{0};
-        int64_t target_number{0};     // 0 when targetPort is a name or absent
-        std::string target_name;
-    };
-    std::vector<Port> ports;
-};
-
-struct PodInfo {
-    std::string ns;
-    std::string name;
-    std::string node;   // spec.nodeName
-    std::string ip;
-    std::map<std::string, std::string> labels;
-    std::vector<std::pair<std::string, int64_t>> named_ports;   // containerPort names
-};
+using models::ServiceInfo;
 
 std::string trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r')) s.remove_prefix(1);
@@ -117,76 +97,6 @@ std::string annotation(const models::JsonValue* meta, const char* key) {
     if (!ann || !ann->is_object()) return {};
     const models::JsonValue* v = ann->get(key);
     return (v && v->is_string()) ? v->str_val : std::string();
-}
-
-bool parse_service(const std::string& json, ServiceInfo& out) {
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    const models::JsonValue* meta = doc.get("metadata");
-    if (!meta) return false;
-    out.ns = meta->get_string("namespace", "default");
-    out.name = meta->get_string("name", "");
-    const models::JsonValue* spec = doc.get("spec");
-    if (!spec) return !out.name.empty();
-    if (const models::JsonValue* sel = spec->get("selector"); sel && sel->is_object()) {
-        for (const auto& kv : sel->obj_val) {
-            if (kv.second.is_string()) out.selector.emplace_back(kv.first, kv.second.str_val);
-        }
-    }
-    if (const models::JsonValue* ports = spec->get("ports"); ports && ports->is_array()) {
-        for (const auto& p : ports->arr_val) {
-            ServiceInfo::Port sp;
-            sp.name = p.get_string("name", "");
-            sp.port = p.get_int("port", 0);
-            const models::JsonValue* tp = p.get("targetPort");
-            if (tp && tp->is_number()) sp.target_number = static_cast<int64_t>(tp->num_val);
-            else if (tp && tp->is_string()) {
-                char* end = nullptr;
-                long v = std::strtol(tp->str_val.c_str(), &end, 10);
-                if (end && *end == '\0' && !tp->str_val.empty()) sp.target_number = v;
-                else sp.target_name = tp->str_val;
-            }
-            if (sp.target_number == 0 && sp.target_name.empty()) sp.target_number = sp.port;
-            out.ports.push_back(std::move(sp));
-        }
-    }
-    return !out.name.empty();
-}
-
-// A frozen or unreachable Pod can still be Running. Route according to
-// the same condition that Endpoints and EndpointSlice publish.
-bool parse_ready_pod(const std::string& json, PodInfo& out) {
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;
-    const models::JsonValue* meta = doc.get("metadata");
-    const models::JsonValue* status = doc.get("status");
-    if (!meta || !status) return false;
-    if (!meta->get_string("deletionTimestamp", "").empty()) return false;
-    if (!models::pod_ready_condition(doc)) return false;
-    out.ns = meta->get_string("namespace", "default");
-    out.name = meta->get_string("name", "");
-    out.ip = status->get_string("podIP", "");
-    if (const models::JsonValue* labels = meta->get("labels"); labels && labels->is_object()) {
-        for (const auto& kv : labels->obj_val) {
-            if (kv.second.is_string()) out.labels[kv.first] = kv.second.str_val;
-        }
-    }
-    if (const models::JsonValue* spec = doc.get("spec")) {
-        out.node = spec->get_string("nodeName", "");
-        if (const models::JsonValue* cs = spec->get("containers"); cs && cs->is_array()) {
-            for (const auto& c : cs->arr_val) {
-                const models::JsonValue* ports = c.get("ports");
-                if (!ports || !ports->is_array()) continue;
-                for (const auto& p : ports->arr_val) {
-                    std::string pname = p.get_string("name", "");
-                    if (!pname.empty()) out.named_ports.emplace_back(pname, p.get_int("containerPort", 0));
-                }
-            }
-        }
-    }
-    return !out.name.empty();
 }
 
 struct BackendRef {
@@ -224,46 +134,30 @@ bool parse_backend(const models::JsonValue* b, BackendRef& out) {
     return false;
 }
 
-void resolve_service(IngressRoute& route, const std::string& ns, const BackendRef& ref, const std::vector<ServiceInfo>& services,
-                     const std::vector<PodInfo>& pods, const std::map<std::string, uint16_t>& node_ports,
-                     const std::vector<models::OnDemandDriver>& drivers = {}) {
+void resolve_service(IngressRoute& route, const std::string& ns, const BackendRef& ref, const models::ServiceIndex& index) {
     route.kind = BackendKind::Service;
     route.service = ns + "/" + ref.service_name;
     const ServiceInfo* svc = nullptr;
-    for (const auto& s : services) {
+    for (const auto& s : index.services) {
         if (s.ns == ns && s.name == ref.service_name) { svc = &s; break; }
     }
     if (!svc) { route.unavailable = "service " + route.service + " not found"; return; }
-    models::select_on_demand(drivers, ns, svc->selector, route.devices);
-    const ServiceInfo::Port* port = nullptr;
+    models::select_on_demand(index.drivers, ns, svc->selector, route.devices);
+    const models::ServicePort* port = nullptr;
     for (const auto& p : svc->ports) {
         if ((ref.port_number && p.port == ref.port_number) || (!ref.port_name.empty() && p.name == ref.port_name)) { port = &p; break; }
     }
     if (!port && !ref.port_number && ref.port_name.empty() && svc->ports.size() == 1) port = &svc->ports[0];
     if (!port) { route.unavailable = "service " + route.service + " has no matching port"; return; }
     if (svc->selector.empty()) { route.unavailable = "service " + route.service + " has no selector"; return; }
-    for (const auto& pod : pods) {
-        if (pod.ns != ns) continue;
-        bool selected = true;
-        for (const auto& kv : svc->selector) {
-            auto it = pod.labels.find(kv.first);
-            if (it == pod.labels.end() || it->second != kv.second) { selected = false; break; }
-        }
-        if (!selected) continue;
-        int64_t target = port->target_number;
-        if (!port->target_name.empty()) {
-            for (const auto& np : pod.named_ports) {
-                if (np.first == port->target_name) { target = np.second; break; }
-            }
-        }
-        if (target <= 0 || target > 65535) continue;
+    for (const auto* pod : svc->pods) {
+        const auto target = port->target(*pod);
+        if (!target || !pod->ready || pod->terminating) continue;
         IngressEndpoint ep;
-        ep.pod = pod.ns + "/" + pod.name;
-        ep.ip = pod.ip;
-        ep.target_port = static_cast<uint16_t>(target);
-        // Served by the node's pod HTTP server, at the port the node reports
-        auto np = node_ports.find(pod.node);
-        ep.port = np != node_ports.end() ? np->second : ep.target_port;
+        ep.pod = pod->ns + "/" + pod->name;
+        ep.ip = pod->ip;
+        ep.target_port = target;
+        ep.port = pod->node_port ? pod->node_port : target;
         route.endpoints.push_back(std::move(ep));
     }
     if (route.endpoints.empty()) route.unavailable = "no ready pod selected by service " + route.service;
@@ -308,75 +202,79 @@ std::string clean_prefix(std::string path) {
 bool resolve_service_endpoints(const std::string& ns, const std::string& name, uint16_t port,
                                const std::vector<std::string>& service_jsons, const std::vector<std::string>& pod_jsons,
                                std::vector<IngressEndpoint>& out, std::string& why, const std::vector<std::string>& node_jsons) {
-    std::vector<ServiceInfo> services;
-    for (const auto& j : service_jsons) {
-        ServiceInfo s;
-        if (parse_service(j, s) && s.ns == ns && s.name == name) { services.push_back(std::move(s)); break; }
-    }
+    models::ServiceIndex index;
+    for (const auto& j : service_jsons) index.add_service(j);
+    for (const auto& j : node_jsons) index.add_node(j);
+    for (const auto& j : pod_jsons) index.add_pod(j);
+    index.sort_pods();
+    std::vector<models::OnDemandDevice> devices;
+    return resolve_service_endpoints(ns, name, port, index, out, why, devices);
+}
+
+bool resolve_service_endpoints(const std::string& ns, const std::string& name, uint16_t port,
+                               const models::ServiceIndex& index, std::vector<IngressEndpoint>& out, std::string& why,
+                               std::vector<models::OnDemandDevice>& devices) {
     BackendRef ref;
     ref.is_service = true;
     ref.service_name = name;
     ref.port_number = port;
-    if (port == 0 && !services.empty() && !services[0].ports.empty()) ref.port_number = services[0].ports[0].port;
-    std::vector<PodInfo> pods;
-    for (const auto& j : pod_jsons) {
-        PodInfo p;
-        if (parse_ready_pod(j, p) && p.ns == ns) pods.push_back(std::move(p));
+    if (!port) {
+        for (const auto& s : index.services) {
+            if (s.ns == ns && s.name == name && !s.ports.empty()) { ref.port_number = s.ports.front().port; break; }
+        }
     }
-    std::sort(pods.begin(), pods.end(), [](const PodInfo& a, const PodInfo& b) { return a.name < b.name; });
     IngressRoute route;
-    resolve_service(route, ns, ref, services, pods, models::node_pod_ports(node_jsons));
+    resolve_service(route, ns, ref, index);
     out = std::move(route.endpoints);
-    why = route.unavailable;
+    why = std::move(route.unavailable);
+    devices = std::move(route.devices);
     return !out.empty();
 }
 
-std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& ingress_jsons,
-                                              const std::vector<std::string>& service_jsons,
-                                              const std::vector<std::string>& pod_jsons,
-                                              const RouteTable* previous,
-                                              const std::vector<std::string>& node_jsons,
-                                              const std::vector<std::string>& device_jsons) {
+namespace {
+
+struct Ingress {
+    std::string key;
+    models::JsonValue doc;
+};
+
+void add_ingress(std::vector<Ingress>& ingresses, const std::string& json) {
+    Ingress ing;
+    std::string err;
+    if (!models::parse_json(json, ing.doc, err)) return;
+    const auto* meta = ing.doc.get("metadata");
+    if (!meta) return;
+    const auto* spec = ing.doc.get("spec");
+    const auto cls = spec ? spec->get_string("ingressClassName") : "";
+    if (!cls.empty() && cls != kIngressClassName) return;
+    ing.key = meta->get_string("namespace", "default") + "/" + meta->get_string("name");
+    ingresses.push_back(std::move(ing));
+}
+
+void collect_services(const Ingress& ing, std::set<std::string>& keys) {
+    const auto* spec = ing.doc.get("spec");
+    if (!spec) return;
+    auto add = [&](const models::JsonValue* backend) {
+        BackendRef ref;
+        if (parse_backend(backend, ref) && ref.is_service)
+            keys.insert("/registry/services/" + ing.key.substr(0, ing.key.find('/') + 1) + ref.service_name);
+    };
+    add(spec->get("defaultBackend"));
+    const auto* rules = spec->get("rules");
+    if (!rules) return;
+    for (const auto& rule : rules->arr_val) {
+        const auto* http = rule.get("http");
+        const auto* paths = http ? http->get("paths") : nullptr;
+        if (paths) for (const auto& path : paths->arr_val) add(path.get("backend"));
+    }
+}
+
+std::shared_ptr<RouteTable> assemble(const std::vector<Ingress>& ingresses, const models::ServiceIndex& backends,
+                                     const RouteTable* previous) {
     auto table = std::make_shared<RouteTable>();
-    const std::map<std::string, uint16_t> node_ports = models::node_pod_ports(node_jsons);
-    const std::vector<models::OnDemandDriver> drivers = models::on_demand_drivers(device_jsons);
-
-    std::vector<ServiceInfo> services;
-    services.reserve(service_jsons.size());
-    for (const auto& j : service_jsons) {
-        ServiceInfo s;
-        if (parse_service(j, s)) services.push_back(std::move(s));
-    }
-    std::vector<PodInfo> pods;
-    pods.reserve(pod_jsons.size());
-    for (const auto& j : pod_jsons) {
-        PodInfo p;
-        if (parse_ready_pod(j, p)) pods.push_back(std::move(p));
-    }
-    // Endpoint order does not depend on the store's iteration order
-    std::sort(pods.begin(), pods.end(), [](const PodInfo& a, const PodInfo& b) {
-        return a.ns != b.ns ? a.ns < b.ns : a.name < b.name;
-    });
-
-    // Ingresses in namespace/name order: on identical host+path the first wins
-    struct Parsed { std::string key; models::JsonValue doc; };
-    std::vector<Parsed> ingresses;
-    for (const auto& j : ingress_jsons) {
-        Parsed p;
-        std::string err;
-        if (!models::parse_json(j, p.doc, err) || !p.doc.is_object()) continue;
-        const models::JsonValue* meta = p.doc.get("metadata");
-        if (!meta) continue;
-        p.key = meta->get_string("namespace", "default") + "/" + meta->get_string("name", "");
-        ingresses.push_back(std::move(p));
-    }
-    std::sort(ingresses.begin(), ingresses.end(), [](const Parsed& a, const Parsed& b) { return a.key < b.key; });
-
     for (const auto& ing : ingresses) {
-        const models::JsonValue* meta = ing.doc.get("metadata");
-        const models::JsonValue* spec = ing.doc.get("spec");
-        std::string cls = spec ? spec->get_string("ingressClassName", "") : "";
-        if (!cls.empty() && cls != kIngressClassName) continue;
+        const auto* meta = ing.doc.get("metadata");
+        const auto* spec = ing.doc.get("spec");
         const std::string ns = meta->get_string("namespace", "default");
 
         IngressInfo info;
@@ -409,7 +307,7 @@ std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& in
                 r.kind = BackendKind::StaticBundle;
                 r.bundle = ref.bundle;
             } else {
-                resolve_service(r, ns, ref, services, pods, node_ports, drivers);
+                resolve_service(r, ns, ref, backends);
             }
             return r;
         };
@@ -460,7 +358,7 @@ std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& in
             const size_t prefix = std::strlen(models::kDeviceTopicPrefix);
             for (const auto& t : topics) {
                 if (t.size() <= prefix || t.compare(0, prefix, models::kDeviceTopicPrefix) != 0) continue;
-                for (const auto& d : drivers) {
+                for (const auto& d : backends.drivers) {
                     if (d.ns == ns && d.device.name == t.substr(prefix)) devices.push_back(d.device);
                 }
             }
@@ -502,6 +400,42 @@ std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& in
     }
     table->routes = std::move(unique);
     return table;
+}
+
+} // namespace
+
+std::shared_ptr<RouteTable> build_route_table(storage::Store& store, const RouteTable* previous) {
+    std::vector<Ingress> ingresses;
+    if (!store.visit("/registry/ingresses/", [&](const std::string&, const std::string& json) {
+            add_ingress(ingresses, json);
+            return true;
+        }).ok()) return {};
+    models::ServiceIndex index;
+    if (!ingresses.empty()) {
+        std::set<std::string> keys;
+        for (const auto& ing : ingresses) collect_services(ing, keys);
+        if (!index.load_for_ingress(store, keys)) return {};
+    }
+    return assemble(ingresses, index, previous);
+}
+
+std::shared_ptr<RouteTable> build_route_table(const std::vector<std::string>& ingress_jsons,
+                                              const std::vector<std::string>& service_jsons,
+                                              const std::vector<std::string>& pod_jsons,
+                                              const RouteTable* previous,
+                                              const std::vector<std::string>& node_jsons,
+                                              const std::vector<std::string>& device_jsons) {
+    std::vector<Ingress> ingresses;
+    for (const auto& j : ingress_jsons) add_ingress(ingresses, j);
+    // Mirror the store's namespace/name order when given unsorted snapshots.
+    std::sort(ingresses.begin(), ingresses.end(), [](const Ingress& a, const Ingress& b) { return a.key < b.key; });
+    models::ServiceIndex index;
+    for (const auto& j : service_jsons) index.add_service(j);
+    for (const auto& j : node_jsons) index.add_node(j);
+    for (const auto& j : device_jsons) index.add_device(j);
+    for (const auto& j : pod_jsons) index.add_pod(j);
+    index.sort_pods();
+    return assemble(ingresses, index, previous);
 }
 
 } // namespace kube32::app

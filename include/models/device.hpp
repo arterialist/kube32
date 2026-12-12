@@ -145,6 +145,8 @@ struct OnDemandDriver {
     // Every key and value of `selector` is among the labels (an empty selector selects nothing)
     bool selected_by(const std::vector<std::pair<std::string, std::string>>& selector) const;
 };
+// Append a Device only if its driver has OnDemand activation.
+void append_on_demand_driver(const std::string& json, std::vector<OnDemandDriver>& out);
 // The OnDemand Devices among `device_jsons`
 std::vector<OnDemandDriver> on_demand_drivers(const std::vector<std::string>& device_jsons);
 // The Devices of `drivers` in namespace `ns` that `selector` selects, added to `out`
