@@ -1153,6 +1153,21 @@ static void routing_memory() {
     reply = handler.handle_request(req, arena);
     check("Endpoints field selector", mark);
     assert(reply.status_code == 200 && reply.body.find("pod-31") != std::string::npos && reply.body.find("pod-32") == std::string::npos);
+
+    req.path = "/api/v1/namespaces/default/pods";
+    req.query_string.clear();
+    mark = board::mark();
+    reply = handler.handle_request(req, arena);
+    const auto full = board::since(mark);
+    assert(reply.status_code == 200 && reply.body.find("pod-63") != std::string::npos);
+    reply = {};
+    req.query_string = "limit=1";
+    mark = board::mark();
+    reply = handler.handle_request(req, arena);
+    const auto page = board::since(mark);
+    std::printf("Pod list (64 Pods): %zu bytes peak, limit=1: %zu bytes peak\n", full.peak_total, page.peak_total);
+    assert(reply.status_code == 200 && reply.body.find("\"remainingItemCount\":63") != std::string::npos);
+    assert(page.peak_total < full.peak_total / 4 && page.peak_total < 20 * 1024);
 }
 
 int main(int argc, char** argv) {

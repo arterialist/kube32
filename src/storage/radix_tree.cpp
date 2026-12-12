@@ -17,17 +17,18 @@ size_t RadixTree::common_prefix_len(const std::string& a, const std::string& b) 
 }
 
 bool RadixTree::put(const std::string& key, std::string value, uint64_t version, 
-                    bool ephemeral, bool overwrite, bool* out_is_new) {
+                    bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous) {
     if (key.empty()) return false;
-    return insert_recursive(root_.get(), key, value, version, ephemeral, overwrite, out_is_new);
+    return insert_recursive(root_.get(), key, value, version, ephemeral, overwrite, out_is_new, previous);
 }
 
 // Every allocation of an insert happens before the tree changes, so a
 // bad_alloc leaves it whole. The value is moved in, not copied.
 bool RadixTree::insert_recursive(RadixNode* current, const std::string& key, 
                                  std::string& value, uint64_t version, 
-                                 bool ephemeral, bool overwrite, bool* out_is_new) {
+                                 bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous) {
     auto set_leaf = [&](RadixNode& node) {
+        if (previous && node.is_leaf) *previous = std::move(node.value);
         node.is_leaf = true;
         node.value = std::move(value);
         node.resource_version = version;
@@ -50,7 +51,7 @@ bool RadixTree::insert_recursive(RadixNode* current, const std::string& key,
                     return true;
                 } else {
                     return insert_recursive(child.get(), key.substr(cpl), value, 
-                                            version, ephemeral, overwrite, out_is_new);
+                                            version, ephemeral, overwrite, out_is_new, previous);
                 }
             } else {
                 // Split edge

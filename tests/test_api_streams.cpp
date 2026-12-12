@@ -382,6 +382,91 @@ void test_watch_hub_framing() {
     std::cout << "[PASS] test_watch_hub_framing" << std::endl;
 }
 
+void test_watch_snapshot_boundary() {
+    auto store = mem_store();
+    api::WatchHubOptions options;
+    options.poll_interval_ms = 5;
+    options.bookmark_interval_ms = 0;
+    api::WatchHub hub(*store, options);
+    const std::string prefix = "/registry/pods/default/";
+    auto put = [&](const std::string& node, const std::string& phase) {
+        auto raw = R"({"kind":"Pod","metadata":{"name":"sensor"},"spec":{"nodeName":")" + node +
+                   R"("},"status":{"phase":")" + phase + R"("}})";
+        assert(store->put(prefix + "sensor", raw, true).ok());
+    };
+    // The first ordinary observer performs a nested write. Ordered watches
+    // must see the outer revision before the nested one even in this case.
+    const auto nested = store->watch(prefix, [&](const storage::WatchEvent& e) {
+        if (e.json.find("joining") != std::string::npos) put("s3", "running");
+    });
+    put("s3", "initial");
+    const auto initial = store->current_version();
+    assert(hub.start());
+    api::WatchSpec spec;
+    spec.prefix = prefix;
+    spec.kind = "Pod";
+    spec.api_version = "v1";
+    spec.send_initial_events = true;
+    spec.bookmarks = true;
+    std::string err;
+    assert(api::ListSelector::parse("spec.nodeName=s3", "", spec.selector, err));
+    spec.wrap = [&](const std::string& body, uint64_t version) {
+        // Make the content change during transmission, after the initial
+        // state was read but before the initial-events-end bookmark.
+        if (version == initial) {
+            put("c3", "left");
+            put("c3", "elsewhere");
+            put("s3", "joining");
+            assert(store->remove(prefix + "sensor").ok());
+        }
+        return body;
+    };
+    auto rv = [&](uint64_t n) { return "\"resourceVersion\":\"" + std::to_string(initial + n) + "\""; };
+    auto check = [&](const std::string& got) {
+        const auto leave = got.find(R"("type":"DELETED")");
+        const auto join = got.find(R"("type":"ADDED")", leave);
+        const auto update = got.find(R"("type":"MODIFIED")", join);
+        const auto gone = got.find(R"("type":"DELETED")", update);
+        assert(leave < join && join < update && update < gone && gone != std::string::npos);
+        assert(got.find(rv(1), leave) < join && got.find("initial", leave) < join);
+        assert(got.find("left") == std::string::npos && got.find("elsewhere") == std::string::npos);
+        assert(got.find(rv(3), join) < update && got.find("joining", join) < update);
+        assert(got.find(rv(4), update) < gone && got.find("running", update) < gone);
+        assert(got.find(rv(5), gone) != std::string::npos && got.find("running", gone) != std::string::npos);
+        assert(got.find(R"("type":"DELETED")", gone + 1) == std::string::npos);
+    };
+    auto open = [&](const api::WatchSpec& w) {
+        int pair[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        assert(hub.add_watch(osal::Socket(pair[0]), w));
+        return pair[1];
+    };
+    const int live = open(spec);
+    const auto end = R"("type":"BOOKMARK","object":{"kind":"Pod","apiVersion":"v1","metadata":{)" + rv(5);
+    auto got = read_until(live, end, 5000, true);
+    auto bookmark = got.find(R"("type":"BOOKMARK")");
+    assert(bookmark < got.find(R"("type":"DELETED")"));
+    assert(got.find(rv(0), bookmark) < got.find("initial-events-end"));
+    check(got);
+    ::close(live);
+    // A replay has identical transitions and deletion revisions.
+    spec.since_version = initial;
+    spec.wrap = {};
+    spec.send_initial_events = false;
+    const int replay = open(spec);
+    check(read_until(replay, end, 5000, true));
+    ::close(replay);
+    // A requested lower bound with sendInitialEvents takes the current
+    // (now empty) snapshot, even though replay would contain four frames.
+    spec.send_initial_events = true;
+    const int snapshot = open(spec);
+    got = read_until(snapshot, "initial-events-end", 5000, true);
+    assert(got.find(rv(5)) != std::string::npos && got.find("ADDED") == std::string::npos);
+    ::close(snapshot);
+    hub.stop();
+    store->unwatch(nested);
+}
+
 void test_router_watch_and_log_paths() {
     std::cout << "[RUN] test_router_watch_and_log_paths" << std::endl;
     auto store = mem_store();
@@ -777,6 +862,7 @@ int main() {
     test_events();
     test_metrics_registry();
     test_watch_hub_framing();
+    test_watch_snapshot_boundary();
     test_router_watch_and_log_paths();
     test_previous_container_log();
     test_log_follow_limits_and_identity();

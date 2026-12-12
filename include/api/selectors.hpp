@@ -17,6 +17,8 @@ std::string url_decode(std::string_view s);
 bool query_param(std::string_view query, std::string_view key, std::string& out);
 // True when the parameter is present and equals "true" or "1".
 bool query_flag(std::string_view query, std::string_view key);
+// A complete unsigned decimal, including the full resourceVersion range.
+bool decimal_uint(std::string_view value, uint64_t& out);
 // Parses an unsigned integer parameter; false when absent or malformed.
 bool query_uint(std::string_view query, std::string_view key, uint64_t& out);
 

@@ -2,6 +2,7 @@
 #include "models/kube_models.hpp"
 #include "osal/system.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -23,13 +24,17 @@ WatchHub::~WatchHub() {
 bool WatchHub::start() {
     if (running_.load()) return true;
     running_.store(true);
+    uint64_t start_version = 0;
+    store_watch_id_ = store_.observe_revisions("/registry/", [this](const EventPtr& event) {
+        on_store_event(event);
+    }, start_version);
     {
         // History before this hub started (an earlier boot of a persistent
         // store included) cannot be replayed: such watches must relist
         osal::LockGuard guard(mutex_);
-        if (store_.current_version() > oldest_evicted_version_) oldest_evicted_version_ = store_.current_version();
+        oldest_evicted_version_ = std::max(oldest_evicted_version_, start_version);
+        latest_version_ = std::max(latest_version_, start_version);
     }
-    store_watch_id_ = store_.watch("/registry/", [this](const storage::WatchEvent& ev) { on_store_event(ev); });
     thread_ = std::make_unique<osal::Thread>();
     osal::Thread::Config cfg;
     cfg.name = options_.thread_name;
@@ -57,14 +62,14 @@ void WatchHub::stop() {
         thread_->join();
         thread_.reset();
     }
-    osal::LockGuard guard(mutex_);
-    for (auto& s : streams_) {
-        s->sock.send_all("0\r\n\r\n", 5);
-        s->sock.close();
+    std::vector<std::unique_ptr<Stream>> closing;
+    {
+        osal::LockGuard guard(mutex_);
+        closing.swap(streams_);
+        replay_.clear();
+        replay_bytes_ = 0;
     }
-    streams_.clear();
-    replay_.clear();
-    replay_bytes_ = 0;
+    for (auto& s : closing) finish(*s);
 }
 
 bool WatchHub::has_capacity() const {
@@ -89,11 +94,9 @@ bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec) {
     s->sock.set_timeout(50, options_.send_timeout_ms);
     osal::LockGuard guard(mutex_);
     if (!running_.load() || streams_.size() >= options_.max_streams) {
-        s->sock.close();
         return false;
     }
     streams_.push_back(std::move(s));
-    std::printf("[API] watch stream opened (%zu/%zu in use)\n", streams_.size(), options_.max_streams);
     return true;
 }
 
@@ -119,7 +122,6 @@ bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec) {
     s->sock.set_timeout(50, options_.send_timeout_ms);
     osal::LockGuard guard(mutex_);
     if (!running_.load() || streams_.size() >= options_.max_streams) {
-        s->sock.close();
         return false;
     }
     streams_.push_back(std::move(s));
@@ -143,50 +145,60 @@ std::string WatchHub::expired_status(uint64_t resource_version) {
            "\"reason\":\"Expired\",\"code\":410}";
 }
 
-// Runs on the thread that mutated the store (API worker, controller, kubelet).
-// Only queues; never touches a socket. It does not throw: the change is in
-// the store already, so an event that cannot be queued for lack of memory
-// makes the streams that wanted it start over (410, the client relists)
-// rather than miss it.
-void WatchHub::on_store_event(const storage::WatchEvent& ev) {
-    EventPtr qe;
-    try {
-        qe = std::make_shared<const QueuedEvent>(QueuedEvent{ev.type, ev.key, ev.json, ev.resource_version});
-    } catch (const std::bad_alloc&) {
-    }
+// Called in revision order under the tree lock. No code holding mutex_
+// may call back into the store or do socket I/O. Share the original
+// event across the replay buffer and all live streams.
+void WatchHub::on_store_event(const EventPtr& qe) noexcept {
     osal::LockGuard guard(mutex_);
+    const auto& ev = *qe;
+    latest_version_ = ev.resource_version;
+    auto bytes = [](const auto& e) { return e->key.size() + e->json.size() + e->previous.size(); };
     bool ring_kept = false;
-    if (qe && options_.replay_ring > 0) {
+    if (options_.replay_ring > 0 && bytes(qe) <= options_.replay_ring_bytes) {
         try {
             replay_.push_back(qe);
-            replay_bytes_ += qe->json.size();
+            replay_bytes_ += bytes(qe);
             ring_kept = true;
         } catch (const std::bad_alloc&) {
         }
-        while (!replay_.empty() && (replay_.size() > options_.replay_ring || (replay_bytes_ > options_.replay_ring_bytes && replay_.size() > 1))) {
-            oldest_evicted_version_ = replay_.front()->version;
-            replay_bytes_ -= replay_.front()->json.size();
+        while (!replay_.empty() && (replay_.size() > options_.replay_ring || replay_bytes_ > options_.replay_ring_bytes)) {
+            oldest_evicted_version_ = replay_.front()->resource_version;
+            replay_bytes_ -= bytes(replay_.front());
             replay_.pop_front();
         }
     }
     // A resourceVersion watch from before this event cannot be served from the ring
-    if (!ring_kept && ev.resource_version > oldest_evicted_version_) oldest_evicted_version_ = ev.resource_version;
+    if (!ring_kept) {
+        oldest_evicted_version_ = ev.resource_version;
+        replay_.clear();
+        replay_bytes_ = 0;
+    }
     for (auto& s : streams_) {
         if (s->is_log) {
             if (s->watch.prefix == ev.key) s->check_log_pod.store(true);
             continue;
         }
         if (ev.key.compare(0, s->watch.prefix.size(), s->watch.prefix) != 0) continue;
-        if (!qe || s->queue.size() >= options_.queue_depth) {
-            s->overflow = true;
+        if (s->queue.size() >= options_.queue_depth) {
+            s->overflow_at = ev.resource_version;
             continue;
         }
         try {
             s->queue.push_back(qe);
         } catch (const std::bad_alloc&) {
-            s->overflow = true;
+            s->overflow_at = ev.resource_version;
         }
     }
+}
+
+bool WatchHub::history(const std::string& prefix, uint64_t after, uint64_t through, std::vector<EventPtr>& out) const {
+    osal::LockGuard guard(mutex_);
+    if (!running_.load() || after < oldest_evicted_version_ || after > through) return false;
+    for (const auto& e : replay_) {
+        if (e->resource_version > after && e->resource_version <= through && e->key.rfind(prefix, 0) == 0)
+            out.push_back(e);
+    }
+    return true;
 }
 
 bool WatchHub::send_frame(Stream& s, const std::string& payload) {
@@ -204,8 +216,8 @@ bool WatchHub::send_frame(Stream& s, const std::string& payload) {
 
 // One chunk {"type":"<type>","object":<object>}\n, sent in pieces: the
 // object is not copied for each stream
-bool WatchHub::send_watch_event(Stream& s, const char* type, const std::string& object_json) {
-    if (s.watch.wrap) return send_frame(s, frame(type, s.watch.wrap(object_json)));
+bool WatchHub::send_watch_event(Stream& s, const char* type, const std::string& object_json, uint64_t version) {
+    if (s.watch.wrap) return send_frame(s, frame(type, s.watch.wrap(object_json, version)));
     char head[64];
     const size_t type_len = std::strlen(type);
     const size_t payload = 20 + type_len + object_json.size() + 2;   // {"type":"","object": and }\n
@@ -223,47 +235,49 @@ void WatchHub::finish(Stream& s) {
     s.sock.close();
 }
 
-// Initial state for a new watch: either every current object (no
-// resourceVersion) or the events after the client's resourceVersion.
+// Initial events are a snapshot even when the client supplies a lower
+// bound. Never hold either the store or hub lock while writing a frame.
 bool WatchHub::prime(Stream& s) {
-    if (s.watch.since_version == 0) {
+    if (!s.watch.since_version || s.watch.send_initial_events) {
         std::vector<std::string> jsons;
-        std::vector<std::string> keys;
-        store_.list_extended(s.watch.prefix, jsons, &keys);
-        for (size_t i = 0; i < jsons.size(); ++i) {
-            if (!s.watch.selector.matches_json(jsons[i])) continue;
-            if (!send_watch_event(s, "ADDED", jsons[i])) return false;
+        uint64_t snapshot = 0;
+        const auto read = store_.visit_snapshot(s.watch.prefix, [&](const auto&, const auto& json) {
+            if (s.watch.selector.matches_json(json)) jsons.push_back(json);
+            return true;
+        }, snapshot);
+        if (!read.ok() || s.watch.since_version > snapshot) {
+            send_frame(s, frame("ERROR", expired_status(s.watch.since_version)));
+            return false;
+        }
+        for (const auto& json : jsons) {
+            if (!send_watch_event(s, "ADDED", json, snapshot)) return false;
             osal::Thread::yield();
         }
+        s.sent_version = snapshot;
         return !s.watch.send_initial_events || send_initial_events_end(s);
     }
+
+    const auto current = store_.current_version();
     std::vector<EventPtr> history;
+    uint64_t through = 0;
     bool expired = false;
     {
         osal::LockGuard guard(mutex_);
-        // Events evicted from the ring that the client has not seen: it must relist
-        if (oldest_evicted_version_ > s.watch.since_version) expired = true;
-        // A version this store never handed out (from before a restart of a
-        // store without persistence): relist rather than wait for it
-        if (s.watch.since_version > store_.current_version()) expired = true;
-        for (const auto& e : replay_) {
-            if (e->version > s.watch.since_version &&
-                e->key.compare(0, s.watch.prefix.size(), s.watch.prefix) == 0) {
+        through = std::max(current, latest_version_);
+        expired = s.watch.since_version < oldest_evicted_version_ || s.watch.since_version > through;
+        if (!expired) for (const auto& e : replay_) {
+            if (e->resource_version > s.watch.since_version && e->key.rfind(s.watch.prefix, 0) == 0)
                 history.push_back(e);
-            }
         }
     }
     if (expired) {
         send_frame(s, frame("ERROR", expired_status(s.watch.since_version)));
         return false;
     }
-    for (const auto& e : history) {
-        if (!s.watch.selector.matches_json(e->json)) continue;
-        const char* type = (e->type == storage::WatchEventType::Added) ? "ADDED"
-                         : (e->type == storage::WatchEventType::Deleted) ? "DELETED" : "MODIFIED";
-        if (!send_watch_event(s, type, e->json)) return false;
-    }
-    return !s.watch.send_initial_events || send_initial_events_end(s);
+    s.sent_version = s.watch.since_version;
+    if (!flush(s, history)) return false;
+    s.sent_version = through;
+    return true;
 }
 
 // WatchList (sendInitialEvents=true): client-go treats the stream as its LIST
@@ -271,18 +285,30 @@ bool WatchHub::prime(Stream& s) {
 // it considers the cache synced. k9s uses this for every view.
 bool WatchHub::send_initial_events_end(Stream& s) {
     std::string obj = "{\"kind\":\"" + s.watch.kind + "\",\"apiVersion\":\"" + s.watch.api_version +
-                      "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(store_.current_version()) +
+                      "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(s.sent_version) +
                       "\",\"annotations\":{\"k8s.io/initial-events-end\":\"true\"}}}";
     return send_frame(s, frame("BOOKMARK", obj));
 }
 
 bool WatchHub::flush(Stream& s, std::vector<EventPtr>& batch) {
+    using storage::WatchEventType;
     for (const auto& e : batch) {
-        // Queued before priming finished may duplicate the initial list; informers tolerate it
-        if (!s.watch.selector.matches_json(e->json)) continue;
-        const char* type = (e->type == storage::WatchEventType::Added) ? "ADDED"
-                         : (e->type == storage::WatchEventType::Deleted) ? "DELETED" : "MODIFIED";
-        if (!send_watch_event(s, type, e->json)) return false;
+        // The pending queue can overlap the initial snapshot or replay.
+        // Discard only events already covered by those exact revisions.
+        const auto version = e->resource_version;
+        if (version <= s.sent_version) continue;
+        const bool removed = e->type == WatchEventType::Deleted;
+        const bool now = !removed && s.watch.selector.matches_json(e->json);
+        const auto& old = removed ? e->json : e->previous;
+        const bool before = e->type != WatchEventType::Added && s.watch.selector.matches_json(old);
+        if (now) {
+            if (!send_watch_event(s, before ? "MODIFIED" : "ADDED", e->json, version)) return false;
+        } else if (before) {
+            // A selector stopped matching, or the object was deleted.
+            // Send its last visible state stamped with the new revision.
+            if (!send_watch_event(s, "DELETED", storage::inject_resource_version(old, version), version)) return false;
+        }
+        s.sent_version = version;
         osal::Thread::yield();
     }
     return true;
@@ -318,22 +344,23 @@ bool WatchHub::poll_log(Stream& s, uint64_t now_ms) {
 }
 
 // One pass over one stream: false when it ends
-bool WatchHub::serve(Stream& s, uint64_t now, std::vector<EventPtr>& pending, bool overflowed) {
+bool WatchHub::serve(Stream& s, uint64_t now, std::vector<EventPtr>& pending, uint64_t overflow_at) {
     if (s.is_log) return poll_log(s, now);
     bool alive = true;
     if (!s.primed) {
         s.primed = true;
         alive = prime(s);
     }
-    if (alive && overflowed) {
+    if (alive && overflow_at > s.sent_version) {
         send_frame(s, frame("ERROR", expired_status(s.watch.since_version)));
         alive = false;
     }
     if (alive && !pending.empty()) alive = flush(s, pending);
+    if (alive) s.sent_version = std::max(s.sent_version, s.batch_version);
     if (alive && s.watch.bookmarks && now >= s.next_bookmark_ms) {
         s.next_bookmark_ms = now + options_.bookmark_interval_ms;
         std::string obj = "{\"kind\":\"" + s.watch.kind + "\",\"apiVersion\":\"" + s.watch.api_version +
-                          "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(store_.current_version()) + "\"}}";
+                          "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(s.sent_version) + "\"}}";
         alive = send_frame(s, frame("BOOKMARK", obj));
     }
     return alive;
@@ -348,13 +375,15 @@ void WatchHub::run() {
         // Out of memory, a stream whose events cannot be taken is told to
         // start over (410) rather than miss them.
         std::vector<Stream*> active;
+        std::vector<Stream*> closed;
         std::vector<std::vector<EventPtr>> pending;
-        std::vector<bool> overflowed;
+        std::vector<uint64_t> overflowed;
         bool reserved = true;
         {
             osal::LockGuard guard(mutex_);
             try {
                 active.reserve(streams_.size());
+                closed.reserve(streams_.size());
                 pending.reserve(streams_.size());
                 overflowed.reserve(streams_.size());
             } catch (const std::bad_alloc&) {
@@ -367,12 +396,14 @@ void WatchHub::run() {
                     batch.assign(s.queue.begin(), s.queue.end());
                     s.queue.clear();
                 } catch (const std::bad_alloc&) {
-                    s.overflow = true;
+                    s.overflow_at = latest_version_;
+                    batch.clear();
                 }
                 active.push_back(&s);
                 pending.push_back(std::move(batch));
-                overflowed.push_back(s.overflow);
-                s.overflow = false;
+                overflowed.push_back(s.overflow_at);
+                s.overflow_at = 0;
+                s.batch_version = latest_version_;
             }
         }
         if (!reserved) {
@@ -380,7 +411,6 @@ void WatchHub::run() {
             continue;
         }
 
-        std::vector<Stream*> closed;
         for (size_t i = 0; i < active.size(); ++i) {
             Stream& s = *active[i];
             bool alive = false;
@@ -417,7 +447,7 @@ void WatchHub::run() {
                     char scratch[64];
                     ssize_t n = s->sock.recv(scratch, sizeof(scratch));
                     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        closed.push_back(s);
+                        if (std::find(closed.begin(), closed.end(), s) == closed.end()) closed.push_back(s);
                     }
                 }
             }
@@ -425,20 +455,17 @@ void WatchHub::run() {
             osal::Thread::sleep_ms(options_.poll_interval_ms);
         }
 
-        if (!closed.empty()) {
-            osal::LockGuard guard(mutex_);
-            for (size_t i = 0; i < streams_.size();) {
-                bool drop = false;
-                for (Stream* c : closed) if (c == streams_[i].get()) { drop = true; break; }
-                if (drop) {
-                    finish(*streams_[i]);
-                    streams_.erase(streams_.begin() + static_cast<long>(i));
-                    dropped_.fetch_add(1, std::memory_order_relaxed);
-                    std::printf("[API] watch stream closed (%zu/%zu in use)\n", streams_.size(), options_.max_streams);
-                } else {
-                    ++i;
-                }
+        for (auto* stream : closed) {
+            std::unique_ptr<Stream> dropping;
+            {
+                osal::LockGuard guard(mutex_);
+                auto it = std::find_if(streams_.begin(), streams_.end(), [stream](const auto& s) { return s.get() == stream; });
+                if (it == streams_.end()) continue;
+                dropping = std::move(*it);
+                streams_.erase(it);
             }
+            finish(*dropping);
+            dropped_.fetch_add(1, std::memory_order_relaxed);
         }
         osal::System::feed_watchdog();
     }

@@ -210,11 +210,11 @@ private:
     HttpResponse handle_endpoints(const HttpRequest& req, const RouteMatch& match);
     void seed_namespaces();
     // Shared helpers
-    std::string list_json(const ResourceInfo& info, const std::vector<std::string>& jsons) const;
+    std::string list_json(const ResourceInfo& info, const std::vector<std::string>& jsons, uint64_t version) const;
     // Apply field and label selectors in place, copy only matching
     // objects into `jsons`, then select the requested page.
-    bool select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons, HttpResponse& err_out) const;
-    bool page_list(const HttpRequest& req, std::vector<std::string>& jsons, HttpResponse& err_out) const;
+    bool select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
+                     uint64_t& version, HttpResponse& err_out) const;
     void stamp_new_object(models::JsonValue& doc, const std::string& ns, const ResourceInfo& info) const;
     HttpResponse handle_watch(const HttpRequest& req, const RouteMatch& match, osal::Socket* client_sock);
     HttpResponse handle_generic(const HttpRequest& req, const RouteMatch& match, const ResourceInfo& info, osal::Socket* client_sock = nullptr);

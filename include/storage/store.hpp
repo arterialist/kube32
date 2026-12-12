@@ -63,9 +63,14 @@ struct WatchEvent {
     std::string key;
     std::string json;
     uint64_t resource_version;
+    // The value displaced by an update, for selector transitions and
+    // exact list snapshots. A delete carries its old object in json.
+    std::string previous{};
 };
 
 using WatchCallback = std::function<void(const WatchEvent& event)>;
+using RevisionEvent = std::shared_ptr<const WatchEvent>;
+using RevisionCallback = std::function<void(const RevisionEvent& event)>;
 
 class FlashRegion;
 
@@ -159,6 +164,13 @@ public:
     virtual Status visit_versioned(const std::string& prefix, VersionedVisitor fn) {
         return visit(prefix, [&](const std::string& key, const std::string& json) { return fn(key, json, 0); });
     }
+    // Read a collection and its resourceVersion under the same lock,
+    // including an empty collection. Set version before invoking fn.
+    virtual Status visit_snapshot(const std::string& prefix, Visitor fn, uint64_t& version) = 0;
+    // For ordered API event queues. Runs under the tree lock in revision
+    // order. Only enqueue a reference here. No I/O, exceptions or calls
+    // into the store. The returned version is the subscription boundary.
+    virtual uint32_t observe_revisions(const std::string& prefix, RevisionCallback cb, uint64_t& version) = 0;
     // Notifications run on the writer after it releases the tree lock.
     // Multiple writers may call the same subscription concurrently.
     virtual uint32_t watch(const std::string& prefix, WatchCallback cb) = 0;

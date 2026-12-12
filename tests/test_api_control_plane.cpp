@@ -7,6 +7,7 @@
 #include "api/route_handler.hpp"
 #include "api/http_server.hpp"
 #include "api/timestamp_backfill.hpp"
+#include "api/watch_hub.hpp"
 #include "controller/deployment_controller.hpp"
 #include "mem/monotonic_arena.hpp"
 #include "models/kube_models.hpp"
@@ -147,6 +148,77 @@ static void test_dry_run_stores_nothing() {
     assert(store->get("/registry/configmaps/default/settings", after).ok());
     assert(after == before);
     std::cout << "[PASS] test_dry_run_stores_nothing" << std::endl;
+}
+
+static void test_list_snapshot() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    WatchHubOptions opts;
+    opts.replay_ring = 16;
+    opts.poll_interval_ms = 5;
+    WatchHub hub(*store, opts);
+    assert(hub.start());
+    h.set_watch_hub(&hub);
+    const std::string uri = "/api/v1/namespaces/default/configmaps";
+    const std::string root = "/registry/configmaps/default/";
+    auto put = [&](const std::string& name, const std::string& color) {
+        const auto raw = R"({"metadata":{"namespace":"default","name":")" + name +
+            R"(","labels":{"color":")" + color + R"("}}})";
+        assert(store->put(root + name, raw, true).ok());
+    };
+    const std::string filtered = "labelSelector=color%3Dred";
+    auto get = [&](const std::string& query) { return call(h, HttpMethod::Get, uri, "", query); };
+    for (const auto* name : {"d", "e", "b", "c", "a"}) put(name, "red");
+    put("f", "blue");
+    const auto first = parse(get(filtered + "&limit=2").body);
+    const auto rv = first.get("metadata")->get_string("resourceVersion");
+    const auto token = first.get("metadata")->get_string("continue");
+    assert(!token.empty() && first.get("metadata")->get_int("remainingItemCount") == 3);
+    assert(first.get("items")->arr_val[0].get("metadata")->get_string("name") == "a");
+    assert(first.get("items")->arr_val[1].get("metadata")->get_string("name") == "b");
+    assert(get("continue=" + token).status_code == 400);
+    assert(call(h, HttpMethod::Get, "/api/v1/namespaces/other/configmaps", "", filtered + "&continue=" + token).status_code == 400);
+    assert(get(filtered + "&continue=" + token + "&resourceVersion=" + rv).status_code == 400);
+    put("c", "blue");
+    put("c", "green");
+    put("f", "red");
+    assert(store->remove(root + "d").ok());
+    put("d", "blue");
+    put("bb", "red");
+    auto resume = [&](const std::string& next) {
+        auto r = get(filtered + "&limit=2&continue=" + next);
+        assert(r.status_code == 200);
+        auto page = parse(r.body);
+        assert(page.get("metadata")->get_string("resourceVersion") == rv);
+        return page;
+    };
+    auto second = resume(token);
+    assert(second.get("metadata")->get_int("remainingItemCount") == 1);
+    const auto& items = second.get("items")->arr_val;
+    assert(items.size() == 2);
+    assert(items[0].get("metadata")->get_string("name") == "c");
+    assert(items[1].get("metadata")->get_string("name") == "d");
+    for (const auto& obj : items) assert(obj.get("metadata")->get("labels")->get_string("color") == "red");
+    // Even an empty current namespace has a well-defined snapshot.
+    for (const auto* name : {"a", "b", "bb", "c", "d", "e", "f"}) assert(store->remove(root + name).ok());
+    auto last = resume(second.get("metadata")->get_string("continue"));
+    assert(last.get("items")->arr_val.size() == 1);
+    assert(last.get("items")->arr_val[0].get("metadata")->get_string("name") == "e");
+    assert(!last.get("metadata")->get("continue"));
+    const std::string exact = "resourceVersionMatch=Exact&resourceVersion=" + rv;
+    assert(parse(get(exact).body).get("items")->arr_val.size() == 6);
+    assert(parse(get("limit=10&resourceVersion=" + rv).body).get("items")->arr_val.size() == 6);
+    assert(parse(get("resourceVersionMatch=NotOlderThan&resourceVersion=" + rv).body).get("items")->arr_val.empty());
+    for (auto q : {"limit=-2", "resourceVersion=-3", "resourceVersion=18446744073709551616",
+                   "resourceVersionMatch=Unknown&resourceVersion=1", "resourceVersionMatch=Exact&resourceVersion=0",
+                   "resourceVersionMatch=NotOlderThan"}) assert(get(q).status_code == 400);
+    assert(get("resourceVersion=18446744073709551615").status_code == 504);
+    for (int i = 0; i < 17; ++i) put("x", std::to_string(i));
+    assert(get(exact).status_code == 410);
+    assert(get(filtered + "&continue=" + token).status_code == 410);
+    assert(parse(get("limit=2").body).get("items")->arr_val.size() == 1);
+    h.set_watch_hub(nullptr);
+    hub.stop();
 }
 
 static void test_list_pagination() {
@@ -847,6 +919,7 @@ int main() {
     test_bearer_token_authentication();
     test_dry_run_stores_nothing();
     test_list_pagination();
+    test_list_snapshot();
     test_patch_media_types();
     test_json_patch();
     test_pod_status_ownership();

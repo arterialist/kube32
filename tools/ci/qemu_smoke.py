@@ -48,6 +48,31 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
         conn.close()
 
 
+def check_list_watch(maps):
+    select = "labelSelector=ring%3Dpilot"
+    for name in ("probe-a", "probe-b"):
+        request(maps, "POST", {"apiVersion": "v1", "kind": "ConfigMap",
+                               "metadata": {"name": name, "labels": {"ring": "pilot"}}})
+    first = request(maps + "?limit=1&" + select)
+    rv = first["metadata"]["resourceVersion"]
+    path = maps + "/probe-b"
+    moved = request(path, "PATCH", {"metadata": {"labels": {"ring": "other"}}})
+    second = request(maps + "?limit=1&" + select + "&continue=" + first["metadata"]["continue"])
+    if (second["metadata"]["resourceVersion"] != rv or len(second["items"]) != 1 or
+            second["items"][0]["metadata"]["name"] != "probe-b" or
+            second["items"][0]["metadata"]["labels"]["ring"] != "pilot"):
+        raise RuntimeError("A paginated list lost its initial snapshot")
+    returned = request(path, "PATCH", {"metadata": {"labels": {"ring": "pilot"}}})
+    lines = request(maps + "?watch=1&timeoutSeconds=2&" + select + "&resourceVersion=" + rv, text=True).splitlines()
+    events = [json.loads(line) for line in lines]
+    expected = [("DELETED", moved["metadata"]["resourceVersion"]), ("ADDED", returned["metadata"]["resourceVersion"])]
+    if [(e["type"], e["object"]["metadata"]["resourceVersion"]) for e in events] != expected:
+        raise RuntimeError(f"Unexpected selector watch events: {lines[:3]}")
+    for name in ("probe-a", "probe-b"):
+        request(maps + "/" + name, "DELETE")
+    print("S3 list snapshot and watch replay across a selector change passed", flush=True)
+
+
 @contextlib.contextmanager
 def process(name, command, work):
     log = work / (name + ".log")
@@ -542,6 +567,7 @@ def main():
         maps = "/api/v1/namespaces/default/configmaps"
         with process("esp32s3", control_cmd, work) as control:
             cp = wait_for("the FreeRTOS/xtensa control plane", control_ready, control, timeout=150)
+            check_list_watch(maps)
             with process("esp32c3", worker_cmd, work) as worker:
                 exercise(control, worker, cp, work / "network.qmp", args.partitions)
                 pod_uid = serve_local(control, cp)

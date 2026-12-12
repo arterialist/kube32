@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -183,6 +184,69 @@ func TestIndexedJobOverProtobuf(t *testing.T) {
 	if _, err = jobs.Create(ctx, j, dry); !apierrors.IsInvalid(err) {
 		t.Fatalf("unsupported completion policy accepted or wrong error: %v", err)
 	}
+}
+
+func TestConsistentListAndWatch(t *testing.T) {
+	maps := typedClient(t).CoreV1().ConfigMaps("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, name := range []string{"typed-first", "typed-last"} {
+		item := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"watch": "blue"}}}
+		if _, err := maps.Create(ctx, item, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		defer maps.Delete(ctx, name, metav1.DeleteOptions{})
+	}
+	opts := metav1.ListOptions{LabelSelector: "watch=blue", Limit: 1}
+	first, err := maps.List(ctx, opts)
+	if err != nil || len(first.Items) != 1 || first.Items[0].Name != "typed-first" || first.Continue == "" {
+		t.Fatalf("first page: %v, %v", first, err)
+	}
+	last, err := maps.Get(ctx, "typed-last", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := last.DeepCopy()
+	// client-go clears TypeMeta on the top-level object decoded by Get.
+	// The nested list item carries the explicit wire kind and version.
+	old.TypeMeta = metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"}
+	last.Labels["watch"] = "green"
+	moved, err := maps.Update(ctx, last, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Continue = first.Continue
+	second, err := maps.List(ctx, opts)
+	if err != nil || second.ResourceVersion != first.ResourceVersion || len(second.Items) != 1 || second.Continue != "" {
+		t.Fatalf("second page: %v, %v", second, err)
+	}
+	if !equality.Semantic.DeepEqual(old, &second.Items[0]) {
+		t.Fatalf("second page changed (-want +got)\n%s", diff.Diff(old, &second.Items[0]))
+	}
+	stream, err := maps.Watch(ctx, metav1.ListOptions{LabelSelector: opts.LabelSelector, ResourceVersion: first.ResourceVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	check := func(kind watch.EventType, version string) {
+		t.Helper()
+		select {
+		case event := <-stream.ResultChan():
+			cm, ok := event.Object.(*v1.ConfigMap)
+			if !ok || event.Type != kind || cm.Labels["watch"] != "blue" || cm.UID != old.UID || cm.ResourceVersion != version {
+				t.Fatalf("want %v at %v, got %v", kind, version, event)
+			}
+		case <-ctx.Done():
+			t.Fatalf("watch missing %v at %v", kind, version)
+		}
+	}
+	check(watch.Deleted, moved.ResourceVersion)
+	moved.Labels["watch"] = "blue"
+	back, err := maps.Update(ctx, moved, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(watch.Added, back.ResourceVersion)
 }
 
 func TestCronJobOverProtobuf(t *testing.T) {

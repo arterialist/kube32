@@ -36,7 +36,7 @@ public:
     // A put or remove that runs out of memory throws std::bad_alloc and
     // leaves the tree as it was.
     bool put(const std::string& key, std::string value, uint64_t version,
-             bool ephemeral, bool overwrite, bool* out_is_new = nullptr);
+             bool ephemeral, bool overwrite, bool* out_is_new = nullptr, std::string* previous = nullptr);
     bool get(const std::string& key, std::string& out_value, 
              uint64_t* out_version = nullptr, bool* out_is_ephemeral = nullptr, bool* out_on_flash = nullptr) const;
     // The stored value itself, valid until the tree next changes; nullptr
@@ -73,7 +73,7 @@ private:
     static size_t common_prefix_len(const std::string& a, const std::string& b);
     bool insert_recursive(RadixNode* current, const std::string& key, 
                           std::string& value, uint64_t version, 
-                          bool ephemeral, bool overwrite, bool* out_is_new);
+                          bool ephemeral, bool overwrite, bool* out_is_new, std::string* previous);
     const RadixNode* find_node(const RadixNode* current, const std::string& key) const;
     void collect_all(const RadixNode* node, const std::string& current_path, 
                      std::vector<std::string>& out_values, 

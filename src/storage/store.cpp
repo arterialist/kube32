@@ -104,6 +104,11 @@ class RadixStore : public Store {
         std::atomic<uint32_t> active{0};
     };
     using Watchers = std::vector<std::shared_ptr<Watcher>>;
+    struct RevisionObserver {
+        uint32_t id;
+        std::string prefix;
+        RevisionCallback callback;
+    };
 
 public:
     explicit RadixStore(StoreOptions options = {})
@@ -130,8 +135,7 @@ public:
         }
 
         Watchers pending_callbacks;
-        WatchEvent pending_event;
-        bool has_event = false;
+        std::shared_ptr<WatchEvent> event;
 
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
@@ -148,10 +152,10 @@ public:
             // What can run out of memory comes before the tree changes: the
             // delete happens with its flush and its watch event, or not at all
             pending_callbacks = collect_matching_watchers(key);
-            if (!pending_callbacks.empty()) {
-                pending_event.type = WatchEventType::Deleted;
-                pending_event.key = key;
-                has_event = true;
+            if (!pending_callbacks.empty() || observed(key)) {
+                event = std::make_shared<WatchEvent>();
+                event->type = WatchEventType::Deleted;
+                event->key = key;
             }
             auto slot = pending_.end();
             size_t rec = 0;
@@ -177,15 +181,14 @@ public:
             }
 
             uint64_t new_version = ++current_version_;
-            if (has_event) {
-                pending_event.json = std::move(deleted_val);
-                pending_event.resource_version = new_version;
+            if (event) {
+                event->json = std::move(deleted_val);
+                event->resource_version = new_version;
+                publish_revision(event);
             }
         }
 
-        if (has_event) {
-            notify_watchers(pending_callbacks, pending_event);
-        }
+        if (event) notify_watchers(pending_callbacks, *event);
         return Status::Ok();
     }
 
@@ -302,8 +305,7 @@ public:
         }
 
         Watchers pending_callbacks;
-        WatchEvent pending_event;
-        bool has_event = false;
+        std::shared_ptr<WatchEvent> event;
 
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
@@ -366,9 +368,9 @@ public:
             // What can run out of memory comes before the tree changes: the
             // write happens with its flush and its watch event, or not at all
             pending_callbacks = collect_matching_watchers(key);
-            if (!pending_callbacks.empty()) {
-                pending_event = WatchEvent{exists ? WatchEventType::Modified : WatchEventType::Added, key, stored, new_ver};
-                has_event = true;
+            if (!pending_callbacks.empty() || observed(key)) {
+                event = std::make_shared<WatchEvent>(WatchEvent{
+                    exists ? WatchEventType::Modified : WatchEventType::Added, key, stored, new_ver});
             }
             const bool scheduled = log_ && options_.enable_flash_persistence && persist;
             auto slot = pending_.end();
@@ -386,7 +388,8 @@ public:
                 slot = reserve_flush_locked(key);
             }
 
-            if (!tree_.put(key, std::move(stored), new_ver, !persist, overwrite)) {
+            if (!tree_.put(key, std::move(stored), new_ver, !persist, overwrite, nullptr,
+                           event && exists ? &event->previous : nullptr)) {
                 return Status::InternalError("Failed inserting key into state store index");
             }
             current_version_ = new_ver;
@@ -398,11 +401,10 @@ public:
             }
 
             if (out_version) *out_version = new_ver;
+            if (event) publish_revision(event);
         }
 
-        if (has_event) {
-            notify_watchers(pending_callbacks, pending_event);
-        }
+        if (event) notify_watchers(pending_callbacks, *event);
         return Status::Ok();
     }
 
@@ -425,6 +427,21 @@ public:
         return Status::Ok();
     }
 
+    Status visit_snapshot(const std::string& prefix, Visitor fn, uint64_t& version) override {
+        std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+        version = current_version_;
+        tree_.visit(prefix, fn);
+        return Status::Ok();
+    }
+
+    uint32_t observe_revisions(const std::string& prefix, RevisionCallback cb, uint64_t& version) override {
+        std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+        version = current_version_;
+        const auto id = ++next_watch_id_;
+        observers_.push_back({id, prefix, std::move(cb)});
+        return id;
+    }
+
     uint32_t watch(const std::string& prefix, WatchCallback cb) override {
         std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
         uint32_t id = ++next_watch_id_;
@@ -437,7 +454,11 @@ public:
         {
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
             auto it = std::find_if(watchers_.begin(), watchers_.end(), [watch_id](const auto& w) { return w->id == watch_id; });
-            if (it == watchers_.end()) return;
+            if (it == watchers_.end()) {
+                observers_.erase(std::remove_if(observers_.begin(), observers_.end(),
+                    [watch_id](const auto& o) { return o.id == watch_id; }), observers_.end());
+                return;
+            }
             subscription = std::move(*it);
             subscription->cancelled.store(true);
             watchers_.erase(it);
@@ -560,6 +581,7 @@ private:
     uint64_t current_version_{0};
     uint32_t next_watch_id_{0};
     Watchers watchers_;
+    std::vector<RevisionObserver> observers_;
     std::mutex watch_mutex_;
     std::condition_variable watch_cv_;
 
@@ -773,6 +795,15 @@ private:
             ++pos;
         }
         return val == 0 ? 1 : val;
+    }
+
+    bool observed(const std::string& key) const {
+        return std::any_of(observers_.begin(), observers_.end(), [&](const auto& o) { return key.rfind(o.prefix, 0) == 0; });
+    }
+
+    void publish_revision(const RevisionEvent& event) const {
+        for (const auto& observer : observers_)
+            if (event->key.rfind(observer.prefix, 0) == 0) observer.callback(event);
     }
 
     Watchers collect_matching_watchers(const std::string& key) const {

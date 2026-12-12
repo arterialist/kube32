@@ -50,12 +50,22 @@ bool query_flag(std::string_view query, std::string_view key) {
     return query_param(query, key, v) && (v == "true" || v == "1");
 }
 
+bool decimal_uint(std::string_view v, uint64_t& out) {
+    if (v.empty()) return false;
+    uint64_t n = 0;
+    for (char c : v) {
+        if (c < '0' || c > '9') return false;
+        const unsigned digit = c - '0';
+        if (n > UINT64_MAX / 10 || (n == UINT64_MAX / 10 && digit > UINT64_MAX % 10)) return false;
+        n = n * 10 + digit;
+    }
+    out = n;
+    return true;
+}
+
 bool query_uint(std::string_view query, std::string_view key, uint64_t& out) {
     std::string v;
-    if (!query_param(query, key, v) || v.empty()) return false;
-    for (char c : v) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
-    out = std::strtoull(v.c_str(), nullptr, 10);
-    return true;
+    return query_param(query, key, v) && decimal_uint(v, out);
 }
 
 static std::string_view trim(std::string_view s) {

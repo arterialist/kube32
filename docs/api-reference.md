@@ -204,17 +204,23 @@ Each Pod create assigns a new `metadata.uid` and returns the stored `metadata.re
 
 `fieldSelector` supports `=`, `==` and `!=` on any dotted path. `labelSelector` supports `=`, `==`, `!=`, `in`, `notin`, `key` and `!key`. List endpoints honour `limit` and `continue` and set `remainingItemCount` in the list metadata. Pod list endpoints accept `?inlineImages=omit` (used by the kubelet) to omit `kube32.io/wasm-base64` annotation payloads.
 
+For a large collection use `kubectl get pods -A --chunk-size=10`. Each page of stored objects keeps the first page's `metadata.resourceVersion`. The control plane retains just the requested page during a scan and uses its watch history to reconstruct changes since that revision. Pass the opaque `continue` token to the same path with the same selectors. A `410 Expired` means the board has dropped the required history. Discard the partial list and start again.
+
+A list with `resourceVersionMatch=Exact` requests a specific positive revision. `NotOlderThan` accepts more recent state. A positive `resourceVersion` with `limit` also requests the exact revision when the match rule is omitted. After the last page, start a watch at the **list** revision to receive subsequent changes. See [Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions).
+
 `GET /api/v1/namespaces/{ns}/pods/{name}/log` supports `follow`, `previous`, `timestamps`, `tailLines`, `sinceSeconds`, `sinceTime`, `limitBytes` and `container`. Use one time filter per request. A positive byte limit applies across both history and live output. A follow stream ends when the container exits, restarts, or is replaced. Logs live in a `16 KiB` RAM ring per pod on boards with PSRAM (`4 KiB` for the previous instance on control planes), `1 KiB` without PSRAM, and `16 KiB` on the simulator. On ESP32 boards with a microSD card mounted (and on the simulator), nodes also write `<root>/kube32/logs/<ns>_<pod>/<container>.log`, capped at 32 KiB and rotated to `.log.1` on restart (internal SPI NOR flash is not written for logs).
 
 ## Watches
 
-`?watch=true` works on every stored resource collection. One hub thread in `include/api/watch_hub.hpp` owns all watch and log-follow streams:
+`?watch=true` works on every stored resource collection. One hub thread in `include/api/watch_hub.hpp` owns all watch and log-follow streams.
+
+With selectors, a matching object appears as `ADDED` when it enters the set, `MODIFIED` while it stays in the set and `DELETED` when it leaves. The deletion event contains the last matching object with the revision of the change. This also applies to replayed events. Each `BOOKMARK` covers the changes already sent on that stream.
 
 | Setting | Value |
 | --- | --- |
 | Concurrent streams | 8 on a board with PSRAM, 4 without, 16 on the simulator; `429 TooManyRequests` past the limit |
 | Queue per stream | 16 events; overflow sends `410 Expired` and closes the stream |
-| Replay ring for `resourceVersion=N` | 32 events, at most 64 KiB of objects; older versions get `410 Expired` |
+| Replay ring for `resourceVersion=N` | Up to 32 events and 64 KiB of keys and object data, including previous values. Older versions get `410 Expired`. |
 | Bookmarks | every 30 s with `allowWatchBookmarks=true` |
 | `sendInitialEvents=true` | initial `ADDED` events followed by a `BOOKMARK` annotated `k8s.io/initial-events-end` |
 | Stream lifetime | 1800 s, or `timeoutSeconds` |
@@ -236,6 +242,6 @@ The decoder covers the fields kube32 uses. In Pods and workload templates it pre
 - Deployments manage Pods directly without `ReplicaSet` objects.
 - `deletecollection`, `exec`, `attach` and `portforward` are not supported.
 - `fieldValidation=Strict` checks top-level and `metadata` fields only, so unknown fields nested inside `spec` are accepted.
-- Paginated lists with `limit` and `continue` read from the current store state without a snapshot.
+- Endpoints and EndpointSlices are computed from live backends. A continuation that requires rebuilding an older view returns `410 Expired`.
 - Request bodies are capped at 2 MiB on regular routes (which decode chunked transfer encoding; streaming storage and firmware uploads accept chunked bodies as well, while `PUT .../checkpoints/<name>/data` and `PUT .../proxy/blobs/<name>` without `?size=<bytes>` return `411`), and headers larger than the 4 KiB board receive buffer return `431`.
 - Creating an object in a non-existent namespace succeeds, and deleting a namespace does not delete the objects in it.

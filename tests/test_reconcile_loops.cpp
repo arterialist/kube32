@@ -77,6 +77,7 @@ public:
     std::atomic<bool> muted{false};
     bool refuse_pods{false};
     std::function<void()> after_pods;
+    std::function<void()> after_snapshot;
     std::function<void()> before_cas;
     std::atomic<unsigned> scans{0};
 
@@ -115,6 +116,14 @@ public:
         });
     }
     void unwatch(uint32_t id) override { real_.unwatch(id); }
+    storage::Status visit_snapshot(const std::string& prefix, storage::Visitor fn, uint64_t& version) override {
+        auto status = real_.visit_snapshot(prefix, fn, version);
+        if (auto hook = std::exchange(after_snapshot, {})) hook();
+        return status;
+    }
+    uint32_t observe_revisions(const std::string& prefix, storage::RevisionCallback cb, uint64_t& version) override {
+        return real_.observe_revisions(prefix, std::move(cb), version);
+    }
     uint64_t current_version() const override { return real_.current_version(); }
 
 private:
@@ -167,6 +176,32 @@ void test_time_sync_races() {
     backfill = std::make_unique<api::TimestampBackfill>(*real);
     assert(real->remove(key).ok() && !backfill);
     real->unwatch(watch);
+}
+
+// The writer runs after the scan releases its lock but before the route
+// serializes its response. A watch at the returned revision must see it.
+void test_list_revision_race() {
+    auto real = ram_store();
+    MutedStore store(*real);
+    api::RouteHandler client(store);
+    for (const auto& [path, prefix] : std::vector<std::pair<std::string, std::string>>{
+            {"/api/v1/pods", "/registry/pods/default/"},
+            {"/api/v1/namespaces/default/configmaps", "/registry/configmaps/default/"},
+            {"/apis/apps/v1/namespaces/default/deployments", "/registry/deployments/default/"},
+            {"/apis/batch/v1/namespaces/default/cronjobs", "/registry/cronjobs/default/"}}) {
+        for (bool empty : {true, false}) {
+            const auto revision = real->current_version();
+            store.after_snapshot = [&] {
+                if (empty) assert(real->put(prefix + "added", R"({"metadata":{"name":"added"}})", false).ok());
+                else assert(real->remove(prefix + "added").ok());
+            };
+            auto result = call(client, api::HttpMethod::Get, path);
+            assert(!store.after_snapshot && real->current_version() == revision + 1);
+            auto list = parse(result.body);
+            assert(list.get("metadata")->get_string("resourceVersion") == std::to_string(revision));
+            assert(list.get("items")->arr_val.empty() == empty);
+        }
+    }
 }
 
 // Force a real controller write after the API has read the Deployment but
@@ -881,6 +916,7 @@ void test_daemonset_loop() {
 
 int main() {
     test_time_sync_races();
+    test_list_revision_race();
     test_controller_write_races();
     test_service_cache_revision();
     test_trigger();

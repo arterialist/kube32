@@ -49,7 +49,7 @@ struct WatchSpec {
     bool send_initial_events{false};  // WatchList protocol: end the initial list with an annotated BOOKMARK
     uint32_t timeout_s{0};            // 0: hub default
     // Optional transform applied to every object before framing (Table rows).
-    std::function<std::string(const std::string& object_json)> wrap;
+    std::function<std::string(const std::string& object_json, uint64_t version)> wrap;
 };
 
 struct LogFollowSpec {
@@ -89,15 +89,13 @@ public:
     static std::string frame(const char* type, const std::string& object_json);
     // Status object carried by an ERROR frame (410 Gone / Expired).
     static std::string expired_status(uint64_t resource_version);
+    // Capture the retained changes in (after, through] for an exact list.
+    // False means the reader must relist from a fresh revision.
+    bool history(const std::string& prefix, uint64_t after, uint64_t through,
+                 std::vector<storage::RevisionEvent>& out) const;
 
 private:
-    struct QueuedEvent {
-        storage::WatchEventType type;
-        std::string key;
-        std::string json;
-        uint64_t version;
-    };
-    using EventPtr = std::shared_ptr<const QueuedEvent>;
+    using EventPtr = storage::RevisionEvent;
 
     struct Stream {
         osal::Socket sock;
@@ -105,7 +103,9 @@ private:
         WatchSpec watch;
         LogFollowSpec log;
         std::deque<EventPtr> queue;   // guarded by mutex_
-        bool overflow{false};         // guarded by mutex_
+        uint64_t overflow_at{0};      // last missed revision, guarded by mutex_
+        uint64_t batch_version{0};    // queue boundary taken by the hub thread
+        uint64_t sent_version{0};     // all matching changes through here sent
         bool primed{false};           // initial list / replay done
         uint64_t deadline_ms{0};
         uint64_t next_bookmark_ms{0};
@@ -114,13 +114,13 @@ private:
     };
 
     void run();
-    void on_store_event(const storage::WatchEvent& ev);
+    void on_store_event(const EventPtr& event) noexcept;
     bool prime(Stream& s);
     bool send_initial_events_end(Stream& s);
     bool flush(Stream& s, std::vector<EventPtr>& batch);
     bool send_frame(Stream& s, const std::string& payload);
-    bool send_watch_event(Stream& s, const char* type, const std::string& object_json);
-    bool serve(Stream& s, uint64_t now, std::vector<EventPtr>& pending, bool overflowed);
+    bool send_watch_event(Stream& s, const char* type, const std::string& object_json, uint64_t version);
+    bool serve(Stream& s, uint64_t now, std::vector<EventPtr>& pending, uint64_t overflow_at);
     bool poll_log(Stream& s, uint64_t now_ms);
     void finish(Stream& s);
 
@@ -131,6 +131,7 @@ private:
     std::deque<EventPtr> replay_;
     size_t replay_bytes_{0};
     uint64_t oldest_evicted_version_{0};
+    uint64_t latest_version_{0};
     uint32_t store_watch_id_{0};
     std::unique_ptr<osal::Thread> thread_;
     std::atomic<bool> running_{false};

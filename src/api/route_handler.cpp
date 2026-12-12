@@ -37,6 +37,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <iterator>
+#include <map>
 
 namespace kube32::api {
 
@@ -348,6 +350,12 @@ public:
     storage::Status visit(const std::string& prefix, storage::Visitor fn) override { return real_.visit(prefix, fn); }
     storage::Status visit_versioned(const std::string& prefix, storage::VersionedVisitor fn) override {
         return real_.visit_versioned(prefix, fn);
+    }
+    storage::Status visit_snapshot(const std::string& prefix, storage::Visitor fn, uint64_t& version) override {
+        return real_.visit_snapshot(prefix, fn, version);
+    }
+    uint32_t observe_revisions(const std::string& prefix, storage::RevisionCallback cb, uint64_t& version) override {
+        return real_.observe_revisions(prefix, std::move(cb), version);
     }
     uint32_t watch(const std::string& prefix, storage::WatchCallback cb) override { return real_.watch(prefix, std::move(cb)); }
     void unwatch(uint32_t id) override { real_.unwatch(id); }
@@ -1745,8 +1753,8 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> node_jsons;
             HttpResponse sel_err;
-            if (!select_list(req, "/registry/nodes/", node_jsons, sel_err)) return sel_err;
-            const uint64_t rv = store_.current_version();
+            uint64_t rv = 0;
+            if (!select_list(req, "/registry/nodes/", node_jsons, rv, sel_err)) return sel_err;
             if (stream_list(client_sock)) {
                 ChunkedStreamWriter writer(*client_sock);
                 if (req.as_table) {
@@ -2088,9 +2096,9 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             std::vector<std::string> pod_jsons;
             // fieldSelector (kubelets: spec.nodeName=<node>) and labelSelector
             HttpResponse sel_err;
-            if (!select_list(req, "/registry/pods/", pod_jsons, sel_err)) return sel_err;
+            uint64_t rv = 0;
+            if (!select_list(req, "/registry/pods/", pod_jsons, rv, sel_err)) return sel_err;
             omit_inline_images(req, pod_jsons);
-            const uint64_t rv = store_.current_version();
             if (stream_list(client_sock)) {
                 ChunkedStreamWriter writer(*client_sock);
                 if (req.as_table) {
@@ -2134,9 +2142,9 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> pod_jsons;
             HttpResponse sel_err;
-            if (!select_list(req, "/registry/pods/" + ns + "/", pod_jsons, sel_err)) return sel_err;
+            uint64_t rv = 0;
+            if (!select_list(req, "/registry/pods/" + ns + "/", pod_jsons, rv, sel_err)) return sel_err;
             omit_inline_images(req, pod_jsons);
-            const uint64_t rv = store_.current_version();
             if (stream_list(client_sock)) {
                 ChunkedStreamWriter writer(*client_sock);
                 if (req.as_table) {
@@ -2474,10 +2482,10 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
         } else if (req.method == HttpMethod::Get) {
             std::vector<std::string> dep_jsons;
             HttpResponse sel_err;
-            if (!select_list(req, cluster_wide ? std::string("/registry/deployments/") : "/registry/deployments/" + ns + "/", dep_jsons, sel_err)) {
+            uint64_t rv = 0;
+            if (!select_list(req, cluster_wide ? std::string("/registry/deployments/") : "/registry/deployments/" + ns + "/", dep_jsons, rv, sel_err)) {
                 return sel_err;
             }
-            const uint64_t rv = store_.current_version();
             if (stream_list(client_sock)) {
                 ChunkedStreamWriter writer(*client_sock);
                 if (req.as_table) {
@@ -2744,11 +2752,12 @@ HttpResponse RouteHandler::handle_leases(const HttpRequest& req, const RouteMatc
             std::vector<std::string> lease_jsons;
             std::string prefix = cluster_wide ? std::string("/registry/leases/") : "/registry/leases/" + ns + "/";
             HttpResponse sel_err;
-            if (!select_list(req, prefix, lease_jsons, sel_err)) return sel_err;
+            uint64_t rv = 0;
+            if (!select_list(req, prefix, lease_jsons, rv, sel_err)) return sel_err;
 
             ResourceInfo linfo;
             resource_info(RouteCategory::LeasesNsCollection, linfo);
-            return list_response(req, linfo, lease_jsons, list_json(linfo, lease_jsons), store_.current_version());
+            return list_response(req, linfo, lease_jsons, list_json(linfo, lease_jsons, rv), rv);
         } else if (req.method == HttpMethod::Post) {
             if (req.body.empty()) {
                 return make_status(400, "BadRequest", "Empty body");
@@ -3087,12 +3096,12 @@ void RouteHandler::seed_namespaces() {
     }
 }
 
-std::string RouteHandler::list_json(const ResourceInfo& info, const std::vector<std::string>& jsons) const {
+std::string RouteHandler::list_json(const ResourceInfo& info, const std::vector<std::string>& jsons, uint64_t version) const {
     std::string out = "{\"kind\":\"";
     out += info.list_kind;
     out += "\",\"apiVersion\":\"";
     out += info.api_version;
-    out += "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(store_.current_version()) + "\"},\"items\":[";
+    out += "\",\"metadata\":{\"resourceVersion\":\"" + std::to_string(version) + "\"},\"items\":[";
     for (size_t i = 0; i < jsons.size(); ++i) {
         if (i > 0) out += ",";
         out += jsons[i];
@@ -3101,59 +3110,133 @@ std::string RouteHandler::list_json(const ResourceInfo& info, const std::vector<
     return out;
 }
 
+namespace {
+
+// A continuation carries the first page's revision, scope and last key.
+// The radix tree visits in branch order. Keep the smallest requested keys
+// so limit=1 holds one object even in a namespace with hundreds of Pods.
+struct ListWindow {
+    uint64_t limit{0}, requested{0}, matches{0};
+    bool exact{false};
+    std::string start;
+    std::map<std::string, std::string> page;
+
+    static std::string scope(const HttpRequest& req) {
+        std::string fields, labels;
+        query_param(req.query_string, "fieldSelector", fields);
+        query_param(req.query_string, "labelSelector", labels);
+        return req.path + "\n" + fields + "\n" + labels;
+    }
+
+    std::string parse(const HttpRequest& req) {
+        std::string value, match, token;
+        if (query_param(req.query_string, "limit", value) && !decimal_uint(value, limit))
+            return "limit must be an unsigned integer";
+        value.clear();
+        if (query_param(req.query_string, "resourceVersion", value) && !value.empty() && !decimal_uint(value, requested))
+            return "invalid resourceVersion";
+        query_param(req.query_string, "resourceVersionMatch", match);
+        query_param(req.query_string, "continue", token);
+        if (!token.empty()) {
+            if (requested || !match.empty()) return "continue cannot be combined with resourceVersion or resourceVersionMatch";
+            std::string raw, err;
+            models::JsonValue doc;
+            if (!base64url_decode(token, raw) || !models::parse_json(raw, doc, err) ||
+                !decimal_uint(doc.get_string("rv"), requested) || doc.get_string("scope") != scope(req) ||
+                (start = doc.get_string("start")).empty()) return "continue key is not valid for this list";
+            exact = true;
+            return {};
+        }
+        if (!match.empty() && (value.empty() || (match != "NotOlderThan" && match != "Exact")))
+            return "resourceVersionMatch requires a resourceVersion and must be Exact or NotOlderThan";
+        if (match == "Exact" && !requested) return "Exact needs a positive resourceVersion";
+        exact = match == "Exact" || (match.empty() && requested && limit);
+        return {};
+    }
+
+    bool paged() const { return limit || !start.empty(); }
+
+    void add(const std::string& key, const std::string& json) {
+        if (key <= start) return;
+        ++matches;
+        if (limit && page.size() == limit) {
+            auto last = std::prev(page.end());
+            if (key >= last->first) return;
+            page.erase(last);
+        }
+        page.emplace(key, json);
+    }
+
+    void finish(const HttpRequest& req, uint64_t version, std::vector<std::string>& out) {
+        if (matches > page.size() && t_request) {
+            const std::string raw = "{\"rv\":\"" + std::to_string(version) + "\",\"scope\":\"" +
+                escape_json(scope(req)) + "\",\"start\":\"" + escape_json(page.rbegin()->first) + "\"}";
+            t_request->continue_token = base64url_encode(raw);
+            t_request->remaining = matches - page.size();
+        }
+        out.reserve(page.size());
+        for (auto& item : page) out.push_back(std::move(item.second));
+    }
+};
+
+HttpResponse missing_revision(uint64_t requested, uint64_t current) {
+    if (requested > current)
+        return RouteHandler::make_status(504, "Timeout", "The requested resourceVersion is newer than the store");
+    return RouteHandler::make_status(410, "Expired", "The requested snapshot has expired. List again without a continue token.");
+}
+
+} // namespace
+
 bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix, std::vector<std::string>& jsons,
-                               HttpResponse& err_out) const {
+                               uint64_t& version, HttpResponse& err_out) const {
     ListSelector sel;
-    std::string err;
-    if (!ListSelector::from_query(req.query_string, sel, err)) {
+    ListWindow window;
+    auto err = window.parse(req);
+    if (!err.empty() || !ListSelector::from_query(req.query_string, sel, err)) {
         err_out = make_status(400, "BadRequest", err);
         return false;
     }
-    store_.visit(prefix, [&](const std::string&, const std::string& json) {
-        if (sel.matches_json(json)) jsons.push_back(json);
-        return true;
-    });
-    return page_list(req, jsons, err_out);
-}
 
-bool RouteHandler::page_list(const HttpRequest& req, std::vector<std::string>& jsons, HttpResponse& err_out) const {
-    // limit / continue
-    uint64_t limit = 0;
-    query_uint(req.query_string, "limit", limit);
-    std::string cont;
-    query_param(req.query_string, "continue", cont);
-    if (cont.empty() && (limit == 0 || jsons.size() <= limit)) return true;
-    std::string start;
-    if (!cont.empty()) {
-        std::string raw;
-        models::JsonValue tok;
-        std::string terr;
-        if (!base64url_decode(cont, raw) || !models::parse_json(raw, tok, terr) || !tok.is_object() || !tok.get("start")) {
-            err_out = make_status(400, "BadRequest", "continue key is not valid");
-            return false;
+    // For each changed key, the first change after the requested revision
+    // contains its value at that revision. Keep references into the shared
+    // replay ring. No second list or full snapshot is kept between requests.
+    std::vector<storage::RevisionEvent> history;
+    std::map<std::string_view, const std::string*> before;
+    bool prepared = false, available = true;
+    auto prepare = [&] {
+        prepared = true;
+        if (window.requested > version) return false;
+        if (!window.exact || window.requested == version) return true;
+        if (!watch_hub_ || !watch_hub_->history(prefix, window.requested, version, history)) return false;
+        for (const auto& e : history) {
+            using storage::WatchEventType;
+            before.try_emplace(e->key, e->type == WatchEventType::Added ? nullptr :
+                                      e->type == WatchEventType::Deleted ? &e->json : &e->previous);
         }
-        start = tok.get_string("start", "");
+        return true;
+    };
+    auto emit = [&](const std::string& key, const std::string& json) {
+        if (!sel.matches_json(json)) return;
+        if (window.paged()) window.add(key, json);
+        else jsons.push_back(json);
+    };
+    auto read = store_.visit_snapshot(prefix, [&](const std::string& key, const std::string& json) {
+        if (!prepared && !prepare()) return available = false;
+        if (before.empty() || !before.count(key)) emit(key, json);
+        return true;
+    }, version);
+    if (!read.ok()) {
+        err_out = make_status(503, "ServiceUnavailable", "Cannot read the requested collection");
+        return false;
     }
-    std::vector<std::pair<std::string, size_t>> order;
-    order.reserve(jsons.size());
-    for (size_t i = 0; i < jsons.size(); ++i) order.emplace_back(list_order_key(jsons[i]), i);
-    std::sort(order.begin(), order.end());
-    std::vector<std::string> page;
-    size_t taken = 0, after = 0;
-    std::string last;
-    for (const auto& o : order) {
-        if (!start.empty() && o.first <= start) continue;
-        if (limit > 0 && taken >= limit) { ++after; continue; }
-        page.push_back(std::move(jsons[o.second]));
-        last = o.first;
-        ++taken;
+    // The current collection can be empty even if the snapshot was not.
+    if (!available || (!prepared && !prepare())) {
+        err_out = missing_revision(window.requested, version);
+        return false;
     }
-    jsons.swap(page);
-    if (after > 0 && t_request) {
-        std::string raw = "{\"rv\":" + std::to_string(store_.current_version()) + ",\"start\":\"" + escape_json(last) + "\"}";
-        t_request->continue_token = base64url_encode(raw);
-        t_request->remaining = after;
-    }
+    for (const auto& [key, value] : before) if (value) emit(std::string(key), *value);
+    if (window.exact) version = window.requested;
+    if (window.paged()) window.finish(req, version, jsons);
     return true;
 }
 
@@ -3215,29 +3298,34 @@ HttpResponse RouteHandler::handle_watch(const HttpRequest& req, const RouteMatch
         return make_status(400, "BadRequest", err);
     }
     uint64_t v = 0;
-    if (query_uint(req.query_string, "resourceVersion", v)) spec.since_version = v;
-    if (query_uint(req.query_string, "timeoutSeconds", v)) spec.timeout_s = static_cast<uint32_t>(v);
+    std::string param;
+    if (query_param(req.query_string, "resourceVersion", param) && !param.empty() && !decimal_uint(param, spec.since_version))
+        return make_status(400, "BadRequest", "invalid watch resourceVersion");
+    if (query_param(req.query_string, "timeoutSeconds", param)) {
+        if (!decimal_uint(param, v) || v > UINT32_MAX) return make_status(400, "BadRequest", "invalid watch timeoutSeconds");
+        spec.timeout_s = static_cast<uint32_t>(v);
+    }
     spec.bookmarks = query_flag(req.query_string, "allowWatchBookmarks");
     spec.send_initial_events = query_flag(req.query_string, "sendInitialEvents");
-    // resourceVersionMatch=NotOlderThan without a resourceVersion asks for the
-    // current state: same as no resourceVersion at all.
+    if (query_param(req.query_string, "resourceVersionMatch", param) && !param.empty() &&
+        (param != "NotOlderThan" || !spec.send_initial_events))
+        return make_status(400, "BadRequest", "a watch only accepts NotOlderThan with sendInitialEvents=true");
 
     std::string content_type = "application/json";
     if (events_v1 && !req.as_table) {
-        spec.wrap = [](const std::string& j) { return EventRecorder::to_events_v1(j); };
+        spec.wrap = [](const std::string& j, uint64_t) { return EventRecorder::to_events_v1(j); };
     } else if (req.as_table) {
         // Server-side Table rows exist for these kinds; others go out as objects
         // and kubectl prints them client-side.
-        storage::Store* st = &store_;
         if (match.category == RouteCategory::PodsClusterCollection || match.category == RouteCategory::PodsNsCollection) {
-            spec.wrap = [st](const std::string& j) { return TableSerializer::build_pods_table_json(std::vector<std::string>{j}, st->current_version()); };
+            spec.wrap = [](const std::string& j, uint64_t rv) { return TableSerializer::build_pods_table_json(std::vector<std::string>{j}, rv); };
         } else if (match.category == RouteCategory::NodesCollection) {
-            spec.wrap = [st](const std::string& j) { return TableSerializer::build_nodes_table_json(std::vector<std::string>{j}, st->current_version()); };
+            spec.wrap = [](const std::string& j, uint64_t rv) { return TableSerializer::build_nodes_table_json(std::vector<std::string>{j}, rv); };
         } else if (match.category == RouteCategory::DeploymentsNsCollection) {
-            spec.wrap = [st](const std::string& j) { return TableSerializer::build_deployments_table_json(std::vector<std::string>{j}, st->current_version()); };
+            spec.wrap = [](const std::string& j, uint64_t rv) { return TableSerializer::build_deployments_table_json(std::vector<std::string>{j}, rv); };
         } else if (TableSerializer::has_generic_table(info.kind)) {
             std::string kind = info.kind;
-            spec.wrap = [st, kind](const std::string& j) { return TableSerializer::build_generic_table_json(kind, std::vector<std::string>{j}, st->current_version()); };
+            spec.wrap = [kind](const std::string& j, uint64_t rv) { return TableSerializer::build_generic_table_json(kind, std::vector<std::string>{j}, rv); };
         }
         if (spec.wrap) content_type = "application/json;as=Table;v=v1;g=meta.k8s.io";
     }
@@ -3345,12 +3433,13 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
             std::vector<std::string> jsons;
             HttpResponse sel_err;
-            if (!select_list(req, prefix, jsons, sel_err)) return sel_err;
+            uint64_t rv = 0;
+            if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
             const bool table = req.as_table && TableSerializer::has_generic_table(info.kind);
             if (req.method == HttpMethod::Get && !table && stream_list(client_sock)) {
-                return stream_plain_list(*client_sock, info, jsons, store_.current_version());
+                return stream_plain_list(*client_sock, info, jsons, rv);
             }
-            return list_response(req, info, jsons, table ? std::string() : list_json(info, jsons), store_.current_version());
+            return list_response(req, info, jsons, table ? std::string() : list_json(info, jsons, rv), rv);
         }
         if (req.method == HttpMethod::Post) {
             if (info.namespaced && ns.empty()) {
@@ -3623,20 +3712,21 @@ HttpResponse RouteHandler::handle_events(const HttpRequest& req, const RouteMatc
         if (req.method == HttpMethod::Get || req.method == HttpMethod::Head) {
             std::vector<std::string> jsons;
             HttpResponse sel_err;
-            if (!select_list(req, prefix, jsons, sel_err)) return sel_err;
+            uint64_t rv = 0;
+            if (!select_list(req, prefix, jsons, rv, sel_err)) return sel_err;
             if (req.as_table) {
                 // Table cells read core fields; the projection only changes the plain list
                 const bool table = TableSerializer::has_generic_table(info.kind);
-                return list_response(req, info, jsons, table ? std::string() : list_json(out_info, jsons), store_.current_version());
+                return list_response(req, info, jsons, table ? std::string() : list_json(out_info, jsons, rv), rv);
             }
             if (projection) for (auto& j : jsons) j = EventRecorder::to_events_v1(j);
             if (req.method == HttpMethod::Get && stream_list(client_sock)) {
-                return stream_plain_list(*client_sock, out_info, jsons, store_.current_version());
+                return stream_plain_list(*client_sock, out_info, jsons, rv);
             }
             HttpResponse resp;
             resp.status_code = 200;
             resp.content_type = "application/json";
-            resp.body = (req.method == HttpMethod::Head) ? "" : list_json(out_info, jsons);
+            resp.body = (req.method == HttpMethod::Head) ? "" : list_json(out_info, jsons, rv);
             return resp;
         }
         if (req.method == HttpMethod::Post) {
@@ -4198,10 +4288,17 @@ HttpResponse RouteHandler::handle_endpoints(const HttpRequest& req, const RouteM
         }
         return make_status(404, "NotFound", plural + " \"" + want + "\" not found", want, slices ? "endpointslices" : "endpoints");
     }
-    HttpResponse sel_err;
+    ListWindow window;
+    if (auto why = window.parse(req); !why.empty()) return make_status(400, "BadRequest", why);
+    if (window.requested > version || (window.exact && window.requested != version))
+        return missing_revision(window.requested, version);
     filter_jsons(selector, objects);
-    if (!page_list(req, objects, sel_err)) return sel_err;
-    return list_response(req, info, objects, list_json(info, objects), version);
+    if (window.paged()) {
+        for (const auto& json : objects) window.add(list_order_key(json), json);
+        objects.clear();
+        window.finish(req, version, objects);
+    }
+    return list_response(req, info, objects, list_json(info, objects, version), version);
 }
 
 // =============================================================================
