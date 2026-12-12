@@ -78,10 +78,14 @@ func (s *ForwardSyncer) TranslatePodSpec(upstreamPod *corev1.Pod) map[string]int
 		}
 
 		resLimits := make(map[string]string)
-		for rName, rQty := range c.Resources.Limits {
-			resLimits[string(rName)] = rQty.String()
-		}
 		resRequests := make(map[string]string)
+		for rName, rQty := range c.Resources.Limits {
+			// Preserve the Kubernetes limit-only default per resource. An
+			// empty requests map would drop a peripheral claim on the board.
+			value := rQty.String()
+			resLimits[string(rName)] = value
+			resRequests[string(rName)] = value
+		}
 		for rName, rQty := range c.Resources.Requests {
 			resRequests[string(rName)] = rQty.String()
 		}

@@ -269,25 +269,26 @@ class TestUpstreamFederation(unittest.TestCase, BaseTestCase):
         self.mock_k8s.inject_pod(upstream_manifest)
 
         # Wait for forward syncer to process and submit to downstream Kube32
-        start = time.time()
-        downstream_pod = None
-        while time.time() - start < 5.0:
+        def scheduled():
             try:
                 req = urllib.request.Request(f"{self.cp.api_url}/api/v1/namespaces/default/pods/{pod_name}", method="GET")
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        downstream_pod = json.loads(resp.read().decode())
-                        break
-            except Exception:
-                pass
-            time.sleep(0.2)
+                    pod = json.load(resp)
+                    return pod if pod.get("spec", {}).get("nodeName") else None
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                return None
 
-        self.assertIsNotNone(downstream_pod, "Pod was not dispatched to downstream Kube32")
+        downstream_pod = self.wait_for_condition(scheduled, timeout=5.0, description="federated Pod bound to a worker")
         self.assertEqual(downstream_pod["metadata"]["name"], pod_name)
         # Verify autonomous scheduler bound the pod to a physical node
         bound_node = downstream_pod.get("spec", {}).get("nodeName")
-        self.assertNotEqual(bound_node, "", "Pod nodeName was not bound by autonomous scheduler")
+        self.assertIn(bound_node, {self.worker.name, self._worker2.name})
         self.assertNotEqual(bound_node, self.node_name, "Pod should be bound to physical node, not virtual gateway")
+        claims = downstream_pod["spec"]["containers"][0]["resources"]["requests"]
+        self.assertEqual(claims["esp32.io/gpio"], "1")
+        self.assertEqual(claims["memory"], "64Ki")
 
         # Verify upstream pod received federation finalizer
         with self.mock_k8s.lock:
