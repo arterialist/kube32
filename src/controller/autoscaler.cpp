@@ -343,8 +343,8 @@ void Autoscaler::evaluate(storage::Store& store, api::MetricsRegistry* metrics, 
         // changed or removed. The target's own revision guards the write.
         uint64_t latest = 0;
         if (!store.get_extended(key, raw, &latest).ok() || version != latest) return;
-        auto why = models::set_workload_scale(target, desired, policy.kind == "StatefulSet");
-        if (why.empty()) {
+        std::string why;
+        if (!models::set_workload_scale(target, desired, policy.kind == "StatefulSet", "horizontal-pod-autoscaler", why)) {
             const auto result = store.put_extended(state.target, target.to_string(), true, true, target_version);
             if (!result.ok()) why = result.message.empty() ? "Scale update failed" : result.message;
         }

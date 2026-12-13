@@ -1,0 +1,14 @@
+# Apply this partial configuration after examples/rolling-update.yaml.
+# The site manager owns GREETING. The fleet manager keeps the image and limits.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-fleet
+spec:
+  template:
+    spec:
+      containers:
+        - name: echo
+          env:
+            - name: GREETING
+              value: "hello from the packing line"

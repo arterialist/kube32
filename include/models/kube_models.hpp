@@ -87,6 +87,8 @@ JsonValue jbool(bool value);
 
 // JSON Parser & Serializer Functions
 bool parse_json(std::string_view input, JsonValue& out_value, std::string& out_error);
+// Size on the wire without constructing a second copy of the document.
+size_t compact_json_size(const JsonValue& value);
 // Object field order is insignificant. Array element order is significant.
 bool json_equal(const JsonValue& a, const JsonValue& b);
 // JSON merge patch (RFC 7386): objects merge, null removes a member, any
@@ -97,6 +99,7 @@ void merge_json(JsonValue& target, const JsonValue& patch);
 // by containerPort or port, ...), and the $patch, $setElementOrder,
 // $deleteFromPrimitiveList and $retainKeys directives apply.
 void strategic_merge_json(JsonValue& target, const JsonValue& patch);
+const char* list_merge_key(std::string_view field, const JsonValue& list);
 // JSON Patch (RFC 6902, application/json-patch+json): add, remove, replace,
 // move, copy and test over JSON Pointer paths (RFC 6901). `patch` is the
 // array of operations. Returns 0 on success. Otherwise the HTTP status to

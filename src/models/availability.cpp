@@ -1,6 +1,7 @@
 #include "models/availability.hpp"
 #include "models/deployment.hpp"
 #include "models/label_selector.hpp"
+#include "models/managed_fields.hpp"
 #include "models/statefulset.hpp"
 
 namespace kube32::models {
@@ -9,9 +10,16 @@ bool valid_replica_count(const JsonValue& v) {
     return v.is_number() && v.number() >= 0 && v.number() <= INT32_MAX && v.number() == static_cast<int64_t>(v.number());
 }
 
-std::string set_workload_scale(JsonValue& doc, int32_t replicas, bool stateful) {
-    if (replicas < 0 || !doc.get("metadata")) return "invalid scale target";
-    if (doc.get_string("kind") == "ReplicaSet" && managed_replica_set(doc)) return "Scale the owning Deployment";
+int set_workload_scale(JsonValue& doc, int32_t replicas, bool stateful, std::string_view manager,
+                       std::string& error) {
+    if (replicas < 0 || !doc.get("metadata")) {
+        error = "invalid scale target";
+        return 422;
+    }
+    if (doc.get_string("kind") == "ReplicaSet" && managed_replica_set(doc)) {
+        error = "Scale the owning Deployment";
+        return 422;
+    }
     auto* spec = doc.get_mut("spec");
     if (!spec || !spec->is_object()) {
         JsonValue empty(JsonType::Object);
@@ -19,15 +27,17 @@ std::string set_workload_scale(JsonValue& doc, int32_t replicas, bool stateful) 
         spec = doc.get_mut("spec");
     }
     if (!spec->get("replicas") || spec->get_int("replicas") != replicas) {
+        if (int code = update_replica_owner(doc, manager, error)) return code;
         auto* meta = doc.get_mut("metadata");
         meta->set("generation", jnum(static_cast<double>(meta->get_int("generation", 1)) + 1));
     }
     spec->set("replicas", jnum(static_cast<double>(replicas)));
     if (stateful) {
         StatefulSetPolicy policy;
-        return statefulset_policy(doc, policy);
+        error = statefulset_policy(doc, policy);
+        if (!error.empty()) return 422;
     }
-    return {};
+    return 0;
 }
 
 bool AvailabilityTarget::parse(const JsonValue& input, int64_t max_percent) {

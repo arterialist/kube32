@@ -165,6 +165,8 @@ for m in sdk/rust/target/wasm32-unknown-unknown/release/*.wasm; do
 done
 ```
 
+The sanitizer script prefers Clang, as CI does. It respects an explicit `CC` and `CXX`. For GCC, use a release with the [ASan stack cleanup fix](https://github.com/gcc-mirror/gcc/commit/aac7bb773f7d1c), such as GCC 13.4. GCC 13.3 can spend most of the heap exhaustion test scanning occupied ASan stack slots on ARM64. Use a fresh directory when changing compilers, for example `CC=clang CXX=clang++ bash tools/ci/test_sanitizers.sh build/clang-san`.
+
 ### Integration suites
 
 Start a single-node simulator that models a board without PSRAM, as CI does, then run `tests/integration/runner.py`. Use `--target sim|hw` to select a simulator or board cluster. Available `--suite` values are `api`, `validation`, `resources`, `workloads`, `cluster`, `federation`, `devices`, `llm`, and `all`. The `federation` suite requires `make -C federation build` first:

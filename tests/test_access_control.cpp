@@ -79,14 +79,15 @@ struct Secure {
         c.ok(HttpMethod::Post, bindings, bind);
         c.api.set_bearer_token(admin);
     }
-    api::HttpResponse run(const std::string& token, HttpMethod method, const std::string& path, const std::string& body = "") {
+    api::HttpResponse run(const std::string& token, HttpMethod method, const std::string& path, const std::string& body = "",
+                          const std::string& patch_type = "application/merge-patch+json") {
         api::HttpRequest req;
         req.method = method;
         req.body = body;
         req.authorization = "Bearer " + token;
         req.tls = tls.get();
         api::normalize_uri(path, req.path, req.query_string);
-        req.content_type = method == HttpMethod::Patch ? "application/merge-patch+json" : "application/json";
+        req.content_type = method == HttpMethod::Patch ? patch_type : "application/json";
         mem::MonotonicArena arena;
         return c.api.handle_request(req, arena);
     }
@@ -100,6 +101,31 @@ struct Secure {
         return token;
     }
 };
+
+void apply_permissions() {
+    Secure s;
+    const auto token = s.mint();
+    const auto path = core + "configmaps/site?fieldManager=field";
+    const auto patch = [&]() {
+        return s.run(token, HttpMethod::Patch, path,
+                     R"({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"site"},"data":{"id":"3"}})",
+                     "application/apply-patch+yaml").status_code;
+    };
+    auto grant = [&](const std::string& verbs) {
+        assert(s.run(admin, HttpMethod::Patch, roles + "/observe",
+                     R"({"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":[)" +
+                     verbs + "]}]}").status_code == 200);
+    };
+    grant(R"("patch")");
+    assert(patch() == 403);
+    assert(!s.c.present("/registry/configmaps/lab/site"));
+    grant(R"("create")");
+    assert(patch() == 403);
+    grant(R"("create","patch")");
+    assert(patch() == 201);
+    grant(R"("patch")");
+    assert(patch() == 200);
+}
 
 void observe_permissions() {
     Secure s;
@@ -237,6 +263,7 @@ int main() {
     admission();
     if (osal::tls_available()) {
         observe_permissions();
+        apply_permissions();
         concurrent_grants();
         expiry_and_limits();
     }

@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/watch"
+	applycore "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -525,6 +526,65 @@ func TestIndexedJobOverProtobuf(t *testing.T) {
 	j.Spec.SuccessPolicy = &batchv1.SuccessPolicy{Rules: []batchv1.SuccessPolicyRule{{SucceededCount: &parallel}}}
 	if _, err = jobs.Create(ctx, j, dry); !apierrors.IsInvalid(err) {
 		t.Fatalf("unsupported completion policy accepted or wrong error: %v", err)
+	}
+}
+
+func TestApplyFieldOwnership(t *testing.T) {
+	maps := typedClient(t).CoreV1().ConfigMaps("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const name = "field-ownership"
+	fleet := metav1.ApplyOptions{FieldManager: "fleet"}
+	site := metav1.ApplyOptions{FieldManager: "warehouse"}
+	wanted := applycore.ConfigMap(name, "default").WithData(map[string]string{"interval": "60", "topic": "air"})
+	first, err := maps.Apply(ctx, wanted, fleet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer maps.Delete(context.Background(), name, metav1.DeleteOptions{})
+	if len(first.ManagedFields) != 1 || first.ManagedFields[0].Manager != "fleet" ||
+		first.ManagedFields[0].Operation != metav1.ManagedFieldsOperationApply || first.ManagedFields[0].FieldsV1 == nil {
+		t.Fatalf("missing field ownership on Apply: %+v", first.ManagedFields)
+	}
+	owned, err := applycore.ExtractConfigMap(first, "fleet")
+	if err != nil || !equality.Semantic.DeepEqual(owned.Data, first.Data) {
+		t.Fatalf("client-go could not extract the declared fields: %+v, %v", owned, err)
+	}
+	again, err := maps.Apply(ctx, wanted, fleet)
+	if err != nil || again.ResourceVersion != first.ResourceVersion {
+		t.Fatalf("identical apply caused a write: %+v, %v", again, err)
+	}
+	local := applycore.ConfigMap(name, "default").WithData(map[string]string{"interval": "30", "zone": "dock"})
+	_, err = maps.Apply(ctx, local, site)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("expected a conflict: %v", err)
+	}
+	cause, ok := apierrors.StatusCause(err, metav1.CauseTypeFieldManagerConflict)
+	if !ok || cause.Field != ".data.interval" {
+		t.Fatalf("missing field-level conflict: %+v, %v", cause, err)
+	}
+	site.Force = true
+	site.DryRun = []string{metav1.DryRunAll}
+	preview, err := maps.Apply(ctx, local, site)
+	if err != nil || preview.Data["interval"] != "30" || preview.Data["topic"] != "air" {
+		t.Fatalf("unexpected forced preview: %+v, %v", preview, err)
+	}
+	actual, err := maps.Get(ctx, name, metav1.GetOptions{})
+	if err != nil || !equality.Semantic.DeepEqual(actual, first) {
+		t.Fatalf("failed apply or preview changed the object: %+v, %v", actual, err)
+	}
+	site.DryRun = nil
+	taken, err := maps.Apply(ctx, local, site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err = applycore.ExtractConfigMap(taken, "fleet")
+	if err != nil || !equality.Semantic.DeepEqual(owned.Data, map[string]string{"topic": "air"}) {
+		t.Fatalf("wrong fields after takeover: %+v, %v", owned, err)
+	}
+	rest, err := maps.Apply(ctx, applycore.ConfigMap(name, "default"), fleet)
+	if err != nil || !equality.Semantic.DeepEqual(rest.Data, map[string]string{"interval": "30", "zone": "dock"}) {
+		t.Fatalf("wrong fields after release: %+v, %v", rest, err)
 	}
 }
 

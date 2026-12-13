@@ -262,10 +262,12 @@ static void test_patch_media_types() {
     auto store = ram_store();
     RouteHandler h(*store);
     assert(call(h, HttpMethod::Post, "/api/v1/namespaces/default/configmaps", kConfigMap).status_code == 201);
-    HttpResponse ssa = call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", "apiVersion: v1\nkind: ConfigMap\n",
+    HttpResponse ssa = call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", kConfigMap,
                             "fieldManager=kubectl&force=false", "", "application/apply-patch+yaml");
-    assert(ssa.status_code == 415);
-    assert(ssa.body.find("server-side apply is not supported") != std::string::npos);
+    assert(ssa.status_code == 200);
+    assert(parse(ssa.body).get("metadata")->get("managedFields")->items().front().get_string("operation") == "Apply");
+    assert(call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", kConfigMap,
+                "fieldManager=kubectl", "", "application/apply-patch+cbor").status_code == 415);
     assert(call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", R"([{"op":"remove","path":"/data"}])", "", "",
                 "application/json-patch+json").status_code == 200);
     assert(call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", R"({"data":{"b":"2"}})", "", "",
@@ -370,9 +372,8 @@ static void test_json_patch() {
     std::string pod_json;
     store->get("/registry/pods/default/p", pod_json);
     assert(parse(pod_json).get("status")->get_string("phase", "") == "Running");
-    // Server-side apply is still refused, and its answer lists JSON patch
-    HttpResponse ssa = call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", "apiVersion: v1\n", "", "", "application/apply-patch+yaml");
-    assert(ssa.status_code == 415 && ssa.body.find("application/json-patch+json") != std::string::npos);
+    HttpResponse ssa = call(h, HttpMethod::Patch, "/api/v1/namespaces/default/configmaps/settings", kConfigMap, "", "", "application/apply-patch+yaml");
+    assert(ssa.status_code == 400 && ssa.body.find("fieldManager") != std::string::npos);
     std::cout << "[PASS] test_json_patch" << std::endl;
 }
 

@@ -19,6 +19,7 @@
 #include "models/image.hpp"
 #include "controller/cronjob_controller.hpp"
 #include "models/kube_models.hpp"
+#include "models/managed_fields.hpp"
 #include "models/device.hpp"
 #include "models/deployment.hpp"
 #include "models/daemonset.hpp"
@@ -58,12 +59,22 @@ using models::jnum;
 
 namespace {
 
+struct ApplyRequest {
+    models::ApplyOptions options;
+    ResourceInfo info{};
+    std::string conflict_field;
+    std::string name;
+    std::string ns;
+    bool absent{false};
+};
+
 // Per-request state shared by the handlers of one request on one worker
 // thread. Nested requests restore the previous dry-run setting.
 struct RequestState {
     bool dry_run{false};
     const Account* account{nullptr};
     const WorkerIdentity* worker{nullptr};
+    std::unique_ptr<ApplyRequest> apply;
 };
 thread_local RequestState* t_request = nullptr;
 
@@ -75,6 +86,7 @@ struct RequestScope {
 };
 
 bool dry_run() { return t_request && t_request->dry_run; }
+ApplyRequest* applying() { return t_request ? t_request->apply.get() : nullptr; }
 const WorkerIdentity* worker() { return t_request ? t_request->worker : nullptr; }
 HttpResponse worker_denied() {
     return RouteHandler::make_status(403, "Forbidden", "Outside this worker's assignments");
@@ -247,6 +259,7 @@ public:
         std::string stored, err;
         auto s = store.get_extended(key, stored, &version);
         if (!s.ok()) {
+            if (!attempt_ && s.code == storage::StatusCode::NotFound && applying()) applying()->absent = true;
             failure = s.code == storage::StatusCode::NotFound
                 ? RouteHandler::make_status(404, "NotFound", plural + " \"" + name + "\" not found", name, plural)
                 : store_failure(s, plural, name);
@@ -382,6 +395,7 @@ const char* status_reason(int code) {
         case 400: return "BadRequest";
         case 403: return "Forbidden";
         case 404: return "NotFound";
+        case 409: return "Conflict";
         case 413: return "RequestEntityTooLarge";
         case 422: return "Invalid";
         default: return "InternalError";
@@ -391,6 +405,97 @@ const char* status_reason(int code) {
 // The answer for a patch that does not apply: 400 for a malformed JSON patch,
 // 422 for an operation that fails
 HttpResponse patch_failure(int status, const std::string& message) { return RouteHandler::make_status(status, status_reason(status), message); }
+
+// Only primary, durable resources accept Apply. Ephemeral heartbeats,
+// status, calculated resources and the worker registry have separate writers.
+bool apply_supported(const RouteMatch& match, ResourceInfo& info) {
+    if (match.resource_name.empty() || !match.subresource.empty() ||
+        !RouteHandler::resource_info(match.category, info) ||
+        (info.namespaced && match.namespace_name.empty())) return false;
+    switch (match.category) {
+        case RouteCategory::PodItem: case RouteCategory::DeploymentItem:
+        case RouteCategory::ReplicaSetItem: case RouteCategory::DaemonSetItem:
+        case RouteCategory::StatefulSetItem: case RouteCategory::JobItem:
+        case RouteCategory::CronJobItem: case RouteCategory::NamespaceItem:
+        case RouteCategory::ConfigMapItem: case RouteCategory::SecretItem:
+        case RouteCategory::ServiceItem: case RouteCategory::IngressItem:
+        case RouteCategory::NetworkPolicyItem: case RouteCategory::ServiceAccountItem:
+        case RouteCategory::RoleItem: case RouteCategory::RoleBindingItem:
+        case RouteCategory::QuotaItem: case RouteCategory::LimitRangeItem:
+        case RouteCategory::ClaimItem: case RouteCategory::AutoscalerItem:
+        case RouteCategory::PodDisruptionBudgetItem: case RouteCategory::DeviceItem:
+        case RouteCategory::CheckpointItem: case RouteCategory::FirmwareRolloutItem:
+            return true;
+        default: return false;
+    }
+}
+
+int apply_resource(models::JsonValue& draft, const models::JsonValue& intent, uint64_t version, std::string& error) {
+    auto& req = *applying();
+    const auto* meta = intent.get("metadata");
+    if (intent.get_string("apiVersion") != req.info.api_version || intent.get_string("kind") != req.info.kind ||
+        (meta && (!meta->is_object() || !matches_path(*meta, req.name, req.ns)))) {
+        error = "Apply requires the apiVersion, kind and identity of the requested resource";
+        return 400;
+    }
+    if (meta && meta->get("managedFields")) {
+        error = "metadata.managedFields must be omitted from an Apply configuration";
+        return 400;
+    }
+    if (req.absent) {
+        if (meta && (meta->get("uid") || meta->get("resourceVersion"))) {
+            error = "Cannot create an object with a UID or resourceVersion precondition";
+            return 409;
+        }
+        models::JsonValue identity(models::JsonType::Object);
+        identity.set("name", jstr(req.name));
+        if (!req.ns.empty()) identity.set("namespace", jstr(req.ns));
+        draft.set("apiVersion", jstr(req.info.api_version));
+        draft.set("kind", jstr(req.info.kind));
+        draft.set("metadata", std::move(identity));
+    } else if (!draft.get("metadata") ||
+               !identity_matches(meta, draft.get("metadata")->get_string("uid"), version)) {
+        error = "Apply UID or resourceVersion does not match the stored object";
+        return 409;
+    }
+    return models::apply_fields(draft, intent, req.options, error, req.conflict_field);
+}
+
+// Compute ownership before admission injects defaults. A normal create
+// must not be able to pre-populate the server's field index.
+int prepare_create(models::JsonValue& doc, std::string& error) {
+    if (!applying()) {
+        if (auto* meta = doc.get_mut("metadata")) meta->remove("managedFields");
+        return 0;
+    }
+    models::JsonValue intent = std::move(doc);
+    doc.reset(models::JsonType::Object);
+    return apply_resource(doc, intent, 0, error);
+}
+
+int patch_resource(const HttpRequest& req, models::JsonValue& draft, const models::JsonValue& input,
+                   uint64_t version, std::string& error) {
+    if (applying()) return apply_resource(draft, input, version, error);
+    return models::apply_patch(draft, input, req.content_type, &error);
+}
+
+std::string update_manager(const HttpRequest& req, const char* fallback = "kube32") {
+    std::string manager;
+    return query_param(req.query_string, "fieldManager", manager) && !manager.empty() ? manager : fallback;
+}
+
+int track_update(const HttpRequest& req, const models::JsonValue& before, models::JsonValue& draft, std::string& error) {
+    if (applying()) return 0;
+    return models::update_fields(before, draft, update_manager(req), error);
+}
+
+HttpResponse unchanged_apply(const std::string& json, uint64_t version) {
+    HttpResponse resp;
+    resp.status_code = 200;
+    resp.content_type = "application/json";
+    resp.body = storage::inject_resource_version(json, version);
+    return resp;
+}
 
 // The store as the handlers see it. With ?dryRun=All a write is checked
 // (existence, resourceVersion preconditions) and then dropped: nothing is
@@ -1342,6 +1447,11 @@ HttpResponse RouteHandler::make_status(int status_code,
         details_str = "{\"name\":\"" + escape_json(name) + "\",\"kind\":\"" + escape_json(kind) + "\"}";
     }
     if (status_code == 429) details_str.insert(1, details_str.size() > 2 ? "\"retryAfterSeconds\":1," : "\"retryAfterSeconds\":1");
+    if (status_code == 409 && applying() && !applying()->conflict_field.empty()) {
+        details_str = "{\"name\":\"" + escape_json(applying()->name) + "\",\"kind\":\"" +
+            applying()->info.kind + "\",\"causes\":[{\"reason\":\"FieldManagerConflict\",\"field\":\"" +
+            escape_json(applying()->conflict_field) + "\",\"message\":\"" + escape_json(message) + "\"}]}";
+    }
 
     resp.body = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},"
                 "\"status\":\"" + is_failure + "\","
@@ -1459,6 +1569,26 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     const bool writes = req.method == HttpMethod::Post || req.method == HttpMethod::Put || req.method == HttpMethod::Patch;
     if (writes && !match.namespace_name.empty() && !models::valid_namespace_name(match.namespace_name))
         return make_status(422, "Invalid", "Invalid namespace name");
+    if (req.method == HttpMethod::Patch && req.content_type.rfind("application/apply-patch", 0) == 0) {
+        if (worker()) return worker_denied();
+        auto& apply = scope.state.apply;
+        apply = std::make_unique<ApplyRequest>();
+        const auto type = std::string_view(req.content_type).substr(0, req.content_type.find(';'));
+        if (type != "application/apply-patch+yaml" || !apply_supported(match, apply->info))
+            return make_status(415, "UnsupportedMediaType", "Use application/apply-patch+yaml on a supported primary resource");
+        apply->name = match.resource_name;
+        apply->ns = match.namespace_name;
+        if (!valid_resource_segment(apply->name)) return make_status(422, "Invalid", "Invalid resource name");
+        if (!query_param(req.query_string, "fieldManager", apply->options.manager) ||
+            !models::valid_field_manager(apply->options.manager))
+            return make_status(400, "BadRequest", "Apply requires a fieldManager of 1 to 128 printable bytes");
+        std::string force;
+        if (query_param(req.query_string, "force", force)) {
+            if (force != "true" && force != "false" && force != "1" && force != "0")
+                return make_status(400, "BadRequest", "force must be a boolean");
+            apply->options.force = force == "true" || force == "1";
+        }
+    }
     // Check API creates before admitting inline modules. The store repeats
     // this under its write lock, including for controller-created children.
     if (req.method == HttpMethod::Post && !match.namespace_name.empty() && match.resource_name.empty()) {
@@ -1481,6 +1611,22 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     }
 
     HttpResponse resp = dispatch(*effective, match, arena, client_sock);
+    if (resp.status_code == 404 && applying() && applying()->absent) {
+        // Only a miss on the original read can become a create. A racing
+        // delete during optimistic retry must not resurrect the old UID.
+        // Reuse the collection's normal create checks and conditional put.
+        if (effective != &converted) converted = *effective;
+        converted.method = HttpMethod::Post;
+        converted.path.resize(converted.path.rfind('/'));
+        const auto collection = match_route(converted.path);
+        if (account && !access_->permits(*account, converted, collection))
+            return make_status(403, "Forbidden", "Creating by Apply requires create permission on the collection");
+        if (!collection.namespace_name.empty()) {
+            const auto status = controller::check_namespace(store_, collection.namespace_name);
+            if (!status.ok()) return store_failure(status, "namespaces", std::string(collection.namespace_name));
+        }
+        resp = dispatch(converted, collection, arena, client_sock);
+    }
 
     // A change is in the journal before the client hears it was made, so a
     // crash right after the answer keeps it. Requests that end at the same
@@ -1509,17 +1655,6 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             return make_status(403, "Forbidden", "Worker credentials require the board administrator");
         return worker_credentials(store_, req, match, dry_run());
     }
-    // Patches are JSON patches, JSON merge patches or strategic merge patches
-    // (models::apply_patch). Server-side apply needs field ownership tracking
-    // and is refused with the media types that are accepted, as
-    // kube-apiserver answers an unknown patch type.
-    if (req.method == HttpMethod::Patch && req.content_type.rfind("application/apply-patch", 0) == 0) {
-        return make_status(415, "UnsupportedMediaType",
-                           "server-side apply is not supported, use client-side apply (kubectl apply without --server-side)"
-                           ": the body of the request was in an unknown format - accepted media types include: "
-                           "application/json-patch+json, application/merge-patch+json, application/strategic-merge-patch+json");
-    }
-
     // fieldValidation=Strict (what kubectl apply/create send by default, see
     // openapi_v3_document): reject unknown top-level and metadata fields, as
     // kube-apiserver does. Nested fields are not checked.
@@ -2222,6 +2357,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return make_status(400, "BadRequest", "Failed to parse request body: " + err);
             }
 
+            if (int code = prepare_create(doc, err)) return patch_failure(code, err);
             const models::JsonValue* meta = doc.get("metadata");
             std::string pod_name = meta ? meta->get_string("name", "") : "";
             if (pod_name.empty()) {
@@ -2315,13 +2451,17 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             turn.wait();
             std::string existing_json;
             uint64_t version = 0;
-            if (!store_.get_extended(key, existing_json, &version).ok()) {
+            auto read = store_.get_extended(key, existing_json, &version);
+            if (!read.ok()) {
+                if (read.code != storage::StatusCode::NotFound) return store_failure(read, "pods", name);
+                if (!attempt && applying()) applying()->absent = true;
                 return make_status(404, "NotFound", "pods \"" + name + "\" not found", name, "pods");
             }
             models::JsonValue target;
             if (!models::parse_json(existing_json, target, err)) return make_status(500, "InternalError", "Cannot parse stored Pod");
             if (worker() && !worker()->assigned(target)) return worker_denied();
             const auto* meta = target.get("metadata");
+            const bool tracked = meta && meta->get("managedFields");
             const std::string uid = meta ? meta->get_string("uid") : "";
             if (!attempt) original_uid = uid;
             if (original_uid != uid || !identity_matches(input.get("metadata"), uid, version) ||
@@ -2359,7 +2499,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 else saved_status = std::move(*status);
             }
             if (patch) {
-                if (int code = models::apply_patch(target, input, req.content_type, &err)) return patch_failure(code, err);
+                if (int code = patch_resource(req, target, input, version, err)) return patch_failure(code, err);
             } else if (status_only) {
                 if (const auto* status = input.get("status")) target.set("status", *status);
             } else {
@@ -2396,8 +2536,16 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                     return make_status(422, "Invalid", "The scheduler owns local volume binding");
                 if (auto* pspec = target.get_mut("spec"); pspec && pspec->is_object()) models::add_default_tolerations(*pspec);
                 controller::set_admitted_overhead(store_, target);
+                if (!applying() && (tracked || target.get("metadata")->get("managedFields"))) {
+                    // The Pod path edits its draft in place to conserve RAM.
+                    // Only tracked Pod writes need the old fields as well.
+                    models::JsonValue before;
+                    if (!models::parse_json(existing_json, before, err)) return make_status(500, "InternalError", err);
+                    if (int code = track_update(req, before, target, err)) return patch_failure(code, err);
+                }
             }
             const std::string updated = target.to_string();
+            if (applying() && updated == existing_json) return unchanged_apply(updated, version);
             uint64_t written = 0;
             auto ps = save_or_finalize(store_, key, target, guard, updated, version, &written, models::pod_stopped(target));
             if (turn.retry(ps, attempt)) continue;
@@ -2625,9 +2773,10 @@ HttpResponse RouteHandler::handle_scale(const HttpRequest& req, const RouteMatch
             if (!identity_matches(in.get("metadata"), write.uid, write.version))
                 return store_failure(storage::Status::VersionConflict(), plural, name);
             replicas = in_spec->get_int("replicas", replicas);
-            if (auto why = models::set_workload_scale(doc, static_cast<int32_t>(replicas),
-                                                       match.category == RouteCategory::StatefulSetScale); !why.empty())
-                return make_status(422, "Invalid", why);
+            if (int code = models::set_workload_scale(doc, static_cast<int32_t>(replicas),
+                                                       match.category == RouteCategory::StatefulSetScale,
+                                                       update_manager(req, "scale"), perr))
+                return patch_failure(code, perr);
             auto ps = store_.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
             if (write.retry(ps)) continue;
             if (!ps.ok()) return store_failure(ps, plural, name);
@@ -2678,6 +2827,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
                 return make_status(400, "BadRequest", "Failed to parse request body: " + err);
             }
 
+            if (int code = prepare_create(doc, err)) return patch_failure(code, err);
             const models::JsonValue* meta = doc.get("metadata");
             std::string dep_name = meta ? meta->get_string("name", "") : "";
             if (dep_name.empty()) {
@@ -2788,7 +2938,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
         models::JsonValue doc;
         if (req.method == HttpMethod::Patch) {
             doc = old_doc;
-            if (int code = models::apply_patch(doc, input, req.content_type, &err)) return patch_failure(code, err);
+            if (int code = patch_resource(req, doc, input, write.version, err)) return patch_failure(code, err);
         } else {
             doc = std::move(input);
         }
@@ -2812,8 +2962,10 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
                 return make_status(422, "Invalid", "Deployment metadata must match the request path");
             restore_identity(old_doc, *meta, name, ns);
             preserve_revision(*meta, old_doc.get("metadata"));
+            if (int code = track_update(req, old_doc, doc, err)) return patch_failure(code, err);
         }
         const std::string updated = doc.to_string();
+        if (applying() && models::json_equal(old_doc, doc)) return unchanged_apply(updated, write.version);
         auto ps = save_or_finalize(store_, key, doc, guard, updated, write.version, &write.version);
         if (write.retry(ps)) continue;
         if (!ps.ok()) return store_failure(ps, "deployments.apps", name);
@@ -3383,6 +3535,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (!models::parse_json(req.body, doc, err) || !doc.is_object()) {
                 return make_status(400, "BadRequest", "Failed to parse request body: " + err);
             }
+            if (int code = prepare_create(doc, err)) return patch_failure(code, err);
             const models::JsonValue* meta = doc.get("metadata");
             std::string name = meta ? meta->get_string("name", "") : "";
             if (name.empty()) return make_status(400, "BadRequest", std::string(info.kind) + " is invalid: metadata.name is required");
@@ -3547,7 +3700,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             return protected_revision();
         if (req.method == HttpMethod::Patch) {
             target = old_doc;
-            if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
+            if (int code = patch_resource(req, target, in, write.version, err)) return patch_failure(code, err);
         } else {
             target = std::move(in);
         }
@@ -3633,7 +3786,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (!exists) stamp_new_object(target, ns, info);
             fill_renew_time(target);
         }
+        if (int code = track_update(req, old_doc, target, err)) return patch_failure(code, err);
         std::string updated = target.to_string();
+        if (applying() && models::json_equal(old_doc, target)) return unchanged_apply(updated, write.version);
         uint64_t written = 0;
         if (lease && models::has_finalizers(target.get("metadata")))
             return make_status(422, "Invalid", "ephemeral Leases do not support finalizers");

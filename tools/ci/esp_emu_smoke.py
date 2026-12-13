@@ -65,20 +65,26 @@ class Board:
             if b"[FIRMWARE]" in line or b"[STORE] journal" in line:
                 print(line.decode(errors="replace").strip(), flush=True)
             if tasks is not None and line.startswith(b"K32_TASK "):
-                tasks.add(line.split()[1])
+                tasks[line.split()[1]] = int(line.split(b"stack_free=")[1].split()[0])
             if token in line:
                 return line.split(token, 1)[1]
         raise TimeoutError(f"Missing UART output {token!r}")
 
     def tasks(self):
         self.sock.sendall(b"K32_CMD:TASKS\n")
-        tasks = set()
+        tasks = {}
         self.until(b"K32_OK tasks", tasks)
         if not any(name.startswith(b"k32_kubelet") for name in tasks):
             raise RuntimeError(f"Incomplete FreeRTOS task snapshot: {tasks}")
         return tasks
 
-    def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False, pod=None):
+    def api_headroom(self):
+        workers = [free for name, free in self.tasks().items() if name.startswith(b"k32_api_w")]
+        if not workers or min(workers) < 1024:
+            raise RuntimeError(f"Low API worker stack reserve: {workers}")
+        print(f"API workers kept at least {min(workers)} bytes of free stack", flush=True)
+
+    def request(self, path, method="GET", body=b"", *, expected=200, port=6443, text=False, pod=None, apply=False):
         target = ""
         if pod:
             port = 7000
@@ -88,7 +94,7 @@ class Board:
             body = json.dumps(body).encode()
         media = "application/octet-stream" if binary else "application/json"
         if method == "PATCH":
-            media = "application/merge-patch+json"
+            media = "application/apply-patch+yaml" if apply else "application/merge-patch+json"
         raw = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{target}Content-Type: {media}\r\n"
                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
         self.sock.sendall(f"K32_HTTP {port} {len(raw)} {zlib.crc32(raw):08x}\n".encode() + raw)
@@ -211,12 +217,14 @@ def autoscale_guest(board, spinner):
     hpas = "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers"
     labels = {"app": "busy"}
     del spinner["spec"]["restartPolicy"]
-    board.request(sets, "POST", {
+    path = sets + "/busy?fieldManager=fleet"
+    manifest = {
         "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "busy"},
-        "spec": {"serviceName": "workers", "selector": {"matchLabels": labels},
+        "spec": {"replicas": 1, "serviceName": "workers", "selector": {"matchLabels": labels},
                  "template": {"metadata": {"labels": labels, "annotations": spinner["metadata"]["annotations"]},
                               "spec": spinner["spec"]}},
-    }, expected=201)
+    }
+    board.request(path, "PATCH", manifest, expected=201, apply=True)
 
     def cpu_metrics(pct):
         return [{"type": "Resource", "resource": {"name": "cpu",
@@ -229,6 +237,15 @@ def autoscale_guest(board, spinner):
                  "behavior": {"scaleDown": {"stabilizationWindowSeconds": 0}}},
     }, expected=201)
     board.wait("a second CPU-driven replica", sets + "/busy", lambda s: s.get("status", {}).get("readyReplicas") == 2)
+    conflict = board.request(path, "PATCH", manifest, expected=409, apply=True)
+    if ".spec.replicas" not in conflict["message"] or "horizontal-pod-autoscaler" not in conflict["message"]:
+        raise RuntimeError(f"Missing scale field conflict: {conflict}")
+    del manifest["spec"]["replicas"]
+    applied = board.request(path, "PATCH", manifest, apply=True)
+    if applied["spec"]["replicas"] != 2:
+        raise RuntimeError("Reapplying a template overwrote the autoscaler's desired replicas")
+    print("FreeRTOS preserved the HPA's scale across server-side apply", flush=True)
+    board.api_headroom()
     high = board.request(hpas + "/busy")["status"]["currentMetrics"][0]["resource"]["current"]["averageUtilization"]
     board.request(hpas + "/busy", "PATCH", {"spec": {"metrics": cpu_metrics(500)}})
     board.wait("scale down using both CPU readings", sets + "/busy",
@@ -478,13 +495,13 @@ def exercise(board, initial, upgrade):
         "spec": {"hard": {"pods": "2", "requests.memory": "512Ki", "requests.storage": "64Ki",
                           "requests.cpu": "250m", "limits.cpu": "1"}},
     }, expected=201)
-    pod = board.request(PODS, "POST", {
+    pod = board.request(PODS + "/echo?fieldManager=installer", "PATCH", {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "echo"}},
         "spec": {"containers": [{"name": "echo", "image": pinned,
                                  "startupProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 1},
                                  "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080},
                                                     "periodSeconds": 1, "successThreshold": 2}}]},
-    }, expected=201)
+    }, expected=201, apply=True)
 
     def check_pod():
         images = board.request(node_path)["status"]["images"]
@@ -493,6 +510,13 @@ def exercise(board, initial, upgrade):
         current = board.wait("the original Wasm Pod", PODS + "/echo", ready)
         if current["metadata"]["uid"] != pod["metadata"]["uid"] or current["spec"]["nodeName"] != node["name"]:
             raise RuntimeError("The S3 lost the Pod or its binding")
+        refusal = board.request(PODS + "/echo?fieldManager=other", "PATCH", {
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "echo", "labels": {"app": "different"}},
+        }, apply=True, expected=409)
+        cause = refusal["details"]["causes"][0]
+        if cause["field"] != ".metadata.labels.app" or "installer" not in cause["message"]:
+            raise RuntimeError(f"Lost field ownership on the S3: {refusal}")
+        board.api_headroom()
         if current["status"]["containerStatuses"][0]["imageID"] != pinned.split("@")[1]:
             raise RuntimeError("The S3 loaded different module bytes after reboot")
         resources = current["spec"]["containers"][0]["resources"]

@@ -1285,7 +1285,43 @@ static void routing_memory() {
     assert(page.peak_total < full.peak_total / 4 && page.peak_total < 20 * 1024);
 }
 
+// A fleet and a site manage different leaves of the same Pod template.
+// Include parsing, ownership, admission and the response in the window.
+static void apply_memory() {
+    storage::StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = storage::create_radix_store(opts);
+    api::RouteHandler handler(*store);
+    mem::MonotonicArena arena;
+    api::HttpRequest req;
+    req.method = api::HttpMethod::Patch;
+    req.path = "/apis/apps/v1/namespaces/default/deployments/apply";
+    req.content_type = "application/apply-patch+yaml";
+    const std::string fleet = R"({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"apply"},
+        "spec":{"replicas":2,"selector":{"matchLabels":{"app":"sensors"}},
+        "template":{"metadata":{"labels":{"app":"sensors"}},"spec":{"containers":[{"name":"app",
+        "image":"wasm://embedded/echo","resources":{"limits":{"memory":"8Ki","cpu":"100m"}},
+        "env":[{"name":"ZONE","value":"west"}]}]}}}})";
+    const std::string site = R"({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"apply"},
+        "spec":{"template":{"spec":{"containers":[{"name":"app","env":[{"name":"ROOM","value":"A"}]}]}}}})";
+    auto run = [&](const char* step, const char* manager, const std::string& data, int code) {
+        req.body = data;
+        req.query_string = std::string("fieldValidation=Strict&fieldManager=") + manager;
+        const auto before = board::mark();
+        auto response = handler.handle_request(req, arena);
+        const auto used = board::since(before);
+        std::printf("Apply %s: %zu bytes peak, %zu largest, %zu wire\n", step, used.peak_total,
+                    used.largest, response.body.size());
+        assert(response.status_code == code);
+        assert(used.peak_total < 64 * 1024 && used.largest < 8 * 1024);
+    };
+    run("create", "fleet", fleet, 201);
+    run("update", "site", site, 200);
+    run("unchanged", "fleet", fleet, 200);
+}
+
 int main(int argc, char** argv) {
+    apply_memory();
     routing_memory();
     quota_memory();
     replica_set_memory();

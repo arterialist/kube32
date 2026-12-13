@@ -22,7 +22,7 @@ For an existing Deployment with CPU requests and no HPA, the following command c
 kubectl --context kube32 autoscale deployment readings --min=1 --max=4 --cpu-percent=65
 ```
 
-Omit `spec.replicas` from subsequent workload manifests so an apply does not keep resetting the controller's decision. Scaling manually to **zero** suspends the HPA. Set a positive replica count to resume. Deleting the HPA leaves the current scale intact.
+Omit `spec.replicas` from subsequent workload manifests so an apply does not keep resetting the controller's decision. With [server-side apply](server-side-apply.md), a change to the count by `horizontal-pod-autoscaler` transfers ownership of that field. Scaling manually to **zero** suspends the HPA. Set a positive replica count to resume. Deleting the HPA leaves the current scale intact.
 
 ## Exercise both directions without a load generator
 

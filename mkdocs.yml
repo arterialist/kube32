@@ -61,6 +61,7 @@ nav:
   - Building apps:
       - Writing pods: app-development.md
       - Deployments: deployments.md
+      - Server-side apply: server-side-apply.md
       - StatefulSets: statefulsets.md
       - Autoscaling: autoscaling.md
       - Services, Ingress, calls and NetworkPolicy: networking.md

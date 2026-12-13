@@ -291,6 +291,8 @@ static void write_json(const JsonValue& v, std::string& out, bool pretty, int le
     }
 }
 
+size_t compact_json_size(const JsonValue& value) { return serialized_size(value, false, 0); }
+
 std::string JsonValue::to_string(bool pretty, int indent_level) const {
     std::string out;
     out.reserve(serialized_size(*this, pretty, indent_level));
@@ -735,10 +737,12 @@ JsonValue strip_directives(const JsonValue& v) {
     return v;
 }
 
+} // namespace
+
 // The merge key of a list field (patchMergeKey in the Kubernetes API types),
 // or nullptr for a list that a patch replaces whole. Fields are matched by
 // name: the names below mean the same list wherever they appear.
-const char* list_merge_key(const std::string& field, const JsonValue& patch_list) {
+const char* list_merge_key(std::string_view field, const JsonValue& patch_list) {
     if (field == "containers" || field == "initContainers" || field == "ephemeralContainers" || field == "env" ||
         field == "volumes" || field == "imagePullSecrets") {
         return "name";
@@ -758,6 +762,8 @@ const char* list_merge_key(const std::string& field, const JsonValue& patch_list
     if (field == "topologySpreadConstraints") return "topologyKey";
     return nullptr;
 }
+
+namespace {
 
 bool same_value(const JsonValue& a, const JsonValue& b) {
     return a.type() == b.type() && a.to_string() == b.to_string();

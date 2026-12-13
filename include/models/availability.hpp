@@ -18,8 +18,10 @@ struct AvailabilityTarget {
 
 bool valid_replica_count(const JsonValue& value);
 // Both Scale updates and automatic scaling use the same generation and
-// ordinal checks. The caller discards the draft on a validation error.
-std::string set_workload_scale(JsonValue& draft, int32_t replicas, bool stateful);
+// ordinal checks. Return zero or the HTTP status of the failed admission.
+// The caller discards the draft on error.
+int set_workload_scale(JsonValue& draft, int32_t replicas, bool stateful, std::string_view manager,
+                       std::string& error);
 const JsonValue* pod_ready_condition(const JsonValue& pod);
 
 // Losing contact withdraws traffic while retaining the binding. Only a

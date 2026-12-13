@@ -31,7 +31,8 @@ BUDGETS = "/apis/policy/v1/namespaces/default/poddisruptionbudgets"
 NAMESPACES = "/api/v1/namespaces"
 
 
-def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None, strategic=False):
+def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=False, starting=False, expected=None,
+            strategic=False, apply=False):
     if pod:
         port = POD_PORT
     headers = {"X-Kube32-Pod": "default/" + pod} if pod else {}
@@ -41,6 +42,8 @@ def request(path, method="GET", body=None, *, pod=None, port=API_PORT, text=Fals
             headers["Content-Type"] = "application/json-patch+json" if isinstance(body, list) else "application/merge-patch+json"
             if strategic:
                 headers["Content-Type"] = "application/strategic-merge-patch+json"
+            if apply:
+                headers["Content-Type"] = "application/apply-patch+yaml"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request(method, path, json.dumps(body) if body is not None else None, headers)
@@ -395,15 +398,24 @@ def check_replica_set(control, worker, cp, node):
     manifest = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "edge"}, "spec": {
         "replicas": 2, "selector": {"matchLabels": labels},
         "template": {"metadata": {"labels": dict(labels, track="v2")}, "spec": spec(cp)}}}
-    owner = request(REPLICA_SETS, "POST", manifest, expected=201)
+    apply_path = path + "?fieldManager=fleet"
+    owner = request(apply_path, "PATCH", manifest, apply=True, expected=201)
 
     def serving():
         status = request(path).get("status", {})
         return status.get("readyReplicas") == 2 and status.get("fullyLabeledReplicas") == 1
 
     wait_for("one adopted C3 Pod and one new S3 Pod", serving, control, worker)
-    request(path + "/scale", "PATCH", {"spec": {"replicas": 1}})
+    request(path + "/scale?fieldManager=site", "PATCH", {"spec": {"replicas": 1}})
     wait_for("ReplicaSet scale-down", lambda: len(request(PODS)["items"]) == 1, control, worker)
+    conflict = request(apply_path, "PATCH", manifest, apply=True, expected=409)
+    if "site" not in conflict["message"] or conflict["details"]["causes"][0]["field"] != ".spec.replicas":
+        raise RuntimeError(f"Missing ReplicaSet scale conflict: {conflict}")
+    del manifest["spec"]["replicas"]
+    reapplied = request(apply_path, "PATCH", manifest, apply=True, expected=200)
+    if reapplied["metadata"]["uid"] != owner["metadata"]["uid"] or reapplied["spec"]["replicas"] != 1:
+        raise RuntimeError("Reapplying the ReplicaSet changed the site's replica count or identity")
+    print("S3 preserved the site's replica count when the fleet reapplied its template", flush=True)
     meta = request(PODS + "/kept")["metadata"]
     if meta["uid"] != kept["metadata"]["uid"] or meta["ownerReferences"][0]["uid"] != owner["metadata"]["uid"]:
         raise RuntimeError(f"Lost the adopted C3 Pod during scale-down: {meta}")

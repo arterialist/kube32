@@ -116,6 +116,7 @@ set(KUBE32_APP_SRCS
     models/probe.cpp
     models/volume.cpp
     models/json_patch.cpp
+    models/managed_fields.cpp
     models/label_selector.cpp
     models/peripherals.cpp
     models/placement.cpp

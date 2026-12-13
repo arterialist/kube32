@@ -326,6 +326,8 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 ## kubectl and k9s
 
+[Server-side apply](server-side-apply.md) lets multiple managers share a workload. Use `kubectl apply --server-side --field-manager=fleet -f manifest.yaml`. Add `--dry-run=server -o yaml` to preview the merged resource and check for ownership conflicts.
+
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
 The client can send `Accept: application/json;as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, ReplicaSet, Event, Namespace, ResourceQuota, LimitRange, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, StatefulSet, HorizontalPodAutoscaler, ControllerRevision, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
@@ -378,7 +380,7 @@ The decoder covers the fields kube32 uses. In Pods and workload templates it pre
 
 ## Limitations
 
-- Server-side apply returns `415 UnsupportedMediaType`; use `kubectl apply` without `--server-side`.
+- [Server-side apply](server-side-apply.md#api-and-board-limits) accepts JSON request bodies under `application/apply-patch+yaml`. Use `kubectl` to apply YAML files.
 - A persisted create or update that exceeds the object store capacity returns `500 InternalError` (`object store is full: X of Y bytes in use, N more needed`), checked before writing; shrinking writes always pass, and a lost create race returns `409 AlreadyExists`.
 - RBAC supports namespaced Roles and RoleBindings for ServiceAccounts. Cluster access requires the administrator.
 - `Endpoints` and `EndpointSlice` are read-only and do not support `watch`.

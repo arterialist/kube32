@@ -159,6 +159,7 @@ else()
         src/models/probe.cpp
         src/models/volume.cpp
         src/models/json_patch.cpp
+        src/models/managed_fields.cpp
         src/models/kube_lease.cpp
         src/models/label_selector.cpp
         src/models/peripherals.cpp
@@ -813,6 +814,9 @@ else()
     )
     target_link_libraries(test_patch PRIVATE kube32_core)
     add_test(NAME test_patch COMMAND test_patch)
+    add_executable(test_server_side_apply tests/test_server_side_apply.cpp)
+    target_link_libraries(test_server_side_apply PRIVATE kube32_core)
+    add_test(NAME test_server_side_apply COMMAND test_server_side_apply)
 
     # HTTP streams over the serial console
     add_executable(test_console_relay
