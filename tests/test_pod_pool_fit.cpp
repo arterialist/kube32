@@ -565,8 +565,12 @@ int main() {
             // to fit in this budget, including tessera-api's 1280 KiB.
             for (size_t extra = 0; !loaded && extra < 1024 * 1024 + memory; extra += 1024) {
                 kube32_pool_set_heap_budget(kube32_pool_system_reserve() + extra);
-                std::vector<void*> held;
-                while (void* p = kube32_pool_sub_alloc(256)) held.push_back(p);
+                // This sweep isolates the general heap. Reserve the whole
+                // block in one allocation. Hundreds of 256-byte chunks
+                // leave a usable tail and add a full scan to every failed
+                // allocation in every budget. Fragmentation is tested above.
+                void* held = kube32_pool_sub_alloc(block - pool_chunk(0));
+                assert(held && kube32_pool_available(nullptr) == 0);
                 {
                     runtime::ContainerConfig cfg;
                     cfg.pod_id = std::string("default/short-") + name;
@@ -578,7 +582,7 @@ int main() {
                     if (!loaded) ++failed;
                 }
                 assert(kube32_pool_general_bytes() == 0);
-                for (void* p : held) kube32_rt_free(p);
+                kube32_rt_free(held);
                 assert(kube32_pool_available(nullptr) == block);
             }
             std::cout << "[short] " << name << ": " << failed << " loads short of memory failed cleanly" << std::endl;
