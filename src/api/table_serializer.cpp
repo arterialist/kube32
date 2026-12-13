@@ -53,6 +53,7 @@ constexpr Table kGeneric[] = {
     {"Device", {"NAME", "DRIVER", "NODE", "ADDRESS", "PHASE", "AGE", {"CHIP", true}, {"POD", true}, {"ACTIVATION", true}, {"MESSAGE", true}}},
     {"Checkpoint", {"NAME", "POD", "ACTION", "PHASE", "NODE", "SIZE", "AGE", {"TARGET", true}, {"NEW POD", true}, {"MESSAGE", true}}},
     {"PodDisruptionBudget", {"NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"}},
+    {"HorizontalPodAutoscaler", {"NAME", "REFERENCE", "TARGETS", "MINPODS", "MAXPODS", "REPLICAS", "AGE"}},
     {"Job", {"NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"ReplicaSet", {"NAME", "DESIRED", "CURRENT", "READY", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
     {"StatefulSet", {"NAME", "READY", "AGE", {"CONTAINERS", true}, {"IMAGES", true}, {"SELECTOR", true}}},
@@ -350,6 +351,33 @@ bool TableSerializer::has_generic_table(std::string_view kind) {
     return generic_table(kind) != nullptr;
 }
 
+static std::string autoscaler_targets(const models::JsonValue* spec, const models::JsonValue* status) {
+    std::string out;
+    const auto* metrics = spec ? spec->get("metrics") : nullptr;
+    const auto* current = status ? status->get("currentMetrics") : nullptr;
+    if (metrics) for (const auto& metric : metrics->arr_val) {
+        const auto* resource = metric.get("resource");
+        const auto* target = resource ? resource->get("target") : nullptr;
+        if (!target) continue;
+        const auto name = resource->get_string("name");
+        const bool pct = target->get_string("type") == "Utilization";
+        auto format = [pct](const models::JsonValue* obj) -> std::string {
+            const auto* v = obj ? obj->get(pct ? "averageUtilization" : "averageValue") : nullptr;
+            if (!v || v->is_null()) return "<unknown>";
+            if (v->is_string()) return v->str_val;
+            return v->to_string() + (pct ? "%" : "");
+        };
+        const models::JsonValue* observed = nullptr;
+        if (current) for (const auto& item : current->arr_val) {
+            const auto* r = item.get("resource");
+            if (r && r->get_string("name") == name) observed = r->get("current");
+        }
+        if (!out.empty()) out += ", ";
+        out += name + ": " + format(observed) + "/" + format(target);
+    }
+    return out.empty() ? "<none>" : out;
+}
+
 static void workload_cells(std::vector<std::string>& cells, std::string_view kind, const models::JsonValue& doc,
                            const std::string& name, const std::string& age) {
     const auto* spec = doc.get("spec");
@@ -601,6 +629,14 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             cells = {name, controller, std::to_string(doc.get_int("revision")), age};
         } else if (kind == "Job" || kind == "DaemonSet" || kind == "ReplicaSet" || kind == "CronJob" || kind == "StatefulSet") {
             workload_cells(cells, kind, doc, name, age);
+        } else if (kind == "HorizontalPodAutoscaler") {
+            const auto* spec = doc.get("spec");
+            const auto* st = doc.get("status");
+            const auto* ref = spec ? spec->get("scaleTargetRef") : nullptr;
+            cells = {name, ref ? ref->get_string("kind") + "/" + ref->get_string("name") : "<none>",
+                     autoscaler_targets(spec, st), std::to_string(spec ? spec->get_int("minReplicas", 1) : 1),
+                     std::to_string(spec ? spec->get_int("maxReplicas") : 0),
+                     std::to_string(st ? st->get_int("currentReplicas") : 0), age};
         } else if (kind == "PodDisruptionBudget") {
             const auto* spec = doc.get("spec");
             const auto* st = doc.get("status");

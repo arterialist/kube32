@@ -103,6 +103,11 @@ constexpr Resource kBatchResources[] = {
     {"cronjobs/status", "", "CronJob", kGet},
 };
 
+constexpr Resource kAutoscalingResources[] = {
+    {"horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler", kReadWrite, Namespaced | All, "hpa"},
+    {"horizontalpodautoscalers/status", "", "HorizontalPodAutoscaler", kGet},
+};
+
 constexpr Resource kPolicyResources[] = {
     {"poddisruptionbudgets", "poddisruptionbudget", "PodDisruptionBudget", kReadWrite, Namespaced, "pdb"},
     {"poddisruptionbudgets/status", "", "PodDisruptionBudget", kGet},
@@ -146,6 +151,7 @@ constexpr Group kGroups[] = {
     {"authentication.k8s.io", "v1", kAuthenticationResources, std::size(kAuthenticationResources)},
     {"authorization.k8s.io", "v1", kAuthorizationResources, std::size(kAuthorizationResources)},
     {"apps", "v1", kAppsResources, std::size(kAppsResources)},
+    {"autoscaling", "v2", kAutoscalingResources, std::size(kAutoscalingResources)},
     {"batch", "v1", kBatchResources, std::size(kBatchResources)},
     {"policy", "v1", kPolicyResources, std::size(kPolicyResources)},
     {"events.k8s.io", "v1", kEventsResources, std::size(kEventsResources)},

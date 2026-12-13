@@ -169,14 +169,15 @@ def interrupt_guest(board):
     # There is no native import to wake or gas check to trip.
     code = bytes.fromhex("0061736d01000000 0105016000017f 03020100 070c01086170705f6d61696e0000"
                          " 0a0b01090003400c000b41000b")
-    board.request(PODS, "POST", {
+    spinner = {
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "spin", "annotations": {"kube32.io/execution-budget": "off",
                                                       "kube32.io/wasm-base64": base64.b64encode(code).decode()}},
         "spec": {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1,
                  "containers": [{"name": "spin", "image": "wasm://inline/spin",
                                  "resources": {"limits": {"memory": "16Ki", "cpu": "100m"}}}]},
-    }, expected=201)
+    }
+    board.request(PODS, "POST", spinner, expected=201)
     path = PODS + "/spin"
     board.wait("the unmetered Wasm loop", path, ready)
     worker = next((name for name in board.tasks() if name.startswith(b"pod_default/sp")), None)
@@ -200,6 +201,45 @@ def interrupt_guest(board):
     board.wait("the Pod and its FreeRTOS task to exit", PODS,
                lambda obj: not obj["items"] and worker not in board.tasks())
     print("Unmetered Pod removed and FreeRTOS task reclaimed", flush=True)
+    autoscale_guest(board, spinner)
+
+
+def autoscale_guest(board, spinner):
+    # A second copy of the same loop must start from measured FreeRTOS
+    # task time. Change only the CPU target to release the extra task again.
+    sets = "/apis/apps/v1/namespaces/default/statefulsets"
+    hpas = "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers"
+    labels = {"app": "busy"}
+    del spinner["spec"]["restartPolicy"]
+    board.request(sets, "POST", {
+        "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "busy"},
+        "spec": {"serviceName": "workers", "selector": {"matchLabels": labels},
+                 "template": {"metadata": {"labels": labels, "annotations": spinner["metadata"]["annotations"]},
+                              "spec": spinner["spec"]}},
+    }, expected=201)
+
+    def cpu_metrics(pct):
+        return [{"type": "Resource", "resource": {"name": "cpu",
+                 "target": {"type": "Utilization", "averageUtilization": pct}}}]
+
+    board.request(hpas, "POST", {
+        "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "busy"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "busy"},
+                 "minReplicas": 1, "maxReplicas": 2, "metrics": cpu_metrics(25),
+                 "behavior": {"scaleDown": {"stabilizationWindowSeconds": 0}}},
+    }, expected=201)
+    board.wait("a second CPU-driven replica", sets + "/busy", lambda s: s.get("status", {}).get("readyReplicas") == 2)
+    high = board.request(hpas + "/busy")["status"]["currentMetrics"][0]["resource"]["current"]["averageUtilization"]
+    board.request(hpas + "/busy", "PATCH", {"spec": {"metrics": cpu_metrics(500)}})
+    board.wait("scale down using both CPU readings", sets + "/busy",
+               lambda s: s["spec"]["replicas"] == 1 and s["status"]["readyReplicas"] == 1)
+    low = board.request(hpas + "/busy")["status"]["currentMetrics"][0]["resource"]["current"]["averageUtilization"]
+    if high <= 25 or low > 250:
+        raise RuntimeError(f"Unexpected CPU-driven scaling: {high}% then {low}%")
+    board.request(hpas + "/busy", "DELETE")
+    board.request(sets + "/busy", "DELETE")
+    board.wait("both busy Pods to exit", PODS, lambda obj: not obj["items"])
+    print(f"ESP32-S3 scaled a StatefulSet 1 -> 2 -> 1 at {high}%/25% and {low}%/500%", flush=True)
 
 
 def indexed_job(board):

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/autoscaler.hpp"
 #include "models/cronjob.hpp"
 #include "models/daemonset.hpp"
 #include "models/deployment.hpp"
@@ -25,6 +26,7 @@ struct NamespacedResource {
     SweepStage stage;
 };
 inline constexpr NamespacedResource kNamespacedResources[] = {
+    {models::kAutoscalers, "horizontalpodautoscalers.autoscaling", SweepStage::Owners},
     {models::kCronPrefix, "cronjobs.batch", SweepStage::Owners},
     {"/registry/jobs/", "jobs.batch", SweepStage::Owners},
     {"/registry/daemonsets/", "daemonsets.apps", SweepStage::Owners},

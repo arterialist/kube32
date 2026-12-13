@@ -1,0 +1,53 @@
+# Apply once to a cluster with embedded/echo on at least one Node.
+# Leave spec.replicas to the autoscaler on subsequent applies.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-pool
+spec:
+  selector:
+    matchLabels:
+      app: echo-pool
+  template:
+    metadata:
+      labels:
+        app: echo-pool
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: echo
+          image: embedded/echo
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Ki
+            limits:
+              cpu: 200m
+              memory: 32Ki
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: echo-pool
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: echo-pool
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300

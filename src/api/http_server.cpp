@@ -266,7 +266,7 @@ HttpServer::HttpServer(HttpServerOptions options, storage::Store& store, schedul
 HttpServer::HttpServer(HttpServerOptions options, storage::Store* store, scheduler::Scheduler* scheduler)
     : options_(std::move(options)), store_(store) {
     if (store) {
-        route_handler_ = std::make_unique<RouteHandler>(*store, scheduler);
+        route_handler_ = std::make_unique<RouteHandler>(*store, scheduler, options_.kubelet_metrics);
         route_handler_->diagnostics().set_http_metrics(&metrics_);
     }
 }

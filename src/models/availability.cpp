@@ -1,10 +1,32 @@
 #include "models/availability.hpp"
 #include "models/label_selector.hpp"
+#include "models/statefulset.hpp"
 
 namespace kube32::models {
 
 bool valid_replica_count(const JsonValue& v) {
     return v.is_number() && v.num_val >= 0 && v.num_val <= INT32_MAX && v.num_val == static_cast<int64_t>(v.num_val);
+}
+
+std::string set_workload_scale(JsonValue& doc, int32_t replicas, bool stateful) {
+    if (replicas < 0 || !doc.get("metadata")) return "invalid scale target";
+    auto* spec = doc.get_mut("spec");
+    if (!spec || !spec->is_object()) {
+        JsonValue empty;
+        empty.type = JsonType::Object;
+        doc.set("spec", std::move(empty));
+        spec = doc.get_mut("spec");
+    }
+    if (!spec->get("replicas") || spec->get_int("replicas") != replicas) {
+        auto* meta = doc.get_mut("metadata");
+        meta->set("generation", {JsonType::Number, false, static_cast<double>(meta->get_int("generation", 1)) + 1, {}, {}, {}});
+    }
+    spec->set("replicas", {JsonType::Number, false, static_cast<double>(replicas), {}, {}, {}});
+    if (stateful) {
+        StatefulSetPolicy policy;
+        return statefulset_policy(doc, policy);
+    }
+    return {};
 }
 
 bool AvailabilityTarget::parse(const JsonValue& input, int64_t max_percent) {

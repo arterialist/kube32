@@ -9,7 +9,7 @@
 //              labels, non-telemetry annotations, taints, spec or the
 //              Ready condition, is written like any other object; heartbeat
 //              churn is written at most once per deferred interval.
-//              ResourceQuota and ReplicaSet status use the same interval.
+//              Quota, autoscaler and ReplicaSet status use the same interval.
 //              All metadata and spec changes are written on commit.
 //   Immediate  Everything else: written within the flush delay (one second),
 //              several changes to one key in that window coalesce.
@@ -32,8 +32,8 @@ constexpr const char* kFlashOnlyPrefix = "/blobs/";
 PersistClass persist_class(const std::string& key);
 
 // For Deferred keys: a fingerprint of the parts of `json` that must not wait
-// (Node spec, labels, annotations, UID and Ready status, or quota and
-// ReplicaSet spec and metadata excluding the storage revision).
+// (Node spec, labels, annotations, UID and Ready status, or quota, autoscaler
+// and ReplicaSet spec and metadata excluding the storage revision).
 uint64_t durable_fingerprint(const std::string& key, const std::string& json);
 
 } // namespace kube32::storage

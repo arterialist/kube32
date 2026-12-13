@@ -1,6 +1,6 @@
 #pragma once
 
-// StatefulSet, DaemonSet, Job, CronJob and PodDisruptionBudget reconciliation.
+// StatefulSet, DaemonSet, Job, CronJob, HPA and PodDisruptionBudget reconciliation.
 //
 // StatefulSets reserve a stable Pod name per ordinal. A retiring Pod
 // keeps that name until stop acknowledgement and finalization. Claims
@@ -27,6 +27,7 @@
 #include "storage/store.hpp"
 #include "scheduler/scheduler.hpp"
 #include "api/event_recorder.hpp"
+#include "controller/autoscaler.hpp"
 #include "controller/reconcile_trigger.hpp"
 #include "controller/pod_availability.hpp"
 #include "models/statefulset.hpp"
@@ -46,6 +47,7 @@ struct WorkloadControllerConfig {
     size_t stack_bytes{16384};
     bool stack_in_psram{false};
     int core_affinity{-1};
+    std::shared_ptr<api::MetricsRegistry> metrics;
 };
 
 class WorkloadController {
@@ -124,6 +126,7 @@ private:
     scheduler::Scheduler* scheduler_;
     WorkloadControllerConfig cfg_;
     api::EventRecorder events_;
+    Autoscaler autoscaler_;
     std::map<std::string, JobClock> job_clocks_;
     PodAvailability availability_;
     std::map<uint64_t, PodRetry> pod_retries_;

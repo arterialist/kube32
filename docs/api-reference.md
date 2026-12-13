@@ -57,6 +57,7 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 | `apps/v1` | Deployment | `deploy` | get, list, watch, create, update, patch, delete; `status`, `scale` | [RollingUpdate and Recreate](deployments.md) using `pod-template-hash` |
 | `apps/v1` | ReplicaSet | `rs` | get, list, watch, read `status` | [Deployment rollout history and undo](deployments.md#inspect-and-undo-a-rollout). Managed by the Deployment controller |
 | `apps/v1` | StatefulSet | `sts` | get, list, watch, create, update, patch, delete, read `status`, read and write `scale` | [Stable Pod names, headless Services and retained local claims](statefulsets.md) |
+| `autoscaling/v2` | HorizontalPodAutoscaler | `hpa` | get, list, watch, create, update, patch, delete, read `status` | [Scale a Deployment or StatefulSet](autoscaling.md) from Pod CPU and memory usage |
 | `apps/v1` | DaemonSet | `ds` | get, list, watch, create, update, patch, delete, read `status` | [One Pod per eligible board](architecture/scheduler.md#daemonset). Supports RollingUpdate with maxUnavailable or maxSurge, minReadySeconds and OnDelete. |
 | `apps/v1` | ControllerRevision | | get, list, watch | [DaemonSet](architecture/scheduler.md#inspect-and-undo-a-driver-update) and [StatefulSet](statefulsets.md#roll-out-a-change) history. The owning controller manages these records. |
 | `policy/v1` | PodDisruptionBudget | `pdb` | get, list, watch, create, update, patch, delete, read `status` | Protect ready Pods during an [eviction](#eviction). [Drain example](operations.md#draining-a-board) |
@@ -318,7 +319,7 @@ kubectl --context kube32 get nodes -L kubernetes.io/arch,kubernetes.io/os
 
 `kubectl` and `k9s` work without extra flags. Supported commands include `get`, `describe`, `apply`, `create`, `delete`, `patch`, `scale`, `logs`, `top`, `events`, `cordon`, `uncordon`, `drain` and `auth can-i`.
 
-The client can send `Accept: application/json;as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, ReplicaSet, Event, Namespace, ResourceQuota, LimitRange, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, StatefulSet, ControllerRevision, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
+The client can send `Accept: application/json;as=Table;v=v1;g=meta.k8s.io`. List and single-object `GET` requests then return `meta.k8s.io/v1` Table responses for Pod, Node, Deployment, ReplicaSet, Event, Namespace, ResourceQuota, LimitRange, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, Lease, Ingress, NetworkPolicy, Endpoints, EndpointSlice, DaemonSet, StatefulSet, HorizontalPodAutoscaler, ControllerRevision, Job, CronJob, PersistentVolumeClaim, PodDisruptionBudget, FirmwareRollout, Device and Checkpoint. Metrics return plain objects for client-side printing.
 
 HTTP/1.1 clients must read through the final chunk of a list or discovery reply before reusing the TLS connection. A disconnected stream can leave a partial JSON document. Start that request again if the final chunk is missing.
 
@@ -360,7 +361,7 @@ With selectors, a matching object appears as `ADDED` when it enters the set, `MO
 
 ## Typed clients
 
-The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `LimitRange`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `StatefulSet`, `Scale`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. ServiceAccounts, TokenRequests, Roles, RoleBindings and self reviews also accept protobuf. Responses use JSON.
+The server accepts Kubernetes protobuf requests for `ConfigMap`, `Secret`, `Namespace`, `ResourceQuota`, `LimitRange`, `Service`, `Pod`, `PersistentVolumeClaim`, `Deployment`, `DaemonSet`, `StatefulSet`, `Scale`, `HorizontalPodAutoscaler`, `Job`, `CronJob`, `PodDisruptionBudget`, `Eviction` and `DeleteOptions`. This supports typed commands such as `kubectl create quota` and `kubectl drain`. ServiceAccounts, TokenRequests, Roles, RoleBindings and self reviews also accept protobuf. Responses use JSON.
 
 Typed clients can update `pods/status`, including conditions, container state, exit codes and timestamps. For deletion, `DeleteOptions.dryRun` must be an array such as `["All"]`. The server decodes it before processing preconditions or changing the object.
 

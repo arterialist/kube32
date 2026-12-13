@@ -1,4 +1,5 @@
 #include "storage/persist_policy.hpp"
+#include "models/autoscaler.hpp"
 #include "models/deployment.hpp"
 #include "models/json_view.hpp"
 #include "models/kube_models.hpp"
@@ -15,7 +16,7 @@ PersistClass persist_class(const std::string& key) {
         return PersistClass::Ephemeral;
     }
     if (key.rfind("/registry/nodes/", 0) == 0 || key.rfind("/registry/resourcequotas/", 0) == 0 ||
-        key.rfind(models::kReplicaSets, 0) == 0)
+        key.rfind(models::kReplicaSets, 0) == 0 || key.rfind(models::kAutoscalers, 0) == 0)
         return PersistClass::Deferred;
     if (key.rfind(kFlashOnlyPrefix, 0) == 0) return PersistClass::FlashOnly;
     return PersistClass::Immediate;
@@ -48,7 +49,7 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return fnv(h, json);
-    if (key.rfind("/registry/resourcequotas/", 0) == 0) {
+    if (key.rfind("/registry/resourcequotas/", 0) == 0 || key.rfind(models::kAutoscalers, 0) == 0) {
         // Usage is a projection of the registry. An API commit must still
         // make every change to policy or user metadata durable.
         doc.remove("status");

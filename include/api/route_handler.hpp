@@ -96,6 +96,9 @@ enum class RouteCategory {
     SecretItem,
     PodLog,
     PodEviction,
+    AutoscalersCollection,
+    AutoscalerItem,
+    AutoscalerStatus,
     PodDisruptionBudgetsCollection,
     PodDisruptionBudgetItem,
     PodDisruptionBudgetStatus,
@@ -154,7 +157,8 @@ struct ResourceInfo {
 
 class RouteHandler {
 public:
-    explicit RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler = nullptr);
+    explicit RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler = nullptr,
+                          std::shared_ptr<MetricsRegistry> metrics = {});
     ~RouteHandler();
 
     void set_scheduler(scheduler::Scheduler* scheduler) { scheduler_ = scheduler; }
@@ -177,7 +181,7 @@ public:
     void set_device_activator(DeviceActivator fn) { device_activator_ = std::move(fn); }
     EventRecorder& events() { return events_; }
     Diagnostics& diagnostics() { return diagnostics_; }
-    MetricsRegistry& metrics() { return metrics_; }
+    MetricsRegistry& metrics() { return *metrics_; }
     InlineImages& inline_images() { return *images_; }
     // The filter a request body passes through as the server reads it, so
     // the inline images of a Pod or workload never sit in the body whole;
@@ -212,7 +216,7 @@ private:
     std::unique_ptr<AccessControl> access_;
     WatchHub* watch_hub_{nullptr};
     EventRecorder events_;
-    MetricsRegistry metrics_;
+    std::shared_ptr<MetricsRegistry> metrics_;
     Diagnostics diagnostics_;
     std::unique_ptr<InlineImages> images_;
     DeviceActivator device_activator_;

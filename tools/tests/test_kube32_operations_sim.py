@@ -81,9 +81,9 @@ class Simulator(unittest.TestCase):
             self.fail("simulator did not stop after SIGTERM")
         self.assertEqual(self.sim.returncode, 0, "simulator crashed during shutdown")
 
-    def kubectl(self, *args, body=None, success=True):
+    def kubectl(self, *args, body=None, success=True, timeout=35):
         result = subprocess.run(["kubectl", "--server", self.api, *args], env=self.env, text=True,
-                                capture_output=True, input=json.dumps(body) if body else None, timeout=35)
+                                capture_output=True, input=json.dumps(body) if body else None, timeout=timeout)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr if not success else result.stdout
 

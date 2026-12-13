@@ -13,6 +13,7 @@ import (
 
 	federation "github.com/arterialist/kube32/federation/pkg/client"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscaling "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -86,6 +87,8 @@ func TestAggregatedDiscovery(t *testing.T) {
 		{"apps/v1/statefulsets", "apps", "v1", "StatefulSet", true},
 		{"apps/v1/statefulsets/scale", "autoscaling", "v1", "Scale", true},
 		{"apps/v1/controllerrevisions", "apps", "v1", "ControllerRevision", true},
+		{"autoscaling/v2/horizontalpodautoscalers", "autoscaling", "v2", "HorizontalPodAutoscaler", true},
+		{"autoscaling/v2/horizontalpodautoscalers/status", "autoscaling", "v2", "HorizontalPodAutoscaler", true},
 		{"batch/v1/cronjobs", "batch", "v1", "CronJob", true},
 		{"metrics.k8s.io/v1beta1/pods", "metrics.k8s.io", "v1beta1", "PodMetrics", true},
 		{"kube32.io/v1/firmwarerollouts", "kube32.io", "v1", "FirmwareRollout", false},
@@ -356,6 +359,60 @@ func TestStatefulSetOverProtobuf(t *testing.T) {
 			t.Fatalf("incorrect ordinal, owner or claim: %+v %+v", pod, claim)
 		}
 		break
+	}
+}
+
+func TestAutoscalerOverProtobuf(t *testing.T) {
+	client := typedClient(t).AutoscalingV2().HorizontalPodAutoscalers("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const name = "typed-autoscaler"
+	minimum, cpu, zero := int32(1), int32(70), int32(0)
+	memory, tolerance := resource.MustParse("64Ki"), resource.MustParse("0.05")
+	selectMin := autoscaling.MinChangePolicySelect
+	spec := autoscaling.HorizontalPodAutoscalerSpec{
+		ScaleTargetRef: autoscaling.CrossVersionObjectReference{Kind: "StatefulSet", APIVersion: "apps/v1", Name: "readers"},
+		MinReplicas:    &minimum, MaxReplicas: 4,
+		Metrics: []autoscaling.MetricSpec{
+			{Type: autoscaling.ResourceMetricSourceType, Resource: &autoscaling.ResourceMetricSource{
+				Name: v1.ResourceCPU, Target: autoscaling.MetricTarget{Type: autoscaling.UtilizationMetricType, AverageUtilization: &cpu}}},
+			{Type: autoscaling.ResourceMetricSourceType, Resource: &autoscaling.ResourceMetricSource{
+				Name: v1.ResourceMemory, Target: autoscaling.MetricTarget{Type: autoscaling.AverageValueMetricType, AverageValue: &memory}}},
+		},
+		Behavior: &autoscaling.HorizontalPodAutoscalerBehavior{
+			ScaleUp: &autoscaling.HPAScalingRules{SelectPolicy: &selectMin, Tolerance: &tolerance,
+				Policies: []autoscaling.HPAScalingPolicy{
+					{Type: autoscaling.PodsScalingPolicy, Value: 2, PeriodSeconds: 30},
+					{Type: autoscaling.PercentScalingPolicy, Value: 75, PeriodSeconds: 60},
+				}},
+			ScaleDown: &autoscaling.HPAScalingRules{StabilizationWindowSeconds: &zero},
+		},
+	}
+	obj, err := client.Create(ctx, &autoscaling.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec,
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Delete(context.Background(), name, metav1.DeleteOptions{})
+	if !equality.Semantic.DeepEqual(spec, obj.Spec) {
+		t.Fatal("autoscaling policy changed on the wire", diff.Diff(spec, obj.Spec))
+	}
+	stream, err := client.Watch(ctx, metav1.ListOptions{ResourceVersion: obj.ResourceVersion, FieldSelector: "metadata.name=" + name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	select {
+	case event := <-stream.ResultChan():
+		hpa, ok := event.Object.(*autoscaling.HorizontalPodAutoscaler)
+		if event.Type != watch.Modified || !ok || hpa.UID != obj.UID || hpa.Status.ObservedGeneration == nil ||
+			*hpa.Status.ObservedGeneration != obj.Generation || len(hpa.Status.Conditions) != 3 ||
+			hpa.Status.Conditions[0].Reason != "FailedGetScale" {
+			t.Fatalf("missing target was not reported: %+v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for HPA status")
 	}
 }
 

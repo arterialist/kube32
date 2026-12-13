@@ -22,6 +22,7 @@
 #include "models/deployment.hpp"
 #include "models/daemonset.hpp"
 #include "models/statefulset.hpp"
+#include "models/autoscaler.hpp"
 #include "models/job.hpp"
 #include "models/probe.hpp"
 #include "models/volume.hpp"
@@ -497,9 +498,10 @@ std::string list_order_key(const std::string& json) {
 
 } // namespace
 
-RouteHandler::RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler)
+RouteHandler::RouteHandler(storage::Store& store, scheduler::Scheduler* scheduler, std::shared_ptr<MetricsRegistry> metrics)
     : dry_run_view_(std::make_unique<DryRunView>(store)), store_(*dry_run_view_), scheduler_(scheduler),
-      events_(*dry_run_view_, 64), metrics_(30000), images_(std::make_unique<InlineImages>(store)) {
+      events_(*dry_run_view_, 64), metrics_(metrics ? std::move(metrics) : std::make_shared<MetricsRegistry>()),
+      images_(std::make_unique<InlineImages>(store)) {
     if (auto result = controller::initialize_namespaces(store); !result.ok())
         printf("[NAMESPACE] initialization failed: %s\n", result.message.c_str());
     // Objects stored with their module inline give it to the image store
@@ -511,7 +513,7 @@ RouteHandler::RouteHandler(storage::Store& store, scheduler::Scheduler* schedule
         try {
             const auto id = ev.key.substr(sizeof("/registry/pods/") - 1);
             const auto sep = id.find('/');
-            if (sep != std::string::npos) metrics_.forget_pod(id.substr(0, sep), id.substr(sep + 1));
+            if (sep != std::string::npos) metrics_->forget_pod(id.substr(0, sep), id.substr(sep + 1));
             auto& logs = runtime::PodLogStore::apiserver();
             if (!logs.persistence_enabled()) return;
             models::JsonValue doc;
@@ -1136,28 +1138,39 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
         }
     }
 
-    if (path == "/apis/policy/v1/poddisruptionbudgets") {
-        match.category = RouteCategory::PodDisruptionBudgetsCollection;
-        match.api_group = "policy";
-        return match;
-    }
-    static constexpr std::string_view kPolicyPrefix = "/apis/policy/v1/namespaces/";
-    if (path.rfind(kPolicyPrefix, 0) == 0) {
-        auto rest = path.substr(kPolicyPrefix.size());
+    struct StatusResource {
+        std::string_view prefix, group, plural;
+        RouteCategory collection, item, status;
+    };
+    static constexpr StatusResource resources[] = {
+        {"/apis/policy/v1/", "policy", "poddisruptionbudgets", RouteCategory::PodDisruptionBudgetsCollection,
+         RouteCategory::PodDisruptionBudgetItem, RouteCategory::PodDisruptionBudgetStatus},
+        {"/apis/autoscaling/v2/", "autoscaling", "horizontalpodautoscalers", RouteCategory::AutoscalersCollection,
+         RouteCategory::AutoscalerItem, RouteCategory::AutoscalerStatus},
+    };
+    for (const auto& resource : resources) {
+        if (path.rfind(resource.prefix, 0) != 0) continue;
+        auto rest = path.substr(resource.prefix.size());
+        match.api_group = resource.group;
+        if (rest == resource.plural) {
+            match.category = resource.collection;
+            return match;
+        }
+        if (rest.rfind("namespaces/", 0) != 0) return match;
+        rest.remove_prefix(sizeof("namespaces/") - 1);
         const auto slash = rest.find('/');
         if (slash == std::string_view::npos || !valid_resource_segment(rest.substr(0, slash), 63)) return match;
         match.namespace_name = rest.substr(0, slash);
-        match.api_group = "policy";
         rest.remove_prefix(slash + 1);
-        if (rest == "poddisruptionbudgets") match.category = RouteCategory::PodDisruptionBudgetsCollection;
-        else if (rest.rfind("poddisruptionbudgets/", 0) == 0) {
-            rest.remove_prefix(sizeof("poddisruptionbudgets/") - 1);
+        if (rest == resource.plural) match.category = resource.collection;
+        else if (rest.substr(0, rest.find('/')) == resource.plural) {
+            rest.remove_prefix(resource.plural.size() + 1);
             const auto sep = rest.find('/');
             if (!valid_resource_segment(rest.substr(0, sep))) return match;
             match.resource_name = rest.substr(0, sep);
-            if (sep == std::string_view::npos) match.category = RouteCategory::PodDisruptionBudgetItem;
+            if (sep == std::string_view::npos) match.category = resource.item;
             else if (rest.substr(sep) == "/status") {
-                match.category = RouteCategory::PodDisruptionBudgetStatus;
+                match.category = resource.status;
                 match.subresource = "status";
             }
         }
@@ -1506,6 +1519,16 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
             if (match.category == RouteCategory::ClaimStatus)
                 return make_status(405, "MethodNotAllowed", "The scheduler owns PersistentVolumeClaim status");
             osal::LockGuard lock(controller::volume_mutex());
+            return handle_generic(req, match, info, client_sock);
+        }
+        case RouteCategory::AutoscalerStatus:
+            if (req.method != HttpMethod::Get && req.method != HttpMethod::Head)
+                return make_status(405, "MethodNotAllowed", "The autoscaler owns HorizontalPodAutoscaler status");
+            [[fallthrough]];
+        case RouteCategory::AutoscalersCollection:
+        case RouteCategory::AutoscalerItem: {
+            ResourceInfo info;
+            resource_info(match.category, info);
             return handle_generic(req, match, info, client_sock);
         }
         case RouteCategory::PodDisruptionBudgetsCollection:
@@ -2543,23 +2566,9 @@ HttpResponse RouteHandler::handle_scale(const HttpRequest& req, const RouteMatch
             if (!identity_matches(in.get("metadata"), write.uid, write.version))
                 return store_failure(storage::Status::VersionConflict(), plural, name);
             replicas = in_spec->get_int("replicas", replicas);
-            models::JsonValue* dspec = doc.get_mut("spec");
-            if (!dspec || !dspec->is_object()) {
-                models::JsonValue ns_spec;
-                ns_spec.type = models::JsonType::Object;
-                doc.set("spec", std::move(ns_spec));
-                dspec = doc.get_mut("spec");
-            }
-            if (!dspec->get("replicas") || dspec->get_int("replicas") != replicas) {
-                auto* meta = doc.get_mut("metadata");
-                meta->set("generation", jnum(static_cast<double>(meta->get_int("generation", 1)) + 1));
-            }
-            dspec->set("replicas", jnum(static_cast<double>(replicas)));
-            if (match.category == RouteCategory::StatefulSetScale) {
-                models::StatefulSetPolicy policy;
-                if (auto why = models::statefulset_policy(doc, policy); !why.empty())
-                    return make_status(422, "Invalid", why);
-            }
+            if (auto why = models::set_workload_scale(doc, static_cast<int32_t>(replicas),
+                                                       match.category == RouteCategory::StatefulSetScale); !why.empty())
+                return make_status(422, "Invalid", why);
             auto ps = store_.put_extended(key, doc.to_string(), true, true, write.version, &write.version);
             if (write.retry(ps)) continue;
             if (!ps.ok()) return store_failure(ps, plural, name);
@@ -2821,6 +2830,8 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
             out = {"Ingress", "networking.k8s.io/v1", "IngressList", "ingresses", "/registry/ingresses/", true}; return true;
         case RouteCategory::NetworkPoliciesCollection: case RouteCategory::NetworkPolicyItem:
             out = {"NetworkPolicy", "networking.k8s.io/v1", "NetworkPolicyList", "networkpolicies", "/registry/networkpolicies/", true}; return true;
+        case RouteCategory::AutoscalersCollection: case RouteCategory::AutoscalerItem: case RouteCategory::AutoscalerStatus:
+            out = {models::kHpaKind, models::kHpaVersion, "HorizontalPodAutoscalerList", "horizontalpodautoscalers", models::kAutoscalers, true}; return true;
         case RouteCategory::PodDisruptionBudgetsCollection: case RouteCategory::PodDisruptionBudgetItem: case RouteCategory::PodDisruptionBudgetStatus:
             out = {"PodDisruptionBudget", "policy/v1", "PodDisruptionBudgetList", "poddisruptionbudgets", controller::kBudgetPrefix, true}; return true;
         case RouteCategory::FirmwareRolloutsCollection: case RouteCategory::FirmwareRolloutItem:
@@ -2862,6 +2873,7 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
         {"apis/apps/v1", "apps", "v1", "ControllerRevision", "controllerrevisions", true},
         {"apis/batch/v1", "batch", "v1", "Job", "jobs", true},
         {"apis/batch/v1", "batch", "v1", "CronJob", "cronjobs", true},
+        {"apis/autoscaling/v2", "autoscaling", "v2", models::kHpaKind, "horizontalpodautoscalers", true},
         {"apis/policy/v1", "policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", true},
         {"apis/coordination.k8s.io/v1", "coordination.k8s.io", "v1", "Lease", "leases", true},
         {"apis/networking.k8s.io/v1", "networking.k8s.io", "v1", "Ingress", "ingresses", true},
@@ -3283,6 +3295,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                           match.category == RouteCategory::IngressItem ||
                           match.category == RouteCategory::NetworkPolicyItem ||
                           match.category == RouteCategory::PodDisruptionBudgetItem ||
+                          match.category == RouteCategory::AutoscalerItem || match.category == RouteCategory::AutoscalerStatus ||
                           match.category == RouteCategory::PodDisruptionBudgetStatus ||
                           match.category == RouteCategory::FirmwareRolloutItem ||
                           match.category == RouteCategory::DeviceItem ||
@@ -3326,6 +3339,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(422, "Invalid", "ephemeral Leases do not support finalizers");
             if (match.category == RouteCategory::NamespacesCollection || match.category == RouteCategory::ClaimsCollection ||
                 match.category == RouteCategory::PodDisruptionBudgetsCollection ||
+                match.category == RouteCategory::AutoscalersCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
                 match.category == RouteCategory::JobsNsCollection || match.category == RouteCategory::CronJobsNsCollection ||
                 match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::StatefulSetsNsCollection) {
@@ -3335,6 +3349,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                     if (!active_firmware_rollout(store_, active)) return make_status(500, "InternalError", "Cannot read FirmwareRollouts");
                     if (!active.empty() && active != name)
                         return make_status(409, "Conflict", "FirmwareRollout " + active + " is already in progress");
+                } else if (match.category == RouteCategory::AutoscalersCollection) {
+                    models::default_autoscaler(doc);
+                    models::AutoscalerPolicy policy;
+                    if (auto why = models::autoscaler_policy(doc, policy); !why.empty()) return make_status(422, "Invalid", why);
                 } else if (match.category == RouteCategory::PodDisruptionBudgetsCollection) {
                     models::DisruptionBudget budget;
                     if (auto why = budget.parse(doc); !why.empty()) return make_status(422, "Invalid", why);
@@ -3471,6 +3489,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         if (match.category == RouteCategory::DaemonSetItem) models::default_daemonset(target);
         if (match.category == RouteCategory::StatefulSetItem) models::default_statefulset(target);
+        if (match.category == RouteCategory::AutoscalerItem) models::default_autoscaler(target);
         carry_server_fields(old_doc, target, req.method != HttpMethod::Patch);
         auto* meta = target.get_mut("metadata");
         if (!meta || !identity_matches(meta, write.uid, write.version))
@@ -3513,11 +3532,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             net::default_network_policy(target);
         }
         if (match.category == RouteCategory::ClaimItem || match.category == RouteCategory::PodDisruptionBudgetItem ||
+            match.category == RouteCategory::AutoscalerItem ||
             match.category == RouteCategory::FirmwareRolloutItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem ||
             match.category == RouteCategory::CronJobItem || match.category == RouteCategory::StatefulSetItem) {
             if (match.category == RouteCategory::FirmwareRolloutItem) {
                 if (auto why = models::validate_firmware_rollout(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
+            } else if (match.category == RouteCategory::AutoscalerItem) {
+                models::AutoscalerPolicy policy;
+                if (auto why = models::autoscaler_policy(target, policy); !why.empty()) return make_status(422, "Invalid", why);
             } else if (match.category == RouteCategory::PodDisruptionBudgetItem) {
                 models::DisruptionBudget budget;
                 if (auto why = budget.parse(target); !why.empty()) return make_status(422, "Invalid", why);
@@ -4237,7 +4260,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
     if (match.category == RouteCategory::MetricsNodeItem && req.method == HttpMethod::Post) {
         // Kubelet push (see kubelet/metrics_provider.hpp for the measurement)
         std::string err;
-        if (req.body.empty() || !metrics_.ingest(req.body, err, name, &store_)) {
+        if (req.body.empty() || !metrics_->ingest(req.body, err, name, &store_)) {
             return make_status(400, "BadRequest", "metrics sample rejected: " + err);
         }
         return make_status(200, "Success", "metrics for node \"" + name + "\" recorded", name, "nodes");
@@ -4248,7 +4271,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
 
     switch (match.category) {
         case RouteCategory::MetricsNodes: {
-            std::vector<NodeUsageSample> samples = metrics_.nodes();
+            std::vector<NodeUsageSample> samples = metrics_->nodes();
             std::string body = "{\"kind\":\"NodeMetricsList\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"metadata\":{},\"items\":[";
             bool first = true;
             for (const auto& s : samples) {
@@ -4263,14 +4286,14 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
         }
         case RouteCategory::MetricsNodeItem: {
             NodeUsageSample s;
-            if (!metrics_.node(name, s) || !MetricsRegistry::current(store_, s)) {
+            if (!metrics_->node(name, s) || !MetricsRegistry::current(store_, s)) {
                 return make_status(404, "NotFound", "nodemetrics.metrics.k8s.io \"" + name + "\" not found", name, "nodes");
             }
             resp.body = (req.method == HttpMethod::Head) ? "" : MetricsRegistry::node_metrics_json(s);
             return resp;
         }
         case RouteCategory::MetricsPods: {
-            std::vector<PodUsageSample> samples = metrics_.pods(ns);
+            std::vector<PodUsageSample> samples = metrics_->pods(ns);
             // labelSelector applies to the pods themselves
             ListSelector sel;
             std::string err;
@@ -4293,7 +4316,7 @@ HttpResponse RouteHandler::handle_metrics(const HttpRequest& req, const RouteMat
         }
         case RouteCategory::MetricsPodItem: {
             PodUsageSample s;
-            if (!metrics_.pod(ns.empty() ? "default" : ns, name, s) || !MetricsRegistry::current(store_, s)) {
+            if (!metrics_->pod(ns.empty() ? "default" : ns, name, s) || !MetricsRegistry::current(store_, s)) {
                 return make_status(404, "NotFound", "podmetrics.metrics.k8s.io \"" + name + "\" not found", name, "pods");
             }
             resp.body = (req.method == HttpMethod::Head) ? "" : MetricsRegistry::pod_metrics_json(s);

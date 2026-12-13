@@ -203,6 +203,20 @@ bool int_or_string(std::string_view in, models::JsonValue& out) {
     return true;
 }
 
+bool quantity_value(std::string_view bytes, models::JsonValue& out, const std::string& key) {
+    Reader q = reader(bytes);
+    std::string_view text, s;
+    uint32_t n;
+    uint64_t v;
+    while (q.more() && q.field(n, s, v)) {
+        if (n == 1 && q.wire != 2) return false;
+        if (n == 1) text = s;
+    }
+    if (!q.ok) return false;
+    out.set(key, jstring(text));
+    return true;
+}
+
 // map<string, Quantity> entry: key = 1, value = 2 (Quantity: string = 1)
 bool quantity_entry(std::string_view entry, models::JsonValue& map) {
     Reader r = reader(entry);
@@ -214,16 +228,9 @@ bool quantity_entry(std::string_view entry, models::JsonValue& map) {
         if (n == 1) key = s;
         else if (n == 2) value = s;
     }
-    Reader q = reader(value);
-    std::string_view text;
-    while (r.ok && q.more() && q.field(n, s, v)) {
-        if (n == 1 && q.wire != 2) return false;
-        if (n == 1) text = s;
-    }
-    if (!r.ok || !q.ok) return false;
+    if (!r.ok) return false;
     if (!map.is_object()) map = jobject();
-    map.set(std::string(key), jstring(text));
-    return true;
+    return quantity_value(value, map, std::string(key));
 }
 
 // Field numbers follow k8s.io/api and k8s.io/apimachinery generated.proto.
@@ -231,7 +238,7 @@ bool quantity_entry(std::string_view entry, models::JsonValue& map) {
 // another level, so an unknown field cannot increase stack depth.
 enum class F : uint8_t {
     Text, OptionalText, Strings, Labels, Quantities, Int, Nonzero, Bool, TrueOnly,
-    IntOrString, Message, Repeated, Inline, Time
+    IntOrString, Message, Repeated, Inline, Time, Quantity
 };
 
 struct Field {
@@ -407,6 +414,27 @@ constexpr Field statefulset_spec[] = {
     {10, "persistentVolumeClaimRetentionPolicy", F::Message, claim_retention}, {11, "ordinals", F::Message, ordinals}, {}
 };
 constexpr Field scale_spec[] = {{1, "replicas", F::Int}, {}};
+constexpr Field hpa_ref[] = {{1, "kind", F::Text}, {2, "name", F::Text}, {3, "apiVersion", F::Text}, {}};
+constexpr Field hpa_target[] = {
+    {1, "type", F::Text}, {2, "value", F::Quantity}, {3, "averageValue", F::Quantity},
+    {4, "averageUtilization", F::Int}, {}
+};
+constexpr Field hpa_resource[] = {{1, "name", F::Text}, {2, "target", F::Message, hpa_target}, {}};
+constexpr Field hpa_metric[] = {
+    {1, "type", F::Text}, {2, "object", F::Message, presence_only}, {3, "pods", F::Message, presence_only},
+    {4, "resource", F::Message, hpa_resource}, {5, "external", F::Message, presence_only},
+    {7, "containerResource", F::Message, presence_only}, {}
+};
+constexpr Field hpa_policy[] = {{1, "type", F::Text}, {2, "value", F::Int}, {3, "periodSeconds", F::Int}, {}};
+constexpr Field hpa_rules[] = {
+    {1, "selectPolicy", F::Text}, {2, "policies", F::Repeated, hpa_policy},
+    {3, "stabilizationWindowSeconds", F::Int}, {4, "tolerance", F::Quantity}, {}
+};
+constexpr Field hpa_behavior[] = {{1, "scaleUp", F::Message, hpa_rules}, {2, "scaleDown", F::Message, hpa_rules}, {}};
+constexpr Field hpa_spec[] = {
+    {1, "scaleTargetRef", F::Message, hpa_ref}, {2, "minReplicas", F::Int}, {3, "maxReplicas", F::Int},
+    {4, "metrics", F::Repeated, hpa_metric}, {5, "behavior", F::Message, hpa_behavior}, {}
+};
 // Preserve the presence of policies the controller cannot honor. Job
 // admission rejects them just as it does on the JSON path.
 constexpr Field job_spec[] = {
@@ -491,6 +519,7 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
     if (version == "apps/v1" && kind == "StatefulSet") return statefulset_spec;
     if (version == "autoscaling/v1" && kind == "Scale") return scale_spec;
+    if (version == "autoscaling/v2" && kind == "HorizontalPodAutoscaler") return hpa_spec;
     if (version == "batch/v1" && kind == "Job") return job_spec;
     if (version == "batch/v1" && kind == "CronJob") return cronjob_spec;
     if (version == "v1" && kind == "Service") return service_spec;
@@ -546,6 +575,9 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
             }
             case F::Strings:
                 append_string(s, key, out);
+                break;
+            case F::Quantity:
+                if (!quantity_value(s, out, key)) return false;
                 break;
             case F::Labels: case F::Quantities: {
                 if (!out.get(key)) out.set(key, jobject());

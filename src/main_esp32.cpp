@@ -2564,6 +2564,7 @@ void cluster_task(void* pv) {
         const bool deployments_started = deployments->start();
 
         kube32::controller::WorkloadControllerConfig wc_cfg;
+        wc_cfg.metrics = std::make_shared<kube32::api::MetricsRegistry>();
         wc_cfg.reconcile_interval_ms = 1000;
         wc_cfg.stack_in_psram = ident.has_psram;
         workloads = std::make_unique<kube32::controller::WorkloadController>(*store, scheduler.get(), wc_cfg);
@@ -2597,6 +2598,7 @@ void cluster_task(void* pv) {
         const bool checkpoints_started = checkpoints->start();
 
         kube32::api::HttpServerOptions http_opts;
+        http_opts.kubelet_metrics = wc_cfg.metrics;
         http_opts.host = "0.0.0.0";
         http_opts.port = 6443;
         http_opts.backlog = 4;

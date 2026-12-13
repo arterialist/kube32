@@ -27,6 +27,7 @@ struct HttpServerOptions {
     int backlog{10};
     size_t rx_buffer_size{8192};
     size_t max_body_size{MAX_REQUEST_BODY_SIZE};
+    std::shared_ptr<MetricsRegistry> kubelet_metrics;
     // Worker pool. Each worker owns one rx buffer and serves one connection at
     // a time; the acceptor hands sockets over through a bounded queue.
     uint32_t workers{2};

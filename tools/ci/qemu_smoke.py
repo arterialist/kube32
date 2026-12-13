@@ -663,7 +663,17 @@ def exercise(control, worker, cp, monitor, partitions):
     ]
     deployment = request(DEPLOYMENTS, "POST", {
         "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "distributed"},
-        "spec": {"replicas": 2, "selector": {"matchLabels": labels}, "template": template},
+        "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": template},
+    })
+    # A real usage reading on the S3 must drive the second replica. Keep
+    # the worker reserved until the scheduler explains the unsatisfied spread.
+    autoscalers = "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers"
+    request(autoscalers, "POST", {
+        "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "distributed"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "distributed"},
+                 "minReplicas": 1, "maxReplicas": 2,
+                 "metrics": [{"type": "Resource", "resource": {"name": "memory",
+                              "target": {"type": "AverageValue", "averageValue": "1Ki"}}}]},
     })
 
     def waiting_for_host():
@@ -678,6 +688,12 @@ def exercise(control, worker, cp, monitor, partitions):
                         for c in p["status"].get("conditions", [])))
 
     wait_for("one S3 replica and a second replica waiting for a host", waiting_for_host, control, worker)
+    scale = request(autoscalers + "/distributed/status")["status"]
+    if (scale["desiredReplicas"] != 2 or not scale["currentMetrics"]
+            or not scale["currentMetrics"][0]["resource"]["current"]["averageValue"]):
+        raise RuntimeError(f"Expected a memory-driven scale on the S3: {scale}")
+    request(autoscalers + "/distributed", "DELETE")
+    print("S3 scaled from one to two replicas using live Wasm memory usage", flush=True)
     request(worker_path, "PATCH", {"spec": {"taints": None}})
 
     def distributed():

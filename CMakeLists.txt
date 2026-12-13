@@ -150,6 +150,7 @@ else()
         src/models/service.cpp
         src/models/deployment.cpp
         src/models/daemonset.cpp
+        src/models/autoscaler.cpp
         src/models/statefulset.cpp
         src/models/job.cpp
         src/models/finalizers.cpp
@@ -177,6 +178,7 @@ else()
         src/controller/deployment_history.cpp
         src/controller/controller_revision.cpp
         src/controller/statefulset_controller.cpp
+        src/controller/autoscaler.cpp
         src/controller/workload_controller.cpp
         src/controller/namespace_controller.cpp
         src/controller/finalization.cpp
@@ -476,6 +478,10 @@ else()
     add_executable(test_statefulset tests/test_statefulset.cpp)
     target_link_libraries(test_statefulset PRIVATE kube32_core)
     add_test(NAME test_statefulset COMMAND test_statefulset)
+
+    add_executable(test_autoscaler tests/test_autoscaler.cpp)
+    target_link_libraries(test_autoscaler PRIVATE kube32_core)
+    add_test(NAME test_autoscaler COMMAND test_autoscaler)
 
     add_executable(test_volume_claim tests/test_volume_claim.cpp)
     target_link_libraries(test_volume_claim PRIVATE kube32_core)

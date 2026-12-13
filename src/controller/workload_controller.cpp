@@ -8,6 +8,7 @@
 #include "models/availability.hpp"
 #include "models/daemonset.hpp"
 #include "models/job.hpp"
+#include "models/json_view.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
@@ -79,6 +80,13 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     trigger_.watch(kQuotaRoot);
     trigger_.watch("/registry/jobs/");
     trigger_.watch(models::kCronPrefix);
+    trigger_.watch(models::kAutoscalers, [](const storage::WatchEvent& ev) {
+        // A changing CPU reading alone must not wake every controller.
+        if (ev.type != storage::WatchEventType::Modified || ev.previous.empty()) return true;
+        return models::member_view(ev.json, "spec") != models::member_view(ev.previous, "spec") ||
+               models::member_view(models::member_view(ev.json, "metadata"), "deletionTimestamp") !=
+               models::member_view(models::member_view(ev.previous, "metadata"), "deletionTimestamp");
+    });
     trigger_.watch(kBudgetPrefix);
     auto has_budget = [this](const storage::WatchEvent&) { return budgets_.load(); };
     trigger_.watch("/registry/deployments/", has_budget);
@@ -312,6 +320,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
     // ConfigMaps and Secrets do not normally wake the workload loop.
     // Bound the lag of their projected usage without watching every key.
     if (reconcile_quotas(store_)) trigger_.wake_at(now_ms + 3000);
+    autoscaler_.reconcile(store_, cfg_.metrics.get(), events_, trigger_, now_ms, unix_ms);
     budgets_.store(reconcile_disruption_budgets(store_));
     CronJobPass cron(store_, events_, trigger_);
     cron.reconcile(now_ms, unix_ms);

@@ -1281,6 +1281,7 @@ int main(int argc, char* argv[]) {
 
     // DaemonSets and Jobs: their pods, from the nodes and pods that exist
     kube32::controller::WorkloadControllerConfig wc_cfg;
+    wc_cfg.metrics = std::make_shared<kube32::api::MetricsRegistry>();
     wc_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
     auto workloads = std::make_unique<kube32::controller::WorkloadController>(*store, scheduler.get(), wc_cfg);
     if (!workloads->start()) {
@@ -1294,6 +1295,7 @@ int main(int argc, char* argv[]) {
 
     // Start HTTP Server
     kube32::api::HttpServerOptions http_opts;
+    http_opts.kubelet_metrics = wc_cfg.metrics;
     http_opts.host = "0.0.0.0";
     http_opts.port = opts.port;
     http_opts.backlog = 20;
