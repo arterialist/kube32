@@ -1286,6 +1286,9 @@ int main(int argc, char** argv) {
     const Measured& none = by_size.front().second;
     const Measured& small = by_size[1].second;
     for (const auto& [size, got] : by_size) {
+        // One 8 KiB upload piece plus allocator rounding. A second buffer
+        // in the store or journal would double the PSRAM requirement.
+        assert(got["create"].peak_psram <= 9 * 1024);
         for (const auto& [what, w] : got.rows) {
             const board::Window& base = what == "kubelet image fetch" ? small[what] : none[what];
             assert(w.peak_total <= base.peak_total + 8 * 1024);
