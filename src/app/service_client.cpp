@@ -583,7 +583,8 @@ std::unique_ptr<ServiceResolver> make_api_service_resolver(std::function<int(con
 // ---------------------------------------------------------------------------
 // ServiceClient
 // ---------------------------------------------------------------------------
-void DeviceDemand::use(const std::string& ns, const std::vector<models::OnDemandDevice>& devices, bool running) {
+void DeviceDemand::use(const std::string& ns, const std::vector<models::OnDemandDevice>& devices, bool running,
+                       std::string_view caller) {
     if (!activate_) return;
     for (const auto& d : devices) {
         const std::string key = ns + "/" + d.name;
@@ -596,7 +597,7 @@ void DeviceDemand::use(const std::string& ns, const std::vector<models::OnDemand
             // Reserved before the report, so concurrent callers make one
             next_[key] = now + (running ? static_cast<uint64_t>(d.idle_seconds) * 250 : 1000);
         }
-        if (!activate_(ns, d.name)) {
+        if (!activate_(ns, d.name, caller)) {
             osal::LockGuard guard(mutex_);
             next_[key] = now + 1000;
         }
@@ -722,7 +723,7 @@ int32_t ServiceClient::call(const runtime::ServiceCallRequest& req, runtime::Buf
             [&](const auto& e) { return e.hostname != t.hostname; }), endpoints.end());
         ready = ready && !endpoints.empty();
     } else if (!target.devices.empty() && demand_.enabled()) {
-        demand_.use(ns, target.devices, ready);
+        demand_.use(ns, target.devices, ready, req.caller_pod);
         if (!ready) {
             const uint64_t start = osal::System::get_uptime_ms();
             int32_t rc = await_driver(req, t, ns, target, out);
@@ -769,7 +770,7 @@ int32_t ServiceClient::await_driver(const runtime::ServiceCallRequest& req, cons
             stats_.activated.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
-        demand_.use(ns, target.devices, false);
+        demand_.use(ns, target.devices, false, req.caller_pod);
     }
     stats_.failed.fetch_add(1, std::memory_order_relaxed);
     std::string names;

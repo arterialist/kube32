@@ -23,6 +23,8 @@ KubeletEndpoint KubeletEndpoint::from_node(const models::JsonValue& node) {
     }
     const auto* meta = node.get("metadata");
     const auto* annotations = meta ? meta->get("annotations") : nullptr;
+    if (const auto* id = annotations ? annotations->get(kWorkerCredential) : nullptr)
+        out.worker_binding = id->string();
     if (const auto* ca = annotations ? annotations->get(kKubeletCa) : nullptr) {
         out.certificate.emplace();
         if (ca->is_string() && ca->string().size() < 4096 && ca->string().find('\0') == std::string::npos)

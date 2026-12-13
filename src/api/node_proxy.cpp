@@ -1,5 +1,6 @@
 #include "api/node_proxy.hpp"
 #include "api/route_handler.hpp"
+#include "api/worker_access.hpp"
 #include "models/kube_models.hpp"
 #include "osal/socket.hpp"
 
@@ -62,13 +63,16 @@ bool NodeProxyHandler::handle(HttpConnection& conn) {
         return send_status(conn, 503, "ServiceUnavailable", "node " + node + " reports no kubelet endpoint");
     }
     if (!req.query_string.empty()) rest += "?" + req.query_string;
-    return forward(conn, target, rest);
+    return forward(conn, node, target, rest);
 }
 
-bool NodeProxyHandler::forward(HttpConnection& conn, const net::KubeletEndpoint& target, const std::string& rest) {
+bool NodeProxyHandler::forward(HttpConnection& conn, const std::string& node, const net::KubeletEndpoint& target, const std::string& rest) {
     const HttpRequest& req = conn.request();
     net::TlsPeer::Ptr peer;
-    if (!target.prepare(!node_token_.empty(), peer))
+    std::string token;
+    if (!kubelet_callback_token(store_, node, target, node_token_, token))
+        return send_status(conn, 503, "ServiceUnavailable", "worker must register with its current credential");
+    if (!target.prepare(!token.empty(), peer))
         return send_status(conn, 503, "ServiceUnavailable", "node has no usable kubelet certificate, configure worker HTTPS");
     const auto& ip = target.ip;
     const uint16_t port = target.port;
@@ -89,7 +93,7 @@ bool NodeProxyHandler::forward(HttpConnection& conn, const net::KubeletEndpoint&
     if (chunked) head.append("Transfer-Encoding: chunked\r\n");
     else head.append("Content-Length: ").append(std::to_string(req.content_length)).append("\r\n");
     if (!req.content_type.empty()) head.append("Content-Type: ").append(req.content_type).append("\r\n");
-    if (!node_token_.empty()) head.append("Authorization: Bearer ").append(node_token_).append("\r\n");
+    if (!token.empty()) head.append("Authorization: Bearer ").append(token).append("\r\n");
     head.append("Connection: close\r\n\r\n");
     if (!up.send_all(head.data(), head.size())) {
         return send_status(conn, 502, "ServiceUnavailable", "the node's kubelet closed the connection");

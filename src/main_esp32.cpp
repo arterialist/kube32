@@ -70,6 +70,8 @@
 #include "app/improv_serial.hpp"
 #include "api/version_info.hpp"
 #include "api/node_proxy.hpp"
+#include "api/worker_access.hpp"
+#include "osal/sha256.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "osal/thread.hpp"
 #include "osal/system.hpp"
@@ -500,6 +502,8 @@ static kube32::storage::Store* s_store = nullptr;             // control plane: 
 static kube32::runtime::WasmRuntime* s_runtime = nullptr;     // the containers K32_STATUS counts
 static std::string s_journal_location;                         // control plane: where the store's journal is
 static bool s_api_token_set = false;
+static bool s_worker_credential = false;
+static std::string s_api_ca_digest;
 static kube32::net::TlsPeer::Ptr s_worker_tls;
 static kube32::osal::TlsServer* s_tls = nullptr;               // control plane: the API server's certificate
 static kube32::api::HttpServer* s_ingress_server = nullptr;
@@ -1319,10 +1323,10 @@ void console_task(void* arg) {
                     con.write(frame.data(), frame.size());
                 }
             } else if (line == "K32_CMD:STATUS") {
-                char buf[448];
+                char buf[544];
                 const std::string chip = kube32::hal::chip_display_name();
                 int l = snprintf(buf, sizeof(buf),
-                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s total_psram=%u api_tls=%s\n",
+                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s total_psram=%u worker_auth=%s api_ca_pem_sha256=%s api_tls=%s\n",
                     ident.name.c_str(), ident.is_control_plane ? "control-plane" : "worker", ident.mac.c_str(),
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1335,7 +1339,8 @@ void console_task(void* arg) {
                     s_tls ? "on" : "off",
                     ident.board ? ident.board->name() : "generic",
                     chip.c_str(), kube32::api::build_info().arch,
-                    (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM), s_worker_tls ? "on" : "off");
+                    (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM), s_worker_credential ? "scoped" : "off",
+                    s_api_ca_digest.empty() ? "-" : s_api_ca_digest.c_str(), s_worker_tls ? "on" : "off");
                 con.write(buf, std::min(static_cast<size_t>(l), sizeof(buf) - 1));
             } else if (line == "K32_CMD:TIME" || line.rfind("K32_CMD:TIME:", 0) == 0) {
                 // A cluster without an uplink still needs real calendar time.
@@ -1478,7 +1483,14 @@ void console_task(void* arg) {
                 const bool is_name = line.rfind("K32_CMD:NAME:", 0) == 0;
                 std::string value = line.substr(is_name ? 13 : 14);
                 const bool clear = is_name ? (value == "auto") : (value == "off");
-                if (!clear && !(is_name ? valid_node_name(value) : valid_token(value))) {
+                if (is_name && s_worker_credential) {
+                    constexpr char msg[] = "K32_ERR clear the worker credential before changing the name\n";
+                    con.write(msg, sizeof msg - 1);
+                } else if (!is_name && value.rfind(kube32::api::kWorkerTokenPrefix, 0) == 0 &&
+                           (ident.is_control_plane || !s_worker_tls || kube32::api::worker_token_name(value) != ident.name)) {
+                    constexpr char msg[] = "K32_ERR worker credential requires this worker's name and API CA\n";
+                    con.write(msg, sizeof msg - 1);
+                } else if (!clear && !(is_name ? valid_node_name(value) : valid_token(value))) {
                     const char* why = is_name ? "K32_ERR name must be a DNS-1123 label (a-z, 0-9, '-', at most 63)\n"
                                               : "K32_ERR token must be 16 to 128 printable characters without spaces\n";
                     con.write(why, std::strlen(why));
@@ -1510,6 +1522,12 @@ void console_task(void* arg) {
                 bool is_ap = line.rfind("K32_CMD:AP:", 0) == 0;
                 bool is_api = line.rfind("K32_CMD:API:", 0) == 0;
                 std::string value = line.substr(is_board ? 14 : (is_ap ? 11 : (is_api ? 12 : 13)));
+                if (s_worker_credential && !is_board && !is_ap && !is_api && value != "worker") {
+                    constexpr char msg[] = "K32_ERR clear the worker credential before changing roles\n";
+                    con.write(msg, sizeof msg - 1);
+                    line.clear();
+                    continue;
+                }
                 nvs_handle_t h;
                 if (nvs_open("k32", NVS_READWRITE, &h) == ESP_OK) {
                     const char* key = is_board ? "board" : (is_ap ? "ap" : (is_api ? "api" : "role"));
@@ -2088,6 +2106,11 @@ void cluster_task(void* pv) {
     }
     s_api_token_set = token_status == ESP_OK;
     static NodeIdentity ident = detect_identity();
+    s_worker_credential = api_token.rfind(kube32::api::kWorkerTokenPrefix, 0) == 0;
+    if (s_worker_credential && (ident.is_control_plane || kube32::api::worker_token_name(api_token) != ident.name)) {
+        settings_error("worker identity", ESP_ERR_INVALID_STATE);
+        return;
+    }
     static Console console;
     heap_caps_register_failed_alloc_callback(on_alloc_failed);
     print_banner(ident);
@@ -2583,7 +2606,7 @@ void cluster_task(void* pv) {
         devices = std::make_unique<kube32::controller::DeviceController>(*store, scheduler.get(), dev_cfg);
         const bool devices_started = devices->start();
         // A use of an OnDemand Device, from this node's callers and the activate subresource
-        kube32::app::DeviceDemand::Activate activate_device = [dc = devices.get()](const std::string& ns, const std::string& name) {
+        kube32::app::DeviceDemand::Activate activate_device = [dc = devices.get()](const std::string& ns, const std::string& name, std::string_view) {
             dc->activate(ns, name);
             return true;
         };
@@ -2763,6 +2786,7 @@ void cluster_task(void* pv) {
             if (result == ESP_OK) {
                 try {
                     kubelet_cfg.api_tls = kube32::net::TlsPeer::board(pem, error);
+                    s_api_ca_digest = kube32::osal::Sha256::hex(kube32::osal::Sha256::of(pem.data(), pem.size()));
                 } catch (const std::bad_alloc&) {
                     settings_error("API trust anchor", ESP_ERR_NO_MEM);
                     return;
@@ -2775,6 +2799,9 @@ void cluster_task(void* pv) {
                 if (kubelet_cfg.task_stack_size < 14336) kubelet_cfg.task_stack_size = 14336;
             } else if (result != ESP_ERR_NVS_NOT_FOUND) {
                 settings_error("API trust anchor", result);
+                return;
+            } else if (s_worker_credential) {
+                settings_error("worker API trust anchor", ESP_ERR_NVS_NOT_FOUND);
                 return;
             } else if (s_api_token_set) {
                 printf("[WORKER] WARNING: HTTP sends the API token in clear text. Install a certificate with kube32 console --api-ca.\n");
@@ -2828,6 +2855,11 @@ void cluster_task(void* pv) {
         po.acceptor_priority = ident.has_psram ? 4 : 6;
         po.stacks_in_psram = ident.has_psram;
         if (s_api_token_set) po.token = api_token;
+        if (s_worker_credential && (!po.kubelet_tls ||
+            !kube32::api::worker_serving_token(api_token, po.kubelet_tls->certificate_pem(), po.token))) {
+            settings_error("kubelet serving credential", ESP_ERR_INVALID_STATE);
+            return;
+        }
         pod_server = std::make_unique<kube32::app::PodServer>(po);
         if (!pod_server->start()) {
             ESP_LOGE(TAG, "Cannot start the worker pod server");
@@ -2858,10 +2890,10 @@ void cluster_task(void* pv) {
         sc_opts.gateway_tls = kubelet_cfg.api_tls;
         if (s_api_token_set) sc_opts.gateway_token = api_token;
         // A use of an OnDemand Device: the activate subresource; the answer's body is not kept
-        sc_opts.activate_device = [](const std::string& ns, const std::string& name) {
+        sc_opts.activate_device = [](const std::string& ns, const std::string& name, std::string_view caller) {
             auto head = [](int, std::string_view) { return true; };
             auto skip = [](const char*, size_t) { return true; };
-            return svc_api->request("POST", "/apis/kube32.io/v1/namespaces/" + ns + "/devices/" + name + "/activate", "{}", head, skip) == 200;
+            return svc_api->request("POST", "/apis/kube32.io/v1/namespaces/" + ns + "/devices/" + name + "/activate?pod=" + std::string(caller), "{}", head, skip) == 200;
         };
         sc_opts.node_name = ident.name;
         static std::unique_ptr<kube32::app::ServiceClient> service_client;

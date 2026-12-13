@@ -35,6 +35,7 @@
 #include "app/pod_checkpoint_api.hpp"
 #include "api/checkpoint_api.hpp"
 #include "api/node_proxy.hpp"
+#include "api/worker_access.hpp"
 #include "api/firmware_api.hpp"
 #include "api/version_info.hpp"
 #include "controller/firmware_rollout_controller.hpp"
@@ -322,6 +323,7 @@ static void print_sim_usage(std::ostream& out) {
            "  --join <url>                worker: API server to register with; the worker follows the control\n"
            "                              plane's announced API address when the server stays silent for 30 s\n"
            "  --token <token>             API bearer token (also KUBE32_API_TOKEN)\n"
+           "  --token-file <path>         read one bearer token from a private file (overrides the environment)\n"
            "  --tls                       enable HTTPS on the API port, or require HTTPS as a worker\n"
            "  --api-ca <file>             worker: verify kube32-apiserver with this PEM over HTTPS\n"
            "  --egress-ca <file>          PEM roots that pods' https:// calls trust besides the system's\n"
@@ -400,6 +402,7 @@ static void print_sim_usage(std::ostream& out) {
 static SimOptions parse_sim_args(int argc, char* argv[]) {
     SimOptions opts;
     bool has_role = false;
+    bool token_set = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -435,7 +438,33 @@ static SimOptions parse_sim_args(int argc, char* argv[]) {
         }
         else if (arg == "--board" && i + 1 < argc) opts.board = argv[++i];
         else if (arg == "--worker-board" && i + 1 < argc) opts.worker_board = argv[++i];
-        else if (arg == "--token" && i + 1 < argc) opts.token = argv[++i];
+        else if ((arg == "--token" || arg == "--token-file") && i + 1 < argc) {
+            if (token_set) {
+                std::cerr << "kube32-sim: specify only one of --token or --token-file, once\n";
+                std::exit(2);
+            }
+            token_set = true;
+            const char* value = argv[++i];
+            if (arg == "--token") {
+                opts.token = value;
+            } else {
+                // Allow the board's 128 printable bytes and one optional
+                // LF/CRLF. A failed or empty read must never disable auth.
+                std::ifstream in(value, std::ios::binary);
+                char buf[131];
+                in.read(buf, sizeof buf);
+                opts.token.assign(buf, static_cast<size_t>(in.gcount()));
+                if (!opts.token.empty() && opts.token.back() == '\n') {
+                    opts.token.pop_back();
+                    if (!opts.token.empty() && opts.token.back() == '\r') opts.token.pop_back();
+                }
+                if (in.bad() || !in.eof() || opts.token.size() < 16 || opts.token.size() > 128 ||
+                    !std::all_of(opts.token.begin(), opts.token.end(), [](unsigned char c) { return c > 32 && c < 127; })) {
+                    std::cerr << "kube32-sim: --token-file needs one token of 16 to 128 printable ASCII characters without spaces\n";
+                    std::exit(2);
+                }
+            }
+        }
         else if (arg == "--tls") opts.tls = true;
         else if (arg == "--api-ca" && i + 1 < argc) {
             opts.api_ca = argv[++i];
@@ -727,6 +756,11 @@ int main(int argc, char* argv[]) {
 #endif
 
     SimOptions opts = parse_sim_args(argc, argv);
+    const bool scoped = opts.token.rfind(kube32::api::kWorkerTokenPrefix, 0) == 0;
+    if (scoped && (opts.role != "worker" || opts.node_name.empty() || kube32::api::worker_token_name(opts.token) != opts.node_name)) {
+        std::cerr << "kube32-sim: worker credential requires its own --node-name and --role worker\n";
+        return 2;
+    }
     if (!opts.api_ca.empty() && opts.role != "worker") {
         std::cerr << "kube32-sim: --api-ca applies to --role worker\n";
         return 2;
@@ -952,7 +986,7 @@ int main(int argc, char* argv[]) {
         // WORKER ROLE
         std::string master_host = "127.0.0.1";
         uint16_t master_port = 6443;
-        bool secure_api = !opts.api_ca.empty() || opts.tls;
+        bool secure_api = scoped || !opts.api_ca.empty() || opts.tls;
 
         if (!opts.join_url.empty() && opts.join_url != "auto") {
             if (!parse_join(opts.join_url, master_host, master_port, secure_api)) {
@@ -1066,10 +1100,10 @@ int main(int argc, char* argv[]) {
         sc_opts.gateway_token = opts.token;
         sc_opts.gateway_tls = api_tls;
         // A use of an OnDemand Device: the activate subresource; the answer's body is not kept
-        sc_opts.activate_device = [api_client](const std::string& ns, const std::string& name) {
+        sc_opts.activate_device = [api_client](const std::string& ns, const std::string& name, std::string_view caller) {
             auto head = [](int, std::string_view) { return true; };
             auto skip = [](const char*, size_t) { return true; };
-            return api_client->request("POST", "/apis/kube32.io/v1/namespaces/" + ns + "/devices/" + name + "/activate", "{}", head, skip) == 200;
+            return api_client->request("POST", "/apis/kube32.io/v1/namespaces/" + ns + "/devices/" + name + "/activate?pod=" + std::string(caller), "{}", head, skip) == 200;
         };
         sc_opts.node_name = opts.node_name;
         kube32::app::ServiceClient service_client(kube32::app::make_api_service_resolver(api_get), sc_opts,
@@ -1091,6 +1125,10 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             kubelet_cfg.kubelet_tls = po.kubelet_tls;
+            if (!kube32::api::worker_serving_token(opts.token, po.kubelet_tls->certificate_pem(), po.token)) {
+                std::cerr << "[FATAL] Cannot configure the kubelet serving credential\n";
+                return 1;
+            }
         }
         kube32::app::PodServer pod_server(po);
         if (!pod_server.start()) return 1;
@@ -1105,7 +1143,7 @@ int main(int argc, char* argv[]) {
         // seen without kube32.io/left (the control plane may still write
         // back the Node it last saw while the node was away)
         uint64_t next_left_check = 0;
-        bool left_checked = false;
+        bool left_checked = scoped;  // Only an operator can remove a cordon.
         auto rejoin = [&] {
             const uint64_t now = kube32::osal::System::get_uptime_ms();
             if (left_checked || now < next_left_check) return;
@@ -1177,7 +1215,7 @@ int main(int argc, char* argv[]) {
         // A signal: the worker leaves the cluster while its kubelet and pod
         // server still serve the moves
         bool emptied = false;
-        if (!rebooting) {
+        if (!rebooting && !scoped) {
             std::atomic<bool> left{false};
             std::thread leave([&] {
                 emptied = leave_cluster(*api_client, opts.node_name);
@@ -1193,7 +1231,14 @@ int main(int argc, char* argv[]) {
         pod_threads.stop();
         kube32::app::install_service_client(nullptr);
         // After the kubelet stops, so no heartbeat registers the Node again
-        if (emptied) {
+        if (scoped && !rebooting) {
+            // Keep the Node and its operator-owned labels and taints.
+            // Lease expiry still covers a crash or a disconnected worker.
+            const int st = api_client->request_status("PATCH", "/api/v1/nodes/" + opts.node_name,
+                R"({"status":{"conditions":[{"type":"Ready","status":"False","reason":"KubeletStopped"}]}})",
+                "application/strategic-merge-patch+json");
+            std::cout << "[LEAVE] updated readiness for " << opts.node_name << ": HTTP " << st << std::endl;
+        } else if (emptied) {
             const int node_st = api_client->request_status("DELETE", "/api/v1/nodes/" + opts.node_name, "",
                                          "application/json");
             api_client->request_status("DELETE",
@@ -1367,7 +1412,7 @@ int main(int argc, char* argv[]) {
     kube32::controller::DeviceController devices(*store, scheduler.get(), dev_cfg);
     diagnostics.check(ReadyCheck::Devices, devices.start());
     // A use of an OnDemand Device, from this process's callers and the activate subresource
-    kube32::app::DeviceDemand::Activate activate_device = [&devices](const std::string& ns, const std::string& name) {
+    kube32::app::DeviceDemand::Activate activate_device = [&devices](const std::string& ns, const std::string& name, std::string_view) {
         devices.activate(ns, name);
         return true;
     };

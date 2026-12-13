@@ -36,6 +36,8 @@ set(KUBE32_APP_SRCS
     api/http_server.cpp
     api/route_handler.cpp
     api/access_control.cpp
+    api/worker_credentials.cpp
+    api/worker_access.cpp
     api/discovery.cpp
     api/diagnostics.cpp
     api/table_serializer.cpp
@@ -285,9 +287,9 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-missing-field-initializers)
 
 # Keep control-plane code small even on targets built with -O2.
 set(KUBE32_SIZE_SRCS ${KUBE32_APP_SRCS})
-list(FILTER KUBE32_SIZE_SRCS INCLUDE REGEX "^(api|controller|scheduler|storage|kubelet)/|^main_esp32\\.cpp$")
-# Leave these on the target's default optimization level.
-list(FILTER KUBE32_SIZE_SRCS EXCLUDE REGEX "^api/(http_server|table_serializer|protobuf_body)\\.cpp$")
+list(FILTER KUBE32_SIZE_SRCS INCLUDE REGEX "^(api|controller|scheduler|storage|kubelet|models)/|^main_esp32\\.cpp$")
+# Keep the socket loop and streaming responses on the default optimization level.
+list(FILTER KUBE32_SIZE_SRCS EXCLUDE REGEX "^api/http_server\\.cpp$")
 set_source_files_properties(${KUBE32_SIZE_SRCS} PROPERTIES COMPILE_OPTIONS "-Os")
 # The cores load and store at any address in hardware: a Wasm memory access
 # is one instruction instead of a byte-wise copy

@@ -95,11 +95,12 @@ public:
 // most once a second; after a report that failed, again a second later.
 class DeviceDemand {
 public:
-    using Activate = std::function<bool(const std::string& ns, const std::string& name)>;
+    using Activate = std::function<bool(const std::string& ns, const std::string& name, std::string_view caller)>;
     explicit DeviceDemand(Activate activate = nullptr) : activate_(std::move(activate)) {}
     bool enabled() const { return static_cast<bool>(activate_); }
     // Callers in namespace `ns` use `devices`; `running`: their drivers answer
-    void use(const std::string& ns, const std::vector<models::OnDemandDevice>& devices, bool running);
+    void use(const std::string& ns, const std::vector<models::OnDemandDevice>& devices, bool running,
+             std::string_view caller = {});
 
 private:
     Activate activate_;

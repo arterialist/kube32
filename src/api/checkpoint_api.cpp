@@ -1,4 +1,5 @@
 #include "api/checkpoint_api.hpp"
+#include "api/worker_access.hpp"
 #include "api/route_handler.hpp"
 #include "models/kube_models.hpp"
 #include "osal/sha256.hpp"
@@ -120,8 +121,13 @@ bool CheckpointApi::handle(HttpConnection& conn) {
     const HttpRequest& req = conn.request();
     std::string ns, name;
     if (!match(req.path, ns, name)) return next_ && next_->handle(conn);
-    if (!routes_.authenticated(req)) return fail(conn, 401, "Unauthorized", "Unauthorized");
     const std::string key = ns + "/" + name;
+    if (!routes_.authenticated(req)) {
+        WorkerIdentity worker;
+        if (!worker.authenticate(store_, req)) return fail(conn, 401, "Unauthorized", "Unauthorized");
+        if (req.method != HttpMethod::Get || !worker.can_restore(store_, key))
+            return fail(conn, 403, "Forbidden", "No matching restore assignment");
+    }
     std::string json;
     if (!store_.get(std::string(kStorePrefix) + key, json).ok()) {
         drop(key);

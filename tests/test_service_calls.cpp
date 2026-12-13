@@ -322,7 +322,7 @@ static void test_on_demand(storage::Store& store, FakeNode& node) {
 
     std::atomic<int> reports{0};
     app::ServiceClientOptions opts;
-    opts.activate_device = [&](const std::string& ns, const std::string& name) {
+    opts.activate_device = [&](const std::string& ns, const std::string& name, std::string_view) {
         reports++;
         dc.activate(ns, name);
         return true;
@@ -386,7 +386,7 @@ static void test_on_demand(storage::Store& store, FakeNode& node) {
         return 404;
     };
     app::ServiceClientOptions wo;
-    wo.activate_device = [&](const std::string& ns, const std::string& name) {
+    wo.activate_device = [&](const std::string& ns, const std::string& name, std::string_view) {
         assert(ns == "default" && name == "env");
         posts++;
         std::thread([&]() { osal::Thread::sleep_ms(250); started = true; }).detach();

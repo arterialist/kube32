@@ -955,9 +955,9 @@ def uart_response(child, serial, data, marker):
     raise TimeoutError(f"UART did not return {marker}")
 
 
-def check_serial_api(worker, uart, admin, node):
+def check_serial_api(worker, uart, token, node):
     request = (f"GET /api/v1/nodes/{node} HTTP/1.1\r\nHost: kube32-apiserver\r\n"
-               f"Authorization: Bearer {admin}\r\nConnection: close\r\n\r\n").encode()
+               f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n").encode()
     header = f"K32_OPEN 9 6443 {len(request)} {zlib.crc32(request):08x}\n".encode()
     stream = uart_response(worker, uart, header + request, "K32_END 9 0").encode()
     output = bytearray()
@@ -1064,8 +1064,15 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
                 raise RuntimeError("C3 failed to reboot after configuring " + name)
             return identity[1]
 
-    configured("trust", f"APICA:{len(pem.encode())}\n{pem}", "K32_OK API trust stored, rebooting")
-    previous = configured("auth", "TOKEN:" + admin, "K32_OK token stored, rebooting")
+    previous = configured("trust", f"APICA:{len(pem.encode())}\n{pem}", "K32_OK API trust stored, rebooting")
+    credentials = "/apis/kube32.io/v1/workercredentials"
+    grant = call(credentials, admin, 201, "POST", {"metadata": {"name": previous}})
+    token = grant["status"]["token"]
+    binding = grant["metadata"]["uid"] + "/" + grant["metadata"]["resourceVersion"]
+    if token == admin or "status" in call(credentials + "/" + previous, admin):
+        raise RuntimeError("Worker credential was not isolated")
+    if configured("auth", "TOKEN:" + token, "K32_OK token stored, rebooting") != previous:
+        raise RuntimeError("Worker name changed during enrollment")
     # Exercise the more memory-intensive re-registration path even when
     # running the TLS checks separately from the flash recovery tests.
     before = {"i2c.kube32.io/0x50": "bus-0", "test.kube32.io/rack": "west"}
@@ -1078,14 +1085,18 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
         wait_for("the worker to load API trust from flash",
                  lambda: b"[WORKER] kubelet -> https://" in uart.read_bytes(), control, worker)
         status = console_command(worker, uart, "STATUS", "api_tls=on")
-        if "api_tls=on" not in status or "auth=token" not in status:
+        expected = "api_ca_pem_sha256=" + hashlib.sha256(pem.encode()).hexdigest()
+        if any(field not in status for field in ("api_tls=on", "auth=token", "worker_auth=scoped", expected)):
             raise RuntimeError("C3 did not enable TLS with the configured credential")
         console_command(worker, uart, "APICA:off", "K32_ERR clear the worker token before disabling HTTPS")
+        console_command(worker, uart, "ROLE:auto", "K32_ERR clear the worker credential before changing roles")
+        console_command(worker, uart, "NAME:other", "K32_ERR clear the worker credential before changing the name")
 
         def online():
             nodes = call("/api/v1/nodes", admin)["items"]
             for n in nodes:
                 if (n["metadata"]["labels"].get("kube32.io/chip") == "esp32c3" and ready(n)
+                        and n["metadata"]["annotations"].get("kube32.io/worker-credential") == binding
                         and not n.get("spec", {}).get("taints")):
                     return n["metadata"]["name"]
 
@@ -1102,15 +1113,25 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
                          if lease["metadata"]["name"] == node), None)
 
         before = wait_for("a C3 Lease over HTTPS", revision, control, worker)
+        call("/api/v1/nodes", token, 403)
+        call("/api/v1/pods", token, 403)
+        call(credentials, token, 403)
+        secrets_path = "/api/v1/namespaces/default/secrets"
+        site = secrets_path + "/worker-site"
+        call(secrets_path, admin, 201, "POST", {"metadata": {"name": "worker-site"}, "data": {"site": "S0w="}})
+        call(site, token, 403)
         name = "tls-echo"
         call(PODS, admin, 201, "POST", {
             "metadata": {"name": name}, "spec": {"nodeName": node, "terminationGracePeriodSeconds": 1,
                 "containers": [{"name": "echo", "image": "embedded/echo",
+                                "env": [{"name": "SITE", "valueFrom": {"secretKeyRef": {"name": "worker-site", "key": "site"}}}],
                                 "resources": {"limits": {"memory": "32Ki", "cpu": "250m"}}}]}})
         wait_for("the authenticated worker to run an echo Pod",
                  lambda: ready(call(PODS + "/" + name, admin)), control, worker, timeout=120)
         wait_for("the authenticated worker to renew its Lease",
                  lambda: revision() not in (None, before), control, worker)
+        if call(site, token)["data"]["site"] != "S0w=":
+            raise RuntimeError("C3 could not read its assigned Pod's Secret")
         if request("/tls", pod=name).get("requests") != 1:
             raise RuntimeError("TLS-joined worker did not serve its Wasm Pod")
         uid = call(PODS + "/" + name, admin)["metadata"]["uid"]
@@ -1134,24 +1155,31 @@ def check_worker_tls(control, work, worker_cmd, pem, admin, call):
             raise RuntimeError("Reconnecting over HTTPS lost the C3 Pod or its state")
         # Each board lives behind its own QEMU NAT. Address the same C3
         # listener via the S3's gateway and the host's forwarded port.
-        ca = call("/api/v1/nodes/" + node, admin)["metadata"]["annotations"]["kube32.io/kubelet-ca"]
+        node_path = "/api/v1/nodes/" + node
+        endpoint = call(node_path, admin)["status"]
         request("/blobs", port=POD_PORT, text=True, expected=403)
-        alias = "forwarded-c3"
-        call("/api/v1/nodes", admin, 201, "POST", {
-            "metadata": {"name": alias, "annotations": {"kube32.io/kubelet-ca": ca}},
-            "spec": {"unschedulable": True},
+        call(node_path, admin, 200, "PATCH", {
             "status": {"addresses": [{"type": "InternalIP", "address": "10.0.2.2"}],
                        "daemonEndpoints": {"kubeletEndpoint": {"Port": POD_PORT}}}})
         try:
-            if "stores" not in call("/api/v1/nodes/" + alias + "/proxy/blobs", admin):
+            if "stores" not in call(node_path + "/proxy/blobs", admin):
                 raise RuntimeError("S3 did not read the C3 storage inventory through the TLS kubelet proxy")
         finally:
-            call("/api/v1/nodes/" + alias, admin, method="DELETE")
+            call(node_path, admin, 200, "PATCH", {
+                "status": {k: endpoint[k] for k in ("addresses", "daemonEndpoints")}})
         print("S3 verified the C3 kubelet certificate for the storage proxy", flush=True)
         call(PODS + "/" + name, admin, method="DELETE")
         wait_for("the authenticated worker to release its Pod",
                  lambda: not any(p["metadata"]["name"] == name for p in call(PODS, admin)["items"]), control, worker)
-        check_serial_api(worker, uart, admin, node)
+        call(site, token, 403)
+        call(site, admin, method="DELETE")
+        check_serial_api(worker, uart, token, node)
+        call(credentials + "/" + node, admin, method="DELETE")
+        call(node_path, token, 401)
+        call(node_path + "/proxy/blobs", admin, 503)
+        if token.encode() in uart.read_bytes() or admin.encode() in uart.read_bytes():
+            raise RuntimeError("Worker printed a credential")
+        print("S3 enforced C3 Pod assignments and revoked both directions of access", flush=True)
         report = console_command(worker, uart, "TASKS", "K32_OK tasks")
         for task in ("k32_kubelet", "k32_kubelet_hb", "k32_pod_w0", "udp_ipc_rx", "k32_relay", "k32_cluster"):
             match = re.search(r"K32_TASK " + task + r"\s+.*stack_free=\s*(\d+)", report)

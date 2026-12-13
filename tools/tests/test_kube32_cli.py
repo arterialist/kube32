@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -137,6 +138,51 @@ class TempDirCase(unittest.TestCase):
         with open(p, "wb" if isinstance(data, bytes) else "w") as f:
             f.write(data)
         return p
+
+
+@unittest.skipUnless(hasattr(os, "openpty"), "requires pseudo-terminals")
+class TestControlToken(TempDirCase):
+    def test_role_and_tls_before_delivery(self):
+        token = b"disposable-control-credential"
+        path = self.write("admin", token + b"\r\n")
+        for role, tls in (("worker", "on"), ("control-plane", "off"), ("control-plane", "on")):
+            master, slave = os.openpty()
+            try:
+                cmd = [*cli_command(), "console", "--port", os.ttyname(slave), "--admin-token-file", path]
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        def read_command():
+                            data = b""
+                            while b"\n" not in data and select.select([master], [], [], 5)[0]:
+                                data += os.read(master, 4096)
+                            return data
+
+                        self.assertTrue(read_command() == b"K32_CMD:STATUS\n")
+                        os.write(master, f"K32_STATUS node=board role={role} tls={tls}\r\n".encode())
+                        deliver = role == "control-plane" and tls == "on"
+                        if deliver:
+                            self.assertTrue(read_command() == b"K32_CMD:TOKEN:" + token + b"\n")
+                            os.write(master, b"K32_OK token stored, rebooting\n")
+                        out, err = process.communicate(timeout=12)
+                        self.assertFalse(token in out + err)
+                        self.assertEqual(process.returncode == 0, deliver, (out, err))
+                        self.assertFalse(select.select([master], [], [], 0)[0])
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_invalid_files_rejected_before_open(self):
+        for data in (b"too-short", b"ab" * 65, b"x" * 16 + b"\nK32_CMD:REBOOT\n",
+                     b"k32w1.board." + b"a" * 48, b"k32p1." + b"b" * 64):
+            path = self.write("admin", data)
+            proc = subprocess.run([*cli_command(), "console", "--port", os.path.join(self.tmp, "missing"),
+                                   "--admin-token-file", path], capture_output=True, timeout=8)
+            self.assertFalse(data in proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(b"expected a single administrator token", proc.stderr)
 
 
 # ---------------------------------------------------------------------------

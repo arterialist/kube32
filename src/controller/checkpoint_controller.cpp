@@ -5,6 +5,7 @@
 #include "models/kube_models.hpp"
 #include "models/migration.hpp"
 #include "net/kubelet_endpoint.hpp"
+#include "api/worker_access.hpp"
 #include "osal/socket.hpp"
 #include "runtime/image_registry.hpp"
 #include "runtime/pod_snapshot.hpp"
@@ -891,12 +892,17 @@ void CheckpointController::retention(Pods& pods, const std::vector<Ckpt>& cks, u
 CheckpointController::Snapshot CheckpointController::take_snapshot(const Node& node, const Ckpt& ck, const std::string& container, bool frozen) {
     Snapshot s;
     net::TlsPeer::Ptr peer;
-    if (!node.endpoint.prepare(!config_.token.empty(), peer)) {
+    std::string token;
+    if (!api::kubelet_callback_token(store_, node.name, node.endpoint, config_.token, token)) {
+        s.error = "worker must register with its current credential";
+        return s;
+    }
+    if (!node.endpoint.prepare(!token.empty(), peer)) {
         s.error = "node has no usable kubelet certificate, configure worker HTTPS";
         return s;
     }
     kubelet::HttpKubeClient kubelet(node.endpoint.ip, node.endpoint.port, std::move(peer));
-    kubelet.set_bearer_token(config_.token);
+    kubelet.set_bearer_token(token);
     kubelet.set_timeout_ms(config_.freeze_timeout_ms + 20000);
     const std::string path = str_cat({"/checkpoint/", ck.ns, "/", ck.pod, "/", container, "?leave=", frozen ? "frozen" : "running", "&timeoutMs=",
                                       std::to_string(config_.freeze_timeout_ms)});
@@ -963,9 +969,11 @@ CheckpointController::Snapshot CheckpointController::take_snapshot(const Node& n
 
 bool CheckpointController::thaw(const Node* node, const std::string& ns, const std::string& pod, const std::string& container) {
     net::TlsPeer::Ptr peer;
-    if (!node || container.empty() || !node->endpoint.prepare(!config_.token.empty(), peer)) return false;
+    std::string token;
+    if (!node || container.empty() || !api::kubelet_callback_token(store_, node->name, node->endpoint, config_.token, token) ||
+        !node->endpoint.prepare(!token.empty(), peer)) return false;
     kubelet::HttpKubeClient kubelet(node->endpoint.ip, node->endpoint.port, std::move(peer));
-    kubelet.set_bearer_token(config_.token);
+    kubelet.set_bearer_token(token);
     auto head = [](int, std::string_view) { return true; };
     auto data = [](const char*, size_t) { return true; };
     return kubelet.request("POST", str_cat({"/thaw/", ns, "/", pod, "/", container}), std::string_view(), head, data) == 200;

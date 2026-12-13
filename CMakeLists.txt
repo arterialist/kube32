@@ -200,6 +200,8 @@ else()
         src/api/metrics_registry.cpp
         src/api/route_handler.cpp
         src/api/access_control.cpp
+        src/api/worker_credentials.cpp
+        src/api/worker_access.cpp
         src/api/discovery.cpp
         src/api/diagnostics.cpp
         src/api/http_server.cpp
@@ -416,6 +418,9 @@ else()
     add_executable(test_access_control tests/test_access_control.cpp)
     target_link_libraries(test_access_control PRIVATE kube32_core)
     add_test(NAME test_access_control COMMAND test_access_control)
+    add_executable(test_worker_access tests/test_worker_access.cpp)
+    target_link_libraries(test_worker_access PRIVATE kube32_core)
+    add_test(NAME test_worker_access COMMAND test_worker_access)
 
     add_executable(test_discovery tests/test_discovery.cpp)
     target_link_libraries(test_discovery PRIVATE kube32_core)

@@ -1,5 +1,6 @@
 #include "app/egress_gateway.hpp"
 #include "api/route_handler.hpp"
+#include "api/worker_access.hpp"
 #include "models/kube_models.hpp"
 #include "runtime/k32_app_abi.h"
 #include "osal/system.hpp"
@@ -170,7 +171,7 @@ bool EgressGateway::streams_body(const api::HttpRequest& req) {
     return req.path != kPath && next_ && next_->streams_body(req);
 }
 
-bool EgressGateway::accepts(const std::string& pod, const std::string& client_ip, std::string& why) {
+bool EgressGateway::accepts(const std::string& pod, const std::string& client_ip, const std::string& worker, std::string& why) {
     const size_t slash = pod.find('/');
     if (slash == std::string::npos || slash == 0 || slash + 1 == pod.size() || pod.find('/', slash + 1) != std::string::npos) {
         why = "name the calling pod as <namespace>/<name>";
@@ -187,6 +188,10 @@ bool EgressGateway::accepts(const std::string& pod, const std::string& client_ip
     const std::string node = spec ? spec->get_string("nodeName", "") : "";
     if (node.empty()) {
         why = "pod " + pod + " is not bound to a node";
+        return false;
+    }
+    if (!worker.empty() && !api::worker_service_caller(doc, worker)) {
+        why = "expected an assigned caller Pod with SERVICE_CALL";
         return false;
     }
     if (routes_.authentication_enabled()) return true;
@@ -216,7 +221,8 @@ bool EgressGateway::handle(api::HttpConnection& conn) {
     };
     std::string pod;
     query_value(req.query_string, "pod", pod);
-    if (!routes_.authenticated(req)) {
+    api::WorkerIdentity worker;
+    if (!routes_.authenticated(req) && !worker.authenticate(store_, req)) {
         log_refusal(req.client_ip, pod, "no valid bearer token");
         return refuse(K32_ERR_PERM, 401, "Unauthorized");
     }
@@ -252,7 +258,7 @@ bool EgressGateway::handle(api::HttpConnection& conn) {
     call->body.assign(msg.substr(head_end + 4));
 
     std::string why;
-    if (!accepts(pod, req.client_ip, why)) {
+    if (!accepts(pod, req.client_ip, worker.name, why)) {
         log_refusal(req.client_ip, pod, why);
         return refuse(K32_ERR_PERM, 403, why);
     }

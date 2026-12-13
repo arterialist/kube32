@@ -136,6 +136,7 @@ constexpr Resource kMetricsResources[] = {
 };
 
 constexpr Resource kKube32Resources[] = {
+    {"workercredentials", "workercredential", "WorkerCredential", R"(["get","list","create","update","delete"])", Cluster},
     {"firmwarerollouts", "firmwarerollout", "FirmwareRollout", kReadWrite, Cluster, "fwr"},
     {"devices", "device", "Device", kReadWrite, Namespaced, "dev"},
     {"devices/status", "device", "Device", kStatus},

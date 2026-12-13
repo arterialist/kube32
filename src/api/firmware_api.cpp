@@ -1,8 +1,11 @@
 #include "api/firmware_api.hpp"
 #include "api/route_handler.hpp"
+#include "api/worker_access.hpp"
+#include "models/firmware.hpp"
 #include "api/selectors.hpp"
 #include "controller/disruption_budget.hpp"
 #include "models/kube_models.hpp"
+#include "net/kubelet_endpoint.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -101,7 +104,21 @@ bool FirmwareApi::fail(HttpConnection& conn, int code, const char* reason, const
 bool FirmwareApi::handle(HttpConnection& conn) {
     const HttpRequest& req = conn.request();
     if (req.path != kStatusPath && req.path != kImagePath) return next_ && next_->handle(conn);
-    if (!routes_.authenticated(req)) return fail(conn, 401, "Unauthorized", "Unauthorized");
+    if (!routes_.authenticated(req)) {
+        WorkerIdentity worker;
+        if (!worker.authenticate(store_, req)) return fail(conn, 401, "Unauthorized", "Unauthorized");
+        std::string raw, error, sha;
+        models::JsonValue node;
+        if (req.method != HttpMethod::Get || !store_.get("/registry/nodes/" + worker.name, raw).ok() ||
+            !models::parse_json(raw, node, error)) return fail(conn, 403, "Forbidden", "No firmware assignment");
+        const auto* meta = node.get("metadata");
+        const auto* annotations = meta ? meta->get("annotations") : nullptr;
+        const auto target = annotations ? annotations->get_string(models::kAnnotationFirmwareTarget) : "";
+        if (target.empty() || !annotations || annotations->get_string(net::kWorkerCredential) != worker.binding ||
+            lower(target) != staged().sha256 || (req.path == kImagePath &&
+            (!query_param(req.query_string, "sha256", sha) || lower(sha) != lower(target))))
+            return fail(conn, 403, "Forbidden", "No matching firmware assignment");
+    }
     if (req.path == kStatusPath) {
         if (req.method == HttpMethod::Delete) return discard(conn);
         if (req.method != HttpMethod::Get) return fail(conn, 405, "MethodNotAllowed", "GET and DELETE are allowed on " + req.path);

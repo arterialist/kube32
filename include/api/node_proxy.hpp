@@ -6,8 +6,8 @@
 //
 // The kubelet endpoint is the node's InternalIP and the port in its status
 // (daemonEndpoints.kubeletEndpoint.Port), the pod HTTP server. Requests are
-// authenticated like every other API call; the API server presents its own
-// bearer token to the node. Bodies are streamed both ways, so uploads of any
+// authenticated at the API. Each enrolled node receives a separate callback
+// credential. Bodies are streamed both ways, so uploads of any
 // size pass through a fixed buffer. For the API server's own node, which runs
 // no pod HTTP server, `local` answers in-process.
 
@@ -30,7 +30,7 @@ public:
 
     bool handle(HttpConnection& conn) override;
     bool streams_body(const HttpRequest& req) override;
-    // Bearer token sent to nodes (the cluster token), empty for none
+    // Fallback for legacy nodes without a worker enrollment.
     void set_node_token(std::string token) { node_token_ = std::move(token); }
     void set_timeout_ms(uint32_t ms) { timeout_ms_ = ms; }
 
@@ -38,7 +38,7 @@ public:
     static bool match(std::string_view path, std::string& out_node, std::string& out_rest);
 
 private:
-    bool forward(HttpConnection& conn, const net::KubeletEndpoint& target, const std::string& rest);
+    bool forward(HttpConnection& conn, const std::string& node, const net::KubeletEndpoint& target, const std::string& rest);
 
     storage::Store& store_;
     RouteHandler& routes_;

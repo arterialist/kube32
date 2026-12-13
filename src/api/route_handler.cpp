@@ -1,5 +1,6 @@
 #include "api/route_handler.hpp"
 #include "api/access_control.hpp"
+#include "api/worker_access.hpp"
 #include "api/firmware_api.hpp"
 #include "models/firmware.hpp"
 #include "osal/sha256.hpp"
@@ -62,6 +63,7 @@ namespace {
 struct RequestState {
     bool dry_run{false};
     const Account* account{nullptr};
+    const WorkerIdentity* worker{nullptr};
 };
 thread_local RequestState* t_request = nullptr;
 
@@ -73,6 +75,10 @@ struct RequestScope {
 };
 
 bool dry_run() { return t_request && t_request->dry_run; }
+const WorkerIdentity* worker() { return t_request ? t_request->worker : nullptr; }
+HttpResponse worker_denied() {
+    return RouteHandler::make_status(403, "Forbidden", "Outside this worker's assignments");
+}
 StreamGrant stream_grant() { return t_request && t_request->account ? t_request->account->grant : StreamGrant{}; }
 
 bool valid_resource_segment(std::string_view name, size_t limit = 253) {
@@ -1056,6 +1062,17 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
     }
 
     // 7. kube32.io FirmwareRollouts (cluster-scoped) and Devices (namespaced)
+    static constexpr std::string_view kCredentials = "/apis/kube32.io/v1/workercredentials";
+    if (path.substr(0, kCredentials.size()) == kCredentials) {
+        const auto rest = path.substr(kCredentials.size());
+        match.api_group = "kube32.io";
+        if (rest.empty()) match.category = RouteCategory::WorkerCredentialsCollection;
+        else if (rest.size() > 1 && rest.front() == '/' && rest.find('/', 1) == std::string_view::npos) {
+            match.category = RouteCategory::WorkerCredentialItem;
+            match.resource_name = rest.substr(1);
+        }
+        return match;
+    }
     static constexpr std::string_view kRolloutsPrefix = "/apis/kube32.io/v1/firmwarerollouts";
     if (path.rfind(kRolloutsPrefix, 0) == 0) {
         std::string_view rest = path.substr(kRolloutsPrefix.size());
@@ -1346,14 +1363,21 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
     if (match.category == RouteCategory::Health)
         return diagnostics_.probe(req, store_.journal_state(), osal::System::get_uptime_ms());
     std::unique_ptr<Account> account;
+    std::unique_ptr<WorkerIdentity> node;
     if (req.impersonating) return make_status(403, "Forbidden", "Impersonation is not enabled");
     if (!authenticated(req) && match.category != RouteCategory::DiscoveryVersion) {
         if (!access_ || !req.tls) return make_status(401, "Unauthorized", "Unauthorized");
-        account = std::make_unique<Account>();
-        if (!access_->authenticate(req, *account)) return make_status(401, "Unauthorized", "Unauthorized");
-        if (!access_->permits(*account, req, match)) {
-            return make_status(403, "Forbidden", "ServiceAccount " + account->ns + "/" + account->name +
-                               " lacks permission for " + http_method_str(req.method) + " " + req.path);
+        if (bearer_value(req).substr(0, kWorkerTokenPrefix.size()) == kWorkerTokenPrefix) {
+            node = std::make_unique<WorkerIdentity>();
+            if (!node->authenticate(store_, req)) return make_status(401, "Unauthorized", "Unauthorized");
+            if (!node->permits(store_, req, match)) return worker_denied();
+        } else {
+            account = std::make_unique<Account>();
+            if (!access_->authenticate(req, *account)) return make_status(401, "Unauthorized", "Unauthorized");
+            if (!access_->permits(*account, req, match)) {
+                return make_status(403, "Forbidden", "ServiceAccount " + account->ns + "/" + account->name +
+                                   " lacks permission for " + http_method_str(req.method) + " " + req.path);
+            }
         }
     }
     if (match.category == RouteCategory::Prometheus)
@@ -1382,6 +1406,9 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
 
     RequestScope scope;
     scope.state.account = account.get();
+    scope.state.worker = node.get();
+    if (node && (match.category == RouteCategory::PodsNsCollection || match.category == RouteCategory::NamespaceItem))
+        return node->network_peer(store_, req, match);
     std::string dry;
     if (query_param(req.query_string, "dryRun", dry)) {
         if (dry != "All") {
@@ -1464,6 +1491,11 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
 }
 
 HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& match, mem::MonotonicArena& arena, osal::Socket* client_sock) {
+    if (match.category == RouteCategory::WorkerCredentialsCollection || match.category == RouteCategory::WorkerCredentialItem) {
+        if (!access_ || !authenticated(req))
+            return make_status(403, "Forbidden", "Worker credentials require the board administrator");
+        return worker_credentials(store_, req, match, dry_run());
+    }
     // Patches are JSON patches, JSON merge patches or strategic merge patches
     // (models::apply_patch). Server-side apply needs field ownership tracking
     // and is refused with the media types that are accepted, as
@@ -1805,6 +1837,7 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             if (!models::parse_json(req.body, doc, err) || !doc.is_object()) {
                 return make_status(400, "BadRequest", "Failed to parse request body: " + err);
             }
+            if (worker() && !worker()->admit_node(doc, nullptr)) return worker_denied();
             const models::JsonValue* meta = doc.get("metadata");
             std::string node_name = meta ? meta->get_string("name", "") : "";
             if (node_name.empty()) {
@@ -1929,6 +1962,12 @@ HttpResponse RouteHandler::handle_nodes(const HttpRequest& req, const RouteMatch
             models::JsonValue target_doc;
             if (!models::parse_json(existing_json, target_doc, err)) {
                 return make_status(500, "InternalError", "Failed to parse existing resource");
+            }
+            if (worker()) {
+                // A full registration adds the credential binding to the
+                // patch. Validate the original input again on CAS retry.
+                if (attempt && !models::parse_json(req.body, patch_doc, err)) return worker_denied();
+                if (!worker()->admit_node(patch_doc, &target_doc)) return worker_denied();
             }
             const auto* meta = target_doc.get("metadata");
             const auto uid = meta ? meta->get_string("uid") : "";
@@ -2255,6 +2294,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
 
         if (patch && status_only && !pod_status_patch(input))
             return make_status(422, "Invalid", "Pod status patches may change only status and kube32.io/needs");
+        if (worker() && !worker()->admit_status(input)) return worker_denied();
         WriteTurn turn;
         std::string original_uid;
         for (int attempt = 0;; ++attempt) {
@@ -2266,6 +2306,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             }
             models::JsonValue target;
             if (!models::parse_json(existing_json, target, err)) return make_status(500, "InternalError", "Cannot parse stored Pod");
+            if (worker() && !worker()->assigned(target)) return worker_denied();
             const auto* meta = target.get("metadata");
             const std::string uid = meta ? meta->get_string("uid") : "";
             if (!attempt) original_uid = uid;
@@ -2361,6 +2402,11 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
     storage::Status get_s = store_.get_extended(key, existing_json, &existing_version);
     if (!get_s.ok()) {
         return make_status(404, "NotFound", "pods \"" + name + "\" not found", name, "pods");
+    }
+    if (worker()) {
+        models::JsonValue pod;
+        std::string error;
+        if (!models::parse_json(existing_json, pod, error) || !worker()->assigned(pod)) return worker_denied();
     }
 
     if (req.method == HttpMethod::Head) {
@@ -3762,6 +3808,7 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         models::JsonValue pod;
         std::string why;
         if (!models::parse_json(pod_json, pod, why)) return make_status(500, "InternalError", "Cannot parse stored Pod");
+        if (worker() && !worker()->assigned(pod)) return worker_denied();
         if (const auto* meta = pod.get("metadata")) pod_uid = meta->get_string("uid");
         if (const auto* st = pod.get("status")) phase = st->get_string("phase");
         const auto* spec = pod.get("spec");
@@ -3788,7 +3835,7 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
             models::JsonValue rec;
             std::string err;
             if (!models::parse_json(line, rec, err) || !rec.is_object()) continue;
-            if (!seen && rec.get("uid") && rec.get_string("uid") != pod_uid)
+            if (!seen && (worker() || rec.get("uid")) && rec.get_string("uid") != pod_uid)
                 return make_status(409, "Conflict", "Log batch belongs to another Pod UID", name, "pods");
             ++seen;
             runtime::PodLogRecord r;

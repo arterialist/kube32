@@ -11,6 +11,7 @@ namespace kube32::models { struct JsonValue; }
 namespace kube32::net {
 
 inline constexpr char kKubeletCa[] = "kube32.io/kubelet-ca";
+inline constexpr char kWorkerCredential[] = "kube32.io/worker-credential";
 inline constexpr char kKubeletServerName[] = "kube32-kubelet";
 
 // The worker publishes its endpoint and the public half of its serving
@@ -20,6 +21,7 @@ struct KubeletEndpoint {
     std::string ip;
     uint16_t port{0};
     std::optional<std::string> certificate;
+    std::optional<std::string> worker_binding;
 
     static KubeletEndpoint from_node(const models::JsonValue& node);
     bool valid() const { return port != 0 && !ip.empty(); }

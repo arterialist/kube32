@@ -26,7 +26,7 @@ def _certificate(data):
     return canonical, hashlib.sha256(der).hexdigest()
 
 
-def _command(ser, data, expected):
+def _command(ser, data, expected, *, prefix=False, sensitive=False):
     ser.write_timeout = OPEN_TIMEOUT
     ser.reset_input_buffer()
     if ser.write(data) != len(data):
@@ -38,10 +38,42 @@ def _command(ser, data, expected):
         lines = response.split(b"\n")[:-1]
         for line in lines:
             if line.startswith(b"K32_ERR"):
+                if sensitive:
+                    raise ValueError("board rejected the credential")
                 raise ValueError(line.decode("utf-8", "replace").strip())
+            if prefix and line.startswith(expected):
+                return line.strip()
             if line.strip() == expected:
                 return lines
-    raise TimeoutError("board did not confirm the certificate command")
+    raise TimeoutError("board did not confirm the console command")
+
+
+def board_status(ser):
+    line = _command(ser, b"K32_CMD:STATUS\n", b"K32_STATUS ", prefix=True, sensitive=True)
+    return dict(item.split("=", 1) for item in line.decode("ascii").split() if "=" in item)
+
+
+def install_token(ser, token):
+    _command(ser, b"K32_CMD:TOKEN:" + token + b"\n", b"K32_OK token stored, rebooting", sensitive=True)
+
+
+def admin_token(port, path):
+    from .gateway import open_serial
+
+    with open(path, "rb") as source:
+        token = source.read(131)
+    if token.endswith(b"\n"):
+        token = token[:-2] if token.endswith(b"\r\n") else token[:-1]
+    if (not 16 <= len(token) <= 128 or any(b < 33 or b > 126 for b in token)
+            or token.startswith((b"k32w1.", b"k32p1."))):
+        raise ValueError("expected a single administrator token of 16 to 128 printable ASCII characters without spaces")
+    with open_serial(port) as ser:
+        fields = board_status(ser)
+        if fields.get("role") != "control-plane" or fields.get("tls") != "on":
+            raise ValueError("administrator token requires a control board with TLS enabled")
+        install_token(ser, token)
+    print("Administrator token stored on %s. Control board rebooting." % port)
+    return 0
 
 
 def api_certificate(port, *, export=None, install=None):

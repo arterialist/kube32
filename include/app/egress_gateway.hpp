@@ -60,7 +60,7 @@ public:
 private:
     // The pod exists, is bound to a node, and (without a token) the request
     // comes from that node; false with `why`
-    bool accepts(const std::string& pod, const std::string& client_ip, std::string& why);
+    bool accepts(const std::string& pod, const std::string& client_ip, const std::string& worker, std::string& why);
 
     ServiceClient& client_;
     storage::Store& store_;

@@ -19,6 +19,7 @@
     kube32 move <pod> [--to <node>]         move a running pod to another node with its state
     kube32 checkpoints                      list Checkpoints
     kube32 flash                            write the release firmware to a board over USB
+    kube32 worker enroll <name>             issue a credential to one worker over USB or to a private file
     kube32 console                          a board's serial console
     kube32 gateway                          HTTP to a board over its USB console
     kube32 sim [<args>...]                  run the kube32-sim simulator
@@ -66,6 +67,13 @@ def cmd_flash(args):
     return run(args)
 
 
+def cmd_enroll(args):
+    if args.output is None and missing_pyserial():
+        return EXIT_INPUT
+    from .workers import enroll
+    return enroll(args)
+
+
 def missing_pyserial():
     try:
         import serial  # noqa: F401
@@ -84,6 +92,8 @@ def cmd_console(args):
         return err_exit(str(e), EXIT_INPUT)
     from . import console
     try:
+        if args.admin_token_file:
+            return console.admin_token(port, args.admin_token_file)
         if args.export_ca or args.api_ca:
             return console.api_certificate(port, export=args.export_ca, install=args.api_ca)
         return console.run(port)
@@ -303,11 +313,25 @@ def build_parser(prog="kube32"):
     fl.add_argument("--no-console", dest="console", action="store_false", help="do not offer the serial console after flashing")
     fl.set_defaults(func=cmd_flash)
 
+    worker = sub.add_parser("worker", help="provision an individual worker with API access")
+    worker.set_defaults(func=lambda args: (worker.print_help(), EXIT_USAGE)[1])
+    enroll = worker.add_subparsers(dest="operation").add_parser(
+        "enroll", help="issue a credential for one worker (requires an administrator over HTTPS)")
+    enroll.add_argument("name", help="the worker's exact Node name")
+    dest = enroll.add_mutually_exclusive_group()
+    dest.add_argument("--port", help="USB serial port (default: KUBE32_SERIAL_PORT or the one connected board)")
+    dest.add_argument("--output", metavar="FILE", help="save to a new private file for kube32-sim --token-file instead of USB")
+    enroll.add_argument("--rotate", action="store_true", help="replace this worker's current credential, invalidating the old one")
+    enroll.add_argument("--no-wait", action="store_true", help="skip waiting for the USB worker to register and report Ready")
+    kubectl_flags(enroll)
+    enroll.set_defaults(func=cmd_enroll)
+
     co = sub.add_parser("console", help="a board's serial console: prints what the board writes, sends the lines typed")
     co.add_argument("--port", help="serial port (default: KUBE32_SERIAL_PORT, or the one board connected)")
     trust = co.add_mutually_exclusive_group()
     trust.add_argument("--export-ca", metavar="FILE", help="save the control board's public API certificate to a new PEM file")
     trust.add_argument("--api-ca", metavar="FILE", help="install the control board's PEM on a worker and reboot it into HTTPS mode")
+    trust.add_argument("--admin-token-file", metavar="FILE", help="install an administrator token on a TLS control board and reboot it")
     co.set_defaults(func=cmd_console)
 
     gw = sub.add_parser("gateway", help="serve a board's API server and ingress on local ports over its USB console")

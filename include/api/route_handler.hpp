@@ -130,6 +130,8 @@ enum class RouteCategory {
     // /apis/kube32.io/v1/images/<sha256>: a module pods carried inline
     // (api/inline_images.hpp)
     WasmImage,
+    WorkerCredentialsCollection,
+    WorkerCredentialItem,
     // /healthz, /livez, /readyz
     Health,
     Prometheus,
