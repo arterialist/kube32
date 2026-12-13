@@ -38,15 +38,15 @@ void PeripheralRequest::read(const models::JsonValue& pod, ResourceSpec& totals)
     annotations = meta ? meta->get("annotations") : nullptr;
     if (const auto* grant = annotations ? annotations->get(models::kAnnotationI2cDevice) : nullptr) {
         std::string why;
-        if (!grant->str_val.empty() && !models::parse_i2c_device_annotation(grant->str_val, device, why)) invalid = true;
+        if (!grant->string().empty() && !models::parse_i2c_device_annotation(grant->string(), device, why)) invalid = true;
     }
     const auto* spec = pod.get("spec");
     const auto* containers = spec ? spec->get("containers") : nullptr;
     if (!containers) return;
-    for (const auto& container : containers->arr_val) {
+    for (const auto& container : containers->items()) {
         const auto* list = models::grant_list(container);
         if (!list) continue;
-        for (const auto& [name, value] : list->obj_val) {
+        for (const auto& [name, value] : list->members()) {
             const auto key = models::peripheral_key(name);
             if (key.kind == Kind::Other) continue;
             const auto n = models::quantity(&value);
@@ -92,7 +92,7 @@ BoardPeripherals::BoardPeripherals(const models::JsonValue& node, const Peripher
     const auto* report = ann ? ann->get(models::kFreePeripherals) : nullptr;
     if (report) {
         reported_ = true;
-        invalid_ = !report->is_string() || !free_.decode(report->str_val);
+        invalid_ = !report->is_string() || !free_.decode(report->string());
     } else {
         // During a rolling firmware upgrade older boards report counts only.
         // Detect collisions with named claims without guessing their wiring.
@@ -167,7 +167,7 @@ bool BoardPeripherals::reserve(const PeripheralRequest& req, bool reflected, std
         uint32_t second = b ? free_.pins[offset + 1] : Inventory::kAbsent;
         if (setting) {
             std::map<std::string, std::string> pairs;
-            if (!models::parse_settings(setting->str_val, pairs)) return false;
+            if (!models::parse_settings(setting->string(), pairs)) return false;
             if (first == Inventory::kFixed) return !b && !pairs.count("pin");
             if (!models::parse_setting_uint(pairs[a], first) || (b && !models::parse_setting_uint(pairs[b], second))) return false;
         } else if (first == Inventory::kFixed || !reported_) return true;

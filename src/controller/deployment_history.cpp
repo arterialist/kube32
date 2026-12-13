@@ -11,10 +11,10 @@ using models::JsonType;
 using models::JsonValue;
 using storage::Status;
 
-JsonValue object() { JsonValue v; v.type = JsonType::Object; return v; }
-JsonValue text(std::string s) { JsonValue v; v.type = JsonType::String; v.str_val = std::move(s); return v; }
-JsonValue number(int64_t n) { JsonValue v; v.type = JsonType::Number; v.num_val = static_cast<double>(n); return v; }
-JsonValue yes() { JsonValue v; v.type = JsonType::Boolean; v.bool_val = true; return v; }
+JsonValue object() { return JsonValue(JsonType::Object); }
+JsonValue text(std::string s) { JsonValue v(JsonType::String); v.mutable_string() = std::move(s); return v; }
+JsonValue number(int64_t n) { JsonValue v; v.set_number(static_cast<double>(n)); return v; }
+JsonValue yes() { JsonValue v; v.set_bool(true); return v; }
 
 JsonValue& ensure(JsonValue& doc, const char* key) {
     auto* field = doc.get_mut(key);
@@ -26,8 +26,8 @@ JsonValue& ensure(JsonValue& doc, const char* key) {
 int64_t revision_of(const JsonValue& meta) {
     const auto* a = meta.get("annotations");
     const auto* revision = a ? a->get(models::kDeploymentRevision) : nullptr;
-    if (!revision || revision->str_val.empty()) return 0;
-    const auto& s = revision->str_val;
+    if (!revision || revision->string().empty()) return 0;
+    const auto& s = revision->string();
     int64_t value = 0;
     auto end = s.data() + s.size();
     auto parsed = std::from_chars(s.data(), end, value);
@@ -37,7 +37,7 @@ int64_t revision_of(const JsonValue& meta) {
 JsonValue revision_annotations(const JsonValue& meta, int64_t revision) {
     JsonValue result = object();
     if (const auto* annotations = meta.get("annotations")) {
-        for (const auto& kv : annotations->obj_val) {
+        for (const auto& kv : annotations->members()) {
             if (kv.first == "kubectl.kubernetes.io/last-applied-configuration" ||
                 kv.first.rfind("deployment.kubernetes.io/", 0) == 0) continue;
             result.set(kv.first, kv.second);
@@ -55,15 +55,15 @@ void normalize_template(JsonValue& tmpl) {
         if (const auto* t = meta->get("creationTimestamp"); t && t->is_null()) meta->remove("creationTimestamp");
         if (auto* labels = meta->get_mut("labels")) {
             labels->remove("pod-template-hash");
-            if (labels->obj_val.empty()) meta->remove("labels");
+            if (labels->members().empty()) meta->remove("labels");
         }
-        if (meta->obj_val.empty()) tmpl.remove("metadata");
+        if (meta->members().empty()) tmpl.remove("metadata");
     }
     auto* spec = tmpl.get_mut("spec");
-    if (auto* containers = spec ? spec->get_mut("containers") : nullptr) {
-        for (auto& c : containers->arr_val) {
+    if (auto* containers = spec ? spec->get_mut("containers") : nullptr; containers && containers->is_array()) {
+        for (auto& c : containers->mutable_items()) {
             const auto* r = c.get("resources");
-            if (r && r->is_object() && r->obj_val.empty()) c.remove("resources");
+            if (r && r->is_object() && r->members().empty()) c.remove("resources");
         }
     }
 }
@@ -99,9 +99,8 @@ JsonValue make_set(const JsonValue& deployment, const std::string& name, const s
     ref.set("uid", text(owner.get_string("uid")));
     ref.set("controller", yes());
     ref.set("blockOwnerDeletion", yes());
-    JsonValue refs;
-    refs.type = JsonType::Array;
-    refs.arr_val.push_back(std::move(ref));
+    JsonValue refs(JsonType::Array);
+    refs.mutable_items().push_back(std::move(ref));
     meta.set("ownerReferences", std::move(refs));
     rs.set("metadata", std::move(meta));
     spec.set("template", std::move(tmpl));
@@ -276,7 +275,7 @@ void DeploymentHistory::collect_orphans(storage::Store& store, const std::set<st
         const auto meta = models::member_view(raw, "metadata");
         const auto owners = models::member_view(meta, "ownerReferences");
         if (!version || owners.empty() || !models::parse_json(owners, refs, why)) return true;
-        for (const auto& ref : refs.arr_val) {
+        for (const auto& ref : refs.items()) {
             if (ref.get_bool("controller") && ref.get_string("kind") == "Deployment" &&
                 !live.count(ref.get_string("uid"))) remove.emplace_back(key, version);
         }

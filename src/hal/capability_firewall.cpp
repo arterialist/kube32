@@ -562,11 +562,11 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                 grant.capabilities_mask |= KUBE32_CAP_IPC;
             }
             i2c_device_annotation = annotations->get_string(models::kAnnotationI2cDevice, "");
-            for (const auto& kv : annotations->obj_val) {
+            for (const auto& kv : annotations->members()) {
                 if ((kv.first.rfind("kube32.io/i2c-bus-", 0) == 0 || kv.first.rfind("kube32.io/uart-", 0) == 0 || kv.first == "kube32.io/rmt-tx" ||
                      kv.first == "kube32.io/rmt-rx") &&
                     kv.second.is_string()) {
-                    bus_annotations[kv.first] = kv.second.str_val;
+                    bus_annotations[kv.first] = kv.second.string();
                 }
             }
         }
@@ -576,12 +576,12 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
     if (spec && spec->is_object()) {
         const models::JsonValue* containers = spec->get("containers");
         if (containers && containers->is_array()) {
-            for (const auto& c : containers->arr_val) {
+            for (const auto& c : containers->items()) {
                 if (!c.is_object()) continue;
                 const auto* req = models::grant_list(c);
                 if (!req || !req->is_object()) continue;
 
-                for (const auto& kv : req->obj_val) {
+                for (const auto& kv : req->members()) {
                     using Kind = models::PeripheralKind;
                     const auto& key = kv.first;
                     const auto claim = models::peripheral_key(key);
@@ -619,8 +619,8 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                     }
 
                     // Additional device flags retain the legacy "true" spelling.
-                    const std::string_view val_str = kv.second.is_string() ? std::string_view(kv.second.str_val)
-                        : kv.second.is_number() && kv.second.num_val == 1 ? "1" : "0";
+                    const std::string_view val_str = kv.second.is_string() ? std::string_view(kv.second.string())
+                        : kv.second.is_number() && kv.second.number() == 1 ? "1" : "0";
                     if (claim.kind == Kind::Input) {
                         const uint32_t pin = claim.index;
                         const uint64_t bit = pin < 64 ? (1ULL << pin) : 0;
@@ -794,7 +794,7 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
             }
 
             // securityContext.capabilities.add: [CHANNEL_IPC, DISPLAY, KEYBOARD, SPEAKER, MICROPHONE, TOUCH, LED, CAMERA, INTERACT, IMU, MOTOR, SD, SERVICE_CALL, CHIP_TEMP]
-            for (const auto& c : containers->arr_val) {
+            for (const auto& c : containers->items()) {
                 if (!c.is_object()) continue;
                 const models::JsonValue* sc = c.get("securityContext");
                 if (!sc || !sc->is_object()) continue;
@@ -802,9 +802,9 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
                 if (!caps || !caps->is_object()) continue;
                 const models::JsonValue* add = caps->get("add");
                 if (!add || !add->is_array()) continue;
-                for (const auto& cap : add->arr_val) {
+                for (const auto& cap : add->items()) {
                     if (!cap.is_string()) continue;
-                    const std::string& name = cap.str_val;
+                    const std::string& name = cap.string();
                     if (name == "CHANNEL_IPC" || name == "IPC") grant.capabilities_mask |= KUBE32_CAP_IPC;
                     else if (name == "DISPLAY" || name == "TFT_DISPLAY") grant.capabilities_mask |= KUBE32_CAP_DISPLAY;
                     else if (name == "KEYBOARD") grant.capabilities_mask |= KUBE32_CAP_KEYBOARD;

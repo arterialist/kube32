@@ -14,8 +14,8 @@ namespace {
 
 constexpr const char* kNodePrefix = "/registry/nodes/";
 
-models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
-models::JsonValue jnum(int64_t v) { return models::JsonValue{models::JsonType::Number, false, static_cast<double>(v), "", {}, {}}; }
+using models::jstr;
+using models::jnum;
 
 std::string lower(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -53,7 +53,7 @@ bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes, const m
             n.chip = a->get_string(models::kAnnotationFirmwareChip, "");
             if (const auto* v = a->get(models::kAnnotationFirmwareSlotBytes)) {
                 n.slot_bytes = 0;
-                for (char c : v->str_val) {
+                for (char c : v->string()) {
                     if (c < '0' || c > '9') { n.slot_bytes = 0; break; }
                     n.slot_bytes = n.slot_bytes * 10 + c - '0';
                     if (n.slot_bytes > UINT32_MAX) { n.slot_bytes = 0; break; }
@@ -66,7 +66,7 @@ bool FirmwareRolloutController::load_nodes(std::vector<NodeView>& nodes, const m
         const models::JsonValue* st = doc.get("status");
         const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
         if (conds && conds->is_array()) {
-            for (const auto& c : conds->arr_val) {
+            for (const auto& c : conds->items()) {
                 if (c.get_string("type") == "Ready") n.ready = c.get_string("status") == "True";
                 if (c.get_string("type", "") == models::kConditionFirmwareUpdate) n.condition = c.get_string("message", "");
             }
@@ -96,8 +96,7 @@ bool FirmwareRolloutController::set_node_target(const NodeView& node, const std:
     models::JsonValue* ann = meta->get_mut("annotations");
     if (!ann) {
         if (sha256.empty()) return true;
-        models::JsonValue obj;
-        obj.type = models::JsonType::Object;
+        models::JsonValue obj(models::JsonType::Object);
         meta->set("annotations", std::move(obj));
         ann = meta->get_mut("annotations");
     }
@@ -176,8 +175,7 @@ void FirmwareRolloutController::reconcile(uint64_t now) {
     models::JsonValue doc;
     if (!store_.get_extended(key, raw, &revision).ok() || !models::parse_json(raw, doc, err) || !doc.get("metadata")) return;
     if (!doc.get("status") || !doc.get("status")->is_object()) {
-        models::JsonValue status;
-        status.type = models::JsonType::Object;
+        models::JsonValue status(models::JsonType::Object);
         doc.set("status", std::move(status));
     }
     auto& status = *doc.get_mut("status");
@@ -232,24 +230,23 @@ void FirmwareRolloutController::reconcile(uint64_t now) {
     // when paused. Newly registered or relabelled boards require a new
     // rollout. A replacement must never inherit another board's approval.
     if (selecting) {
-        models::JsonValue selected;
-        selected.type = models::JsonType::Object;
+        models::JsonValue selected(models::JsonType::Object);
         for (const auto& n : nodes) {
             if (n.matches) selected.set(n.name, jstr(n.uid));
         }
         status.set("targets", std::move(selected));
     }
     const auto& targets = *status.get("targets");
-    total = static_cast<int64_t>(targets.obj_val.size());
+    total = static_cast<int64_t>(targets.members().size());
     if (!targets.is_object() || total == 0) {
         fail({}, "no Nodes match the rollout selection");
         return;
     }
-    for (const auto& entry : targets.obj_val) {
+    for (const auto& entry : targets.members()) {
         const auto& node = entry.first;
         const auto& id = entry.second;
         const auto it = std::find_if(nodes.begin(), nodes.end(), [&](const NodeView& n) { return n.name == node; });
-        if (it == nodes.end() || !it->matches || id.str_val.empty() || it->uid != id.str_val) {
+        if (it == nodes.end() || !it->matches || id.string().empty() || it->uid != id.string()) {
             fail(node, "node " + node + " is missing, has been replaced, or no longer matches spec.nodeSelector");
             return;
         }

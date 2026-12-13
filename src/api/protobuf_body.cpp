@@ -66,16 +66,11 @@ Reader reader(std::string_view s) {
     return Reader{begin, s.empty() ? begin : begin + s.size()};
 }
 
-models::JsonValue jstring(std::string_view s) {
-    models::JsonValue v;
-    v.type = models::JsonType::String;
-    if (!s.empty()) v.str_val.assign(s.data(), s.size());
-    return v;
-}
+using models::jbool;
+using models::jstr;
 
 models::JsonValue jobject() {
-    models::JsonValue v;
-    v.type = models::JsonType::Object;
+    models::JsonValue v(models::JsonType::Object);
     return v;
 }
 
@@ -111,28 +106,17 @@ bool map_entry(std::string_view entry, models::JsonValue& map, bool bytes) {
         else if (n == 2) value = payload;
     }
     if (!r.ok) return false;
-    if (map.type != models::JsonType::Object) map = jobject();
-    map.set(std::string(key), jstring(bytes ? std::string_view(base64(value)) : value));
+    if (map.type() != models::JsonType::Object) map = jobject();
+    map.set(key, jstr(bytes ? std::string_view(base64(value)) : value));
     return true;
 }
 
-models::JsonValue jbool(bool b) {
-    models::JsonValue v;
-    v.type = models::JsonType::Boolean;
-    v.bool_val = b;
-    return v;
-}
-
 models::JsonValue jnumber(int64_t n) {
-    models::JsonValue v;
-    v.type = models::JsonType::Number;
-    v.num_val = static_cast<double>(n);
-    return v;
+    return models::jnum(static_cast<double>(n));
 }
 
 models::JsonValue jarray() {
-    models::JsonValue v;
-    v.type = models::JsonType::Array;
+    models::JsonValue v(models::JsonType::Array);
     return v;
 }
 
@@ -145,7 +129,7 @@ void append_string(std::string_view s, const char* name, models::JsonValue& out)
         out.set(name, jarray());
         arr = out.get_mut(name);
     }
-    arr->arr_val.push_back(jstring(s));
+    arr->mutable_items().push_back(jstr(s));
 }
 
 // A typed drain can carry a zero grace period, preconditions, or a server
@@ -167,7 +151,7 @@ bool delete_options(std::string_view in, models::JsonValue& out) {
             while (p.more() && p.field(n, s, v)) {
                 if (n != 1 && n != 2) continue;
                 if (p.wire != 2) return false;
-                conditions.set(n == 1 ? "uid" : "resourceVersion", jstring(s));
+                conditions.set(n == 1 ? "uid" : "resourceVersion", jstr(s));
             }
             if (!p.ok) return false;
             out.set("preconditions", std::move(conditions));
@@ -176,7 +160,7 @@ bool delete_options(std::string_view in, models::JsonValue& out) {
             out.set(n == 3 ? "orphanDependents" : "ignoreStoreReadErrorWithClusterBreakingPotential", jbool(v != 0));
         } else if (n == 4) {
             if (r.wire != 2) return false;
-            out.set("propagationPolicy", jstring(s));
+            out.set("propagationPolicy", jstr(s));
         } else if (n == 5) {
             if (r.wire != 2) return false;
             append_string(s, "dryRun", out);
@@ -199,7 +183,7 @@ bool int_or_string(std::string_view in, models::JsonValue& out) {
         else if (n == 3) str = s;
     }
     if (!r.ok || type > 1 || as_int(num) < INT32_MIN || as_int(num) > INT32_MAX) return false;
-    out = type == 1 ? jstring(str) : jnumber(static_cast<int32_t>(num));
+    out = type == 1 ? jstr(str) : jnumber(static_cast<int32_t>(num));
     return true;
 }
 
@@ -213,7 +197,7 @@ bool quantity_value(std::string_view bytes, models::JsonValue& out, const std::s
         if (n == 1) text = s;
     }
     if (!q.ok) return false;
-    out.set(key, jstring(text));
+    out.set(key, jstr(text));
     return true;
 }
 
@@ -554,7 +538,7 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
                 if (v || f->kind == F::Bool) out.set(key, jbool(v != 0));
                 break;
             case F::Text: case F::OptionalText:
-                if (!s.empty() || f->kind == F::OptionalText) out.set(key, jstring(s));
+                if (!s.empty() || f->kind == F::OptionalText) out.set(key, jstr(s));
                 break;
             case F::Time: {
                 // metav1.Time sends an empty message for the zero value,
@@ -570,7 +554,7 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
                     if (field == 2 && value >= 1000000000) return false;
                 }
                 if (!time.ok || seconds > 253402300799ULL) return false;
-                out.set(key, jstring(models::format_rfc3339(seconds * 1000)));
+                out.set(key, jstr(models::format_rfc3339(seconds * 1000)));
                 break;
             }
             case F::Strings:
@@ -597,7 +581,7 @@ bool decode(const Field* fields, std::string_view in, models::JsonValue& out) {
             }
             case F::Repeated: {
                 if (!out.get(key)) out.set(key, jarray());
-                auto& item = out.get_mut(key)->arr_val.emplace_back();
+                auto& item = out.get_mut(key)->mutable_items().emplace_back();
                 if (!decode(f->fields, s, item)) return false;
                 break;
             }
@@ -652,8 +636,8 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
             out_error = "malformed protobuf " + kind;
             return false;
         }
-        doc.set("apiVersion", jstring(api_version));
-        doc.set("kind", jstring(kind));
+        doc.set("apiVersion", jstr(api_version));
+        doc.set("kind", jstr(kind));
         out_json = doc.to_string();
         return true;
     }
@@ -663,8 +647,8 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
             out_error = "malformed protobuf DeleteOptions";
             return false;
         }
-        opts.set("apiVersion", jstring(api_version));
-        opts.set("kind", jstring(kind));
+        opts.set("apiVersion", jstr(api_version));
+        opts.set("kind", jstr(kind));
         out_json = opts.to_string();
         return true;
     }
@@ -677,8 +661,8 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
     }
 
     models::JsonValue obj = jobject();
-    obj.set("apiVersion", jstring(api_version));
-    obj.set("kind", jstring(kind));
+    obj.set("apiVersion", jstr(api_version));
+    obj.set("kind", jstr(kind));
     models::JsonValue data, binary, string_data, spec;
     Reader r = reader(raw);
     const bool secret = (kind == "Secret");
@@ -711,7 +695,7 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
         if (n >= 2 && n <= immutable && r.wire != (n == immutable ? 0 : 2)) { r.ok = false; break; }
         if (n == 2) { if (!map_entry(s, data, secret)) r.ok = false; }
         else if (n == 3 && !secret) { if (!map_entry(s, binary, true)) r.ok = false; }
-        else if (n == 3 && secret) { if (!s.empty()) obj.set("type", jstring(s)); }
+        else if (n == 3 && secret) { if (!s.empty()) obj.set("type", jstr(s)); }
         else if (n == 4 && secret) { if (!map_entry(s, string_data, false)) r.ok = false; }
         else if (n == immutable) obj.set("immutable", jbool(v != 0));
     }

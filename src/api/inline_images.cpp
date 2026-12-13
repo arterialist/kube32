@@ -61,7 +61,7 @@ bool lower_hex64(std::string_view s) {
     return true;
 }
 
-models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
+using models::jstr;
 
 // Calls `fn(value)` for the start of each value of kube32.io/wasm-base64 in
 // `json` (plain and JSON-escaped), `value` running to the end of the text
@@ -421,7 +421,7 @@ bool InlineImages::resolve(models::JsonValue& obj, bool dry_run, std::string& wh
         if (!annotations || !annotations->is_object()) return true;
         const models::JsonValue* v = annotations->get("kube32.io/wasm-base64");
         if (!v || !v->is_string()) return true;
-        const std::string value = v->str_val;
+        const std::string value = v->string();
         if (value.empty()) {
             annotations->remove("kube32.io/wasm-base64");
             return true;

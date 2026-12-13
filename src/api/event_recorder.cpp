@@ -9,8 +9,8 @@
 
 namespace kube32::api {
 
-static models::JsonValue jstr(const std::string& s) { return models::JsonValue{models::JsonType::String, false, 0, s, {}, {}}; }
-static models::JsonValue jnum(double n) { return models::JsonValue{models::JsonType::Number, false, n, "", {}, {}}; }
+using models::jstr;
+using models::jnum;
 
 EventRecorder::EventRecorder(storage::Store& store, size_t max_events)
     : store_(store), max_(max_events == 0 ? 1 : max_events) {}
@@ -110,19 +110,16 @@ storage::Status EventRecorder::store_event(const std::string& ns, const EventSpe
     std::string name = event_name_for(spec.involved.name);
     std::string key = "/registry/events/" + ns + "/" + name;
 
-    models::JsonValue doc;
-    doc.type = models::JsonType::Object;
+    models::JsonValue doc(models::JsonType::Object);
     doc.set("kind", jstr("Event"));
     doc.set("apiVersion", jstr("v1"));
-    models::JsonValue meta;
-    meta.type = models::JsonType::Object;
+    models::JsonValue meta(models::JsonType::Object);
     meta.set("name", jstr(name));
     meta.set("namespace", jstr(ns));
     meta.set("uid", jstr(models::generate_uid()));
     if (!now.empty()) meta.set("creationTimestamp", jstr(now));
     doc.set("metadata", std::move(meta));
-    models::JsonValue inv;
-    inv.type = models::JsonType::Object;
+    models::JsonValue inv(models::JsonType::Object);
     inv.set("kind", jstr(spec.involved.kind));
     if (!spec.involved.namespace_name.empty()) inv.set("namespace", jstr(spec.involved.namespace_name));
     inv.set("name", jstr(spec.involved.name));
@@ -131,8 +128,7 @@ storage::Status EventRecorder::store_event(const std::string& ns, const EventSpe
     doc.set("involvedObject", std::move(inv));
     doc.set("reason", jstr(spec.reason));
     doc.set("message", jstr(spec.message));
-    models::JsonValue src;
-    src.type = models::JsonType::Object;
+    models::JsonValue src(models::JsonType::Object);
     src.set("component", jstr(spec.component));
     if (!spec.host.empty()) src.set("host", jstr(spec.host));
     doc.set("source", std::move(src));
@@ -145,7 +141,7 @@ storage::Status EventRecorder::store_event(const std::string& ns, const EventSpe
     doc.set("reportingComponent", jstr(spec.component));
     if (!spec.host.empty()) doc.set("reportingInstance", jstr(spec.host));
     if (spec.passthrough.is_object()) {
-        for (const auto& kv : spec.passthrough.obj_val) doc.set(kv.first, kv.second);
+        for (const auto& kv : spec.passthrough.members()) doc.set(kv.first, kv.second);
     }
 
     std::string json = doc.to_string();
@@ -184,7 +180,7 @@ storage::Status EventRecorder::admit_in_namespace(const std::string& ns, const s
     const models::JsonValue* src = doc.get("source");
     spec.component = doc.get_string("reportingComponent", src ? src->get_string("component", "") : "");
     spec.host = doc.get_string("reportingInstance", src ? src->get_string("host", "") : "");
-    spec.passthrough.type = models::JsonType::Object;
+    spec.passthrough.reset(models::JsonType::Object);
     for (const char* field : {"action", "related", "eventTime", "series"}) {
         if (const models::JsonValue* v = doc.get(field)) spec.passthrough.set(field, *v);
     }
@@ -201,8 +197,7 @@ std::string EventRecorder::to_events_v1(const std::string& core_json) {
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(core_json, doc, err) || !doc.is_object()) return core_json;
-    models::JsonValue out;
-    out.type = models::JsonType::Object;
+    models::JsonValue out(models::JsonType::Object);
     out.set("kind", jstr("Event"));
     out.set("apiVersion", jstr("events.k8s.io/v1"));
     if (const auto* m = doc.get("metadata")) out.set("metadata", *m);
@@ -220,8 +215,7 @@ std::string EventRecorder::to_events_v1(const std::string& core_json) {
     const std::string event_time = doc.get_string("eventTime", first);
     if (!event_time.empty()) out.set("eventTime", jstr(event_time));
     if (count > 1) {
-        models::JsonValue series;
-        series.type = models::JsonType::Object;
+        models::JsonValue series(models::JsonType::Object);
         series.set("count", jnum(static_cast<double>(count)));
         if (!last.empty()) series.set("lastObservedTime", jstr(last));
         out.set("series", std::move(series));

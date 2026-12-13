@@ -74,7 +74,7 @@ const char* kKitchen = R"({"apiVersion":"kube32.io/v1","kind":"Device","metadata
 
 std::string node_json(const std::string& name, bool simulator, const std::string& report = "", const std::string& extra_labels = "") {
     std::string labels = R"("kubernetes.io/hostname":")" + name + "\"" + (simulator ? R"(,"kube32.io/simulator":"true")" : "") + extra_labels;
-    std::string ann = report.empty() ? "" : R"(,"annotations":{"kube32.io/i2c-devices":)" + models::JsonValue{models::JsonType::String, false, 0, report, {}, {}}.to_string() + "}";
+    std::string ann = report.empty() ? "" : R"(,"annotations":{"kube32.io/i2c-devices":)" + kube32::models::jstr(report).to_string() + "}";
     return R"({"kind":"Node","metadata":{"name":")" + name + R"(","labels":{)" + labels + "}" + ann +
            R"(},"status":{"conditions":[{"type":"Ready","status":"True"}],"daemonEndpoints":{"kubeletEndpoint":{"Port":17000}}}})";
 }
@@ -216,16 +216,16 @@ void test_device_api() {
     r = call(h, HttpMethod::Get, kDevices, "", "application/json", true);
     assert(r.status_code == 200 && r.content_type.find("as=Table") != std::string::npos);
     models::JsonValue t = parse(r.body);
-    const auto& cols = t.get("columnDefinitions")->arr_val;
+    const auto& cols = t.get("columnDefinitions")->items();
     assert(cols.size() == 10 && cols[0].get_string("name", "") == "NAME" && cols[1].get_string("name", "") == "DRIVER" &&
            cols[2].get_string("name", "") == "NODE" && cols[3].get_string("name", "") == "ADDRESS" && cols[4].get_string("name", "") == "PHASE" &&
            cols[5].get_string("name", "") == "AGE" && cols[6].get_int("priority", 0) == 1 && cols[8].get_string("name", "") == "ACTIVATION");
-    const auto& cells = t.get("rows")->arr_val[0].get("cells")->arr_val;
-    assert(cells[0].str_val == "kitchen-env" && cells[1].str_val == "bme688" && cells[2].str_val == "node-a" &&
-           cells[3].str_val == "i2c0/0x70:2/0x77" && cells[4].str_val == "Pending" && cells[8].str_val == "Always");
+    const auto& cells = t.get("rows")->items()[0].get("cells")->items();
+    assert(cells[0].string() == "kitchen-env" && cells[1].string() == "bme688" && cells[2].string() == "node-a" &&
+           cells[3].string() == "i2c0/0x70:2/0x77" && cells[4].string() == "Pending" && cells[8].string() == "Always");
     // All namespaces, a label selector, one item as a Table
     r = call(h, HttpMethod::Get, "/apis/kube32.io/v1/devices", "", "application/json", false, "labelSelector=location%3Dkitchen");
-    assert(r.status_code == 200 && parse(r.body).get("items")->arr_val.size() == 1 && parse(r.body).get_string("kind", "") == "DeviceList");
+    assert(r.status_code == 200 && parse(r.body).get("items")->items().size() == 1 && parse(r.body).get_string("kind", "") == "DeviceList");
     assert(call(h, HttpMethod::Get, kDevices + "/kitchen-env", "", "application/json", true).body.find("i2c0/0x70:2/0x77") != std::string::npos);
 
     // The controller writes status through the status subresource; spec stays
@@ -282,7 +282,7 @@ void test_device_api() {
 void run_pod(storage::Store& store, const std::string& key, const std::string& node, bool ready = true) {
     models::JsonValue p = get(store, key);
     assert(p.is_object());
-    p.get_mut("spec")->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, node, {}, {}});
+    p.get_mut("spec")->set("nodeName", kube32::models::jstr(node));
     models::JsonValue st = parse(ready ? R"({"phase":"Running","conditions":[{"type":"Ready","status":"True"}]})"
                                        : R"({"phase":"Pending","containerStatuses":[{"state":{"waiting":{"reason":"InsufficientMemory","message":"needs 9 KiB"}}}]})");
     p.set("status", st);
@@ -290,7 +290,7 @@ void run_pod(storage::Store& store, const std::string& key, const std::string& n
 }
 
 const models::JsonValue* env_var(const models::JsonValue& pod, const std::string& name) {
-    for (const auto& e : pod.get("spec")->get("containers")->arr_val[0].get("env")->arr_val) {
+    for (const auto& e : pod.get("spec")->get("containers")->items()[0].get("env")->items()) {
         if (e.get_string("name", "") == name) return &e;
     }
     return nullptr;
@@ -321,12 +321,12 @@ void test_controller_lifecycle() {
     assert(spec->get_string("restartPolicy", "") == "Always");
     // No service links: a driver calls no Service, and every Device adds one
     assert(spec->get("enableServiceLinks") && !spec->get_bool("enableServiceLinks", true));
-    const models::JsonValue& c = spec->get("containers")->arr_val[0];
+    const models::JsonValue& c = spec->get("containers")->items()[0];
     assert(c.get_string("image", "") == "wasm://embedded/driver-bme688");
-    assert(c.get("ports")->arr_val[0].get_string("name", "") == "http" && c.get("ports")->arr_val[0].get_int("containerPort", 0) == 17000);
+    assert(c.get("ports")->items()[0].get_string("name", "") == "http" && c.get("ports")->items()[0].get_int("containerPort", 0) == 17000);
     assert(c.get("resources")->get("requests")->get_string("memory", "") == "3Ki" && c.get("resources")->get("limits")->get_string("memory", "") == "3Ki");
     assert(c.get("resources")->get("requests")->get_string("hardware.kube32.io/ipc", "") == "1");
-    assert(c.get("securityContext")->get("capabilities")->get("add")->arr_val[0].str_val == "CHANNEL_IPC");
+    assert(c.get("securityContext")->get("capabilities")->get("add")->items()[0].string() == "CHANNEL_IPC");
     assert(env_var(p, "DEVICE_NAME")->get_string("value", "") == "kitchen-env" && env_var(p, "DEVICE_NAMESPACE")->get_string("value", "") == "default");
     assert(env_var(p, "DEVICE_DRIVER")->get_string("value", "") == "bme688" && env_var(p, "DEVICE_TOPIC")->get_string("value", "") == "device.kitchen-env");
     assert(env_var(p, "DEVICE_INTERVAL_MS")->get_string("value", "") == "2000" && env_var(p, "I2C_BUS")->get_string("value", "") == "0");
@@ -337,7 +337,7 @@ void test_controller_lifecycle() {
     // Its Service: port 80 to the driver's http port
     models::JsonValue svc = get(*store, "/registry/services/default/kitchen-env");
     assert(svc.get("spec")->get("selector")->get_string("kube32.io/device", "") == "kitchen-env");
-    const models::JsonValue& sp = svc.get("spec")->get("ports")->arr_val[0];
+    const models::JsonValue& sp = svc.get("spec")->get("ports")->items()[0];
     assert(sp.get_int("port", 0) == 80 && sp.get_string("targetPort", "") == "http" && models::has_owner(svc, "Device"));
     models::JsonValue dev = get(*store, "/registry/devices/default/kitchen-env");
     assert(dev.get("status")->get_string("phase", "") == "Pending" && dev.get("status")->get_string("podName", "") == "kitchen-env-driver");
@@ -490,13 +490,13 @@ void test_placement() {
     // A board before a kube32-sim node; a kube32-sim node when no board matches
     models::JsonValue p = get(*store, "/registry/pods/default/btn-driver");
     assert(p.get("spec")->get("nodeSelector")->get_string("kubernetes.io/hostname", "") == "board");
-    assert(p.get("spec")->get("containers")->arr_val[0].get("resources")->get("requests")->get_string("esp32.io/gpio-input-10", "") == "1");
+    assert(p.get("spec")->get("containers")->items()[0].get("resources")->get("requests")->get_string("esp32.io/gpio-input-10", "") == "1");
     assert(env_var(p, "PIN_PIN")->get_string("value", "") == "10" && env_var(p, "CONFIG_PULL")->get_string("value", "") == "up");
     assert(!p.get("metadata")->get("annotations")->get("kube32.io/i2c-device"));
     assert(get(*store, "/registry/devices/default/btn").get("status")->get_string("nodeName", "") == "board");
     p = get(*store, "/registry/pods/default/lab-temp-driver");
     assert(p.get("spec")->get("nodeSelector")->get_string("kubernetes.io/hostname", "") == "sim-only");
-    assert(p.get("spec")->get("containers")->arr_val[0].get("resources")->get("requests")->get_string("hardware.kube32.io/chip-temp", "") == "1");
+    assert(p.get("spec")->get("containers")->items()[0].get("resources")->get("requests")->get_string("hardware.kube32.io/chip-temp", "") == "1");
     assert(p.get("metadata")->get("annotations")->get_string("kube32.io/tick-interval", "") == "10000ms");
     models::JsonValue d = get(*store, "/registry/devices/default/nowhere");
     assert(d.get("status")->get_string("phase", "") == "Pending" && d.get("status")->get_string("message", "") == "no Ready node matches spec.nodeSelector");

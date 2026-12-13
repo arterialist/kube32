@@ -190,15 +190,15 @@ std::string ListSelector::field_value(const models::JsonValue& obj, std::string_
         if (dot == std::string_view::npos) break;
         path = path.substr(dot + 1);
     }
-    switch (cur->type) {
-        case models::JsonType::String: return cur->str_val;
-        case models::JsonType::Boolean: return cur->bool_val ? "true" : "false";
+    switch (cur->type()) {
+        case models::JsonType::String: return cur->string();
+        case models::JsonType::Boolean: return cur->boolean() ? "true" : "false";
         case models::JsonType::Number: {
             char buf[32];
-            if (cur->num_val == static_cast<double>(static_cast<long long>(cur->num_val))) {
-                snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(cur->num_val));
+            if (cur->number() == static_cast<double>(static_cast<long long>(cur->number()))) {
+                snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(cur->number()));
             } else {
-                snprintf(buf, sizeof(buf), "%g", cur->num_val);
+                snprintf(buf, sizeof(buf), "%g", cur->number());
             }
             return buf;
         }
@@ -217,7 +217,7 @@ bool ListSelector::matches(const models::JsonValue& obj) const {
         for (const auto& r : labels_) {
             const models::JsonValue* v = (labels && labels->is_object()) ? labels->get(r.key) : nullptr;
             bool present = (v != nullptr);
-            std::string val = (present && v->is_string()) ? v->str_val : "";
+            std::string val = (present && v->is_string()) ? v->string() : "";
             auto in_set = [&]() {
                 for (const auto& s : r.values) if (s == val) return true;
                 return false;

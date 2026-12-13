@@ -17,7 +17,7 @@ bool selected(const ServiceInfo& svc, const std::string& ns, const JsonValue* la
     if (svc.ns != ns || !labels || svc.selector.empty()) return false;
     for (const auto& kv : svc.selector) {
         const auto* value = labels->get(kv.first);
-        if (!value || !value->is_string() || value->str_val != kv.second) return false;
+        if (!value || !value->is_string() || value->string() != kv.second) return false;
     }
     return true;
 }
@@ -48,15 +48,15 @@ void ServiceIndex::add_service(const std::string& json) {
     if (!spec) return;
     svc.headless = spec->get_string("clusterIP") == "None";
     if (const auto* selector = spec->get("selector")) {
-        for (const auto& kv : selector->obj_val) {
+        for (const auto& kv : selector->members()) {
             // An invalid term must never widen a selector.
             if (!kv.second.is_string()) { svc.selector.clear(); break; }
-            svc.selector.emplace_back(kv.first, kv.second.str_val);
+            svc.selector.emplace_back(kv.first, kv.second.string());
         }
     }
     const auto* ports = spec->get("ports");
     if (!ports) return;
-    for (const auto& p : ports->arr_val) {
+    for (const auto& p : ports->items()) {
         auto& port = svc.ports.emplace_back();
         port.name = p.get_string("name");
         port.protocol = p.get_string("protocol", "TCP");
@@ -65,7 +65,7 @@ void ServiceIndex::add_service(const std::string& json) {
         if (!tp || tp->is_null()) port.target_number = port.port;
         else if (tp->is_number()) port.target_number = port_number(p.get_int("targetPort"));
         else if (tp->is_string()) {
-            const auto& v = tp->str_val;
+            const auto& v = tp->string();
             const auto* end = v.data() + v.size();
             uint16_t number = 0;
             const auto r = std::from_chars(v.data(), end, number);
@@ -121,18 +121,18 @@ void ServiceIndex::add_pod(const std::string& json) {
     const auto* spec = doc.get("spec");
     if (!spec) return;
     pod->node = spec->get_string("nodeName");
-    if (const auto* host = spec->get("hostname"); host && valid_namespace_name(host->str_val)) {
-        pod->hostname = host->str_val;
+    if (const auto* host = spec->get("hostname"); host && valid_namespace_name(host->string())) {
+        pod->hostname = host->string();
         pod->subdomain = spec->get_string("subdomain");
     }
     const auto it = node_ports_.find(pod->node);
     if (it != node_ports_.end()) pod->node_port = it->second;
     const auto* containers = spec->get("containers");
     if (!containers) return;
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         const auto* ports = c.get("ports");
         if (!ports) continue;
-        for (const auto& p : ports->arr_val) {
+        for (const auto& p : ports->items()) {
             const auto name = p.get_string("name");
             const auto port = port_number(p.get_int("containerPort"));
             if (!name.empty() && port) pod->named_ports.emplace_back(name, port);

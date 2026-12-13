@@ -10,17 +10,17 @@ constexpr const char* kFields[] = {"startupProbe", "readinessProbe", "livenessPr
 // A port name must identify a TCP port on this container. A numeric port
 // does not require declaring ports, as with a Kubernetes HTTP probe.
 uint16_t resolve_port(const JsonValue& container, const JsonValue& http) {
-    auto valid = [](const JsonValue* p) { return p && valid_replica_count(*p) && p->num_val > 0 && p->num_val <= 65535; };
+    auto valid = [](const JsonValue* p) { return p && valid_replica_count(*p) && p->number() > 0 && p->number() <= 65535; };
     const auto* port = http.get("port");
     const auto* ports = container.get("ports");
-    const bool named = port && port->is_string() && !port->str_val.empty();
+    const bool named = port && port->is_string() && !port->string().empty();
     if (!named && !valid(port)) return 0;
-    if (!ports || ports->arr_val.empty()) return named ? 0 : static_cast<uint16_t>(port->num_val);
-    for (const auto& p : ports->arr_val) {
+    if (!ports || ports->items().empty()) return named ? 0 : static_cast<uint16_t>(port->number());
+    for (const auto& p : ports->items()) {
         const auto* number = p.get("containerPort");
         if (!valid(number) || p.get_string("protocol", "TCP") != "TCP") continue;
-        if (named ? p.get_string("name") == port->str_val : number->num_val == port->num_val)
-            return static_cast<uint16_t>(number->num_val);
+        if (named ? p.get_string("name") == port->string() : number->number() == port->number())
+            return static_cast<uint16_t>(number->number());
     }
     return 0;
 }
@@ -30,11 +30,11 @@ std::string parse(const JsonValue& container, const JsonValue& probe, bool readi
     if (!http || !http->is_object() || probe.get("exec") || probe.get("tcpSocket") || probe.get("grpc"))
         return "requires an httpGet handler on this Pod";
     if (probe.get("terminationGracePeriodSeconds")) return "does not support a probe-specific termination grace period";
-    if (const auto* h = http->get("host"); h && (!h->is_string() || !h->str_val.empty()))
+    if (const auto* h = http->get("host"); h && (!h->is_string() || !h->string().empty()))
         return "httpGet.host must be empty";
-    if (const auto* s = http->get("scheme"); s && (!s->is_string() || (!s->str_val.empty() && s->str_val != "HTTP")))
+    if (const auto* s = http->get("scheme"); s && (!s->is_string() || (!s->string().empty() && s->string() != "HTTP")))
         return "httpGet.scheme must be HTTP";
-    if (const auto* h = http->get("httpHeaders"); h && (!h->is_array() || !h->arr_val.empty()))
+    if (const auto* h = http->get("httpHeaders"); h && (!h->is_array() || !h->items().empty()))
         return "httpGet.httpHeaders is unsupported";
     if (http->get("protocol")) return "httpGet.protocol is unsupported";
     out.port = resolve_port(container, *http);
@@ -51,9 +51,9 @@ std::string parse(const JsonValue& container, const JsonValue& probe, bool readi
     for (const auto& [field, dest] : values) {
         const auto* v = probe.get(field);
         if (!v) continue;
-        if (!valid_replica_count(*v) || (!v->num_val && dest != &out.initial_delay))
+        if (!valid_replica_count(*v) || (!v->number() && dest != &out.initial_delay))
             return std::string(field) + (dest == &out.initial_delay ? " must be a non-negative int32" : " must be a positive int32");
-        *dest = static_cast<uint32_t>(v->num_val);
+        *dest = static_cast<uint32_t>(v->number());
     }
     if (!readiness && out.successes != 1) return "successThreshold must be 1";
     return {};
@@ -67,8 +67,8 @@ std::string parse_probes(const JsonValue& spec, std::shared_ptr<const ProbePlan>
     for (const auto* group : {"containers", "initContainers", "ephemeralContainers"}) {
         const auto* containers = spec.get(group);
         if (!containers) continue;
-        for (size_t i = 0; i < containers->arr_val.size(); ++i) {
-            const auto& c = containers->arr_val[i];
+        for (size_t i = 0; i < containers->items().size(); ++i) {
+            const auto& c = containers->items()[i];
             for (size_t j = 0; j < std::size(kFields); ++j) {
                 const auto* v = c.get(kFields[j]);
                 if (!v) continue;

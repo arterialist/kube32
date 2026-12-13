@@ -75,7 +75,7 @@ void test_memory_defaults() {
     JsonValue original;
     std::string err;
     assert(parse_json(mixed, original, err));
-    const auto& container = original.get("spec")->get("containers")->arr_val[0];
+    const auto& container = original.get("spec")->get("containers")->items()[0];
     assert(linear_memory_budget(container_memory(container)) == 128 * 1024);
     const auto small = R"({"spec":{"containers":[{"resources":{
         "requests":{"memory":"6Ki","esp32.io/psram":"8Ki"},"limits":{"memory":"12Ki"}}}]}})";
@@ -84,7 +84,7 @@ void test_memory_defaults() {
     pod = parse_pod_manifest(small);
     assert(pod.memory_request_set && pod.memory_request_bytes == 6144 && pod.memory_limit_bytes == 12288);
     assert(parse_json(small, original, err));
-    assert(linear_memory_budget(container_memory(original.get("spec")->get("containers")->arr_val[0])) == 12288);
+    assert(linear_memory_budget(container_memory(original.get("spec")->get("containers")->items()[0])) == 12288);
     const auto node = extract_node_allocatable(R"({"status":{"allocatable":{"memory":8192,"esp.io/psram":4096}}})");
     assert(node.memory_bytes == 8192 && node.psram_bytes == 4096);
     const auto huge = R"({"spec":{"containers":[{"resources":{"requests":{"memory":"100Ei"}}}],"overhead":{"memory":"1Ki"}}})";

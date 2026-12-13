@@ -89,23 +89,23 @@ uint64_t parse_quantity(const std::string& value) {
 
 Quantity quantity(const JsonValue* value) {
     if (!value) return {};
-    if (value->is_string()) return read_text(value->str_val);
-    if (!value->is_number() || !std::isfinite(value->num_val) || value->num_val < 0) return {};
-    const double n = std::ceil(value->num_val);
+    if (value->is_string()) return read_text(value->string());
+    if (!value->is_number() || !std::isfinite(value->number()) || value->number() < 0) return {};
+    const double n = std::ceil(value->number());
     if (n >= static_cast<double>(UINT64_MAX)) return {UINT64_MAX, true};
-    return {static_cast<uint64_t>(n), true, n != value->num_val};
+    return {static_cast<uint64_t>(n), true, n != value->number()};
 }
 
 Quantity milli_quantity(const JsonValue* value) {
     if (!value) return {};
-    if (value->is_string()) return read_text(value->str_val, 3);
-    if (!value->is_number() || !std::isfinite(value->num_val) || value->num_val < 0) return {};
+    if (value->is_string()) return read_text(value->string(), 3);
+    if (!value->is_number() || !std::isfinite(value->number()) || value->number() < 0) return {};
     // JSON numbers arrive as doubles. Test the nearest millivalue by
     // round trip so e.g. 0.1 doesn't become 0.10000000000000001.
-    const auto n = value->num_val * 1000;
+    const auto n = value->number() * 1000;
     if (n >= static_cast<double>(UINT64_MAX)) return {UINT64_MAX, true};
     const auto m = std::round(n);
-    if (m / 1000 == value->num_val) return {static_cast<uint64_t>(m), true};
+    if (m / 1000 == value->number()) return {static_cast<uint64_t>(m), true};
     return {static_cast<uint64_t>(std::ceil(n)), true, true};
 }
 
@@ -180,9 +180,9 @@ std::string validate_pod_resources(const JsonValue& spec) {
     const auto* containers = spec.get("containers");
     if (!containers) return {};
     uint64_t budget = 0;
-    for (size_t i = 0; i < containers->arr_val.size(); ++i) {
+    for (size_t i = 0; i < containers->items().size(); ++i) {
         std::string error;
-        const auto& c = containers->arr_val[i];
+        const auto& c = containers->items()[i];
         const auto mem = container_memory(c, &error);
         if (error.empty()) container_cpu(c, &error);
         if (const auto* res = c.get("resources"); res && error.empty()) error = validate_peripherals(*res);

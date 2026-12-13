@@ -21,7 +21,7 @@ std::string parse_volume(const JsonValue& spec, PodVolume& out, std::string_view
     const auto* volumes = spec.get("volumes");
     if (volumes && !volumes->is_null()) {
         if (!volumes->is_array()) return "volumes must be an array";
-        for (const auto& v : volumes->arr_val) {
+        for (const auto& v : volumes->items()) {
             if (!claim_template.empty() && v.get_string("name") == claim_template)
                 return "volumes[].name conflicts with a claim template";
             const auto* card = v.get("kube32.io/sd");
@@ -39,25 +39,25 @@ std::string parse_volume(const JsonValue& spec, PodVolume& out, std::string_view
             out.requires_card = out.card;
             const auto* read_only = source->get("readOnly");
             if (read_only && !read_only->is_bool()) return "volumes[].readOnly must be a boolean";
-            out.read_only = read_only && read_only->bool_val;
+            out.read_only = read_only && read_only->boolean();
         }
     }
     const auto* containers = spec.get("containers");
     if (!containers) return {};
-    for (const auto& container : containers->arr_val) {
+    for (const auto& container : containers->items()) {
         const auto* grants = grant_list(container);
         const auto* sd = grants ? grants->get("hardware.kube32.io/sd") : nullptr;
-        if (sd && (sd->is_string() ? sd->str_val != "0" : sd->is_number() && sd->num_val == 1))
+        if (sd && (sd->is_string() ? sd->string() != "0" : sd->is_number() && sd->number() == 1))
             out.requires_card = true;
         const auto* sc = container.get("securityContext");
         const auto* caps = sc ? sc->get("capabilities") : nullptr;
         const auto* add = caps ? caps->get("add") : nullptr;
-        if (add) for (const auto& cap : add->arr_val)
-            if (cap.str_val == "SD" || cap.str_val == "SD_CARD") out.requires_card = true;
+        if (add) for (const auto& cap : add->items())
+            if (cap.string() == "SD" || cap.string() == "SD_CARD") out.requires_card = true;
         const auto* mounts = container.get("volumeMounts");
         if (!mounts || mounts->is_null()) continue;
         if (!mounts->is_array()) return "containers[].volumeMounts must be an array";
-        for (const auto& m : mounts->arr_val) {
+        for (const auto& m : mounts->items()) {
             if (out.claim.empty() || m.get_string("name") != out.name)
                 return "containers[].volumeMounts[].name must match a declared filesystem volume";
             if (!out.mount_path.empty()) return "the Wasm filesystem supports a single volume mount";
@@ -70,15 +70,15 @@ std::string parse_volume(const JsonValue& spec, PodVolume& out, std::string_view
                 return "containers[].volumeMounts cannot use recursiveReadOnly or bind mount options";
             const auto* read_only = m.get("readOnly");
             if (read_only && !read_only->is_bool()) return "containers[].volumeMounts[].readOnly must be a boolean";
-            out.read_only = out.read_only || (read_only && read_only->bool_val);
+            out.read_only = out.read_only || (read_only && read_only->boolean());
         }
     }
     return {};
 }
 
 namespace {
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
-JsonValue object() { JsonValue v; v.type = JsonType::Object; return v; }
+JsonValue text(std::string_view s) { return jstr(s); }
+JsonValue object() { return JsonValue(JsonType::Object); }
 } // namespace
 
 std::string volume_annotation(const JsonValue& doc, const char* key) {
@@ -110,7 +110,7 @@ void set_volume_annotation(JsonValue& doc, const char* key, const std::string& v
 std::string ClaimSpec::parse(const JsonValue& claim) {
     const auto* spec = claim.get("spec");
     if (!spec || !spec->is_object()) return "spec is required";
-    for (const auto& entry : spec->obj_val) {
+    for (const auto& entry : spec->members()) {
         if (entry.first != "accessModes" && entry.first != "resources" && entry.first != "storageClassName" &&
             entry.first != "volumeMode" && entry.first != "volumeName")
             return "spec." + entry.first + " is unsupported for local volumes";
@@ -122,13 +122,13 @@ std::string ClaimSpec::parse(const JsonValue& claim) {
         return "spec.storageClassName must be kube32-local or kube32-sd";
     card = cls == "kube32-sd";
     const auto* modes = spec->get("accessModes");
-    const auto mode = modes && modes->is_array() && modes->arr_val.size() == 1 ? modes->arr_val.front().str_val : "";
+    const auto mode = modes && modes->is_array() && modes->items().size() == 1 ? modes->items().front().string() : "";
     if (mode != "ReadWriteOnce" && mode != "ReadWriteOncePod")
         return "spec.accessModes must contain exactly one of ReadWriteOnce and ReadWriteOncePod";
     single_pod = mode == "ReadWriteOncePod";
     const auto* res = spec->get("resources");
     const auto* requests = res ? res->get("requests") : nullptr;
-    if (!requests || requests->obj_val.size() != 1 || res->obj_val.size() != 1)
+    if (!requests || requests->members().size() != 1 || res->members().size() != 1)
         return "spec.resources must contain only a positive requests.storage quantity";
     const auto size = quantity(requests->get("storage"));
     if (!size.valid || !size.value || size.value > INT64_MAX)
@@ -164,12 +164,11 @@ std::string admit_claim(JsonValue& doc, const JsonValue* previous) {
         if (!has_finalizer(meta, kClaimProtection)) {
             auto* list = meta->get_mut("finalizers");
             if (!list || list->is_null()) {
-                JsonValue empty;
-                empty.type = JsonType::Array;
+                JsonValue empty(JsonType::Array);
                 meta->set("finalizers", std::move(empty));
                 list = meta->get_mut("finalizers");
             }
-            list->arr_val.push_back(text(kClaimProtection));
+            list->mutable_items().push_back(text(kClaimProtection));
         }
     }
     for (const auto* key : {kSelectedNode, kClaimMedium})

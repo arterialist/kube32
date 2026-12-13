@@ -59,7 +59,7 @@ void admission() {
         assert(c.call(HttpMethod::Patch, bindings + "/observer", bad).status_code == 422);
     }
     const auto role = c.ok(HttpMethod::Get, "/apis/rbac.authorization.k8s.io/v1/roles");
-    assert(role.get_string("kind") == "RoleList" && role.get("items")->arr_val.size() == 1);
+    assert(role.get_string("kind") == "RoleList" && role.get("items")->items().size() == 1);
     c.ok(HttpMethod::Delete, "/api/v1/namespaces/lab");
     c.drain();
     assert(!c.count(models::kRoles) && !c.count(models::kRoleBindings));

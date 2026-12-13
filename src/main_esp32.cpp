@@ -3029,7 +3029,7 @@ void cluster_task(void* pv) {
                     const auto* status = doc.get("status");
                     const auto* addrs = status ? status->get("addresses") : nullptr;
                     if (!addrs || !addrs->is_array()) continue;
-                    for (const auto& a : addrs->arr_val) {
+                    for (const auto& a : addrs->items()) {
                         if (a.get_string("type", "") == "InternalIP") kube32::ipc::ChannelManager::instance().add_seed_peer(a.get_string("address", ""), 7400);
                     }
                 }

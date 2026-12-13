@@ -35,7 +35,7 @@ std::unique_ptr<storage::Store> ram() {
 
 bool condition(const JsonValue& status, const std::string& type, const std::string& reason = "") {
     if (const auto* list = status.get("conditions"))
-        for (const auto& c : list->arr_val)
+        for (const auto& c : list->items())
             if (c.get_string("type") == type && c.get_string("status") == "True" &&
                 (reason.empty() || c.get_string("reason") == reason)) return true;
     return false;
@@ -140,7 +140,7 @@ void admission() {
     assert(c.status().get_int("succeeded", -1) == 0);
     doc = c.get();
     auto* spec = doc.get_mut("spec")->get_mut("template")->get_mut("spec");
-    std::reverse(spec->obj_val.begin(), spec->obj_val.end());
+    std::reverse(spec->mutable_members().begin(), spec->mutable_members().end());
     assert(c.call(HttpMethod::Put, job, doc.to_string()).status_code == 200);
 }
 
@@ -256,7 +256,7 @@ void external_cleanup() {
     c.tick(3);
     auto terminal = c.pods("Succeeded");
     assert(terminal.size() == 1 && !models::job_tracking(*terminal[0].get("metadata")));
-    assert(terminal[0].get("metadata")->get("finalizers")->arr_val.at(0).str_val == "lab.example/archive");
+    assert(terminal[0].get("metadata")->get("finalizers")->items().at(0).string() == "lab.example/archive");
     assert(models::deleting(c.get().get("metadata")) && c.status().get_int("succeeded") == 1);
     assert(c.call(HttpMethod::Patch, job, release).status_code == 200);
     c.tick(4);
@@ -309,7 +309,7 @@ void result_tracking() {
         recovered.reconcile_at(1, 0);
         recovered.reconcile_at(2, 0);
         assert(r.status().get_int("succeeded") == 1 && r.status().get_int("active") == 1);
-        assert(r.status().get("uncountedTerminatedPods")->obj_val.empty());
+        assert(r.status().get("uncountedTerminatedPods")->members().empty());
         assert(r.pods("Pending").size() == 1);
         r.phase(r.pods("Pending").front(), "Succeeded");
         recovered.reconcile_at(3, 0);
@@ -333,7 +333,7 @@ void result_burst() {
     controller::WorkloadController recovered(*c.store);
     for (int i = 0; i < 5; ++i) recovered.reconcile_at(i, 0);
     assert(condition(c.status(), "Complete") && c.status().get_int("succeeded") == 33);
-    assert(c.status().get("uncountedTerminatedPods")->obj_val.empty());
+    assert(c.status().get("uncountedTerminatedPods")->members().empty());
     for (const auto& p : c.pods()) assert(!models::job_tracking(*p.get("metadata")));
 }
 

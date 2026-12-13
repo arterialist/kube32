@@ -630,12 +630,12 @@ size_t set_pod_overhead(models::JsonValue& pod, size_t remote_embedded_bytes) {
     const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
     auto annotation = [&](const char* key) {
         const models::JsonValue* v = ann && ann->is_object() ? ann->get(key) : nullptr;
-        return v && v->is_string() ? v->str_val : std::string();
+        return v && v->is_string() ? v->string() : std::string();
     };
     const models::JsonValue* containers = spec->get("containers");
     if (!containers || !containers->is_array()) return 0;
     size_t overhead = 0;
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         const auto mem = models::linear_memory_budget(models::container_memory(c));
         uint32_t stack = mem <= 64 * 1024 ? 4 * 1024 : 16 * 1024;
         bool stack_set = false;
@@ -659,7 +659,7 @@ size_t set_pod_overhead(models::JsonValue& pod, size_t remote_embedded_bytes) {
             const std::string size = annotation("kube32.io/wasm-size");
             if (size.empty()) continue;
             module_len = static_cast<size_t>(models::parse_quantity(size));
-        } else if (remote_embedded_bytes && &c == &containers->arr_val.front()) {
+        } else if (remote_embedded_bytes && &c == &containers->items().front()) {
             module_len = remote_embedded_bytes;
         } else if (const EmbeddedImage* img = ImageRegistry::instance().resolve(image, nullptr)) {
             module = img->data;
@@ -681,11 +681,9 @@ size_t set_pod_overhead(models::JsonValue& pod, size_t remote_embedded_bytes) {
     }
     // Rounded up to whole KiB, as a quantity a client reads back unchanged
     const size_t kib = (overhead + 1023) / 1024;
-    models::JsonValue o;
-    o.type = models::JsonType::Object;
-    models::JsonValue q;
-    q.type = models::JsonType::String;
-    q.str_val = std::to_string(kib) + "Ki";
+    models::JsonValue o(models::JsonType::Object);
+    models::JsonValue q(models::JsonType::String);
+    q.mutable_string() = std::to_string(kib) + "Ki";
     o.set("memory", std::move(q));
     spec->set("overhead", std::move(o));
     return kib * 1024;

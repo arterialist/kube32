@@ -40,9 +40,7 @@ std::string amount(uint64_t value, Metric metric) {
     return bytes(metric) ? models::byte_quantity(value) : std::to_string(value);
 }
 
-JsonValue text(const std::string& s) {
-    return {JsonType::String, false, 0, s, {}, {}};
-}
+JsonValue text(std::string_view s) { return models::jstr(s); }
 
 const NamespacedResource* lookup(std::string_view resource) {
     for (const auto& c : kNamespacedResources) if (c.resource == resource) return &c;
@@ -97,14 +95,14 @@ bool describe(std::string_view name, Rule& rule) {
 Status parse_rules(const JsonValue& quota, std::vector<Rule>& rules) {
     const auto* spec = quota.get("spec");
     const auto* hard = spec ? spec->get("hard") : nullptr;
-    if (!hard || !hard->is_object() || hard->obj_val.empty())
+    if (!hard || !hard->is_object() || hard->members().empty())
         return Status::InvalidArgument("spec.hard must contain at least one resource");
-    for (const auto& [name, field] : spec->obj_val) {
+    for (const auto& [name, field] : spec->members()) {
         if (name == "hard" || field.is_null()) continue;
-        if (name == "scopes" && field.is_array() && field.arr_val.empty()) continue;
+        if (name == "scopes" && field.is_array() && field.items().empty()) continue;
         return Status::InvalidArgument(str_cat({"unsupported ResourceQuota field spec.", name}));
     }
-    for (const auto& [name, value] : hard->obj_val) {
+    for (const auto& [name, value] : hard->members()) {
         Rule r;
         if (!describe(name, r)) return Status::InvalidArgument(str_cat({"unsupported quota resource ", name}));
         auto q = cpu(r.metric) ? models::milli_quantity(&value) : models::quantity(&value);
@@ -150,7 +148,7 @@ struct Charge {
         const auto* spec = doc.get("spec");
         const auto* containers = spec ? spec->get("containers") : nullptr;
         if (!containers || !containers->is_array()) return false;
-        for (const auto& ctn : containers->arr_val) {
+        for (const auto& ctn : containers->items()) {
             const auto mem = models::container_memory(ctn);
             const auto cores = models::container_cpu(ctn);
             const auto* res = ctn.get("resources");
@@ -275,8 +273,7 @@ Status project(Store& store, JsonValue& quota, bool creating, bool& changed) {
         status = measure(store, c, ns, need_spec, rules);
         if (!status.ok()) return status;
     }
-    JsonValue desired, hard, used;
-    desired.type = hard.type = used.type = JsonType::Object;
+    JsonValue desired(JsonType::Object), hard(JsonType::Object), used(JsonType::Object);
     for (const auto& r : rules) {
         const auto metric = r.metric;
         const auto n = r.used + (creating && r.collection == lookup("resourcequotas") ? 1u : 0u);

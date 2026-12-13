@@ -302,13 +302,15 @@ static void test_json_patch_failures_leave_the_document() {
 
 static void test_borrowed_keys_and_values() {
     using kube32::models::JsonType;
+    static_assert(sizeof(JsonValue) <= sizeof(std::string) + 2 * sizeof(void*),
+                  "a JSON field should only pay for one payload and its tag");
     JsonValue doc;
     const std::string key(64, 'k');
     std::string fallback, found;
     {
         std::string input = key + "owned-suffix";
         const auto part = std::string_view(input).substr(0, key.size());
-        doc.set(part, {JsonType::String, false, 0, part, {}, {}});
+        doc.set(part, kube32::models::jstr(part));
         fallback = doc.get_string("missing", part);
         found = doc.get_string(part);
         input.assign(input.size(), 'x');
@@ -317,15 +319,25 @@ static void test_borrowed_keys_and_values() {
     doc.set(key, parse(R"("literal")"));
     // The new key aliases the document. Inserting it may move the string
     // that supplied the view, including small inline strings.
-    doc.set(doc.get(key)->str_val, parse(R"({"list":[2]})"));
+    doc.set(doc.get(key)->string(), parse(R"({"list":[2]})"));
     JsonValue copy = doc;
-    assert(doc.remove(doc.get(key)->str_val));
+    assert(doc.remove(doc.get(key)->string()));
     assert(!doc.get("literal") && copy.get("literal"));
     assert(copy.get_string("missing").empty());
     auto moved = std::move(copy);
     assert(moved.get_string(key) == "literal");
-    assert(moved.get("literal")->get("list")->arr_val.front().num_val == 2);
+    assert(moved.get("literal")->get("list")->items().front().number() == 2);
     assert(found == key);
+
+    JsonValue scalar = kube32::models::jstr(key);
+    assert(scalar.items().empty() && scalar.members().empty());
+    scalar.set(scalar.string(), parse("7"));
+    assert(scalar.get_int(key) == 7 && scalar.string().empty());
+    scalar.reset(JsonType::Array);
+    scalar.mutable_items().push_back(std::move(doc));
+    assert(scalar.items().front().get_string(key) == "literal");
+    scalar.reset(JsonType::Null);
+    assert(scalar.is_null() && scalar.items().empty());
 }
 
 int main() {

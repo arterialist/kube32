@@ -355,7 +355,7 @@ static std::string autoscaler_targets(const models::JsonValue* spec, const model
     std::string out;
     const auto* metrics = spec ? spec->get("metrics") : nullptr;
     const auto* current = status ? status->get("currentMetrics") : nullptr;
-    if (metrics) for (const auto& metric : metrics->arr_val) {
+    if (metrics) for (const auto& metric : metrics->items()) {
         const auto* resource = metric.get("resource");
         const auto* target = resource ? resource->get("target") : nullptr;
         if (!target) continue;
@@ -364,11 +364,11 @@ static std::string autoscaler_targets(const models::JsonValue* spec, const model
         auto format = [pct](const models::JsonValue* obj) -> std::string {
             const auto* v = obj ? obj->get(pct ? "averageUtilization" : "averageValue") : nullptr;
             if (!v || v->is_null()) return "<unknown>";
-            if (v->is_string()) return v->str_val;
+            if (v->is_string()) return v->string();
             return v->to_string() + (pct ? "%" : "");
         };
         const models::JsonValue* observed = nullptr;
-        if (current) for (const auto& item : current->arr_val) {
+        if (current) for (const auto& item : current->items()) {
             const auto* r = item.get("resource");
             if (r && r->get_string("name") == name) observed = r->get("current");
         }
@@ -391,14 +391,14 @@ static void workload_cells(std::vector<std::string>& cells, std::string_view kin
         const auto* active = st ? st->get("active") : nullptr;
         const auto last = st ? st->get_string("lastScheduleTime") : "";
         cells = {name, spec ? spec->get_string("schedule") : "", spec ? spec->get_string("timeZone", "Etc/UTC") : "",
-                 spec && spec->get_bool("suspend") ? "True" : "False", std::to_string(active ? active->arr_val.size() : 0),
+                 spec && spec->get_bool("suspend") ? "True" : "False", std::to_string(active ? active->items().size() : 0),
                  last.empty() ? "<none>" : TableSerializer::format_age(models::age_seconds_since(last)), age};
     } else if (kind == "Job") {
         std::string phase = spec && spec->get_bool("suspend") ? "Suspended" : "Running";
         std::string end;
         const auto* conditions = st ? st->get("conditions") : nullptr;
         if (conditions) {
-            for (const auto& c : conditions->arr_val) {
+            for (const auto& c : conditions->items()) {
                 if (c.get_string("status") != "True") continue;
                 const auto type = c.get_string("type");
                 if (type == "Complete" || type == "Failed") {
@@ -429,9 +429,9 @@ static void workload_cells(std::vector<std::string>& cells, std::string_view kin
     } else {
         std::string nodes;
         if (const auto* selector = pod ? pod->get("nodeSelector") : nullptr) {
-            for (const auto& item : selector->obj_val) {
+            for (const auto& item : selector->members()) {
                 if (!nodes.empty()) nodes += ",";
-                nodes += item.first + "=" + item.second.str_val;
+                nodes += item.first + "=" + item.second.string();
             }
         }
         cells = {name, count("desiredNumberScheduled"), count("currentNumberScheduled"), count("numberReady"),
@@ -439,7 +439,7 @@ static void workload_cells(std::vector<std::string>& cells, std::string_view kin
     }
     std::string containers, images;
     if (const auto* all = pod ? pod->get("containers") : nullptr) {
-        for (const auto& c : all->arr_val) {
+        for (const auto& c : all->items()) {
             if (!containers.empty()) containers += ",";
             if (!images.empty()) images += ",";
             containers += c.get_string("name");
@@ -503,7 +503,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             cells = {name, "", "", age};
             if (hard && used) {
                 std::vector<std::string_view> resources;
-                for (const auto& entry : hard->obj_val) resources.push_back(entry.first);
+                for (const auto& entry : hard->members()) resources.push_back(entry.first);
                 std::sort(resources.begin(), resources.end());
                 for (const auto& resource : resources) {
                     auto& column = cells[resource.rfind("limits.", 0) == 0 ? 2 : 1];
@@ -525,7 +525,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             if (spec) {
                 const models::JsonValue* pl = spec->get("ports");
                 if (pl && pl->is_array()) {
-                    for (const auto& p : pl->arr_val) {
+                    for (const auto& p : pl->items()) {
                         if (!ports.empty()) ports += ",";
                         ports += std::to_string(p.get_int("port", 0));
                         int64_t np = p.get_int("nodePort", 0);
@@ -535,9 +535,9 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
                 }
                 const models::JsonValue* sel = spec->get("selector");
                 if (sel && sel->is_object()) {
-                    for (const auto& kv : sel->obj_val) {
+                    for (const auto& kv : sel->members()) {
                         if (!selector.empty()) selector += ",";
-                        selector += kv.first + "=" + (kv.second.is_string() ? kv.second.str_val : "");
+                        selector += kv.first + "=" + (kv.second.is_string() ? kv.second.string() : "");
                     }
                 }
             }
@@ -560,7 +560,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             const auto* role = doc.get("roleRef");
             std::string accounts;
             if (const auto* subjects = doc.get("subjects")) {
-                for (const auto& s : subjects->arr_val) {
+                for (const auto& s : subjects->items()) {
                     if (!accounts.empty()) accounts += ", ";
                     const auto subject_ns = s.get_string("namespace");
                     accounts += (subject_ns.empty() ? ns : subject_ns) + "/" + s.get_string("name");
@@ -570,11 +570,11 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         } else if (kind == "ConfigMap" || kind == "Secret") {
             size_t n = 0;
             const models::JsonValue* data = doc.get("data");
-            if (data && data->is_object()) n += data->obj_val.size();
+            if (data && data->is_object()) n += data->members().size();
             const models::JsonValue* bdata = doc.get("binaryData");
-            if (bdata && bdata->is_object()) n += bdata->obj_val.size();
+            if (bdata && bdata->is_object()) n += bdata->members().size();
             const models::JsonValue* sdata = doc.get("stringData");
-            if (sdata && sdata->is_object()) n += sdata->obj_val.size();
+            if (sdata && sdata->is_object()) n += sdata->members().size();
             if (kind == "Secret") cells = {name, doc.get_string("type", "Opaque"), std::to_string(n), age};
             else cells = {name, std::to_string(n), age};
         } else if (kind == "Lease") {
@@ -590,7 +590,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             if (spec) {
                 const models::JsonValue* rules = spec->get("rules");
                 if (rules && rules->is_array()) {
-                    for (const auto& r : rules->arr_val) {
+                    for (const auto& r : rules->items()) {
                         std::string h = r.get_string("host", "");
                         if (h.empty()) h = "*";
                         if (!hosts.empty()) hosts += ",";
@@ -598,14 +598,14 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
                     }
                 }
                 const models::JsonValue* t = spec->get("tls");
-                tls = t && t->is_array() && !t->arr_val.empty();
+                tls = t && t->is_array() && !t->items().empty();
             }
             std::string address;
             if (const models::JsonValue* st = doc.get("status")) {
                 const models::JsonValue* lb = st->get("loadBalancer");
                 const models::JsonValue* list = lb ? lb->get("ingress") : nullptr;
                 if (list && list->is_array()) {
-                    for (const auto& a : list->arr_val) {
+                    for (const auto& a : list->items()) {
                         std::string v = a.get_string("ip", a.get_string("hostname", ""));
                         if (v.empty()) continue;
                         if (!address.empty()) address += ",";
@@ -620,7 +620,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         } else if (kind == "ControllerRevision") {
             std::string controller = "<none>";
             if (const auto* refs = meta ? meta->get("ownerReferences") : nullptr) {
-                for (const auto& ref : refs->arr_val) {
+                for (const auto& ref : refs->items()) {
                     if (!ref.get_bool("controller")) continue;
                     controller = ref.get_string("kind") + "/" + ref.get_string("name");
                     break;
@@ -643,7 +643,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             auto target = [&](const char* field) {
                 const auto* v = spec ? spec->get(field) : nullptr;
                 if (!v || v->is_null()) return std::string("N/A");
-                return v->is_string() ? v->str_val : v->to_string();
+                return v->is_string() ? v->string() : v->to_string();
             };
             cells = {name, target("minAvailable"), target("maxUnavailable"),
                      std::to_string(st ? st->get_int("disruptionsAllowed") : 0), age};
@@ -700,13 +700,13 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
             std::string ports;
             if (kind == "Endpoints") {
                 if (const models::JsonValue* subsets = doc.get("subsets"); subsets && subsets->is_array()) {
-                    for (const auto& sub : subsets->arr_val) {
+                    for (const auto& sub : subsets->items()) {
                         const models::JsonValue* addrs = sub.get("addresses");
                         const models::JsonValue* pl = sub.get("ports");
                         if (!addrs || !addrs->is_array()) continue;
-                        for (const auto& a : addrs->arr_val) {
-                            if (pl && pl->is_array() && !pl->arr_val.empty()) {
-                                for (const auto& p : pl->arr_val) eps.push_back(a.get_string("ip", "") + ":" + std::to_string(p.get_int("port", 0)));
+                        for (const auto& a : addrs->items()) {
+                            if (pl && pl->is_array() && !pl->items().empty()) {
+                                for (const auto& p : pl->items()) eps.push_back(a.get_string("ip", "") + ":" + std::to_string(p.get_int("port", 0)));
                             } else {
                                 eps.push_back(a.get_string("ip", ""));
                             }
@@ -715,15 +715,15 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
                 }
             } else {
                 if (const models::JsonValue* pl = doc.get("ports"); pl && pl->is_array()) {
-                    for (const auto& p : pl->arr_val) {
+                    for (const auto& p : pl->items()) {
                         if (!ports.empty()) ports += ",";
                         ports += std::to_string(p.get_int("port", 0));
                     }
                 }
                 if (const models::JsonValue* el = doc.get("endpoints"); el && el->is_array()) {
-                    for (const auto& e : el->arr_val) {
+                    for (const auto& e : el->items()) {
                         const models::JsonValue* addrs = e.get("addresses");
-                        if (addrs && addrs->is_array()) for (const auto& a : addrs->arr_val) if (a.is_string()) eps.push_back(a.str_val);
+                        if (addrs && addrs->is_array()) for (const auto& a : addrs->items()) if (a.is_string()) eps.push_back(a.string());
                     }
                 }
             }
@@ -738,7 +738,7 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
         }
 
         if (!write_cells(writer, first_row, cells, name, ns)) return false;
-        if (const auto* labels = meta ? meta->get("labels") : nullptr; labels && labels->is_object() && !labels->obj_val.empty()) {
+        if (const auto* labels = meta ? meta->get("labels") : nullptr; labels && labels->is_object() && !labels->members().empty()) {
             if (!writer.write(",\"labels\":") || !writer.write(labels->to_string())) return false;
         }
         if (!writer.write("}}}")) return false;

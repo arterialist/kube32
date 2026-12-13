@@ -33,10 +33,10 @@ EmbeddedReference::EmbeddedReference(std::string_view image) {
 EmbeddedReference required_image(const JsonValue& pod) {
     const auto* spec = pod.get("spec");
     const auto* containers = spec ? spec->get("containers") : nullptr;
-    if (!containers || containers->arr_val.empty()) return {};
-    const auto* ref = containers->arr_val.front().get("image");
+    if (!containers || containers->items().empty()) return {};
+    const auto* ref = containers->items().front().get("image");
     if (!ref) return {};
-    EmbeddedReference image(ref->str_val);
+    EmbeddedReference image(ref->string());
     if (image.required() && image.valid && !image.pinned()) {
         const auto* meta = pod.get("metadata");
         const auto* a = meta ? meta->get("annotations") : nullptr;
@@ -56,11 +56,11 @@ ImageMatch match_image(const EmbeddedReference& image, const JsonValue& node, si
     // Older kubelets looked up by name and discarded a digest. They may
     // still run unpinned references, but cannot honor pinned ones.
     if (!images || !images->is_array()) return image.pinned() ? ImageMatch::Missing : ImageMatch::Unknown;
-    for (const auto& entry : images->arr_val) {
+    for (const auto& entry : images->items()) {
         const auto* names = entry.get("names");
         if (!names) continue;
-        for (const auto& n : names->arr_val) {
-            EmbeddedReference found(n.str_val);
+        for (const auto& n : names->items()) {
+            EmbeddedReference found(n.string());
             if (!found.valid || found.name != image.name || (image.pinned() && image.digest != found.digest)) continue;
             const auto size = entry.get_int("sizeBytes");
             // Bound arithmetic in the 32-bit board memory estimator.
@@ -78,12 +78,12 @@ uint64_t hash_images(uint64_t seed, const JsonValue* status) {
     const auto* images = status ? status->get("images") : nullptr;
     if (!images || !images->is_array()) return seed;
     auto mix = [&seed](uint64_t value) { seed = (seed ^ value) * 1099511628211ULL; };
-    mix(images->arr_val.size());
-    for (const auto& entry : images->arr_val) {
+    mix(images->items().size());
+    for (const auto& entry : images->items()) {
         mix(static_cast<uint64_t>(entry.get_int("sizeBytes")));
         if (const auto* names = entry.get("names")) {
-            for (const auto& name : names->arr_val) {
-                for (unsigned char c : name.str_val) mix(c);
+            for (const auto& name : names->items()) {
+                for (unsigned char c : name.string()) mix(c);
                 mix(0xff);
             }
         }

@@ -25,11 +25,11 @@ constexpr const char* kHostnameLabel = "kubernetes.io/hostname";
 constexpr const char* kSpecAnnotation = "kube32.io/device-spec";
 constexpr const char* kPodSuffix = "-driver";
 
-models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
-models::JsonValue jnum(double v) { return models::JsonValue{models::JsonType::Number, false, v, "", {}, {}}; }
-models::JsonValue jbool(bool v) { return models::JsonValue{models::JsonType::Boolean, v, 0, "", {}, {}}; }
-models::JsonValue jobj() { models::JsonValue o; o.type = models::JsonType::Object; return o; }
-models::JsonValue jarr() { models::JsonValue a; a.type = models::JsonType::Array; return a; }
+using models::jstr;
+using models::jnum;
+using models::jbool;
+models::JsonValue jobj() { return models::JsonValue(models::JsonType::Object); }
+models::JsonValue jarr() { return models::JsonValue(models::JsonType::Array); }
 
 // Members set out of line: a call at each site instead of a JsonValue
 // built and torn down there
@@ -67,7 +67,7 @@ models::JsonValue owner_refs(const std::string& name, const std::string& uid) {
     ref.set("controller", jbool(true));
     ref.set("blockOwnerDeletion", jbool(true));
     models::JsonValue refs = jarr();
-    refs.arr_val.push_back(std::move(ref));
+    refs.mutable_items().push_back(std::move(ref));
     return refs;
 }
 
@@ -75,7 +75,7 @@ std::string device_owner(const models::JsonValue& obj) {
     const models::JsonValue* meta = obj.get("metadata");
     const models::JsonValue* refs = meta ? meta->get("ownerReferences") : nullptr;
     if (!refs || !refs->is_array()) return std::string();
-    for (const auto& r : refs->arr_val) {
+    for (const auto& r : refs->items()) {
         if (r.get_string("kind", "") == "Device" && r.get_string("apiVersion", "").rfind("kube32.io/", 0) == 0) return r.get_string("uid", "");
     }
     return std::string();
@@ -87,7 +87,7 @@ std::string pod_message(const models::JsonValue& pod) {
     const models::JsonValue* st = pod.get("status");
     if (!st) return std::string();
     if (const models::JsonValue* css = st->get("containerStatuses"); css && css->is_array()) {
-        for (const auto& cs : css->arr_val) {
+        for (const auto& cs : css->items()) {
             const models::JsonValue* state = cs.get("state");
             for (const char* k : {"waiting", "terminated"}) {
                 const models::JsonValue* w = state ? state->get(k) : nullptr;
@@ -98,7 +98,7 @@ std::string pod_message(const models::JsonValue& pod) {
         }
     }
     if (const models::JsonValue* conds = st->get("conditions"); conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
+        for (const auto& c : conds->items()) {
             if (c.get_string("type", "") == "PodScheduled" && c.get_string("status", "") == "False") {
                 return c.get_string("reason", "") + ": " + c.get_string("message", "");
             }
@@ -113,7 +113,7 @@ bool pod_ready(const models::JsonValue& pod) {
     if (!st || st->get_string("phase", "") != "Running") return false;
     const models::JsonValue* conds = st->get("conditions");
     if (conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
+        for (const auto& c : conds->items()) {
             if (c.get_string("type", "") == "Ready") return c.get_string("status", "") == "True";
         }
     }
@@ -188,7 +188,7 @@ DeviceController::DeviceController(storage::Store& store, scheduler::Scheduler* 
         std::string ready;
         if (const models::JsonValue* st = node.get("status")) {
             if (const models::JsonValue* conds = st->get("conditions"); conds && conds->is_array()) {
-                for (const auto& c : conds->arr_val) {
+                for (const auto& c : conds->items()) {
                     if (c.get_string("type", "") == "Ready") ready = c.get_string("status", "");
                 }
             }
@@ -247,19 +247,19 @@ std::vector<DeviceController::NodeView> DeviceController::load_nodes() {
         n.name = meta ? meta->get_string("name", "") : "";
         if (n.name.empty()) return true;
         if (const models::JsonValue* labels = meta->get("labels"); labels && labels->is_object()) {
-            for (const auto& kv : labels->obj_val) {
-                if (kv.second.is_string()) n.labels[kv.first] = kv.second.str_val;
+            for (const auto& kv : labels->members()) {
+                if (kv.second.is_string()) n.labels[kv.first] = kv.second.string();
             }
         }
         n.simulator = n.labels.count(models::kLabelSimulator) && n.labels[models::kLabelSimulator] == "true";
         if (const models::JsonValue* a = meta->get("annotations"); a && a->is_object()) {
             if (const models::JsonValue* report = a->get(models::kAnnotationI2cDevices); report && report->is_string()) {
-                n.reported = models::parse_discovered_parts(report->str_val, n.parts);
+                n.reported = models::parse_discovered_parts(report->string(), n.parts);
             }
         }
         if (const models::JsonValue* st = doc.get("status")) {
             if (const models::JsonValue* conds = st->get("conditions"); conds && conds->is_array()) {
-                for (const auto& c : conds->arr_val) {
+                for (const auto& c : conds->items()) {
                     if (c.get_string("type", "") == "Ready") n.ready = c.get_string("status", "") == "True";
                 }
             }
@@ -658,7 +658,7 @@ models::JsonValue DeviceController::driver_pod(const DeviceView& d, const NodeVi
         models::JsonValue e = jobj();
         set_str(e, "name", name);
         set_str(e, "value", value);
-        env.arr_val.push_back(std::move(e));
+        env.mutable_items().push_back(std::move(e));
     };
     add_env("DEVICE_NAME", d.name);
     add_env("DEVICE_NAMESPACE", d.ns);
@@ -671,7 +671,7 @@ models::JsonValue DeviceController::driver_pod(const DeviceView& d, const NodeVi
         models::JsonValue from = jobj();
         set_val(from, "fieldRef", std::move(fr));
         set_val(e, "valueFrom", std::move(from));
-        env.arr_val.push_back(std::move(e));
+        env.mutable_items().push_back(std::move(e));
     }
     add_env("DEVICE_TOPIC", "device." + d.name);
     add_env("DEVICE_INTERVAL_MS", std::to_string(d.spec.interval_ms));
@@ -699,10 +699,10 @@ models::JsonValue DeviceController::driver_pod(const DeviceView& d, const NodeVi
     set_str(port, "name", "http");
     set_num(port, "containerPort", node ? node->pod_port : 7000);
     models::JsonValue ports = jarr();
-    ports.arr_val.push_back(std::move(port));
+    ports.mutable_items().push_back(std::move(port));
     models::JsonValue caps = jobj();
     models::JsonValue add = jarr();
-    add.arr_val.push_back(jstr("CHANNEL_IPC"));
+    add.mutable_items().push_back(jstr("CHANNEL_IPC"));
     set_val(caps, "add", std::move(add));
     models::JsonValue sc = jobj();
     set_val(sc, "capabilities", std::move(caps));
@@ -715,7 +715,7 @@ models::JsonValue DeviceController::driver_pod(const DeviceView& d, const NodeVi
     set_val(container, "resources", std::move(resources));
     set_val(container, "securityContext", std::move(sc));
     models::JsonValue containers = jarr();
-    containers.arr_val.push_back(std::move(container));
+    containers.mutable_items().push_back(std::move(container));
 
     models::JsonValue spec = jobj();
     models::JsonValue sel = jobj();
@@ -771,7 +771,7 @@ void DeviceController::ensure_service(const DeviceView& d, std::string& message)
     set_str(port, "targetPort", "http");
     set_str(port, "protocol", "TCP");
     models::JsonValue ports = jarr();
-    ports.arr_val.push_back(std::move(port));
+    ports.mutable_items().push_back(std::move(port));
     set_val(spec, "ports", std::move(ports));
     // The defaults the API server gives a Service
     set_str(spec, "type", "ClusterIP");
@@ -779,7 +779,7 @@ void DeviceController::ensure_service(const DeviceView& d, std::string& message)
     set_str(spec, "internalTrafficPolicy", "Cluster");
     set_str(spec, "ipFamilyPolicy", "SingleStack");
     models::JsonValue fam = jarr();
-    fam.arr_val.push_back(jstr("IPv4"));
+    fam.mutable_items().push_back(jstr("IPv4"));
     set_val(spec, "ipFamilies", std::move(fam));
 
     std::string existing;

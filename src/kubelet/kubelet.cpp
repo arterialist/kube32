@@ -538,7 +538,7 @@ void Kubelet::drop_stale_node_labels() {
         if (raw.empty() || !models::parse_json(raw, labels, err) || !labels.is_object()) return;
     }
     std::string patch;
-    for (const auto& kv : labels.obj_val) {
+    for (const auto& kv : labels.members()) {
         if (kv.first.rfind(config_.node_label_prefix, 0) != 0 || found_labels_.count(kv.first)) continue;
         patch += patch.empty() ? "{\"metadata\":{\"labels\":{" : ",";
         patch += "\"" + kv.first + "\":null";
@@ -738,8 +738,8 @@ static net::LabelMap labels_from(const PodListEntry& e) {
     models::JsonValue doc;
     std::string err;
     if (e.labels.empty() || !models::parse_json(e.labels, doc, err) || !doc.is_object()) return out;
-    for (const auto& kv : doc.obj_val) {
-        if (kv.second.is_string()) out.emplace_back(kv.first, kv.second.str_val);
+    for (const auto& kv : doc.members()) {
+        if (kv.second.is_string()) out.emplace_back(kv.first, kv.second.string());
     }
     return out;
 }

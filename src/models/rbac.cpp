@@ -23,16 +23,16 @@ bool valid_account(std::string_view name) {
 }
 
 bool strings(const JsonValue* items, bool allow_empty = false) {
-    if (!items || !items->is_array() || items->arr_val.empty()) return false;
-    for (const auto& item : items->arr_val)
-        if (!item.is_string() || (!allow_empty && item.str_val.empty())) return false;
+    if (!items || !items->is_array() || items->items().empty()) return false;
+    for (const auto& item : items->items())
+        if (!item.is_string() || (!allow_empty && item.string().empty())) return false;
     return true;
 }
 
 bool contains(const JsonValue* items, std::string_view value, bool wildcard = true) {
     if (!items || !items->is_array()) return false;
-    for (const auto& item : items->arr_val) {
-        if (item.is_string() && (item.str_val == value || (wildcard && item.str_val == "*"))) return true;
+    for (const auto& item : items->items()) {
+        if (item.is_string() && (item.string() == value || (wildcard && item.string() == "*"))) return true;
     }
     return false;
 }
@@ -55,11 +55,11 @@ std::string validate_access_object(const JsonValue& doc, const JsonValue* previo
     if (kind == "ServiceAccount") {
         if (!valid_account(meta->get_string("name"))) return "metadata.name must be a DNS subdomain";
         const auto* mount = doc.get("automountServiceAccountToken");
-        if (mount && !mount->is_null() && (!mount->is_bool() || mount->bool_val))
+        if (mount && !mount->is_null() && (!mount->is_bool() || mount->boolean()))
             return "automountServiceAccountToken must be false or omitted. Use TokenRequest for API credentials";
         for (auto field : {"secrets", "imagePullSecrets"}) {
             const auto* list = doc.get(field);
-            if (list && !list->is_null() && (!list->is_array() || !list->arr_val.empty()))
+            if (list && !list->is_null() && (!list->is_array() || !list->items().empty()))
                 return std::string(field) + " is not supported on ServiceAccounts";
         }
         return {};
@@ -68,14 +68,14 @@ std::string validate_access_object(const JsonValue& doc, const JsonValue* previo
         const auto* rules = doc.get("rules");
         if (!rules || rules->is_null()) return {};
         if (!rules->is_array()) return "rules must be an array";
-        for (const auto& rule : rules->arr_val) {
+        for (const auto& rule : rules->items()) {
             if (!strings(rule.get("verbs")) || !strings(rule.get("apiGroups"), true) || !strings(rule.get("resources")))
                 return "each rule requires non-empty verbs, apiGroups and resources lists";
             const auto* names = rule.get("resourceNames");
-            if (names && !names->is_null() && (!names->is_array() || (!names->arr_val.empty() && !strings(names))))
+            if (names && !names->is_null() && (!names->is_array() || (!names->items().empty() && !strings(names))))
                 return "resourceNames must be an array of names";
             if (const auto* urls = rule.get("nonResourceURLs"); urls && !urls->is_null() &&
-                (!urls->is_array() || !urls->arr_val.empty())) return "nonResourceURLs are not valid in a namespaced Role";
+                (!urls->is_array() || !urls->items().empty())) return "nonResourceURLs are not valid in a namespaced Role";
         }
         return {};
     }
@@ -90,13 +90,13 @@ std::string validate_access_object(const JsonValue& doc, const JsonValue* previo
     const auto* subjects = doc.get("subjects");
     if (!subjects || subjects->is_null()) return {};
     if (!subjects->is_array()) return "subjects must be an array";
-    for (const auto& subject : subjects->arr_val) {
+    for (const auto& subject : subjects->items()) {
         const auto* group = subject.get("apiGroup");
-        if (subject.get_string("kind") != "ServiceAccount" || (group && (!group->is_string() || !group->str_val.empty())) ||
+        if (subject.get_string("kind") != "ServiceAccount" || (group && (!group->is_string() || !group->string().empty())) ||
             !valid_account(subject.get_string("name")))
             return "each subject must reference a core ServiceAccount";
         const auto* ns = subject.get("namespace");
-        if (ns && (!ns->is_string() || (!ns->str_val.empty() && !valid_namespace_name(ns->str_val))))
+        if (ns && (!ns->is_string() || (!ns->string().empty() && !valid_namespace_name(ns->string()))))
             return "invalid ServiceAccount namespace";
     }
     return {};
@@ -108,7 +108,7 @@ bool applies_to(const JsonValue& binding, std::string_view ns, std::string_view 
     const auto* ref = binding.get("roleRef");
     if (!meta || deleting(meta) || !subjects || !ref || ref->get_string("kind") != "Role" ||
         ref->get_string("apiGroup") != kRbacGroup) return false;
-    for (const auto& s : subjects->arr_val) {
+    for (const auto& s : subjects->items()) {
         if (s.get_string("kind") != "ServiceAccount" || !s.get_string("apiGroup").empty() || s.get_string("name") != name) continue;
         auto subject_ns = s.get_string("namespace");
         if (subject_ns.empty()) subject_ns = meta->get_string("namespace");
@@ -136,12 +136,12 @@ bool rule_allows(const JsonValue& rule, const ResourceAccess& a) {
     const auto* names = rule.get("resourceNames");
     if (names && !names->is_null()) {
         if (!names->is_array()) return false;
-        if (!names->arr_val.empty() && (a.name.empty() || (a.verb == "create" && a.subresource.empty()) ||
+        if (!names->items().empty() && (a.name.empty() || (a.verb == "create" && a.subresource.empty()) ||
             a.verb == "deletecollection" || !contains(names, a.name, false))) return false;
     }
     const auto* resources = rule.get("resources");
     if (!resources) return false;
-    for (const auto& r : resources->arr_val) if (r.is_string() && matches_resource(r.str_val, a)) return true;
+    for (const auto& r : resources->items()) if (r.is_string() && matches_resource(r.string(), a)) return true;
     return false;
 }
 

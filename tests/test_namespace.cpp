@@ -33,7 +33,7 @@ void lifecycle() {
     const auto uid = created.get("metadata")->get_string("uid");
     assert(!uid.empty() && uid != "forged" && !created.get("metadata")->get("deletionTimestamp"));
     assert(created.get("status")->get_string("phase") == "Active");
-    assert(created.get("spec")->get("finalizers")->arr_val.at(0).str_val == "kubernetes");
+    assert(created.get("spec")->get("finalizers")->items().at(0).string() == "kubernetes");
     c.ok(HttpMethod::Post, config, one);
     assert(c.call(HttpMethod::Delete, lab, R"({"preconditions":{"uid":"stale"}})").status_code == 409);
     const auto before = c.store->current_version();
@@ -53,7 +53,7 @@ void lifecycle() {
     auto patched = c.ok(HttpMethod::Patch, lab,
         R"({"metadata":{"deletionTimestamp":null,"deletionGracePeriodSeconds":null},"status":{"phase":"Active"},"spec":{"finalizers":[]}})");
     assert(patched.get("status")->get_string("phase") == "Terminating" && patched.get("metadata")->get("deletionTimestamp"));
-    assert(patched.get("spec")->get("finalizers")->arr_val.size() == 1);
+    assert(patched.get("spec")->get("finalizers")->items().size() == 1);
     c.drain();
     assert(!c.present(base + "one") && c.call(HttpMethod::Get, lab).status_code == 404);
     assert(c.store->put("/registry/jobs/lab/late", one, false).code == storage::StatusCode::NotFound);
@@ -160,7 +160,7 @@ void scope_and_order() {
     assert(stopping.get("metadata")->get_int("deletionGracePeriodSeconds") == 9);
     assert(controller::reconcile_namespaces(*c.store));
     assert(c.present(claim) && c.present("/registry/networkpolicies/lab/one") && c.present("/registry/secrets/lab/one"));
-    assert(c.ok(HttpMethod::Get, lab).get("status")->get("conditions")->arr_val.at(0).get_string("type") == "NamespaceContentRemaining");
+    assert(c.ok(HttpMethod::Get, lab).get("status")->get("conditions")->items().at(0).get_string("type") == "NamespaceContentRemaining");
     c.ok(HttpMethod::Delete, lab + "/pods/live", R"({"gracePeriodSeconds":0,"preconditions":{"uid":"task-1"}})");
     c.drain();
     c.store->unwatch(w);
@@ -179,7 +179,7 @@ void finalizers() {
     Cluster c;
     const auto ns = c.ok(HttpMethod::Post, namespaces,
         R"({"metadata":{"name":"lab"},"spec":{"finalizers":["lab.example.com/archive"]}})");
-    assert(ns.get("spec")->get("finalizers")->arr_val.size() == 2);
+    assert(ns.get("spec")->get("finalizers")->items().size() == 2);
     c.ok(HttpMethod::Post, config, R"({"metadata":{"name":"one","finalizers":["lab.example.com/record"]}})");
     c.ok(HttpMethod::Delete, lab);
     assert(c.call(HttpMethod::Patch, lab + "/finalize", "{}").status_code == 405);
@@ -188,16 +188,16 @@ void finalizers() {
     for (int i = 0; i < 3; ++i) assert(controller::reconcile_namespaces(*c.store));
     assert(c.ok(HttpMethod::Get, config + "/one").get("metadata")->get("deletionTimestamp"));
     auto current = c.ok(HttpMethod::Get, lab);
-    assert(current.get("status")->get("conditions")->arr_val.at(0).get_string("type") == "NamespaceFinalizersRemaining");
+    assert(current.get("status")->get("conditions")->items().at(0).get_string("type") == "NamespaceFinalizersRemaining");
     const auto blocked = c.store->current_version();
     assert(controller::reconcile_namespaces(*c.store) && c.store->current_version() == blocked);
     c.ok(HttpMethod::Patch, config + "/one", R"({"metadata":{"finalizers":[]}})");
     for (int i = 0; i < 2; ++i) assert(controller::reconcile_namespaces(*c.store));
     assert(!c.present(base + "one"));
     current = c.ok(HttpMethod::Get, lab);
-    const auto& remaining = current.get("spec")->get("finalizers")->arr_val;
-    assert(remaining.size() == 1 && remaining.at(0).str_val == "lab.example.com/archive");
-    current.get_mut("spec")->get_mut("finalizers")->arr_val.clear();
+    const auto& remaining = current.get("spec")->get("finalizers")->items();
+    assert(remaining.size() == 1 && remaining.at(0).string() == "lab.example.com/archive");
+    current.get_mut("spec")->get_mut("finalizers")->mutable_items().clear();
     c.ok(HttpMethod::Put, lab + "/finalize", current.to_string());
     c.drain();
     assert(!c.present("/registry/namespaces/lab"));

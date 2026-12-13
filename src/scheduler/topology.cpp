@@ -14,11 +14,11 @@ bool matches(const JsonValue& term, const JsonValue* source, const JsonValue* ta
     for (bool same : {true, false}) {
         const auto* keys = term.get(same ? "matchLabelKeys" : "mismatchLabelKeys");
         if (!keys || !source) continue;
-        for (const auto& key : keys->arr_val) {
-            const auto* want = source->get(key.str_val);
+        for (const auto& key : keys->items()) {
+            const auto* want = source->get(key.string());
             if (!want || !want->is_string()) continue;
-            const auto* got = target ? target->get(key.str_val) : nullptr;
-            const bool equal = got && got->is_string() && got->str_val == want->str_val;
+            const auto* got = target ? target->get(key.string()) : nullptr;
+            const bool equal = got && got->is_string() && got->string() == want->string();
             if (same != equal) return false;
         }
     }
@@ -32,10 +32,10 @@ void each_peer_term(const JsonValue* affinity, Fn visit) {
         const auto* group = affinity->get(anti ? "podAntiAffinity" : "podAffinity");
         if (!group) continue;
         if (const auto* hard = group->get("requiredDuringSchedulingIgnoredDuringExecution")) {
-            for (const auto& rule : hard->arr_val) visit(rule, anti, 0);
+            for (const auto& rule : hard->items()) visit(rule, anti, 0);
         }
         if (const auto* soft = group->get("preferredDuringSchedulingIgnoredDuringExecution")) {
-            for (const auto& entry : soft->arr_val) {
+            for (const auto& entry : soft->items()) {
                 const auto weight = entry.get_int("weight");
                 const auto* rule = entry.get("podAffinityTerm");
                 if (rule && weight >= 1 && weight <= 100) visit(*rule, anti, static_cast<int>(weight));
@@ -50,10 +50,10 @@ bool in_namespace(const JsonValue& rule, const std::string& source, const std::s
     const auto* list = rule.get("namespaces");
     const auto* selector = rule.get("namespaceSelector");
     if (list) {
-        for (const auto& ns : list->arr_val) if (ns.str_val == target) return true;
+        for (const auto& ns : list->items()) if (ns.string() == target) return true;
     }
-    if (selector && selector->is_object()) return selector->obj_val.empty();
-    return (!list || list->arr_val.empty()) && source == target;
+    if (selector && selector->is_object()) return selector->members().empty();
+    return (!list || list->items().empty()) && source == target;
 }
 
 } // namespace
@@ -76,9 +76,9 @@ Topology::Topology(const JsonValue& pod, size_t nodes) : boards_(nodes) {
         terms_.push_back({&rule, &scope, anti, weight, {}});
     });
     const auto* spread = spec->get("topologySpreadConstraints");
-    if (!spread || spread->arr_val.empty()) return;
-    rules_.reserve(spread->arr_val.size());
-    for (const auto& constraint : spread->arr_val) {
+    if (!spread || spread->items().empty()) return;
+    rules_.reserve(spread->items().size());
+    for (const auto& constraint : spread->items()) {
         auto& rule = rules_.emplace_back();
         rule.term = &constraint;
         rule.key = constraint.get_string("topologyKey");
@@ -98,20 +98,17 @@ bool Topology::load_namespaces(storage::Store& store) {
     bool expand = false;
     for (const auto& term : terms_) {
         const auto* selector = term.rule->get("namespaceSelector");
-        if (selector && !selector->obj_val.empty()) expand = true;
+        if (selector && !selector->members().empty()) expand = true;
     }
     const std::string root = "/registry/namespaces/";
     const std::string own = root + ns_;
     auto observe = [&](const std::string& name, JsonValue labels) {
-        if (!labels.is_object()) labels = JsonValue{};
-        labels.type = models::JsonType::Object;
-        JsonValue id;
-        id.type = models::JsonType::String;
-        id.str_val = name;
+        JsonValue id(models::JsonType::String);
+        id.mutable_string() = name;
         labels.set("kubernetes.io/metadata.name", std::move(id));
         for (auto& term : terms_) {
             const auto* selector = term.rule->get("namespaceSelector");
-            if (selector && !selector->obj_val.empty() && models::matches_labels(selector, &labels))
+            if (selector && !selector->members().empty() && models::matches_labels(selector, &labels))
                 term.namespaces.push_back(name);
         }
         if (name == ns_) namespace_labels_ = std::move(labels);
@@ -191,7 +188,7 @@ void Topology::group(size_t board, const JsonValue& node, bool selected, bool to
         const auto* value = labels->get(key);
         if (!value || !value->is_string()) continue;
         auto& entry = scope.boards[board];
-        auto& total = scope.domains[value->str_val];
+        auto& total = scope.domains[value->string()];
         total.matches |= entry.local.matches;
         total.forbidden |= entry.local.forbidden;
         total.excluded_by_peer |= entry.local.excluded_by_peer;
@@ -210,7 +207,7 @@ void Topology::group(size_t board, const JsonValue& node, bool selected, bool to
         if (!(rule.required ? hard : soft)) continue;
         if ((rule.honor_selector && !selected) || (rule.honor_taints && !tolerated)) continue;
         auto& count = rule.boards[board];
-        auto& domain = rule.domains[labels->get(rule.key)->str_val];
+        auto& domain = rule.domains[labels->get(rule.key)->string()];
         domain += count.local;
         count.domain = &domain;
     }

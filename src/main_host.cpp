@@ -125,7 +125,7 @@ static std::vector<std::pair<std::string, std::string>> node_pods(kube32::kubele
         const kube32::models::JsonValue* meta = doc.get("metadata");
         if (!meta) return;
         if (const kube32::models::JsonValue* owners = meta->get("ownerReferences"); owners && owners->is_array()) {
-            for (const auto& o : owners->arr_val) {
+            for (const auto& o : owners->items()) {
                 if (o.get_string("kind", "") == "DaemonSet") return;
             }
         }

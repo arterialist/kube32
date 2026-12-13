@@ -50,7 +50,7 @@ std::string upper(std::string s) {
 bool labels_match(const JsonValue* labels, const std::vector<std::pair<std::string, std::string>>& selector) {
     for (const auto& kv : selector) {
         const JsonValue* v = (labels && labels->is_object()) ? labels->get(kv.first) : nullptr;
-        if (!v || !v->is_string() || v->str_val != kv.second) return false;
+        if (!v || !v->is_string() || v->string() != kv.second) return false;
     }
     return true;
 }
@@ -59,10 +59,10 @@ bool labels_match(const JsonValue* labels, const std::vector<std::pair<std::stri
 int64_t named_container_port(const JsonValue* spec, const std::string& name) {
     const JsonValue* cs = spec ? spec->get("containers") : nullptr;
     if (!cs || !cs->is_array()) return 0;
-    for (const auto& c : cs->arr_val) {
+    for (const auto& c : cs->items()) {
         const JsonValue* ports = c.get("ports");
         if (!ports || !ports->is_array()) continue;
-        for (const auto& p : ports->arr_val) {
+        for (const auto& p : ports->items()) {
             if (p.get_string("name", "") == name) return p.get_int("containerPort", 0);
         }
     }
@@ -80,12 +80,12 @@ struct ResolvedPort {
 int64_t target_port(const JsonValue& svc_port, const JsonValue* pod_spec) {
     const JsonValue* tp = svc_port.get("targetPort");
     if (!tp || tp->is_null()) return svc_port.get_int("port", 0);
-    if (tp->is_number()) return static_cast<int64_t>(tp->num_val);
+    if (tp->is_number()) return static_cast<int64_t>(tp->number());
     if (tp->is_string()) {
-        bool numeric = !tp->str_val.empty();
-        for (char c : tp->str_val) numeric = numeric && std::isdigit(static_cast<unsigned char>(c));
-        if (numeric) return tp->str_val.size() <= 5 ? std::stoll(tp->str_val) : 0;
-        return named_container_port(pod_spec, tp->str_val);
+        bool numeric = !tp->string().empty();
+        for (char c : tp->string()) numeric = numeric && std::isdigit(static_cast<unsigned char>(c));
+        if (numeric) return tp->string().size() <= 5 ? std::stoll(tp->string()) : 0;
+        return named_container_port(pod_spec, tp->string());
     }
     return 0;
 }
@@ -138,24 +138,24 @@ public:
                 }
                 f.found = true;
                 if (const JsonValue* data = doc.get("data"); data && data->is_object()) {
-                    for (const auto& kv : data->obj_val) {
+                    for (const auto& kv : data->members()) {
                         if (!kv.second.is_string()) continue;
                         if (secret) {
                             std::vector<uint8_t> raw;
-                            if (!runtime::base64_decode(kv.second.str_val, raw)) {
+                            if (!runtime::base64_decode(kv.second.string(), raw)) {
                                 err = "secret \"" + name + "\" key " + kv.first + " is not valid base64";
                                 return -1;
                             }
                             f.data[kv.first].assign(raw.begin(), raw.end());
                         } else {
-                            f.data[kv.first] = kv.second.str_val;
+                            f.data[kv.first] = kv.second.string();
                         }
                     }
                 }
                 // stringData as written, for Secrets stored without conversion
                 if (const JsonValue* sd = secret ? doc.get("stringData") : nullptr; sd && sd->is_object()) {
-                    for (const auto& kv : sd->obj_val) {
-                        if (kv.second.is_string() && !f.data.count(kv.first)) f.data[kv.first] = kv.second.str_val;
+                    for (const auto& kv : sd->members()) {
+                        if (kv.second.is_string() && !f.data.count(kv.first)) f.data[kv.first] = kv.second.string();
                     }
                 }
             }
@@ -198,7 +198,7 @@ bool for_each_item(const PodEnvContext& ctx, const std::string& path, const std:
     if (!models::parse_json(body, list, err)) return false;
     const JsonValue* items = list.get("items");
     if (items && items->is_array()) {
-        for (const auto& item : items->arr_val) fn(item);
+        for (const auto& item : items->items()) fn(item);
     }
     return true;
 }
@@ -231,14 +231,14 @@ void collect_service_links(const PodEnvContext& ctx, const std::string& ns, cons
         if (ls.name.empty() || spec->get_string("clusterIP", "") == "None" || spec->get_string("type", "") == "ExternalName") return;
         const JsonValue* sel = spec->get("selector");
         const JsonValue* ports = spec->get("ports");
-        if (!sel || !sel->is_object() || sel->obj_val.empty() || !ports || !ports->is_array() || ports->arr_val.empty()) return;
+        if (!sel || !sel->is_object() || sel->members().empty() || !ports || !ports->is_array() || ports->items().empty()) return;
         std::vector<std::pair<std::string, std::string>> selector;
-        for (const auto& kv : sel->obj_val) {
-            if (kv.second.is_string()) selector.emplace_back(kv.first, kv.second.str_val);
+        for (const auto& kv : sel->members()) {
+            if (kv.second.is_string()) selector.emplace_back(kv.first, kv.second.string());
         }
         ls.selects_pod = labels_match(own_labels, selector);
         if (ls.selects_pod) ls.host = ctx.node_ip;
-        for (const auto& p : ports->arr_val) {
+        for (const auto& p : ports->items()) {
             ResolvedPort rp;
             rp.name = p.get_string("name", "");
             rp.protocol = upper(p.get_string("protocol", "TCP"));
@@ -260,16 +260,16 @@ void collect_service_links(const PodEnvContext& ctx, const std::string& ns, cons
             if (it == services.end() || it->selects_pod) return;
             const JsonValue* subsets = ep.get("subsets");
             if (!subsets || !subsets->is_array()) return;
-            for (const auto& sub : subsets->arr_val) {
+            for (const auto& sub : subsets->items()) {
                 const JsonValue* addrs = sub.get("addresses");
-                if (!addrs || !addrs->is_array() || addrs->arr_val.empty()) continue;
-                const std::string ip = addrs->arr_val[0].get_string("ip", "");
+                if (!addrs || !addrs->is_array() || addrs->items().empty()) continue;
+                const std::string ip = addrs->items()[0].get_string("ip", "");
                 if (ip.empty()) continue;
                 it->host = ip;
                 const JsonValue* eports = sub.get("ports");
                 for (auto& rp : it->ports) {
                     if (!eports || !eports->is_array()) break;
-                    for (const auto& e : eports->arr_val) {
+                    for (const auto& e : eports->items()) {
                         if (e.get_string("name", "") == rp.name && upper(e.get_string("protocol", "TCP")) == rp.protocol) {
                             rp.port = e.get_int("port", 0);
                             break;
@@ -371,7 +371,7 @@ bool build_container_env(const std::string& pod_manifest_json, const PodEnvConte
     const JsonValue* spec = pod.get("spec");
     const std::string ns = meta ? meta->get_string("namespace", "default") : "default";
     const JsonValue* containers = spec ? spec->get("containers") : nullptr;
-    const JsonValue* c = (containers && containers->is_array() && !containers->arr_val.empty()) ? &containers->arr_val[0] : nullptr;
+    const JsonValue* c = (containers && containers->is_array() && !containers->items().empty()) ? &containers->items()[0] : nullptr;
 
     EnvVars services;
     // The API server, as Kubernetes injects for its "kubernetes" Service into
@@ -388,7 +388,7 @@ bool build_container_env(const std::string& pod_manifest_json, const PodEnvConte
     if (!hostname.empty()) vars.emplace_back("HOSTNAME", std::move(hostname));
 
     if (const JsonValue* env_from = c ? c->get("envFrom") : nullptr; env_from && env_from->is_array()) {
-        for (const auto& src : env_from->arr_val) {
+        for (const auto& src : env_from->items()) {
             const std::string prefix = src.get_string("prefix", "");
             const JsonValue* ref = src.get("configMapRef");
             bool secret = false;
@@ -415,16 +415,16 @@ bool build_container_env(const std::string& pod_manifest_json, const PodEnvConte
             const std::string* v = find_var(vars, name);
             return v ? v : find_var(services, name);
         };
-        for (const auto& e : env->arr_val) {
+        for (const auto& e : env->items()) {
             const std::string name = e.get_string("name", "");
             if (name.empty()) continue;
             const JsonValue* from = e.get("valueFrom");
             if (!from || !from->is_object()) {
                 const JsonValue* v = e.get("value");
                 std::string value;
-                if (v && v->is_string()) value = v->str_val;
-                else if (v && v->is_number()) value = std::to_string(static_cast<long long>(v->num_val));
-                else if (v && v->is_bool()) value = v->bool_val ? "true" : "false";
+                if (v && v->is_string()) value = v->string();
+                else if (v && v->is_number()) value = std::to_string(static_cast<long long>(v->number()));
+                else if (v && v->is_bool()) value = v->boolean() ? "true" : "false";
                 set_var(vars, name, expand_env_refs(value, lookup));
                 continue;
             }

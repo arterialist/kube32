@@ -151,11 +151,11 @@ public:
         models::JsonValue list;
         if (code == 200 && models::parse_json(body, list, err)) {
             const models::JsonValue* items = list.get("items");
-            if (items && items->is_array() && !items->arr_val.empty()) {
+            if (items && items->is_array() && !items->items().empty()) {
                 std::string().swap(body);
                 models::JsonValue ns_doc;
                 const bool have_ns = get_("/api/v1/namespaces/" + ns, body) == 200 && models::parse_json(body, ns_doc, err);
-                c.pod = net::peer_pod_of(items->arr_val[0], have_ns ? &ns_doc : nullptr, ns);
+                c.pod = net::peer_pod_of(items->items()[0], have_ns ? &ns_doc : nullptr, ns);
                 c.ok = true;
             }
         }

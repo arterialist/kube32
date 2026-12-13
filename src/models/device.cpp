@@ -43,35 +43,32 @@ bool config_key(const std::string& k) {
 
 // An address from JSON: "0x77" or the number 119 (YAML reads an unquoted 0x77 as one)
 bool json_byte(const JsonValue& v, uint8_t& out) {
-    if (v.is_string()) return parse_hex_byte(v.str_val, out);
-    if (v.is_number() && v.num_val >= 0 && v.num_val <= 255 && v.num_val == static_cast<double>(static_cast<int>(v.num_val))) {
-        out = static_cast<uint8_t>(v.num_val);
+    if (v.is_string()) return parse_hex_byte(v.string(), out);
+    if (v.is_number() && v.number() >= 0 && v.number() <= 255 && v.number() == static_cast<double>(static_cast<int>(v.number()))) {
+        out = static_cast<uint8_t>(v.number());
         return true;
     }
     return false;
 }
 
 bool json_int(const JsonValue& v, int64_t& out) {
-    if (!v.is_number() || v.num_val != static_cast<double>(static_cast<int64_t>(v.num_val))) return false;
-    out = static_cast<int64_t>(v.num_val);
+    if (!v.is_number() || v.number() != static_cast<double>(static_cast<int64_t>(v.number()))) return false;
+    out = static_cast<int64_t>(v.number());
     return true;
 }
 
 std::string json_text(const JsonValue& v) {
-    if (v.is_string()) return v.str_val;
-    if (v.is_bool()) return v.bool_val ? "true" : "false";
+    if (v.is_string()) return v.string();
+    if (v.is_bool()) return v.boolean() ? "true" : "false";
     if (v.is_number()) {
         int64_t i = 0;
         if (json_int(v, i)) return std::to_string(i);
         char buf[32];
-        snprintf(buf, sizeof(buf), "%g", v.num_val);
+        snprintf(buf, sizeof(buf), "%g", v.number());
         return buf;
     }
     return std::string();
 }
-
-JsonValue jstr(const std::string& v) { return JsonValue{JsonType::String, false, 0, v, {}, {}}; }
-JsonValue jnum(double v) { return JsonValue{JsonType::Number, false, v, "", {}, {}}; }
 
 std::string hex2(uint8_t v) {
     char buf[4];
@@ -125,9 +122,9 @@ bool parse_device_spec(const JsonValue* spec, DeviceSpec& out, std::string& why)
     out.node_name = spec->get_string("nodeName", "");
     if (const JsonValue* sel = spec->get("nodeSelector"); sel && !sel->is_null()) {
         if (!sel->is_object()) { why = "spec.nodeSelector: Invalid value: must be a map of node labels"; return false; }
-        for (const auto& kv : sel->obj_val) {
+        for (const auto& kv : sel->members()) {
             if (!kv.second.is_string()) { why = "spec.nodeSelector." + kv.first + ": Invalid value: must be a string"; return false; }
-            out.node_selector.emplace_back(kv.first, kv.second.str_val);
+            out.node_selector.emplace_back(kv.first, kv.second.string());
         }
     }
     if (out.node_name.empty() && out.node_selector.empty()) {
@@ -182,7 +179,7 @@ bool parse_device_spec(const JsonValue* spec, DeviceSpec& out, std::string& why)
     if (const JsonValue* pins = spec->get("pins"); pins && !pins->is_null()) {
         if (!pins->is_object()) { why = "spec.pins: Invalid value: must be a map of pin names to GPIO numbers"; return false; }
         const std::string wanted = std::string(",") + d.pins + ",";
-        for (const auto& kv : pins->obj_val) {
+        for (const auto& kv : pins->members()) {
             if (wanted.find("," + kv.first + ",") == std::string::npos || kv.first.empty()) {
                 why = "spec.pins." + kv.first + ": Unsupported value: driver " + driver +
                       (*d.pins ? std::string(" takes pins: ") + d.pins : std::string(" takes no pins"));
@@ -225,7 +222,7 @@ bool parse_device_spec(const JsonValue* spec, DeviceSpec& out, std::string& why)
 
     if (const JsonValue* cfg = spec->get("config"); cfg && !cfg->is_null()) {
         if (!cfg->is_object()) { why = "spec.config: Invalid value: must be a map of settings"; return false; }
-        for (const auto& kv : cfg->obj_val) {
+        for (const auto& kv : cfg->members()) {
             if (!config_key(kv.first)) { why = "spec.config." + kv.first + ": Invalid value: keys are letters, digits, '-', '_' and '.'"; return false; }
             if (!kv.second.is_string() && !kv.second.is_number() && !kv.second.is_bool()) {
                 why = "spec.config." + kv.first + ": Invalid value: must be a string, number or boolean";
@@ -244,8 +241,8 @@ bool parse_device_spec(const JsonValue* spec, DeviceSpec& out, std::string& why)
     }
 
     if (const JsonValue* a = spec->get("activation"); a && !a->is_null()) {
-        if (a->is_string() && a->str_val == "Always") out.activation = DeviceActivation::Always;
-        else if (!a->is_string() || a->str_val != "OnDemand") {
+        if (a->is_string() && a->string() == "Always") out.activation = DeviceActivation::Always;
+        else if (!a->is_string() || a->string() != "OnDemand") {
             why = "spec.activation: Unsupported value: \"" + json_text(*a) + "\": supported values: \"OnDemand\", \"Always\"";
             return false;
         }
@@ -273,8 +270,7 @@ void default_device(JsonValue& device) {
     if (!ds.has_i2c) return;
     JsonValue* i2c = spec->get_mut("i2c");
     if (!i2c || !i2c->is_object()) {
-        JsonValue o;
-        o.type = JsonType::Object;
+        JsonValue o(JsonType::Object);
         spec->set("i2c", std::move(o));
         i2c = spec->get_mut("i2c");
     }
@@ -373,7 +369,7 @@ bool parse_discovered_parts(std::string_view json, std::vector<DiscoveredPart>& 
     JsonValue doc;
     std::string err;
     if (!parse_json(json, doc, err) || !doc.is_array()) return false;
-    for (const auto& e : doc.arr_val) {
+    for (const auto& e : doc.items()) {
         if (!e.is_object()) continue;
         DiscoveredPart p;
         int64_t bus = e.get_int("bus", -1);
@@ -418,8 +414,8 @@ void append_on_demand_driver(const std::string& json, std::vector<OnDemandDriver
     if (d.device.node.empty()) d.device.node = spec.node_name;
     d.device.idle_seconds = spec.idle_seconds;
     if (const JsonValue* labels = meta->get("labels"); labels && labels->is_object()) {
-        for (const auto& kv : labels->obj_val) {
-            if (kv.second.is_string() && kv.first != kLabelDevice && kv.first != kLabelDriver) d.labels.emplace_back(kv.first, kv.second.str_val);
+        for (const auto& kv : labels->members()) {
+            if (kv.second.is_string() && kv.first != kLabelDevice && kv.first != kLabelDriver) d.labels.emplace_back(kv.first, kv.second.string());
         }
     }
     d.labels.emplace_back(kLabelDevice, d.device.name);

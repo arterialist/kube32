@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <variant>
 #include <map>
 #include <memory>
 #include <cstdint>
@@ -27,29 +28,40 @@ struct JsonValue {
     using Array = std::vector<JsonValue>;
     using Object = std::vector<std::pair<std::string, JsonValue>>;
 
-    // Centralize vector/string construction and unwinding. Emitting them at
-    // every call site consumes a substantial part of the S3 OTA slot.
     JsonValue();
-    JsonValue(JsonType type, bool flag, double number, std::string_view text, Array items, Object fields);
+    explicit JsonValue(JsonType type);
     JsonValue(const JsonValue&);
     JsonValue(JsonValue&&) noexcept;
     JsonValue& operator=(const JsonValue&);
     JsonValue& operator=(JsonValue&&) noexcept;
     ~JsonValue();
 
-    JsonType type{JsonType::Null};
-    bool bool_val{false};
-    double num_val{0.0};
-    std::string str_val;
-    Array arr_val;
-    Object obj_val;
+    JsonType type() const noexcept {
+        return value_.valueless_by_exception() ? JsonType::Null : static_cast<JsonType>(value_.index());
+    }
+    bool is_null() const { return type() == JsonType::Null; }
+    bool is_bool() const { return type() == JsonType::Boolean; }
+    bool is_number() const { return type() == JsonType::Number; }
+    bool is_string() const { return type() == JsonType::String; }
+    bool is_array() const { return type() == JsonType::Array; }
+    bool is_object() const { return type() == JsonType::Object; }
 
-    bool is_null() const { return type == JsonType::Null; }
-    bool is_bool() const { return type == JsonType::Boolean; }
-    bool is_number() const { return type == JsonType::Number; }
-    bool is_string() const { return type == JsonType::String; }
-    bool is_array() const { return type == JsonType::Array; }
-    bool is_object() const { return type == JsonType::Object; }
+    // Reads of a different JSON kind yield empty values. Only mutate a
+    // container after creating it or checking the kind of an input field.
+    bool boolean() const;
+    double number() const;
+    const std::string& string() const &;
+    const std::string& string() const && = delete;
+    const Array& items() const &;
+    const Array& items() const && = delete;
+    const Object& members() const &;
+    const Object& members() const && = delete;
+    void reset(JsonType type);
+    void set_number(double value);
+    void set_bool(bool value);
+    std::string& mutable_string();
+    Array& mutable_items();
+    Object& mutable_members();
 
     const JsonValue* get(std::string_view key) const;
     JsonValue* get_mut(std::string_view key);
@@ -62,7 +74,16 @@ struct JsonValue {
     bool get_bool(std::string_view key, bool def = false) const;
 
     std::string to_string(bool pretty = false, int indent_level = 0) const;
+
+private:
+    // The alternatives follow JsonType in wire model order. A number, for
+    // instance, does not reserve space for an array and an object as well.
+    std::variant<std::monostate, bool, double, std::string, Array, Object> value_;
 };
+
+JsonValue jstr(std::string_view text);
+JsonValue jnum(double value);
+JsonValue jbool(bool value);
 
 // JSON Parser & Serializer Functions
 bool parse_json(std::string_view input, JsonValue& out_value, std::string& out_error);

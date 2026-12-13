@@ -586,7 +586,7 @@ bool HttpKubeClient::list_pods(std::vector<models::KubePod>& out_pods) {
 
     const models::JsonValue* items = doc.get("items");
     if (items && items->is_array()) {
-        for (const auto& item : items->arr_val) {
+        for (const auto& item : items->items()) {
             out_pods.push_back(models::parse_pod_manifest(item.to_string()));
         }
     }
@@ -936,7 +936,7 @@ int KubeApiClient::list_items(const std::string& path, const std::function<void(
     if (!models::parse_json(body, list, err) || !list.is_object()) return 0;
     std::string().swap(body);
     if (const models::JsonValue* items = list.get("items"); items && items->is_array()) {
-        for (const auto& item : items->arr_val) on_item(item.to_string());
+        for (const auto& item : items->items()) on_item(item.to_string());
     }
     return status;
 }
@@ -1174,7 +1174,7 @@ bool HttpKubeClient::delete_pod(const std::string& ns, const std::string& name, 
     if (!node_filter_.empty() && !uid.empty()) path.add("&nodeName=").add(node_filter_);
     std::string body;
     if (!uid.empty()) {
-        const models::JsonValue id{models::JsonType::String, false, 0, uid, {}, {}};
+        const auto id = models::jstr(uid);
         body = "{\"preconditions\":{\"uid\":" + id.to_string() + "}}";
     }
     const int status = exchange("DELETE", path.view(), body);
@@ -1229,7 +1229,7 @@ int HttpKubeClient::get_node_annotation(const std::string& node, std::string_vie
         models::JsonValue decoded;
         std::string err;
         if (!models::parse_json(value, decoded, err) || !decoded.is_string()) return 0;
-        out = std::move(decoded.str_val);
+        out = std::move(decoded.mutable_string());
     }
     return status;
 }

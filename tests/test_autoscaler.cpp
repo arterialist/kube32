@@ -72,7 +72,7 @@ struct Cluster {
     JsonValue status() { return *get(hpa + "/status").get("status"); }
     JsonValue condition(const std::string& type) {
         auto st = status();
-        for (const auto& c : st.get("conditions")->arr_val)
+        for (const auto& c : st.get("conditions")->items())
             if (c.get_string("type") == type) return c;
         assert(false);
         return {};
@@ -138,7 +138,7 @@ void admission() {
     const auto* spec = doc.get("spec");
     assert(spec->get_int("minReplicas") == 1);
     assert(spec->get("scaleTargetRef")->get_string("apiVersion") == "apps/v1");
-    assert(spec->get("metrics")->arr_val[0].get("resource")->get("target")->get_int("averageUtilization") == 80);
+    assert(spec->get("metrics")->items()[0].get("resource")->get("target")->get_int("averageUtilization") == 80);
     assert(c.call(HttpMethod::Patch, hpa, R"({"spec":{"minReplicas":-1}})").status_code == 422);
     assert(c.call(HttpMethod::Patch, hpa + "/status", "{}").status_code == 405);
     c.at();
@@ -170,7 +170,7 @@ void identity_and_missing_readings() {
     c.sample(1, 900, -1, -1);  // legacy kubelet without an identity
     c.sample(2, 900);          // old incarnation of the container
     c.at();
-    assert(c.replicas() == 2 && c.status().get("currentMetrics")->arr_val.empty());
+    assert(c.replicas() == 2 && c.status().get("currentMetrics")->items().empty());
     assert(c.condition("ScalingActive").get_string("reason") == "FailedGetResourceMetric");
     c.sample(1, 900, -1, 0, "stale");
     c.sample(2, 0, -1, 1);
@@ -204,7 +204,7 @@ void weights_and_tolerance() {
     c.at();
     // 352m / 400m = 88%, at the upper edge of the 80% target's deadband.
     const auto st = c.status();
-    assert(st.get("currentMetrics")->arr_val[0].get("resource")->get("current")->get_int("averageUtilization") == 88);
+    assert(st.get("currentMetrics")->items()[0].get("resource")->get("current")->get_int("averageUtilization") == 88);
     assert(c.replicas() == 2);
     c.sample(2, 173);
     c.at(14999);
@@ -238,7 +238,7 @@ void two_resources() {
     }
     c.at(30000);
     assert(c.replicas() == 6);
-    assert(c.status().get("currentMetrics")->arr_val.size() == 2);
+    assert(c.status().get("currentMetrics")->items().size() == 2);
     for (int i = 1; i <= 6; ++i) {
         c.pod(i, i == 1 ? 0 : 100);
         c.sample(i, 10, 256);

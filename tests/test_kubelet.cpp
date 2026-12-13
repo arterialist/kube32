@@ -1041,7 +1041,7 @@ void test_http_chunked_response_decoding() {
     std::string err;
     assert(kube32::models::parse_json(decoded, doc, err));
     assert(doc.is_object());
-    assert(doc.get("kind") && doc.get("kind")->str_val == "PodList");
+    assert(doc.get("kind") && doc.get("kind")->string() == "PodList");
 
     // 3. Multi-Chunk Streaming
     std::string multi_chunk = "12\r\n{\"kind\":\"PodList\",\r\n2B\r\n\"apiVersion\":\"v1\",\"metadata\":{},\"items\":[]}\r\n0\r\n\r\n";

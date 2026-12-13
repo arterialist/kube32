@@ -10,7 +10,7 @@ KubeletEndpoint KubeletEndpoint::from_node(const models::JsonValue& node) {
     const auto* status = node.get("status");
     const auto* addresses = status ? status->get("addresses") : nullptr;
     if (addresses && addresses->is_array()) {
-        for (const auto& address : addresses->arr_val) {
+        for (const auto& address : addresses->items()) {
             if (address.get_string("type") != "InternalIP") continue;
             std::string ip = address.get_string("address");
             uint32_t ipv4;
@@ -25,8 +25,8 @@ KubeletEndpoint KubeletEndpoint::from_node(const models::JsonValue& node) {
     const auto* annotations = meta ? meta->get("annotations") : nullptr;
     if (const auto* ca = annotations ? annotations->get(kKubeletCa) : nullptr) {
         out.certificate.emplace();
-        if (ca->is_string() && ca->str_val.size() < 4096 && ca->str_val.find('\0') == std::string::npos)
-            *out.certificate = ca->str_val;
+        if (ca->is_string() && ca->string().size() < 4096 && ca->string().find('\0') == std::string::npos)
+            *out.certificate = ca->string();
     }
     return out;
 }

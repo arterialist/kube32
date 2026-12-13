@@ -159,7 +159,7 @@ static std::string condition(storage::Store& store, const std::string& node, con
     const models::JsonValue* st = d.get("status");
     const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
     if (!conds) return std::string();
-    for (const auto& c : conds->arr_val) {
+    for (const auto& c : conds->items()) {
         if (c.get_string("type", "") == models::kConditionFirmwareUpdate) return c.get_string(field, "");
     }
     return std::string();

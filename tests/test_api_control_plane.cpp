@@ -174,8 +174,8 @@ static void test_list_snapshot() {
     const auto rv = first.get("metadata")->get_string("resourceVersion");
     const auto token = first.get("metadata")->get_string("continue");
     assert(!token.empty() && first.get("metadata")->get_int("remainingItemCount") == 3);
-    assert(first.get("items")->arr_val[0].get("metadata")->get_string("name") == "a");
-    assert(first.get("items")->arr_val[1].get("metadata")->get_string("name") == "b");
+    assert(first.get("items")->items()[0].get("metadata")->get_string("name") == "a");
+    assert(first.get("items")->items()[1].get("metadata")->get_string("name") == "b");
     assert(get("continue=" + token).status_code == 400);
     assert(call(h, HttpMethod::Get, "/api/v1/namespaces/other/configmaps", "", filtered + "&continue=" + token).status_code == 400);
     assert(get(filtered + "&continue=" + token + "&resourceVersion=" + rv).status_code == 400);
@@ -194,7 +194,7 @@ static void test_list_snapshot() {
     };
     auto second = resume(token);
     assert(second.get("metadata")->get_int("remainingItemCount") == 1);
-    const auto& items = second.get("items")->arr_val;
+    const auto& items = second.get("items")->items();
     assert(items.size() == 2);
     assert(items[0].get("metadata")->get_string("name") == "c");
     assert(items[1].get("metadata")->get_string("name") == "d");
@@ -202,13 +202,13 @@ static void test_list_snapshot() {
     // Even an empty current namespace has a well-defined snapshot.
     for (const auto* name : {"a", "b", "bb", "c", "d", "e", "f"}) assert(store->remove(root + name).ok());
     auto last = resume(second.get("metadata")->get_string("continue"));
-    assert(last.get("items")->arr_val.size() == 1);
-    assert(last.get("items")->arr_val[0].get("metadata")->get_string("name") == "e");
+    assert(last.get("items")->items().size() == 1);
+    assert(last.get("items")->items()[0].get("metadata")->get_string("name") == "e");
     assert(!last.get("metadata")->get("continue"));
     const std::string exact = "resourceVersionMatch=Exact&resourceVersion=" + rv;
-    assert(parse(get(exact).body).get("items")->arr_val.size() == 6);
-    assert(parse(get("limit=10&resourceVersion=" + rv).body).get("items")->arr_val.size() == 6);
-    assert(parse(get("resourceVersionMatch=NotOlderThan&resourceVersion=" + rv).body).get("items")->arr_val.empty());
+    assert(parse(get(exact).body).get("items")->items().size() == 6);
+    assert(parse(get("limit=10&resourceVersion=" + rv).body).get("items")->items().size() == 6);
+    assert(parse(get("resourceVersionMatch=NotOlderThan&resourceVersion=" + rv).body).get("items")->items().empty());
     for (auto q : {"limit=-2", "resourceVersion=-3", "resourceVersion=18446744073709551616",
                    "resourceVersionMatch=Unknown&resourceVersion=1", "resourceVersionMatch=Exact&resourceVersion=0",
                    "resourceVersionMatch=NotOlderThan"}) assert(get(q).status_code == 400);
@@ -216,7 +216,7 @@ static void test_list_snapshot() {
     for (int i = 0; i < 17; ++i) put("x", std::to_string(i));
     assert(get(exact).status_code == 410);
     assert(get(filtered + "&continue=" + token).status_code == 410);
-    assert(parse(get("limit=2").body).get("items")->arr_val.size() == 1);
+    assert(parse(get("limit=2").body).get("items")->items().size() == 1);
     h.set_watch_hub(nullptr);
     hub.stop();
 }
@@ -238,8 +238,8 @@ static void test_list_pagination() {
         assert(r.status_code == 200);
         models::JsonValue list = parse(r.body);
         const models::JsonValue* items = list.get("items");
-        assert(items->arr_val.size() <= 3);
-        for (const auto& it : items->arr_val) names.push_back(it.get("metadata")->get_string("name", ""));
+        assert(items->items().size() <= 3);
+        for (const auto& it : items->items()) names.push_back(it.get("metadata")->get_string("name", ""));
         cont = list.get("metadata")->get_string("continue", "");
         if (!cont.empty()) assert(list.get("metadata")->get_int("remainingItemCount", 0) == 7 - static_cast<int64_t>(names.size()));
         ++pages;
@@ -297,7 +297,7 @@ static void test_json_patch() {
     assert(meta.get("metadata")->get("annotations")->get_string("example.io/note", "") == "b");
     // identity and the rest of the object survive
     assert(!meta.get("metadata")->get_string("uid", "").empty() && meta.get("metadata")->get_string("name", "") == "p");
-    assert(meta.get("spec")->get("containers")->arr_val.size() == 1);
+    assert(meta.get("spec")->get("containers")->items().size() == 1);
 
     // A failing test leaves the stored object untouched, and answers 422 Invalid
     std::string before, after;
@@ -394,7 +394,7 @@ static void test_pod_status_ownership() {
     const auto running = R"({"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
     const auto readiness = [&](const HttpResponse& reply) {
         assert(reply.status_code == 200);
-        return parse(reply.body).get("status")->get("conditions")->arr_val.at(0);
+        return parse(reply.body).get("status")->get("conditions")->items().at(0);
     };
     const auto since = readiness(report(running)).get_string("lastTransitionTime");
     uint64_t ms = 0;
@@ -455,11 +455,11 @@ static void test_endpoints_from_services() {
     HttpResponse ep = call(h, HttpMethod::Get, "/api/v1/namespaces/default/endpoints/web");
     assert(ep.status_code == 200);
     models::JsonValue e = parse(ep.body);
-    const models::JsonValue& sub = e.get("subsets")->arr_val.at(0);
-    assert(sub.get("addresses")->arr_val.size() == 1 && sub.get("addresses")->arr_val[0].get_string("ip", "") == "10.0.0.5");
-    assert(sub.get("addresses")->arr_val[0].get("targetRef")->get_string("name", "") == "web-1");
-    assert(sub.get("notReadyAddresses")->arr_val.size() == 1);
-    assert(sub.get("ports")->arr_val[0].get_int("port", 0) == 8080);
+    const models::JsonValue& sub = e.get("subsets")->items().at(0);
+    assert(sub.get("addresses")->items().size() == 1 && sub.get("addresses")->items()[0].get_string("ip", "") == "10.0.0.5");
+    assert(sub.get("addresses")->items()[0].get("targetRef")->get_string("name", "") == "web-1");
+    assert(sub.get("notReadyAddresses")->items().size() == 1);
+    assert(sub.get("ports")->items()[0].get_int("port", 0) == 8080);
     assert(e.get("metadata")->get("labels")->get_string("tier", "") == "front");
     assert(call(h, HttpMethod::Get, "/api/v1/namespaces/default/endpoints/nothing").status_code == 404);
     assert(call(h, HttpMethod::Delete, "/api/v1/namespaces/default/endpoints/web").status_code == 405);
@@ -468,10 +468,10 @@ static void test_endpoints_from_services() {
                                "labelSelector=kubernetes.io%2Fservice-name%3Dweb");
     assert(slices.status_code == 200);
     models::JsonValue sl = parse(slices.body);
-    assert(sl.get_string("kind", "") == "EndpointSliceList" && sl.get("items")->arr_val.size() == 1);
-    const models::JsonValue& slice = sl.get("items")->arr_val[0];
-    assert(slice.get_string("addressType", "") == "IPv4" && slice.get("endpoints")->arr_val.size() == 2);
-    assert(slice.get("ports")->arr_val[0].get_int("port", 0) == 8080);
+    assert(sl.get_string("kind", "") == "EndpointSliceList" && sl.get("items")->items().size() == 1);
+    const models::JsonValue& slice = sl.get("items")->items()[0];
+    assert(slice.get_string("addressType", "") == "IPv4" && slice.get("endpoints")->items().size() == 2);
+    assert(slice.get("ports")->items()[0].get_int("port", 0) == 8080);
 
     HttpResponse table = call(h, HttpMethod::Get, "/api/v1/namespaces/default/endpoints", "", "", "", "application/json", true);
     assert(table.body.find("\"kind\":\"Table\"") != std::string::npos && table.body.find("10.0.0.5:8080") != std::string::npos);
@@ -510,23 +510,23 @@ static void test_endpoints_at_node_pod_ports() {
     pod("room-old", "old", "10.0.0.7");
 
     models::JsonValue e = parse(call(h, HttpMethod::Get, "/api/v1/namespaces/default/endpoints/room").body);
-    const auto& subsets = e.get("subsets")->arr_val;
+    const auto& subsets = e.get("subsets")->items();
     assert(subsets.size() == 2);
     std::map<int64_t, std::vector<std::string>> by_port;
     for (const auto& sub : subsets) {
-        const auto& ports = sub.get("ports")->arr_val;
+        const auto& ports = sub.get("ports")->items();
         assert(ports.size() == 1 && ports[0].get_string("name", "") == "http");
-        for (const auto& a : sub.get("addresses")->arr_val) by_port[ports[0].get_int("port", 0)].push_back(a.get_string("ip", ""));
+        for (const auto& a : sub.get("addresses")->items()) by_port[ports[0].get_int("port", 0)].push_back(a.get_string("ip", ""));
     }
     assert(by_port[7000] == (std::vector<std::string>{"10.0.0.5", "10.0.0.7"}));
     assert(by_port[17000] == (std::vector<std::string>{"10.0.0.9"}));
 
     models::JsonValue sl = parse(call(h, HttpMethod::Get, "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices", "",
                                       "labelSelector=kubernetes.io%2Fservice-name%3Droom").body);
-    const auto& slices = sl.get("items")->arr_val;
+    const auto& slices = sl.get("items")->items();
     assert(slices.size() == 2);
     std::set<int64_t> slice_ports;
-    for (const auto& s : slices) slice_ports.insert(s.get("ports")->arr_val[0].get_int("port", 0));
+    for (const auto& s : slices) slice_ports.insert(s.get("ports")->items()[0].get_int("port", 0));
     assert(slice_ports == (std::set<int64_t>{7000, 17000}));
     std::cout << "[PASS] test_endpoints_at_node_pod_ports" << std::endl;
 }
@@ -549,7 +549,7 @@ static void test_generation_and_deployment_conditions() {
     assert(stored.find("ReplicaSet \"") == std::string::npos);
     const models::JsonValue* conds = d.get("status")->get("conditions");
     bool saw_available = false;
-    for (const auto& c : conds->arr_val) {
+    for (const auto& c : conds->items()) {
         if (c.get_string("type", "") == "Available") {
             saw_available = true;
             assert(c.get_string("status", "") == "False" && c.get_string("reason", "") == "MinimumReplicasUnavailable");
@@ -763,7 +763,7 @@ static void test_node_condition_times_through_api() {
     auto ready = [&](const char* field) {
         store->get("/registry/nodes/n1", json);
         const models::JsonValue node = parse(json);
-        for (const auto& c : node.get("status")->get("conditions")->arr_val) {
+        for (const auto& c : node.get("status")->get("conditions")->items()) {
             if (c.get_string("type", "") == "Ready") return c.get_string(field, "");
         }
         return std::string();
@@ -773,7 +773,7 @@ static void test_node_condition_times_through_api() {
     // Another writer's condition, then a heartbeat that does not carry it
     {
         models::JsonValue node = parse(json);
-        node.get_mut("status")->get_mut("conditions")->arr_val.push_back(parse(R"({"type":"NetworkUnavailable","status":"False"})"));
+        node.get_mut("status")->get_mut("conditions")->mutable_items().push_back(parse(R"({"type":"NetworkUnavailable","status":"False"})"));
         store->put("/registry/nodes/n1", node.to_string(), true);
     }
     const char* smp = "application/strategic-merge-patch+json";
@@ -830,7 +830,7 @@ static void test_json_int_out_of_range() {
     assert(!parse_json("1e309", v, err));
     assert(!parse_json("1e-999", v, err));
     assert(parse_json("123456.78901234", v, err));
-    assert(parse(v.to_string()).num_val == v.num_val);
+    assert(parse(v.to_string()).number() == v.number());
 }
 
 static void test_pod_admission() {

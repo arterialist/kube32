@@ -38,7 +38,7 @@ void registry() {
     kubelet::NodeStatusReporter reporter("board", "127.0.0.1");
     auto t = reporter.collect_telemetry();
     auto empty = parse(reporter.build_registration_json(t));
-    assert(empty.get("status")->get("images")->arr_val.empty());
+    assert(empty.get("status")->get("images")->items().empty());
     size_t n = 0;
     const auto* images = embedded::images(n);
     registry.add_all(images, n);
@@ -49,7 +49,7 @@ void registry() {
     auto registered = parse(raw);
     auto over_old = parse(reporter.build_registration_json(t, true));
     assert(reporter.write_registration_json(fixed, t, true));
-    assert(registered.get("status")->get("images")->arr_val.size() == n);
+    assert(registered.get("status")->get("images")->items().size() == n);
     assert(models::json_equal(*registered.get("status")->get("images"), *over_old.get("status")->get("images")));
     const auto heartbeat = reporter.build_heartbeat_patch_json(t, false);
     assert(!parse(heartbeat).get("status")->get("images"));
@@ -131,7 +131,7 @@ void placement() {
     static const uint8_t module[]{0, 97, 115, 109, 1, 0, 0, 0};
     runtime::ImageRegistry::instance().add({"meter", module, sizeof(module), digest.c_str()});
     auto worker = parse(node("b", "embedded/meter@sha256:" + other));
-    auto& inventory = worker.get_mut("status")->get_mut("images")->arr_val;
+    auto& inventory = worker.get_mut("status")->get_mut("images")->mutable_items();
     inventory[0].set("sizeBytes", parse("131072"));
     inventory.push_back(parse(R"({"names":["embedded/backup@sha256:)" + digest + R"("],"sizeBytes":8})"));
     assert(c.store->put("/registry/nodes/b", worker.to_string(), true).ok());

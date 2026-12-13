@@ -16,10 +16,10 @@ using models::ScalingDirection;
 
 constexpr uint32_t kPeriodMs = 15000;
 
-JsonValue object() { JsonValue o; o.type = JsonType::Object; return o; }
-JsonValue array() { JsonValue o; o.type = JsonType::Array; return o; }
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
-JsonValue number(int64_t n) { return {JsonType::Number, false, static_cast<double>(n), {}, {}, {}}; }
+JsonValue object() { return JsonValue(JsonType::Object); }
+JsonValue array() { return JsonValue(JsonType::Array); }
+JsonValue text(std::string_view s) { return models::jstr(s); }
+JsonValue number(int64_t n) { return models::jnum(static_cast<double>(n)); }
 
 bool controlled_by(const JsonValue& meta, const std::string& uid, bool stateful) {
     if (!stateful) {
@@ -29,7 +29,7 @@ bool controlled_by(const JsonValue& meta, const std::string& uid, bool stateful)
         return owner && owner->get_string("uid") == uid;
     }
     if (const auto* refs = meta.get("ownerReferences")) {
-        for (const auto& ref : refs->arr_val)
+        for (const auto& ref : refs->items())
             if (ref.get_bool("controller") && ref.get_string("kind") == "StatefulSet" &&
                 ref.get_string("apiVersion") == "apps/v1" && ref.get_string("uid") == uid) return true;
     }
@@ -72,7 +72,7 @@ struct Totals {
         resource.set("current", std::move(value));
         reading.set("type", text("Resource"));
         reading.set("resource", std::move(resource));
-        readings.arr_val.push_back(std::move(reading));
+        readings.mutable_items().push_back(std::move(reading));
 
         // A pending Pod contributes its request but no load to a growth
         // decision. Allow for replicas the workload hasn't created yet too.
@@ -109,8 +109,8 @@ int32_t recommend(storage::Store& store, api::MetricsRegistry* registry, const s
         if (phase == "Failed" || phase == "Succeeded") return true;
         const auto* spec = pod.get("spec");
         const auto* containers = spec ? spec->get("containers") : nullptr;
-        if (!containers || containers->arr_val.size() != 1) return complete = false;
-        const auto& container = containers->arr_val.front();
+        if (!containers || containers->items().size() != 1) return complete = false;
+        const auto& container = containers->items().front();
         ++active;
         const auto name = meta.get_string("name");
         api::PodUsageSample sample;
@@ -119,7 +119,7 @@ int32_t recommend(storage::Store& store, api::MetricsRegistry* registry, const s
             sample.verified && sample.uid == meta.get_string("uid") && sample.node == spec->get_string("nodeName") &&
             sample.containers.size() == 1 && sample.containers.front().name == container.get_string("name", name)) {
             const auto* statuses = st->get("containerStatuses");
-            const auto restarts = statuses && !statuses->arr_val.empty() ? statuses->arr_val.front().get_int("restartCount") : 0;
+            const auto restarts = statuses && !statuses->items().empty() ? statuses->items().front().get_int("restartCount") : 0;
             if (sample.restart_count == restarts) usage = &sample.containers.front();
         }
         for (size_t i = 0; i < policy.metrics.size(); ++i) {
@@ -162,12 +162,12 @@ void condition(JsonValue& conditions, const JsonValue* previous, const std::stri
     entry.set("message", text(state.message));
     auto since = time;
     const auto* old = previous ? previous->get("conditions") : nullptr;
-    if (old) for (const auto& item : old->arr_val) {
+    if (old) for (const auto& item : old->items()) {
         if (item.get_string("type") == type && item.get_string("status") == status)
             since = item.get_string("lastTransitionTime", time);
     }
     if (!since.empty()) entry.set("lastTransitionTime", text(since));
-    conditions.arr_val.push_back(std::move(entry));
+    conditions.mutable_items().push_back(std::move(entry));
 }
 
 } // namespace

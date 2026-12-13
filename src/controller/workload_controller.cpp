@@ -26,10 +26,10 @@
 
 namespace kube32::controller {
 
-static models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
-static models::JsonValue jnum(double v) { return models::JsonValue{models::JsonType::Number, false, v, "", {}, {}}; }
-static models::JsonValue jbool(bool v) { return models::JsonValue{models::JsonType::Boolean, v, 0, "", {}, {}}; }
-static models::JsonValue jobj() { models::JsonValue o; o.type = models::JsonType::Object; return o; }
+using models::jstr;
+using models::jnum;
+using models::jbool;
+static models::JsonValue jobj() { return models::JsonValue(models::JsonType::Object); }
 
 static const char* const kHostnameLabel = "kubernetes.io/hostname";
 using models::kRevisionLabel;
@@ -37,9 +37,9 @@ using models::kRevisionLabel;
 // Parse an index without a sign, a partial conversion or integer wrap.
 static int32_t index_annotation(const models::JsonValue* annotations, const char* key, int32_t missing) {
     const auto* v = annotations ? annotations->get(key) : nullptr;
-    if (!v || !v->is_string() || v->str_val.empty()) return missing;
+    if (!v || !v->is_string() || v->string().empty()) return missing;
     int64_t n = 0;
-    for (char c : v->str_val) {
+    for (char c : v->string()) {
         if (c < '0' || c > '9') return missing;
         n = n * 10 + c - '0';
         if (n > INT32_MAX) return missing;
@@ -50,14 +50,16 @@ static int32_t index_annotation(const models::JsonValue* annotations, const char
 static void expose_index(models::JsonValue& spec) {
     for (const auto* field : {"containers", "initContainers"}) {
         auto* containers = spec.get_mut(field);
-        if (!containers) continue;
-        for (auto& container : containers->arr_val) {
-            if (!container.get("env")) {
-                models::JsonValue env;
-                env.type = models::JsonType::Array;
+        if (!containers || !containers->is_array()) continue;
+        for (auto& container : containers->mutable_items()) {
+            if (!container.is_object()) continue;
+            if (!container.get("env") || container.get("env")->is_null()) {
+                models::JsonValue env(models::JsonType::Array);
                 container.set("env", std::move(env));
             }
-            auto& env = container.get_mut("env")->arr_val;
+            auto* entries = container.get_mut("env");
+            if (!entries->is_array()) continue;
+            auto& env = entries->mutable_items();
             if (std::any_of(env.begin(), env.end(), [](const auto& v) { return v.get_string("name") == "JOB_COMPLETION_INDEX"; })) continue;
             auto ref = jobj(), from = jobj(), variable = jobj();
             ref.set("apiVersion", jstr("v1"));
@@ -224,14 +226,13 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     if (owner_kind == "Job") {
         auto* finalizers = pmeta.get_mut("finalizers");
         if (!finalizers || !finalizers->is_array()) {
-            models::JsonValue list;
-            list.type = models::JsonType::Array;
+            models::JsonValue list(models::JsonType::Array);
             pmeta.set("finalizers", std::move(list));
             finalizers = pmeta.get_mut("finalizers");
         }
-        if (std::none_of(finalizers->arr_val.begin(), finalizers->arr_val.end(),
-                         [](const auto& f) { return f.str_val == models::kJobTracking; }))
-            finalizers->arr_val.push_back(jstr(models::kJobTracking));
+        if (std::none_of(finalizers->items().begin(), finalizers->items().end(),
+                         [](const auto& f) { return f.string() == models::kJobTracking; }))
+            finalizers->mutable_items().push_back(jstr(models::kJobTracking));
         models::JsonValue* labels = pmeta.get_mut("labels");
         if (!labels || !labels->is_object()) { pmeta.set("labels", jobj()); labels = pmeta.get_mut("labels"); }
         labels->set("job-name", jstr(owner_name));
@@ -246,8 +247,7 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
             if (failures >= 0) annotations->set(models::kJobFailures, jstr(std::to_string(failures)));
         }
     }
-    models::JsonValue refs;
-    refs.type = models::JsonType::Array;
+    models::JsonValue refs(models::JsonType::Array);
     models::JsonValue ref = jobj();
     ref.set("apiVersion", jstr(owner_api));
     ref.set("kind", jstr(owner_kind));
@@ -255,7 +255,7 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
     ref.set("uid", jstr(owner_uid));
     ref.set("controller", jbool(true));
     ref.set("blockOwnerDeletion", jbool(true));
-    refs.arr_val.push_back(std::move(ref));
+    refs.mutable_items().push_back(std::move(ref));
     pmeta.set("ownerReferences", std::move(refs));
     pod.set("metadata", std::move(pmeta));
 
@@ -276,11 +276,10 @@ std::string WorkloadController::create_pod(const std::string& owner_kind, const 
             volume.set("name", jstr(stateful->claim));
             volume.set("persistentVolumeClaim", std::move(source));
             if (!pspec.get("volumes") || !pspec.get("volumes")->is_array()) {
-                models::JsonValue volumes;
-                volumes.type = models::JsonType::Array;
+                models::JsonValue volumes(models::JsonType::Array);
                 pspec.set("volumes", std::move(volumes));
             }
-            pspec.get_mut("volumes")->arr_val.push_back(std::move(volume));
+            pspec.get_mut("volumes")->mutable_items().push_back(std::move(volume));
         }
     }
     if (!pin_node.empty()) {
@@ -337,7 +336,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
         const models::JsonValue* refs = meta ? meta->get("ownerReferences") : nullptr;
         if (!refs || !refs->is_array()) return true;
         PodView v;
-        for (const auto& r : refs->arr_val) {
+        for (const auto& r : refs->items()) {
             if (!r.get_bool("controller", true)) continue;
             std::string kind = r.get_string("kind", "");
             if (kind == "DaemonSet" || kind == "Job" || kind == "StatefulSet") {
@@ -381,7 +380,7 @@ void WorkloadController::reconcile_at(uint64_t now_ms, uint64_t unix_ms) {
             v.index_failures = index_annotation(annotations, models::kJobFailures, 0);
             for (const auto* field : {"containerStatuses", "initContainerStatuses"}) {
                 if (const auto* statuses = st ? st->get(field) : nullptr) {
-                    for (const auto& c : statuses->arr_val)
+                    for (const auto& c : statuses->items())
                         v.restarts += std::clamp<int64_t>(c.get_int("restartCount"), 0, INT32_MAX);
                 }
             }

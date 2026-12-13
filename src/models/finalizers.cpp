@@ -25,7 +25,7 @@ bool qualified_finalizer(std::string_view name) {
 }
 
 bool contains(const JsonValue* list, std::string_view name) {
-    if (list) for (const auto& f : list->arr_val) if (f.str_val == name) return true;
+    if (list) for (const auto& f : list->items()) if (f.string() == name) return true;
     return false;
 }
 
@@ -34,14 +34,14 @@ bool contains(const JsonValue* list, std::string_view name) {
 std::string validate_finalizers(const JsonValue* list, const JsonValue* allowed, bool namespace_spec) {
     if (!list || list->is_null()) return {};
     if (!list->is_array()) return "finalizers must be an array";
-    for (const auto& f : list->arr_val) {
-        const auto& name = f.str_val;
+    for (const auto& f : list->items()) {
+        const auto& name = f.string();
         if (!f.is_string() || (!(namespace_spec && name == "kubernetes") && !qualified_finalizer(name)))
             return "expected a qualified finalizer name";
         if (allowed && !contains(allowed, name)) return "cannot add finalizers during deletion";
-        for (const auto& prior : list->arr_val) {
+        for (const auto& prior : list->items()) {
             if (&prior == &f) break;
-            if (prior.str_val == name) return "duplicate finalizer " + name;
+            if (prior.string() == name) return "duplicate finalizer " + name;
         }
     }
     return {};
@@ -49,7 +49,7 @@ std::string validate_finalizers(const JsonValue* list, const JsonValue* allowed,
 
 bool has_finalizers(const JsonValue* metadata, std::string_view except) {
     const auto* list = metadata ? metadata->get("finalizers") : nullptr;
-    if (list) for (const auto& f : list->arr_val) if (f.str_val != except) return true;
+    if (list) for (const auto& f : list->items()) if (f.string() != except) return true;
     return false;
 }
 
@@ -60,8 +60,8 @@ bool has_finalizer(const JsonValue* metadata, std::string_view name) {
 bool release_finalizer(JsonValue& metadata, std::string_view name) {
     auto* list = metadata.get_mut("finalizers");
     if (!list || !list->is_array()) return false;
-    auto& entries = list->arr_val;
-    auto it = std::remove_if(entries.begin(), entries.end(), [name](const JsonValue& f) { return f.str_val == name; });
+    auto& entries = list->mutable_items();
+    auto it = std::remove_if(entries.begin(), entries.end(), [name](const JsonValue& f) { return f.string() == name; });
     if (it == entries.end()) return false;
     entries.erase(it, entries.end());
     if (entries.empty()) metadata.remove("finalizers");
@@ -73,8 +73,8 @@ bool pod_stopped(const JsonValue& pod) {
     const auto* status = pod.get("status");
     const auto* node = spec ? spec->get("nodeName") : nullptr;
     const auto* phase = status ? status->get("phase") : nullptr;
-    return !node || node->str_val.empty() || node->str_val == "<none>" ||
-           (phase && (phase->str_val == "Succeeded" || phase->str_val == "Failed"));
+    return !node || node->string().empty() || node->string() == "<none>" ||
+           (phase && (phase->string() == "Succeeded" || phase->string() == "Failed"));
 }
 
 void mark_pod_stopped(JsonValue& pod, const char* reason) {
@@ -85,10 +85,9 @@ void mark_pod_stopped(JsonValue& pod, const char* reason) {
     // completed tasks and their tracking finalizers to the Job controller.
     release_finalizer(*meta, kJobTracking);
     mark_deleting(*meta, 0);
-    JsonValue status;
-    status.type = JsonType::Object;
-    status.set("phase", JsonValue{JsonType::String, false, 0, "Failed", {}, {}});
-    status.set("reason", JsonValue{JsonType::String, false, 0, reason, {}, {}});
+    JsonValue status(JsonType::Object);
+    status.set("phase", jstr("Failed"));
+    status.set("reason", jstr(reason));
     pod.set("status", std::move(status));
 }
 
@@ -104,7 +103,7 @@ FinalizerGuard::FinalizerGuard(const JsonValue* before, bool pod)
 std::string FinalizerGuard::validate(const JsonValue* after) const {
     const auto* grace = after ? after->get("deletionGracePeriodSeconds") : nullptr;
     if (deleting_ != deleting(after) || (after && after->get_string("deletionTimestamp") != timestamp_) ||
-        (grace && !grace->is_null() ? (!grace->is_number() || grace_ < 0 || grace->num_val != grace_) : grace_ >= 0))
+        (grace && !grace->is_null() ? (!grace->is_number() || grace_ < 0 || grace->number() != grace_) : grace_ >= 0))
         return "deletion fields are owned by the API server";
     if (pod_ && (job_uid_.empty() ? has_finalizer(after, kJobTracking) : (!after || tracked_job_uid(*after) != job_uid_)))
         return "the Job controller owns the result tracking finalizer";
@@ -112,7 +111,7 @@ std::string FinalizerGuard::validate(const JsonValue* after) const {
 }
 
 bool FinalizerGuard::released(const JsonValue* after) const {
-    return deleting_ && !allowed_.arr_val.empty() && !has_finalizers(after);
+    return deleting_ && !allowed_.items().empty() && !has_finalizers(after);
 }
 
 } // namespace kube32::models

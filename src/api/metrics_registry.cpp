@@ -31,9 +31,9 @@ bool identifier(std::string_view s) {
 bool number(const JsonValue& obj, const char* key, uint64_t& out) {
     const auto* v = obj.get(key);
     if (!v) return true;
-    if (!v->is_number() || !std::isfinite(v->num_val) || v->num_val < 0 ||
-        v->num_val >= static_cast<double>(INT64_MAX) || v->num_val != std::trunc(v->num_val)) return false;
-    out = static_cast<uint64_t>(v->num_val);
+    if (!v->is_number() || !std::isfinite(v->number()) || v->number() < 0 ||
+        v->number() >= static_cast<double>(INT64_MAX) || v->number() != std::trunc(v->number())) return false;
+    out = static_cast<uint64_t>(v->number());
     return true;
 }
 
@@ -116,7 +116,7 @@ bool MetricsRegistry::ingest(const std::string& json, std::string& err, std::str
     std::map<std::string, PodUsageSample> next;
     if (const auto* pods = doc.get("pods")) {
         if (!pods->is_array()) return invalid("pods must be an array");
-        for (const auto& p : pods->arr_val) {
+        for (const auto& p : pods->items()) {
             auto name = p.get_string("name");
             auto space = p.get_string("namespace", "default");
             if (!identifier(name) || !models::valid_namespace_name(space)) return invalid("invalid Pod identity");
@@ -136,7 +136,7 @@ bool MetricsRegistry::ingest(const std::string& json, std::string& err, std::str
             ps.restart_count = static_cast<uint32_t>(restarts);
             if (const auto* cs = p.get("containers")) {
                 if (!cs->is_array()) return invalid("containers must be an array");
-                for (const auto& c : cs->arr_val) {
+                for (const auto& c : cs->items()) {
                     ContainerUsage cu;
                     cu.name = c.get_string("name", ps.name);
                     if (!identifier(cu.name) || !usage(c, cu)) return invalid("invalid container usage");

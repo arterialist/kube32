@@ -13,15 +13,15 @@ using models::JsonValue;
 using models::JsonType;
 using storage::Status;
 
-JsonValue object() { JsonValue o; o.type = JsonType::Object; return o; }
-JsonValue text(const std::string& value) { return {JsonType::String, false, 0, value, {}, {}}; }
-JsonValue number(int64_t n) { return {JsonType::Number, false, static_cast<double>(n), {}, {}, {}}; }
+JsonValue object() { return JsonValue(JsonType::Object); }
+JsonValue text(std::string_view value) { return models::jstr(value); }
+JsonValue number(int64_t n) { return models::jnum(static_cast<double>(n)); }
 
 // A retained claim survives the set UID. The annotation disambiguates
 // templates and set names containing dashes that generate the same name.
 Status ensure_claim(storage::Store& store, const JsonValue& spec, const std::string& ns, const std::string& name,
                     const std::string& claim, int32_t index, std::string& uid) {
-    const auto& tmpl = spec.get("volumeClaimTemplates")->arr_val.front();
+    const auto& tmpl = spec.get("volumeClaimTemplates")->items().front();
     const auto pod = name + "-" + std::to_string(index);
     const auto volume = claim + "-" + pod;
     const auto key = models::kClaimPrefix + ns + "/" + volume;
@@ -53,7 +53,7 @@ Status ensure_claim(storage::Store& store, const JsonValue& spec, const std::str
     if (auto* a = tm->get("annotations"); a && a->is_object()) meta.set("annotations", *a);
     if (auto* l = tm->get("labels"); l && l->is_object()) labels = *l;
     if (const auto* match = spec.get("selector")->get("matchLabels"))
-        for (const auto& [k, v] : match->obj_val) labels.set(k, v);
+        for (const auto& [k, v] : match->members()) labels.set(k, v);
     labels.set(models::kStatefulPodName, text(pod));
     labels.set(models::kPodIndex, text(std::to_string(index)));
     meta.set("labels", std::move(labels));

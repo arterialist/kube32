@@ -506,14 +506,14 @@ std::vector<std::string> static_migration_blockers(std::string_view pod_json) {
     // to grants them again (docs/migration.md#hardware-following-pods)
     const bool follows = models::follows_hardware(doc);
     if (containers && containers->is_array()) {
-        for (const auto& c : containers->arr_val) {
+        for (const auto& c : containers->items()) {
             const models::JsonValue* res = c.get("resources");
             for (const char* part : {"requests", "limits"}) {
                 const models::JsonValue* m = res ? res->get(part) : nullptr;
                 if (!m || !m->is_object()) continue;
-                for (const auto& kv : m->obj_val) {
+                for (const auto& kv : m->members()) {
                     const std::string& key = kv.first;
-                    if ((kv.second.is_string() && kv.second.str_val == "0") || (follows && models::device_bit(key))) continue;
+                    if ((kv.second.is_string() && kv.second.string() == "0") || (follows && models::device_bit(key))) continue;
                     const bool hw = key.rfind("hardware.kube32.io/", 0) == 0 && key != "hardware.kube32.io/ipc";
                     if (hw || key.rfind("esp32.io/", 0) == 0 || key.rfind("esp.io/", 0) == 0) add("grant " + key);
                 }
@@ -522,9 +522,9 @@ std::vector<std::string> static_migration_blockers(std::string_view pod_json) {
             const models::JsonValue* caps = sc ? sc->get("capabilities") : nullptr;
             const models::JsonValue* added = caps ? caps->get("add") : nullptr;
             if (added && added->is_array()) {
-                for (const auto& cap : added->arr_val) {
-                    if (!cap.is_string() || (follows && models::device_bit(cap.str_val))) continue;
-                    const std::string& n = cap.str_val;
+                for (const auto& cap : added->items()) {
+                    if (!cap.is_string() || (follows && models::device_bit(cap.string()))) continue;
+                    const std::string& n = cap.string();
                     if (n == "DISPLAY" || n == "TFT_DISPLAY" || n == "KEYBOARD" || n == "SPEAKER" || n == "AUDIO" || n == "SD" ||
                         n == "SD_CARD" || n == "CHIP_TEMP") {
                         add("grant capability " + n);
@@ -535,7 +535,7 @@ std::vector<std::string> static_migration_blockers(std::string_view pod_json) {
     }
     if (ann && !ann->get_string(models::kAnnotationI2cDevice, "").empty()) add(std::string("grant ") + models::kAnnotationI2cDevice);
     if (const models::JsonValue* vols = spec ? spec->get("volumes") : nullptr; vols && vols->is_array()) {
-        for (const auto& v : vols->arr_val) {
+        for (const auto& v : vols->items()) {
             const models::JsonValue* sd = v.get("kube32.io/sd");
             const models::JsonValue* pvc = v.get("persistentVolumeClaim");
             if (!sd && !pvc) continue;

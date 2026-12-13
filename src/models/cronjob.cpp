@@ -72,7 +72,7 @@ uint64_t from_to(unsigned first, unsigned last) {
     return ((1ULL << (last + 1)) - 1) & (~0ULL << first);
 }
 
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
+JsonValue text(std::string_view s) { return jstr(s); }
 
 } // namespace
 
@@ -187,7 +187,7 @@ std::string CronJobPolicy::parse(const JsonValue& doc) {
     deadline_ms = -1;
     if (const auto* v = spec->get("startingDeadlineSeconds")) {
         const auto seconds = spec->get_int("startingDeadlineSeconds", -1);
-        if (seconds < 0 || seconds > 9007199254740991LL || static_cast<double>(seconds) != v->num_val)
+        if (seconds < 0 || seconds > 9007199254740991LL || static_cast<double>(seconds) != v->number())
             return "spec.startingDeadlineSeconds must be a non-negative integer";
         deadline_ms = seconds * 1000;
     }
@@ -233,11 +233,11 @@ std::string prepare_cronjob(JsonValue& doc) {
         }
     }
     if (!spec->get("concurrencyPolicy")) spec->set("concurrencyPolicy", text("Allow"));
-    if (!spec->get("suspend")) spec->set("suspend", JsonValue{JsonType::Boolean, false, 0, "", {}, {}});
+    if (!spec->get("suspend")) spec->set("suspend", jbool(false));
     if (!spec->get("successfulJobsHistoryLimit"))
-        spec->set("successfulJobsHistoryLimit", JsonValue{JsonType::Number, false, 3, "", {}, {}});
+        spec->set("successfulJobsHistoryLimit", jnum(3));
     if (!spec->get("failedJobsHistoryLimit"))
-        spec->set("failedJobsHistoryLimit", JsonValue{JsonType::Number, false, 1, "", {}, {}});
+        spec->set("failedJobsHistoryLimit", jnum(1));
     return {};
 }
 

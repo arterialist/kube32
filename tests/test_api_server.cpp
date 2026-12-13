@@ -396,10 +396,10 @@ static void test_table_transports() {
     models::JsonValue doc;
     std::string error;
     assert(models::parse_json(buffered, doc, error));
-    const auto& row = doc.get("rows")->arr_val.at(0);
-    const auto& cells = row.get("cells")->arr_val;
-    assert(cells.at(1).str_val == "0/3" && cells.at(2).str_val == "0" && cells.at(3).str_val == "0");
-    assert(cells.at(7).str_val == "class=sensor,room=12");
+    const auto& row = doc.get("rows")->items().at(0);
+    const auto& cells = row.get("cells")->items();
+    assert(cells.at(1).string() == "0/3" && cells.at(2).string() == "0" && cells.at(3).string() == "0");
+    assert(cells.at(7).string() == "class=sensor,room=12");
     assert(row.get("object")->get("metadata")->get("labels")->get_string("room") == "12");
     assert(doc.get("metadata")->get_string("resourceVersion") == "9007199254740993");
     assert(doc.get("metadata")->get_string("continue") == page.continue_token);
@@ -407,7 +407,7 @@ static void test_table_transports() {
     const auto nodes = TableSerializer::build_nodes_table_json({
         R"({"metadata":{"name":"a"},"status":{"nodeInfo":{"osImage":"ESP \"S3\"\nrelease\\1"}}})"});
     assert(models::parse_json(nodes, doc, error));
-    assert(doc.get("rows")->arr_val.at(0).get("cells")->arr_val.at(7).str_val == "ESP \"S3\"\nrelease\\1");
+    assert(doc.get("rows")->items().at(0).get("cells")->items().at(7).string() == "ESP \"S3\"\nrelease\\1");
 
     const std::vector<std::string> objects{
         "not JSON", R"({"metadata":{"name":"sample","namespace":"west"},"message":"one\u0000two"})"};
@@ -422,12 +422,12 @@ static void test_table_transports() {
         assert(buffered == decode_table(stream));
         assert(models::parse_json(buffered, doc, error));
         assert(doc.get("metadata")->get_string("continue") == page.continue_token);
-        assert(doc.get("rows")->arr_val.size() == 1);
-        const auto& values = doc.get("rows")->arr_val.at(0).get("cells")->arr_val;
-        const auto& columns = doc.get("columnDefinitions")->arr_val;
+        assert(doc.get("rows")->items().size() == 1);
+        const auto& values = doc.get("rows")->items().at(0).get("cells")->items();
+        const auto& columns = doc.get("columnDefinitions")->items();
         assert(values.size() == columns.size());
         if (std::string_view(kind) == "Event") {
-            assert(values.at(6).str_val == std::string("one\0two", 7));
+            assert(values.at(6).string() == std::string("one\0two", 7));
             assert(columns.at(5).get_int("priority") == 1 && columns.at(6).get_int("priority") == 0);
         }
     }
@@ -518,7 +518,7 @@ void test_concurrent_updates_keep_every_change() {
         std::string err;
         assert(models::parse_json(json, doc, err));
         const models::JsonValue* ann = doc.get("metadata")->get("annotations");
-        assert(ann && ann->obj_val.size() == static_cast<size_t>(kWriters * kEach));
+        assert(ann && ann->members().size() == static_cast<size_t>(kWriters * kEach));
     }
     // kubectl delete while the kubelet reports status: the pod stays terminating
     std::atomic<bool> stop{false};

@@ -18,8 +18,8 @@ using models::JsonType;
 using models::JsonValue;
 using models::str_cat;
 
-JsonValue number(int64_t n) { return {JsonType::Number, false, static_cast<double>(n), {}, {}, {}}; }
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
+JsonValue number(int64_t n) { return models::jnum(static_cast<double>(n)); }
+JsonValue text(std::string_view s) { return models::jstr(s); }
 
 struct Counts {
     int64_t healthy{0};
@@ -100,7 +100,7 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
             const char* prefix = "/registry/deployments/";
             if (!owner) {
                 const auto* refs = meta.get("ownerReferences");
-                if (refs) for (const auto& ref : refs->arr_val) {
+                if (refs) for (const auto& ref : refs->items()) {
                     if (ref.get_bool("controller") && ref.get_string("apiVersion") == "apps/v1" &&
                         ref.get_string("kind") == "StatefulSet") {
                         prefix = models::kStatefulSets;
@@ -115,15 +115,14 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
         if (models::deleting(&meta)) return true;
         const auto* spec = pod.get("spec");
         const auto* board = spec ? spec->get("nodeName") : nullptr;
-        const bool on_node = board && !target_node.empty() && board->str_val == target_node;
+        const bool on_node = board && !target_node.empty() && board->string() == target_node;
         auto move = moves.find(meta.get_string("uid"));
         if (move != moves.end()) {
             if (on_node) out.moving_on_node = true;
             if (!move->second.empty()) {
-                out.disrupted.type = JsonType::Object;
                 out.disrupted.set(meta.get_string("name"), text(move->second));
             }
-        } else if (board && std::find(maintenance.begin(), maintenance.end(), board->str_val) != maintenance.end()) {
+        } else if (board && std::find(maintenance.begin(), maintenance.end(), board->string()) != maintenance.end()) {
             if (!target_uid.empty() && target_uid == meta.get_string("uid")) out.updating = true;
         } else if (models::pod_ready_condition(pod)) {
             ++out.healthy;
@@ -158,8 +157,7 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
 
 JsonValue budget_status(const JsonValue& budget, Counts& counts) {
     const auto gen = budget.get("metadata")->get_int("generation", 1);
-    JsonValue st;
-    st.type = JsonType::Object;
+    JsonValue st(JsonType::Object);
     st.set("observedGeneration", number(gen));
     st.set("expectedPods", number(counts.expected));
     st.set("currentHealthy", number(counts.healthy));
@@ -172,22 +170,21 @@ JsonValue budget_status(const JsonValue& budget, Counts& counts) {
     const auto* conditions = prev ? prev->get("conditions") : nullptr;
     std::string transition;
     if (conditions) {
-        for (const auto& c : conditions->arr_val) {
+        for (const auto& c : conditions->items()) {
             if (c.get_string("type") == "DisruptionAllowed" && c.get_string("status") == allowed)
                 transition = c.get_string("lastTransitionTime");
         }
     }
     if (transition.empty()) transition = models::now_rfc3339();
-    JsonValue condition, list;
-    condition.type = JsonType::Object;
+    JsonValue condition(JsonType::Object);
     condition.set("type", text("DisruptionAllowed"));
     condition.set("status", text(allowed));
     condition.set("observedGeneration", number(gen));
     condition.set("reason", text(!counts.scale_known ? "SyncFailed" : counts.allowed ? "SufficientPods" : "InsufficientPods"));
     condition.set("message", text(counts.scale_known ? "" : "Cannot determine workload scale. Use an integer minAvailable for unmanaged Pods."));
     if (!transition.empty()) condition.set("lastTransitionTime", text(transition));
-    list.type = JsonType::Array;
-    list.arr_val.push_back(std::move(condition));
+    JsonValue list(JsonType::Array);
+    list.mutable_items().push_back(std::move(condition));
     st.set("conditions", std::move(list));
     return st;
 }

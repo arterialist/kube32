@@ -6,8 +6,8 @@ namespace {
 
 constexpr char kRetries[] = "kube32.io/job-index-retries";
 
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
-JsonValue object() { JsonValue o; o.type = JsonType::Object; return o; }
+JsonValue text(std::string_view s) { return jstr(s); }
+JsonValue object() { return JsonValue(JsonType::Object); }
 
 // The selector lets standard clients such as kubectl logs job/name find
 // only this incarnation's Pods, even during deletion and recreation.
@@ -51,7 +51,7 @@ bool set_job_retries(JsonValue& job, const std::string& encoded) {
     if (encoded.empty()) {
         if (!a || !a->get(kRetries)) return false;
         a->remove(kRetries);
-        if (a->obj_val.empty()) meta->remove("annotations");
+        if (a->members().empty()) meta->remove("annotations");
     } else {
         if (a && a->get_string(kRetries) == encoded) return false;
         if (!a || !a->is_object()) {
@@ -67,11 +67,11 @@ std::string_view tracked_job_uid(const JsonValue& metadata) {
     const auto* finalizers = metadata.get("finalizers");
     const auto* refs = metadata.get("ownerReferences");
     if (!finalizers || !refs) return {};
-    for (const auto& f : finalizers->arr_val) {
-        if (!f.is_string() || f.str_val != kJobTracking) continue;
-        for (const auto& r : refs->arr_val) {
+    for (const auto& f : finalizers->items()) {
+        if (!f.is_string() || f.string() != kJobTracking) continue;
+        for (const auto& r : refs->items()) {
             const auto* uid = r.get("uid");
-            if (r.get_bool("controller") && r.get_string("kind") == "Job" && uid && uid->is_string()) return uid->str_val;
+            if (r.get_bool("controller") && r.get_string("kind") == "Job" && uid && uid->is_string()) return uid->string();
         }
     }
     return {};
@@ -88,9 +88,9 @@ std::string job_policy(const JsonValue& doc, JobPolicy& out) {
     if (!out.on_failure && policy != "Never")
         return "spec.template.spec.restartPolicy must be Never or OnFailure";
     const auto* containers = pod->get("containers");
-    if (!containers || !containers->is_array() || containers->arr_val.empty())
+    if (!containers || !containers->is_array() || containers->items().empty())
         return "spec.template.spec.containers is required";
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         if (!c.is_object() || c.get_string("name").empty() || c.get_string("image").empty())
             return "spec.template.spec.containers requires a name and image for each container";
         if (const auto* env = c.get("env"); env && !env->is_array()) return "spec.template.spec.containers.env must be an array";
@@ -102,7 +102,7 @@ std::string job_policy(const JsonValue& doc, JobPolicy& out) {
     }
     if (const auto* v = spec->get("activeDeadlineSeconds")) {
         const int64_t seconds = spec->get_int("activeDeadlineSeconds");
-        if (seconds < 1 || seconds > 9007199254740991LL || v->num_val != static_cast<double>(seconds))
+        if (seconds < 1 || seconds > 9007199254740991LL || v->number() != static_cast<double>(seconds))
             return "spec.activeDeadlineSeconds must be a positive integer";
         out.deadline_ms = static_cast<uint64_t>(seconds) * 1000;
     }
@@ -126,7 +126,7 @@ std::string job_policy(const JsonValue& doc, JobPolicy& out) {
     // Never run a task with weaker completion or ownership semantics.
     for (const auto* key : {"podFailurePolicy", "successPolicy", "scheduling"})
         if (spec->get(key)) return std::string("spec.") + key + " is not supported";
-    if (const auto* v = spec->get("manualSelector"); v && (!v->is_bool() || v->bool_val)) return "spec.manualSelector must be false";
+    if (const auto* v = spec->get("manualSelector"); v && (!v->is_bool() || v->boolean())) return "spec.manualSelector must be false";
     if (spec->get("managedBy") && spec->get_string("managedBy") != "kubernetes.io/job-controller")
         return "spec.managedBy requires the built-in Job controller";
     if (spec->get("podReplacementPolicy") && spec->get_string("podReplacementPolicy") != "Failed")
@@ -146,7 +146,7 @@ std::string prepare_job(JsonValue& doc, const JsonValue* old) {
     auto* spec = doc.get_mut("spec");
     // Preserve the distinction if parallelism alone is patched later.
     if (!spec->get("parallelism") && !spec->get("completions"))
-        spec->set("completions", JsonValue{JsonType::Number, false, 1, "", {}, {}});
+        spec->set("completions", jnum(1));
     if (auto why = set_identity(*spec, name, uid); !why.empty()) return why;
     if (!old) return {};
     const auto* before = old->get("spec");

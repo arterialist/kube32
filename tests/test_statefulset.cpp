@@ -55,7 +55,8 @@ struct Cluster {
 
     int create(const std::string& fields = "{}", const std::string& query = "") {
         auto obj = parse(base);
-        for (const auto& [k, v] : parse(fields).obj_val) obj.get_mut("spec")->set(k, v);
+        const auto overrides = parse(fields);
+        for (const auto& [k, v] : overrides.members()) obj.get_mut("spec")->set(k, v);
         return call(HttpMethod::Post, sets + query, obj.to_string()).status_code;
     }
 
@@ -73,7 +74,7 @@ struct Cluster {
     std::string uid(int n) { return pod(n).get("metadata")->get_string("uid"); }
     bool absent(int n) { return call(HttpMethod::Get, pods + std::to_string(n)).status_code == 404; }
     bool retiring(int n) { return models::deleting(pod(n).get("metadata")); }
-    std::string image(int n) { return pod(n).get("spec")->get("containers")->arr_val[0].get_string("image"); }
+    std::string image(int n) { return pod(n).get("spec")->get("containers")->items()[0].get_string("image"); }
     void report(int n, const std::string& phase = "Running", bool ready = true) {
         auto doc = pod(n);
         doc.get_mut("spec")->set("nodeName", parse(R"("board")"));
@@ -197,7 +198,7 @@ void ordered() {
     c.at(8601);
     assert(c.status().get_int("currentReplicas") == 3 && c.status().get_string("currentRevision") != original);
     c.at(8700);
-    assert(c.get("/apis/apps/v1/namespaces/default/controllerrevisions").get("items")->arr_val.size() == 1);
+    assert(c.get("/apis/apps/v1/namespaces/default/controllerrevisions").get("items")->items().size() == 1);
 
     assert(c.patch(R"({"replicas":1})") == 200);
     c.at(8800);

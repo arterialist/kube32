@@ -446,7 +446,7 @@ public:
         std::string body;
         if (get("/api/v1/pods", body) != 200) return false;
         models::JsonValue doc = json(body);
-        for (const auto& item : doc.get("items")->arr_val) {
+        for (const auto& item : doc.get("items")->items()) {
             std::string j = item.to_string();
             out.emplace_back(models::parse_pod_manifest(j), j);
         }

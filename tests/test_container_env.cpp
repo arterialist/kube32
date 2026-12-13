@@ -154,7 +154,7 @@ void test_service_links() {
         models::JsonValue list;
         std::string perr;
         if (status != 200 || !models::parse_json(body, list, perr)) return status;
-        for (const auto& item : list.get("items")->arr_val) { ++items; on_item(item.to_string()); }
+        for (const auto& item : list.get("items")->items()) { ++items; on_item(item.to_string()); }
         return status;
     };
     api.requested.clear();

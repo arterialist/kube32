@@ -17,10 +17,10 @@ struct Revision {
     int64_t number;
 };
 
-JsonValue object() { JsonValue v; v.type = JsonType::Object; return v; }
-JsonValue text(std::string s) { JsonValue v; v.type = JsonType::String; v.str_val = std::move(s); return v; }
-JsonValue number(int64_t n) { JsonValue v; v.type = JsonType::Number; v.num_val = static_cast<double>(n); return v; }
-JsonValue yes() { JsonValue v; v.type = JsonType::Boolean; v.bool_val = true; return v; }
+JsonValue object() { return JsonValue(JsonType::Object); }
+JsonValue text(std::string s) { JsonValue v(JsonType::String); v.mutable_string() = std::move(s); return v; }
+JsonValue number(int64_t n) { JsonValue v; v.set_number(static_cast<double>(n)); return v; }
+JsonValue yes() { JsonValue v; v.set_bool(true); return v; }
 
 // Keep the original DaemonSet hash. Upgrading the control plane must
 // not restart the drivers already running on every board.
@@ -63,9 +63,8 @@ JsonValue make_revision(const JsonValue& owner, const std::string& kind, const J
     ref.set("uid", text(owner.get_string("uid")));
     ref.set("controller", yes());
     ref.set("blockOwnerDeletion", yes());
-    JsonValue refs;
-    refs.type = JsonType::Array;
-    refs.arr_val.push_back(std::move(ref));
+    JsonValue refs(JsonType::Array);
+    refs.mutable_items().push_back(std::move(ref));
     meta.set("ownerReferences", std::move(refs));
 
     // kubectl applies data as a strategic merge patch. Replacement also
@@ -176,7 +175,7 @@ void collect_controller_revisions(storage::Store& store, const std::set<std::str
         std::string why;
         auto owners = models::member_view(models::member_view(raw, "metadata"), "ownerReferences");
         if (!version || owners.empty() || !models::parse_json(owners, refs, why)) return true;
-        for (const auto& ref : refs.arr_val) {
+        for (const auto& ref : refs.items()) {
             const auto kind = ref.get_string("kind");
             if (ref.get_bool("controller") && (kind == "DaemonSet" || kind == "StatefulSet") &&
                 !live_uids.count(ref.get_string("uid")))

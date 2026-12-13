@@ -204,7 +204,7 @@ void test_list_revision_race() {
             assert(!store.after_snapshot && real->current_version() == revision + 1);
             auto list = parse(result.body);
             assert(list.get("metadata")->get_string("resourceVersion") == std::to_string(revision));
-            assert(list.get("items")->arr_val.empty() == empty);
+            assert(list.get("items")->items().empty() == empty);
         }
     }
 }
@@ -298,7 +298,7 @@ void test_controller_write_races() {
 
 std::string node_json(const std::string& name, const std::string& labels, const std::string& message, const std::string& report = "") {
     const std::string ann = report.empty() ? "" : R"(,"annotations":{"kube32.io/i2c-devices":)" +
-                                                  models::JsonValue{models::JsonType::String, false, 0, report, {}, {}}.to_string() + "}";
+                                                  kube32::models::jstr(report).to_string() + "}";
     return R"({"kind":"Node","metadata":{"name":")" + name + R"(","labels":{"kubernetes.io/hostname":")" + name + "\"" + labels + "}" + ann +
            R"(},"status":{"conditions":[{"type":"Ready","status":"True","message":")" + message +
            R"("}],"allocatable":{"memory":"300Ki"},"daemonEndpoints":{"kubeletEndpoint":{"Port":7000}}}})";

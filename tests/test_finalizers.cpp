@@ -92,7 +92,7 @@ void worker_acknowledgment() {
     uint64_t version = 0;
     assert(c.store->get_extended(key, raw, &version).ok());
     pod = parse(raw);
-    pod.get_mut("spec")->get_mut("nodeName")->str_val = "board-b";
+    pod.get_mut("spec")->get_mut("nodeName")->mutable_string() = "board-b";
     assert(c.store->put_extended(key, pod.to_string(), true, true, version).ok());
     assert(c.call(HttpMethod::Delete, a, ack).status_code == 409);
     assert(c.ok(HttpMethod::Get, app).get("status")->get_string("phase") == "Running");
@@ -128,7 +128,7 @@ void ownership() {
           "template":{"metadata":{"labels":{"app":"sensors"},"finalizers":["lab.example/archive"]},
           "spec":{"containers":[{"name":"reader","image":"embedded/echo"}]}}}})");
     deployments.reconcile_at(1);
-    auto items = c.ok(HttpMethod::Get, pods).get("items")->arr_val;
+    auto items = c.ok(HttpMethod::Get, pods).get("items")->items();
     assert(items.size() == 1);
     const auto child = pods + "/" + items[0].get("metadata")->get_string("name");
     // An unbound Pod retained for cleanup occupies no hardware. Even
@@ -137,7 +137,7 @@ void ownership() {
     deployments.reconcile_at(2);
     assert(c.count("/registry/pods/") == 2);
     c.ok(HttpMethod::Patch, child, release);
-    items = c.ok(HttpMethod::Get, pods).get("items")->arr_val;
+    items = c.ok(HttpMethod::Get, pods).get("items")->items();
     assert(items.size() == 1);
     const auto next = pods + "/" + items[0].get("metadata")->get_string("name");
     assert(c.call(HttpMethod::Delete, name + "/status").status_code == 405);

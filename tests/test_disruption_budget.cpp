@@ -91,7 +91,7 @@ struct Cluster {
         assert(st->get_int("currentHealthy", -1) == current);
         assert(st->get_int("desiredHealthy", -1) == desired);
         assert(st->get_int("disruptionsAllowed", -1) == allowed);
-        const auto& cond = st->get("conditions")->arr_val.at(0);
+        const auto& cond = st->get("conditions")->items().at(0);
         assert(cond.get_string("type") == "DisruptionAllowed");
         assert(cond.get_string("status") == (allowed ? "True" : "False"));
         assert(cond.get_string("reason") == (reason.empty() ? (allowed ? "SufficientPods" : "InsufficientPods") : reason));
@@ -102,7 +102,7 @@ struct Cluster {
 void api_and_validation() {
     Cluster c;
     assert(c.get("/apis/policy").get("preferredVersion")->get_string("groupVersion") == "policy/v1");
-    assert(c.get("/apis/policy/v1").get("resources")->arr_val.size() == 2);
+    assert(c.get("/apis/policy/v1").get("resources")->items().size() == 2);
     assert(c.get("/openapi/v3").get("paths")->get("apis/policy/v1"));
     assert(c.get("/openapi/v3/apis/policy/v1").get("paths")->get("/apis/policy/v1/namespaces/{namespace}/poddisruptionbudgets/{name}"));
     for (const auto* invalid : {"", R"("minAvailable":0,"maxUnavailable":1)", R"("minAvailable":-1)",
@@ -112,7 +112,7 @@ void api_and_validation() {
         assert(c.add(invalid).status_code == 422);
     assert(c.add(R"("minAvailable":1)", "../another").status_code == 422);
     assert(c.add(R"("minAvailable":1)", "test", budgets + "?dryRun=All").status_code == 201);
-    assert(c.get(budgets).get("items")->arr_val.empty());
+    assert(c.get(budgets).get("items")->items().empty());
     c.replica("one");
     auto created = c.add(R"("minAvailable":1)");
     assert(created.status_code == 201);
@@ -135,8 +135,8 @@ void api_and_validation() {
     assert(c.get().get("status")->to_string() == st.to_string());
     auto table = parse(c.call(HttpMethod::Get, budgets, "", true).body);
     assert(table.get_string("kind") == "Table");
-    const auto& cells = table.get("rows")->arr_val.at(0).get("cells")->arr_val;
-    assert(cells[0].str_val == "serve" && cells[1].str_val == "1" && cells[2].str_val == "N/A" && cells[3].str_val == "0");
+    const auto& cells = table.get("rows")->items().at(0).get("cells")->items();
+    assert(cells[0].string() == "serve" && cells[1].string() == "1" && cells[2].string() == "N/A" && cells[3].string() == "0");
     assert(c.call(HttpMethod::Delete, pdb, R"({"preconditions":{"uid":"old"}})").status_code == 409);
     assert(c.call(HttpMethod::Delete, pdb).status_code == 200);
     assert(c.evict("one", true).status_code == 201);
@@ -175,7 +175,7 @@ void health_and_disruption() {
     assert(c.add(R"("selector":{},"minAvailable":1)", "overlap", "/apis/policy/v1/namespaces/other/poddisruptionbudgets").status_code == 201);
     assert(c.evict("two").status_code == 429);
     assert(c.add(R"("selector":{"matchExpressions":[{"key":"app","operator":"In","values":["serve"]}]},"minAvailable":0)", "more").status_code == 201);
-    assert(c.get("/apis/policy/v1/poddisruptionbudgets").get("items")->arr_val.size() == 3);
+    assert(c.get("/apis/policy/v1/poddisruptionbudgets").get("items")->items().size() == 3);
     assert(c.evict("two").status_code == 500);
     assert(c.call(HttpMethod::Delete, pods + "two", R"({"gracePeriodSeconds":0})").status_code == 200);
 }

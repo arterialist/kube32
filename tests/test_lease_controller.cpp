@@ -220,7 +220,7 @@ void test_node_conditions_unknown_on_lease_expiry() {
     JsonValue doc;
     std::string err;
     assert(parse_json(out, doc, err));
-    for (const auto& c : doc.get("status")->get("conditions")->arr_val) {
+    for (const auto& c : doc.get("status")->get("conditions")->items()) {
         const std::string type = c.get_string("type", "");
         if (type == "FirmwareUpdate") {
             assert(c.get_string("status", "") == "False" && c.get_string("lastTransitionTime", "") == "2026-11-02T10:00:00Z");
@@ -374,7 +374,7 @@ static OwnedPods owned_pods(Store& store, const std::string& kind, const std::st
 static void set_pod_phase(Store& store, const JsonValue& pod, const std::string& phase) {
     JsonValue p = pod;
     JsonValue* st = p.get_mut("status");
-    st->set("phase", JsonValue{JsonType::String, false, 0, phase, {}, {}});
+    st->set("phase", kube32::models::jstr(phase));
     const JsonValue* meta = p.get("metadata");
     store.put("/registry/pods/" + meta->get_string("namespace", "default") + "/" + meta->get_string("name", ""), p.to_string(), true);
 }
@@ -444,7 +444,7 @@ void test_daemonset_controller() {
 static void set_pod_ready(Store& store, const JsonValue& pod) {
     JsonValue p = pod;
     JsonValue* st = p.get_mut("status");
-    st->set("phase", JsonValue{JsonType::String, false, 0, "Running", {}, {}});
+    st->set("phase", kube32::models::jstr("Running"));
     JsonValue conds;
     std::string perr;
     parse_json("[{\"type\":\"Ready\",\"status\":\"True\"}]", conds, perr);
@@ -520,7 +520,7 @@ void test_daemonset_rolling_update() {
     assert(count_where(pods, terminating) == 0);
     for (const auto& p : pods.pods) {
         assert(p.get("metadata")->get("labels")->get_string("controller-revision-hash", "") != rev1);
-        assert(p.get("spec")->get("containers")->arr_val[0].get_string("image", "") == "wasm://embedded/echo:v2");
+        assert(p.get("spec")->get("containers")->items()[0].get_string("image", "") == "wasm://embedded/echo:v2");
     }
     std::string stored;
     store->get("/registry/daemonsets/default/agent", stored);
@@ -664,7 +664,7 @@ static JsonValue stored_pod(Store& store, const std::string& name) {
 static const JsonValue* toleration_for(const JsonValue& pod, const std::string& key, const std::string& effect = "NoExecute") {
     const JsonValue* tols = pod.get("spec")->get("tolerations");
     if (!tols || !tols->is_array()) return nullptr;
-    for (const auto& t : tols->arr_val) {
+    for (const auto& t : tols->items()) {
         if (t.get_string("key", "") == key && t.get_string("effect", "") == effect) return &t;
     }
     return nullptr;
@@ -672,7 +672,7 @@ static const JsonValue* toleration_for(const JsonValue& pod, const std::string& 
 
 static size_t toleration_count(const JsonValue& pod) {
     const JsonValue* tols = pod.get("spec")->get("tolerations");
-    return tols && tols->is_array() ? tols->arr_val.size() : 0;
+    return tols && tols->is_array() ? tols->items().size() : 0;
 }
 
 // Tolerations as the DefaultTolerationSeconds plugin leaves them: Exists,
@@ -832,7 +832,7 @@ struct LostNode {
         assert(store->get("/registry/nodes/edge", json).ok() && parse_json(json, node, err));
         const JsonValue* taints = node.get("spec")->get("taints");
         if (!taints) return nullptr;
-        for (const auto& t : taints->arr_val) {
+        for (const auto& t : taints->items()) {
             if (t.get_string("key", "") == kUnreachableKey && t.get_string("effect", "") == "NoExecute") return &t;
         }
         return nullptr;
@@ -877,7 +877,7 @@ void test_withdraw_ready_until_kubelet_returns() {
     n.at(15000);
     auto web = stored_pod(*n.store, "web");
     assert(web.get("status")->get_string("phase") == "Running");
-    const auto& cond = web.get("status")->get("conditions")->arr_val.at(0);
+    const auto& cond = web.get("status")->get("conditions")->items().at(0);
     assert(cond.get_string("type") == "Ready" && cond.get_string("status") == "False");
     assert(cond.get_string("reason") == "NodeNotReady");
     assert(cond.get_string("lastTransitionTime") == format_rfc3339(LostNode::kWallAtRenewal + 15000));
@@ -893,7 +893,7 @@ void test_withdraw_ready_until_kubelet_returns() {
     n.at(31500);
     auto recovered = stored_pod(*n.store, "web");
     assert(n.bound("web") && recovered.get("metadata")->get_string("uid") == uid);
-    assert(recovered.get("status")->get("conditions")->arr_val.at(0).get_string("status") == "True");
+    assert(recovered.get("status")->get("conditions")->items().at(0).get_string("status") == "True");
 }
 
 void test_eviction_after_toleration_seconds() {

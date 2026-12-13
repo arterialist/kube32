@@ -6,25 +6,22 @@
 namespace kube32::models {
 
 std::string KubeLease::to_json() const {
-    JsonValue root;
-    root.type = JsonType::Object;
-    root.set("apiVersion", JsonValue{JsonType::String, false, 0, "coordination.k8s.io/v1", {}, {}});
-    root.set("kind", JsonValue{JsonType::String, false, 0, "Lease", {}, {}});
+    JsonValue root(JsonType::Object);
+    root.set("apiVersion", jstr("coordination.k8s.io/v1"));
+    root.set("kind", jstr("Lease"));
 
-    JsonValue meta;
-    meta.type = JsonType::Object;
-    meta.set("name", JsonValue{JsonType::String, false, 0, name, {}, {}});
-    meta.set("namespace", JsonValue{JsonType::String, false, 0, namespace_name.empty() ? "kube-node-lease" : namespace_name, {}, {}});
+    JsonValue meta(JsonType::Object);
+    meta.set("name", jstr(name));
+    meta.set("namespace", jstr(namespace_name.empty() ? "kube-node-lease" : namespace_name));
     if (resource_version > 0) {
-        meta.set("resourceVersion", JsonValue{JsonType::String, false, 0, std::to_string(resource_version), {}, {}});
+        meta.set("resourceVersion", jstr(std::to_string(resource_version)));
     }
     root.set("metadata", std::move(meta));
 
-    JsonValue spec;
-    spec.type = JsonType::Object;
-    spec.set("holderIdentity", JsonValue{JsonType::String, false, 0, holder_identity.empty() ? name : holder_identity, {}, {}});
-    spec.set("leaseDurationSeconds", JsonValue{JsonType::Number, false, static_cast<double>(lease_duration_seconds), "", {}, {}});
-    spec.set("renewTime", JsonValue{JsonType::String, false, 0, renew_time, {}, {}});
+    JsonValue spec(JsonType::Object);
+    spec.set("holderIdentity", jstr(holder_identity.empty() ? name : holder_identity));
+    spec.set("leaseDurationSeconds", jnum(static_cast<double>(lease_duration_seconds)));
+    spec.set("renewTime", jstr(renew_time));
     root.set("spec", std::move(spec));
 
     return root.to_string();

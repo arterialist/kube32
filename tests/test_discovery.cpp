@@ -67,7 +67,7 @@ void equivalent(const JsonValue& legacy, const JsonValue& modern, const std::str
 void compare(Cluster& c) {
     std::set<std::string> groups{""};
     const auto named = c.ok(HttpMethod::Get, "/apis");
-    for (const auto& g : named.get("groups")->arr_val) {
+    for (const auto& g : named.get("groups")->items()) {
         const auto name = g.get_string("name");
         assert(groups.insert(name).second);
         const auto standalone = c.ok(HttpMethod::Get, "/apis/" + name);
@@ -78,27 +78,27 @@ void compare(Cluster& c) {
     for (const auto* path : {"/api", "/apis"}) {
         const auto doc = parse(read(c, path, v2).body);
         assert(doc.get_string("kind") == "APIGroupDiscoveryList");
-        for (const auto& g : doc.get("items")->arr_val) {
+        for (const auto& g : doc.get("items")->items()) {
             const auto name = g.get("metadata")->get_string("name");
             assert(name.empty() == (std::string_view(path) == "/api"));
             assert(groups.erase(name) == 1);
-            for (const auto& v : g.get("versions")->arr_val) {
+            for (const auto& v : g.get("versions")->items()) {
                 const auto version = v.get_string("version");
                 assert(v.get_string("freshness") == "Current");
                 auto legacy = c.ok(HttpMethod::Get, (name.empty() ? "/api/" : "/apis/" + name + "/") + version);
                 std::map<std::string, const JsonValue*> resources;
-                for (const auto& item : legacy.get("resources")->arr_val) {
+                for (const auto& item : legacy.get("resources")->items()) {
                     assert(resources.emplace(item.get_string("name"), &item).second);
                     ++total;
                 }
-                for (const auto& r : v.get("resources")->arr_val) {
+                for (const auto& r : v.get("resources")->items()) {
                     const auto parent = r.get_string("resource");
                     const auto& original = *resources.at(parent);
                     assert(r.get_string("singularResource") == original.get_string("singularName"));
                     equivalent(original, r, name, version, r);
                     resources.erase(parent);
                     if (const auto* children = r.get("subresources")) {
-                        for (const auto& sub : children->arr_val) {
+                        for (const auto& sub : children->items()) {
                             const auto key = parent + "/" + sub.get_string("subresource");
                             equivalent(*resources.at(key), sub, name, version, r);
                             resources.erase(key);

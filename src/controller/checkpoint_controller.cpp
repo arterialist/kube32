@@ -27,10 +27,9 @@ constexpr const char* kPodPrefix = "/registry/pods/";
 
 // Built out of line: a call at each site instead of a JsonValue made and
 // torn down there
-void set_str(JsonValue& o, const char* key, std::string_view v) { o.set(key, JsonValue{models::JsonType::String, false, 0, std::string(v), {}, {}}); }
+void set_str(JsonValue& o, const char* key, std::string_view v) { o.set(key, models::jstr(std::string(v))); }
 JsonValue object() {
-    JsonValue o;
-    o.type = models::JsonType::Object;
+    JsonValue o(models::JsonType::Object);
     return o;
 }
 // The object at `key` of `o`, made an empty one when it is not an object
@@ -46,7 +45,7 @@ JsonValue& child(JsonValue& o, const char* key) {
 // String fields by reference: no copy at the call sites
 const std::string& str_of(const JsonValue* v) {
     static const std::string empty;
-    return v && v->is_string() ? v->str_val : empty;
+    return v && v->is_string() ? v->string() : empty;
 }
 
 const std::string& field(const JsonValue& o, const char* part, const char* key) {
@@ -81,15 +80,15 @@ std::string module_of(const JsonValue& pod) {
     if (const std::string& sha = annotation(pod, "kube32.io/wasm-sha256"); !sha.empty()) return sha;
     const JsonValue* spec = pod.get("spec");
     const JsonValue* cs = spec ? spec->get("containers") : nullptr;
-    return cs && cs->is_array() && !cs->arr_val.empty() ? cs->arr_val[0].get_string("image", "") : std::string();
+    return cs && cs->is_array() && !cs->items().empty() ? cs->items()[0].get_string("image", "") : std::string();
 }
 
 // Running with every container running, as the kubelet reports it
 bool runs(const JsonValue& pod) {
     const JsonValue* st = pod.get("status");
     const JsonValue* css = st ? st->get("containerStatuses") : nullptr;
-    if (!css || !css->is_array() || css->arr_val.empty() || st->get_string("phase", "") != "Running") return false;
-    for (const auto& cs : css->arr_val) {
+    if (!css || !css->is_array() || css->items().empty() || st->get_string("phase", "") != "Running") return false;
+    for (const auto& cs : css->items()) {
         const JsonValue* state = cs.get("state");
         if (!state || !state->get("running")) return false;
     }
@@ -102,7 +101,7 @@ std::string restore_failure(const JsonValue& pod) {
     const JsonValue* st = pod.get("status");
     if (!st) return std::string();
     if (const JsonValue* css = st->get("containerStatuses"); css && css->is_array()) {
-        for (const auto& cs : css->arr_val) {
+        for (const auto& cs : css->items()) {
             for (const char* which : {"state", "lastState"}) {
                 const JsonValue* s = cs.get(which);
                 for (const char* kind : {"waiting", "terminated"}) {
@@ -205,7 +204,7 @@ struct CheckpointController::Pods {
         JsonValue& d = parsed[i];
         if (d.is_null()) {
             std::string err;
-            if (!models::parse_json(jsons[i], d, err) || !d.is_object()) d.type = models::JsonType::Boolean;
+            if (!models::parse_json(jsons[i], d, err) || !d.is_object()) d.reset(models::JsonType::Boolean);
         }
         return d.is_object() ? &d : nullptr;
     }
@@ -248,7 +247,7 @@ CheckpointController::CheckpointController(storage::Store& store, scheduler::Sch
         if (const JsonValue* spec = node.get("spec"); spec && spec->get_bool("unschedulable", false)) seen += 'u';
         const JsonValue* st = node.get("status");
         if (const JsonValue* cs = st ? st->get("conditions") : nullptr; cs && cs->is_array()) {
-            for (const auto& c : cs->arr_val) seen += str_cat({c.get_string("type", ""), c.get_string("status", "")});
+            for (const auto& c : cs->items()) seen += str_cat({c.get_string("type", ""), c.get_string("status", "")});
         }
         return ReconcileTrigger::hash({seen});
     });
@@ -311,7 +310,7 @@ std::vector<CheckpointController::Node> CheckpointController::load_nodes() {
         if (const JsonValue* spec = doc.get("spec")) n.unschedulable = spec->get_bool("unschedulable", false);
         const JsonValue* st = doc.get("status");
         if (const auto* conditions = st ? st->get("conditions") : nullptr; conditions && conditions->is_array()) {
-            for (const auto& c : conditions->arr_val) {
+            for (const auto& c : conditions->items()) {
                 const std::string type = c.get_string("type", "");
                 const bool on = c.get_string("status", "") == "True";
                 if (type == "Ready") n.ready = on;
@@ -417,8 +416,8 @@ std::vector<std::string> CheckpointController::blockers(const std::string& json,
     std::vector<std::string> out = runtime::static_migration_blockers(json);
     const JsonValue* spec = pod.get("spec");
     const JsonValue* cs = spec ? spec->get("containers") : nullptr;
-    const runtime::EmbeddedImage* img = cs && cs->is_array() && !cs->arr_val.empty()
-        ? runtime::ImageRegistry::instance().resolve(cs->arr_val[0].get_string("image", "")) : nullptr;
+    const runtime::EmbeddedImage* img = cs && cs->is_array() && !cs->items().empty()
+        ? runtime::ImageRegistry::instance().resolve(cs->items()[0].get_string("image", "")) : nullptr;
     if (const char* entry = img ? runtime::module_entry_point(img->data, img->len) : nullptr) out.push_back(str_cat({"entry point ", entry, " runs on its own thread"}));
     return out;
 }
@@ -437,7 +436,7 @@ std::string CheckpointController::container_of(const Ckpt& ck, const JsonValue& 
     if (!ck.container.empty()) return ck.container;
     const JsonValue* spec = pod.get("spec");
     const JsonValue* cs = spec ? spec->get("containers") : nullptr;
-    return cs && cs->is_array() && cs->arr_val.size() == 1 ? cs->arr_val[0].get_string("name", "") : std::string();
+    return cs && cs->is_array() && cs->items().size() == 1 ? cs->items()[0].get_string("name", "") : std::string();
 }
 
 void CheckpointController::fail(Ckpt& ck, const std::string& message, const std::vector<std::string>& blockers) {
@@ -649,7 +648,7 @@ std::string CheckpointController::copy_target(const Ckpt& ck, const JsonValue& d
     const Node* at = node(nodes, here);
     const JsonValue* target = ck.doc.get("spec")->get("target");
     const JsonValue* sel = target ? target->get("nodeSelector") : nullptr;
-    const bool selects = sel && sel->is_object() && !sel->obj_val.empty();
+    const bool selects = sel && sel->is_object() && !sel->members().empty();
     // Its own node, when nothing else is asked for or when it is the node named
     if (at && at->ready && !at->unschedulable && !selects && (ck.target.empty() || ck.target == here)) return here;
     if (!scheduler_) {
@@ -658,7 +657,7 @@ std::string CheckpointController::copy_target(const Ckpt& ck, const JsonValue& d
     }
     JsonValue copy = dst;
     JsonValue& spec = child(copy, "spec");
-    for (size_t i = 0; selects && i < sel->obj_val.size(); ++i) child(spec, "nodeSelector").set(sel->obj_val[i].first, sel->obj_val[i].second);
+    for (size_t i = 0; selects && i < sel->members().size(); ++i) child(spec, "nodeSelector").set(sel->members()[i].first, sel->members()[i].second);
     set_str(spec, "nodeName", ck.target);
     // Without a node named, a node other than its own, which is not Ready
     const scheduler::ScheduleResult r = scheduler_->pick_node(copy.to_string(), ck.target.empty() && !selects ? here : std::string());
@@ -714,7 +713,7 @@ std::string CheckpointController::pick_target(const Ckpt& ck, const JsonValue& p
     // spec.target.nodeSelector on top of the pod's own
     const JsonValue* target = ck.doc.get("spec")->get("target");
     const JsonValue* sel = target ? target->get("nodeSelector") : nullptr;
-    for (size_t i = 0; sel && sel->is_object() && i < sel->obj_val.size(); ++i) child(spec, "nodeSelector").set(sel->obj_val[i].first, sel->obj_val[i].second);
+    for (size_t i = 0; sel && sel->is_object() && i < sel->members().size(); ++i) child(spec, "nodeSelector").set(sel->members()[i].first, sel->members()[i].second);
     if (ck.target == source && !source.empty()) {
         why = "the target is the node the pod runs on";
         return std::string();
@@ -953,7 +952,7 @@ CheckpointController::Snapshot CheckpointController::take_snapshot(const Node& n
     models::parse_json(text, body, err);
     const std::string message = body.is_object() ? body.get_string("message", "") : std::string();
     const JsonValue* b = body.is_object() ? body.get("blockers") : nullptr;
-    for (size_t i = 0; b && b->is_array() && i < b->arr_val.size(); ++i) s.blockers.push_back(b->arr_val[i].str_val);
+    for (size_t i = 0; b && b->is_array() && i < b->items().size(); ++i) s.blockers.push_back(b->items()[i].string());
     s.error = status == 409   ? std::string("the pod cannot move")
               : status == 504 ? std::string("the pod could not be frozen in time")
               : status == 404 ? str_cat({"node ", node.name, " does not run container ", container, " of pod ", ck.pod})
@@ -1020,9 +1019,8 @@ bool CheckpointController::update_status(const std::string& key, std::initialize
             if (!kv.second.empty()) set_str(st, kv.first, kv.second);
         }
         if (list && !list->empty()) {
-            JsonValue arr;
-            arr.type = models::JsonType::Array;
-            for (const auto& b : *list) arr.arr_val.push_back(JsonValue{models::JsonType::String, false, 0, b, {}, {}});
+            JsonValue arr(models::JsonType::Array);
+            for (const auto& b : *list) arr.mutable_items().push_back(models::jstr(b));
             st.set("blockers", std::move(arr));
         }
         return true;

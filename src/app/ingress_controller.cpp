@@ -417,17 +417,13 @@ void IngressController::sync_status() {
         models::JsonValue doc;
         std::string err;
         if (!models::parse_json(json, doc, err) || !doc.is_object()) continue;
-        models::JsonValue ip_entry;
-        ip_entry.type = models::JsonType::Object;
-        ip_entry.set("ip", models::JsonValue{models::JsonType::String, false, 0, addr, {}, {}});
-        models::JsonValue list;
-        list.type = models::JsonType::Array;
-        list.arr_val.push_back(std::move(ip_entry));
-        models::JsonValue lb;
-        lb.type = models::JsonType::Object;
+        models::JsonValue ip_entry(models::JsonType::Object);
+        ip_entry.set("ip", models::jstr(addr));
+        models::JsonValue list(models::JsonType::Array);
+        list.mutable_items().push_back(std::move(ip_entry));
+        models::JsonValue lb(models::JsonType::Object);
         lb.set("ingress", std::move(list));
-        models::JsonValue status;
-        status.type = models::JsonType::Object;
+        models::JsonValue status(models::JsonType::Object);
         status.set("loadBalancer", std::move(lb));
         doc.set("status", std::move(status));
         // A concurrent update wins; the next tick retries. Written to the
@@ -933,7 +929,7 @@ std::string IngressController::build_cluster_json() {
             if (status) {
                 const models::JsonValue* conds = status->get("conditions");
                 if (conds && conds->is_array()) {
-                    for (const auto& c : conds->arr_val) {
+                    for (const auto& c : conds->items()) {
                         if (c.get_string("type", "") == "Ready") ready = (c.get_string("status", "") == "True");
                     }
                 }

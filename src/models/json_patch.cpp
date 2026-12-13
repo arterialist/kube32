@@ -59,10 +59,10 @@ bool parse_index(const std::string& token, size_t& out) {
 }
 
 size_t find_member(const JsonValue& object, const std::string& key) {
-    for (size_t i = 0; i < object.obj_val.size(); ++i) {
-        if (object.obj_val[i].first == key) return i;
+    for (size_t i = 0; i < object.members().size(); ++i) {
+        if (object.members()[i].first == key) return i;
     }
-    return object.obj_val.size();
+    return object.members().size();
 }
 
 // The value `tokens[0, count)` names, or null
@@ -72,12 +72,12 @@ JsonValue* walk(JsonValue& root, const Tokens& tokens, size_t count) {
         const std::string& token = tokens[i];
         if (at->is_object()) {
             size_t m = find_member(*at, token);
-            if (m == at->obj_val.size()) return nullptr;
-            at = &at->obj_val[m].second;
+            if (m == at->members().size()) return nullptr;
+            at = &at->mutable_members()[m].second;
         } else if (at->is_array()) {
             size_t idx = 0;
-            if (!parse_index(token, idx) || idx >= at->arr_val.size()) return nullptr;
-            at = &at->arr_val[idx];
+            if (!parse_index(token, idx) || idx >= at->items().size()) return nullptr;
+            at = &at->mutable_items()[idx];
         } else {
             return nullptr;
         }
@@ -95,25 +95,25 @@ bool json_equal(const JsonValue& a, const JsonValue& b) {
     while (!work.empty()) {
         auto [x, y] = work.back();
         work.pop_back();
-        if (x->type != y->type) return false;
-        switch (x->type) {
+        if (x->type() != y->type()) return false;
+        switch (x->type()) {
             case JsonType::Null: break;
             case JsonType::Boolean:
-                if (x->bool_val != y->bool_val) return false;
+                if (x->boolean() != y->boolean()) return false;
                 break;
             case JsonType::Number:
-                if (x->num_val != y->num_val) return false;
+                if (x->number() != y->number()) return false;
                 break;
             case JsonType::String:
-                if (x->str_val != y->str_val) return false;
+                if (x->string() != y->string()) return false;
                 break;
             case JsonType::Array:
-                if (x->arr_val.size() != y->arr_val.size()) return false;
-                for (size_t i = 0; i < x->arr_val.size(); ++i) work.emplace_back(&x->arr_val[i], &y->arr_val[i]);
+                if (x->items().size() != y->items().size()) return false;
+                for (size_t i = 0; i < x->items().size(); ++i) work.emplace_back(&x->items()[i], &y->items()[i]);
                 break;
             case JsonType::Object:
-                if (x->obj_val.size() != y->obj_val.size()) return false;
-                for (const auto& kv : x->obj_val) {
+                if (x->members().size() != y->members().size()) return false;
+                for (const auto& kv : x->members()) {
                     const JsonValue* other = y->get(kv.first);
                     if (!other) return false;
                     work.emplace_back(&kv.second, other);
@@ -154,19 +154,19 @@ private:
             if (!value) {
                 error_ = kind + " operation does not apply: missing \"value\"";
             } else if (kind == "add") {
-                ok = add(path->str_val, JsonValue(*value));
+                ok = add(path->string(), JsonValue(*value));
             } else if (kind == "replace") {
-                ok = replace(path->str_val, JsonValue(*value));
+                ok = replace(path->string(), JsonValue(*value));
             } else {
-                ok = test(path->str_val, *value);
+                ok = test(path->string(), *value);
             }
         } else if (kind == "remove") {
-            ok = remove(path->str_val, nullptr);
+            ok = remove(path->string(), nullptr);
         } else if (kind == "move" || kind == "copy") {
             if (!from || !from->is_string()) {
                 error_ = kind + " operation does not apply: missing \"from\"";
             } else {
-                ok = kind == "move" ? move(from->str_val, path->str_val) : copy(from->str_val, path->str_val);
+                ok = kind == "move" ? move(from->string(), path->string()) : copy(from->string(), path->string());
             }
         } else {
             error_ = "Unexpected kind: " + kind;
@@ -200,16 +200,16 @@ private:
             const bool object = at->is_object();
             switch (u.step) {
                 case Step::Erase:
-                    if (object) at->obj_val.erase(at->obj_val.begin() + static_cast<std::ptrdiff_t>(u.index));
-                    else at->arr_val.erase(at->arr_val.begin() + static_cast<std::ptrdiff_t>(u.index));
+                    if (object) at->mutable_members().erase(at->members().begin() + static_cast<std::ptrdiff_t>(u.index));
+                    else at->mutable_items().erase(at->items().begin() + static_cast<std::ptrdiff_t>(u.index));
                     break;
                 case Step::Insert:
-                    if (object) at->obj_val.insert(at->obj_val.begin() + static_cast<std::ptrdiff_t>(u.index), {std::move(u.key), std::move(u.value)});
-                    else at->arr_val.insert(at->arr_val.begin() + static_cast<std::ptrdiff_t>(u.index), std::move(u.value));
+                    if (object) at->mutable_members().insert(at->members().begin() + static_cast<std::ptrdiff_t>(u.index), {std::move(u.key), std::move(u.value)});
+                    else at->mutable_items().insert(at->items().begin() + static_cast<std::ptrdiff_t>(u.index), std::move(u.value));
                     break;
                 case Step::Set:
-                    if (object) at->obj_val[u.index].second = std::move(u.value);
-                    else at->arr_val[u.index] = std::move(u.value);
+                    if (object) at->mutable_members()[u.index].second = std::move(u.value);
+                    else at->mutable_items()[u.index] = std::move(u.value);
                     break;
                 case Step::SetRoot: break;
             }
@@ -236,19 +236,19 @@ private:
         const std::string& last = t.back();
         if (parent->is_object()) {
             size_t m = find_member(*parent, last);
-            if (m < parent->obj_val.size()) {
-                log_.push_back({Step::Set, parent_of(t), m, {}, std::move(parent->obj_val[m].second)});
-                parent->obj_val[m].second = std::move(value);
+            if (m < parent->members().size()) {
+                log_.push_back({Step::Set, parent_of(t), m, {}, std::move(parent->mutable_members()[m].second)});
+                parent->mutable_members()[m].second = std::move(value);
             } else {
-                log_.push_back({Step::Erase, parent_of(t), parent->obj_val.size(), {}, {}});
-                parent->obj_val.emplace_back(last, std::move(value));
+                log_.push_back({Step::Erase, parent_of(t), parent->members().size(), {}, {}});
+                parent->mutable_members().emplace_back(last, std::move(value));
             }
             return true;
         }
-        size_t idx = parent->arr_val.size();
-        if (last != "-" && (!parse_index(last, idx) || idx > parent->arr_val.size())) return fail("add", path, "path");
+        size_t idx = parent->items().size();
+        if (last != "-" && (!parse_index(last, idx) || idx > parent->items().size())) return fail("add", path, "path");
         log_.push_back({Step::Erase, parent_of(t), idx, {}, {}});
-        parent->arr_val.insert(parent->arr_val.begin() + static_cast<std::ptrdiff_t>(idx), std::move(value));
+        parent->mutable_items().insert(parent->items().begin() + static_cast<std::ptrdiff_t>(idx), std::move(value));
         return true;
     }
 
@@ -263,17 +263,17 @@ private:
         if (!parent) return fail("remove", path, "path");
         if (parent->is_object()) {
             size_t m = find_member(*parent, t.back());
-            if (m == parent->obj_val.size()) return fail("remove", path, "path");
-            if (gone) *gone = parent->obj_val[m].second;
-            log_.push_back({Step::Insert, parent_of(t), m, std::move(parent->obj_val[m].first), std::move(parent->obj_val[m].second)});
-            parent->obj_val.erase(parent->obj_val.begin() + static_cast<std::ptrdiff_t>(m));
+            if (m == parent->members().size()) return fail("remove", path, "path");
+            if (gone) *gone = parent->mutable_members()[m].second;
+            log_.push_back({Step::Insert, parent_of(t), m, std::move(parent->mutable_members()[m].first), std::move(parent->mutable_members()[m].second)});
+            parent->mutable_members().erase(parent->members().begin() + static_cast<std::ptrdiff_t>(m));
             return true;
         }
         size_t idx = 0;
-        if (!parent->is_array() || !parse_index(t.back(), idx) || idx >= parent->arr_val.size()) return fail("remove", path, "path");
-        if (gone) *gone = parent->arr_val[idx];
-        log_.push_back({Step::Insert, parent_of(t), idx, {}, std::move(parent->arr_val[idx])});
-        parent->arr_val.erase(parent->arr_val.begin() + static_cast<std::ptrdiff_t>(idx));
+        if (!parent->is_array() || !parse_index(t.back(), idx) || idx >= parent->items().size()) return fail("remove", path, "path");
+        if (gone) *gone = parent->mutable_items()[idx];
+        log_.push_back({Step::Insert, parent_of(t), idx, {}, std::move(parent->mutable_items()[idx])});
+        parent->mutable_items().erase(parent->items().begin() + static_cast<std::ptrdiff_t>(idx));
         return true;
     }
 
@@ -289,15 +289,15 @@ private:
         if (!parent) return fail("replace", path, "path");
         if (parent->is_object()) {
             size_t m = find_member(*parent, t.back());
-            if (m == parent->obj_val.size()) return fail("replace", path, "path");
-            log_.push_back({Step::Set, parent_of(t), m, {}, std::move(parent->obj_val[m].second)});
-            parent->obj_val[m].second = std::move(value);
+            if (m == parent->members().size()) return fail("replace", path, "path");
+            log_.push_back({Step::Set, parent_of(t), m, {}, std::move(parent->mutable_members()[m].second)});
+            parent->mutable_members()[m].second = std::move(value);
             return true;
         }
         size_t idx = 0;
-        if (!parent->is_array() || !parse_index(t.back(), idx) || idx >= parent->arr_val.size()) return fail("replace", path, "path");
-        log_.push_back({Step::Set, parent_of(t), idx, {}, std::move(parent->arr_val[idx])});
-        parent->arr_val[idx] = std::move(value);
+        if (!parent->is_array() || !parse_index(t.back(), idx) || idx >= parent->items().size()) return fail("replace", path, "path");
+        log_.push_back({Step::Set, parent_of(t), idx, {}, std::move(parent->mutable_items()[idx])});
+        parent->mutable_items()[idx] = std::move(value);
         return true;
     }
 
@@ -344,13 +344,13 @@ int apply_json_patch(JsonValue& target, const JsonValue& patch, std::string& err
         error = "the JSON patch must be an array of operations";
         return 400;
     }
-    if (patch.arr_val.size() > kMaxOperations) {
+    if (patch.items().size() > kMaxOperations) {
         error = "Request entity too large: The allowed maximum operations in a JSON patch is " + std::to_string(kMaxOperations) + ", got " +
-                std::to_string(patch.arr_val.size());
+                std::to_string(patch.items().size());
         return 413;
     }
     Patcher patcher(target);
-    for (const JsonValue& op : patch.arr_val) {
+    for (const JsonValue& op : patch.items()) {
         if (!patcher.apply(op)) {
             error = patcher.error();
             return 422;

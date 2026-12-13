@@ -197,7 +197,7 @@ void admission() {
     assert(!c.get().get("status"));
     c.tick(0);
     assert(c.call(HttpMethod::Get, target + "/status").status_code == 200);
-    assert(parse(c.call(HttpMethod::Get, "/apis/batch/v1/cronjobs").body).get("items")->arr_val.size() == 1);
+    assert(parse(c.call(HttpMethod::Get, "/apis/batch/v1/cronjobs").body).get("items")->items().size() == 1);
 }
 void clock_and_catchup() {
     Cluster c;
@@ -211,12 +211,12 @@ void clock_and_catchup() {
     const auto children = c.list(jobs);
     assert(children.size() == 1 && c.list(pods).size() == 1);
     const auto& meta = *children[0].get("metadata");
-    const auto& ref = meta.get("ownerReferences")->arr_val.at(0);
+    const auto& ref = meta.get("ownerReferences")->items().at(0);
     assert(ref.get_string("uid") == uid && ref.get_bool("controller") && ref.get_string("kind") == "CronJob");
     assert(meta.get("labels")->get_string("app") == "sample" && meta.get("annotations")->get_string("a") == "b");
     assert(meta.get("annotations")->get_string(models::kCronScheduled) == "2026-01-01T00:01:00Z");
     assert(c.status().get_string("lastScheduleTime") == "2026-01-01T00:01:00Z");
-    assert(c.status().get("active")->arr_val.at(0).get_string("uid") == meta.get_string("uid"));
+    assert(c.status().get("active")->items().at(0).get_string("uid") == meta.get_string("uid"));
     c.controller.reconcile_at(minute + 1, base - minute);
     c.tick(minute + 1000);
     assert(c.list(jobs).size() == 1);
@@ -225,11 +225,11 @@ void clock_and_catchup() {
     assert(c.store->current_version() == rev);
     assert(c.patch(R"("suspend":true)") == 200);
     c.tick(102 * minute);
-    assert(c.list(jobs).size() == 1 && c.status().get("active")->arr_val.size() == 1);
+    assert(c.list(jobs).size() == 1 && c.status().get("active")->items().size() == 1);
     assert(c.patch(R"("suspend":false,"jobTemplate":{"metadata":{"labels":{"app":"new"}}})") == 200);
     c.tick(102 * minute + 5000);
     assert(c.event("TooManyMissedTimes"));
-    assert(c.list(jobs).size() == 2 && c.status().get("active")->arr_val.size() == 2);
+    assert(c.list(jobs).size() == 2 && c.status().get("active")->items().size() == 2);
     assert(c.status().get_string("lastScheduleTime") == "2026-01-01T01:42:00Z");
     assert(c.list(jobs)[0].get("metadata")->get("labels")->get_string("app") == "sample");
     assert(c.list(jobs)[1].get("metadata")->get("labels")->get_string("app") == "new");
@@ -261,12 +261,12 @@ void concurrency() {
     assert(c.list(jobs).size() == 2);
     assert(c.status().get_string("lastSuccessfulTime") == "2026-01-01T00:02:01Z");
     assert(c.status().get_string("lastScheduleTime") == "2026-01-01T00:02:00Z");
-    assert(c.status().get("active")->arr_val.size() == 1);
-    auto active = c.status().get("active")->arr_val.at(0).get_string("name");
+    assert(c.status().get("active")->items().size() == 1);
+    auto active = c.status().get("active")->items().at(0).get_string("name");
     assert(c.patch(R"("concurrencyPolicy":"Replace")") == 200);
     c.tick(3 * minute);
     assert(c.list(jobs).size() == 2 && c.list(pods).size() == 2);
-    assert(c.status().get("active")->arr_val.size() == 1);
+    assert(c.status().get("active")->items().size() == 1);
     assert(c.call(HttpMethod::Get, batch + "jobs/" + active).status_code == 404);
     // A preexisting, unrelated Job with the next name must not be adopted,
     // overwritten, or cause cancellation of the currently active run.
@@ -284,7 +284,7 @@ void concurrency() {
     c.tick(4 * minute + 2);
     assert(c.list(jobs).size() == 1 && c.list(pods).size() == 1);
     assert(c.list(jobs)[0].get("metadata")->get_string("name") == collision);
-    assert(c.status().get("active")->arr_val.empty());
+    assert(c.status().get("active")->items().empty());
 }
 void retention() {
     Cluster c;
@@ -295,7 +295,7 @@ void retention() {
         c.finish(i % 2 == 1 ? "Succeeded" : "Failed");
         c.tick(i * minute + 1000);
         c.tick(i * minute + 2000);
-        assert(c.status().get("active")->arr_val.empty());
+        assert(c.status().get("active")->items().empty());
         assert(c.list(jobs).size() == (i == 1 ? 1u : 2u));
     }
     auto history = c.list(jobs);
@@ -337,7 +337,7 @@ void durability() {
         assert(!c.status().get("lastScheduleTime"));
         c.tick(minute + 2000);
         assert(c.list(jobs).size() == 1 && c.list(pods).size() == 1);
-        assert(c.status().get("active")->arr_val.at(0).get_string("uid") == uid);
+        assert(c.status().get("active")->items().at(0).get_string("uid") == uid);
         assert(c.status().get_string("lastScheduleTime") == "2026-01-01T00:01:00Z");
         assert(c.patch(R"("successfulJobsHistoryLimit":0)") == 200);
         c.finish("Succeeded");

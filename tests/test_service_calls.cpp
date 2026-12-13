@@ -309,7 +309,7 @@ static void test_on_demand(storage::Store& store, FakeNode& node) {
                     models::JsonValue p;
                     std::string err;
                     models::parse_json(json, p, err);
-                    p.get_mut("spec")->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, "sim", {}, {}});
+                    p.get_mut("spec")->set("nodeName", kube32::models::jstr("sim"));
                     models::JsonValue st;
                     models::parse_json(R"({"phase":"Running","podIP":"127.0.0.1","conditions":[{"type":"Ready","status":"True"}]})", st, err);
                     p.set("status", st);

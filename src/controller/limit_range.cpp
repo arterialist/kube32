@@ -30,15 +30,12 @@ constexpr const char* fields[] = {"min", "max", "default", "defaultRequest", "ma
 enum Field { Min, Max, Default, Request, Ratio, Fields };
 constexpr uint64_t absent = UINT64_MAX;
 
-JsonValue text(const std::string& s) {
-    return {JsonType::String, false, 0, s, {}, {}};
-}
+JsonValue text(std::string_view s) { return models::jstr(s); }
 
 JsonValue& object(JsonValue& parent, const char* name) {
     auto* child = parent.get_mut(name);
     if (!child || child->is_null()) {
-        JsonValue empty;
-        empty.type = JsonType::Object;
+        JsonValue empty(JsonType::Object);
         parent.set(name, std::move(empty));
         child = parent.get_mut(name);
     }
@@ -97,15 +94,15 @@ struct Item {
         else if (target == targets[Claim]) type = Claim;
         else if (target != targets[Container]) return "type must be Container, Pod or PersistentVolumeClaim";
         bool any = false;
-        for (const auto& [key, map] : item.obj_val) {
+        for (const auto& [key, map] : item.members()) {
             if (key == "type" || map.is_null()) continue;
             int i = 0;
             while (i < Fields && fields[i] != key) ++i;
             if (i == Fields || !map.is_object()) return "invalid field " + key;
-            if (map.obj_val.empty()) continue;
+            if (map.members().empty()) continue;
             if ((type != Container && (i == Default || i == Request)) || (type == Claim && i == Ratio))
                 return key + " is not supported for " + target;
-            for (const auto& [resource, value] : map.obj_val) {
+            for (const auto& [resource, value] : map.members()) {
                 Resource kind = Memory;
                 if (type != Claim && (resource == resources[Psram] || resource == "esp.io/psram")) kind = Psram;
                 else if (type != Claim && resource == resources[Cpu]) kind = Cpu;
@@ -132,8 +129,7 @@ struct Item {
     }
 
     JsonValue normalized() const {
-        JsonValue item;
-        item.type = JsonType::Object;
+        JsonValue item(JsonType::Object);
         item.set("type", text(targets[type]));
         if (type == Claim) bounds[0].emit(item, Storage);
         else for (auto key : pod_resources) bounds[key].emit(item, key);
@@ -152,11 +148,11 @@ Status visit_items(Store& store, std::string_view ns, bool claims, Fn fn) {
         std::string error;
         const auto* spec = models::parse_json(json, doc, error) ? doc.get("spec") : nullptr;
         const auto* items = spec ? spec->get("limits") : nullptr;
-        if (!items || !items->is_array() || items->arr_val.empty()) {
+        if (!items || !items->is_array() || items->items().empty()) {
             status = Status::InternalError("cannot read " + key);
             return false;
         }
-        for (const auto& source : items->arr_val) {
+        for (const auto& source : items->items()) {
             Item item;
             if (!item.read(source).empty()) {
                 status = Status::InternalError("invalid stored LimitRange " + key);
@@ -242,7 +238,7 @@ struct Consumption {
 Status check_pod(const JsonValue& pod, const Item& item, bool creating) {
     const auto* spec = pod.get("spec");
     const auto* containers = spec ? spec->get("containers") : nullptr;
-    if (!containers || !containers->is_array() || containers->arr_val.empty())
+    if (!containers || !containers->is_array() || containers->items().empty())
         return Status::InvalidArgument("cannot account for Pod containers");
     for (auto i : pod_resources) {
         const auto& b = item.bounds[i];
@@ -250,7 +246,7 @@ Status check_pod(const JsonValue& pod, const Item& item, bool creating) {
             (!creating || (b.values[Default] == absent && b.values[Request] == absent))) continue;
         Consumption total;
         total.has_limit = true;
-        for (const auto& c : containers->arr_val) {
+        for (const auto& c : containers->items()) {
             Consumption one;
             one.read(c, i);
             if (one.request > UINT32_MAX - total.request || one.limit > UINT32_MAX - total.limit)
@@ -281,10 +277,10 @@ bool same_resources(const JsonValue& a, const JsonValue& b) {
     };
     auto* left = containers(a);
     auto* right = containers(b);
-    if (!left || !right || left->arr_val.size() != right->arr_val.size()) return false;
-    for (size_t i = 0; i < left->arr_val.size(); ++i) {
-        const auto* x = left->arr_val[i].get("resources");
-        const auto* y = right->arr_val[i].get("resources");
+    if (!left || !right || left->items().size() != right->items().size()) return false;
+    for (size_t i = 0; i < left->items().size(); ++i) {
+        const auto* x = left->items()[i].get("resources");
+        const auto* y = right->items()[i].get("resources");
         if (x != y && (!x || !y || !models::json_equal(*x, *y))) return false;
     }
     return true;
@@ -295,12 +291,12 @@ bool same_resources(const JsonValue& a, const JsonValue& b) {
 Status prepare_limit_range(JsonValue& doc) {
     auto* spec = doc.get_mut("spec");
     auto* items = spec ? spec->get_mut("limits") : nullptr;
-    if (!items || !items->is_array() || items->arr_val.empty())
+    if (!items || !items->is_array() || items->items().empty())
         return Status::InvalidArgument("spec.limits must be a non-empty array");
-    if (spec->obj_val.size() != 1) return Status::InvalidArgument("spec supports only limits");
+    if (spec->members().size() != 1) return Status::InvalidArgument("spec supports only limits");
     bool seen[3]{};
-    for (size_t i = 0; i < items->arr_val.size(); ++i) {
-        auto& source = items->arr_val[i];
+    for (size_t i = 0; i < items->items().size(); ++i) {
+        auto& source = items->mutable_items()[i];
         Item item;
         auto error = item.read(source);
         if (!error.empty()) return Status::InvalidArgument("spec.limits[" + std::to_string(i) + "]: " + error);
@@ -317,7 +313,7 @@ void set_admitted_overhead(Store& store, JsonValue& pod) {
     size_t remote = 0;
     if (image.required() && image.valid) {
         const auto* spec = pod.get("spec");
-        const auto& ref = spec->get("containers")->arr_val.front().get("image")->str_val;
+        const auto& ref = spec->get("containers")->items().front().get("image")->string();
         const auto* local = runtime::ImageRegistry::instance().resolve(ref);
         // The same bytes may be embedded under a second module name.
         // Skip only an exact name/digest pair for this workload.
@@ -347,8 +343,8 @@ Status create_admitted_pod(Store& store, scheduler::Scheduler* scheduler, const 
     auto* containers = spec ? spec->get_mut("containers") : nullptr;
     bool changed = false;
     auto applied = visit_items(store, namespaced_key(key).ns, false, [&](const Item& item) {
-        if (item.type == Container && containers) {
-            for (auto& c : containers->arr_val)
+        if (item.type == Container && containers && containers->is_array()) {
+            for (auto& c : containers->mutable_items())
                 for (auto key : pod_resources) apply_defaults(c, item.bounds[key], key);
             changed = true;
         }

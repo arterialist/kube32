@@ -14,18 +14,18 @@ using models::JsonValue;
 
 // Equality of two documents, object keys in any order
 static bool same(const JsonValue& a, const JsonValue& b) {
-    if (a.type != b.type) return false;
-    switch (a.type) {
-        case models::JsonType::Boolean: return a.bool_val == b.bool_val;
-        case models::JsonType::Number: return a.num_val == b.num_val;
-        case models::JsonType::String: return a.str_val == b.str_val;
+    if (a.type() != b.type()) return false;
+    switch (a.type()) {
+        case models::JsonType::Boolean: return a.boolean() == b.boolean();
+        case models::JsonType::Number: return a.number() == b.number();
+        case models::JsonType::String: return a.string() == b.string();
         case models::JsonType::Array:
-            if (a.arr_val.size() != b.arr_val.size()) return false;
-            for (size_t i = 0; i < a.arr_val.size(); i++) if (!same(a.arr_val[i], b.arr_val[i])) return false;
+            if (a.items().size() != b.items().size()) return false;
+            for (size_t i = 0; i < a.items().size(); i++) if (!same(a.items()[i], b.items()[i])) return false;
             return true;
         case models::JsonType::Object:
-            if (a.obj_val.size() != b.obj_val.size()) return false;
-            for (const auto& kv : a.obj_val) {
+            if (a.members().size() != b.members().size()) return false;
+            for (const auto& kv : a.members()) {
                 const JsonValue* o = b.get(kv.first);
                 if (!o || !same(kv.second, *o)) return false;
             }

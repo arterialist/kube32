@@ -423,7 +423,7 @@ void test_blockers() {
     CHECK(c.phase("b1") == "Failed");
     JsonValue held = c.ck("b1");
     const JsonValue* b = held.get("status")->get("blockers");
-    CHECK(b && b->arr_val.size() == 1 && b->arr_val[0].str_val == "grant esp32.io/gpio-2");
+    CHECK(b && b->items().size() == 1 && b->items()[0].string() == "grant esp32.io/gpio-2");
     // An embedded module with an entry point
     c.put("/registry/pods/default/main", R"({"kind":"Pod","metadata":{"name":"main","namespace":"default","uid":"uid-main"},)"
                                          R"("spec":{"nodeName":"node-a","containers":[{"name":"app","image":"wasm://embedded/i2cscan"}]},)" + kRunning + "}");
@@ -431,7 +431,7 @@ void test_blockers() {
     c.pass();
     held = c.ck("b0");
     b = held.get("status")->get("blockers");
-    CHECK(c.phase("b0") == "Failed" && b && b->arr_val.size() == 1 && b->arr_val[0].str_val.rfind("entry point ", 0) == 0);
+    CHECK(c.phase("b0") == "Failed" && b && b->items().size() == 1 && b->items()[0].string().rfind("entry point ", 0) == 0);
     CHECK(!has(g_node->take(), "POST /checkpoint/"));
     // From the node: an open file
     c.put("/registry/pods/default/echo", pod_json("echo", "node-a"));
@@ -445,7 +445,7 @@ void test_blockers() {
     CHECK(c.phase("b2") == "Failed");
     held = c.ck("b2");
     b = held.get("status")->get("blockers");
-    CHECK(b && b->arr_val.size() == 1 && b->arr_val[0].str_val == "open file notes.txt (descriptor 3)");
+    CHECK(b && b->items().size() == 1 && b->items()[0].string() == "open file notes.txt (descriptor 3)");
     CHECK(node_of(c.pod("echo")) == "node-a");
     // Never: neither moved nor saved
     c.put("/registry/pods/default/keep", pod_json("keep", "node-a", R"("kube32.io/migration":"Never")"));
@@ -575,7 +575,7 @@ void test_copy_targets_and_refusals() {
     CHECK(c.phase("r4") == "Failed");
     const JsonValue r4 = c.ck("r4");
     const JsonValue* b = r4.get("status")->get("blockers");
-    CHECK(b && b->arr_val.size() == 1 && b->arr_val[0].str_val == "annotation kube32.io/migration: Never");
+    CHECK(b && b->items().size() == 1 && b->items()[0].string() == "annotation kube32.io/migration: Never");
     CHECK(uid_of(c.pod("other")) == "uid-other" && uid_of(c.pod("keep")) == "uid-keep");
     // The API server takes a Copy only with the pod it restores into
     const std::string body = R"({"apiVersion":"kube32.io/v1","kind":"Checkpoint","metadata":{"name":"v1"},"spec":{"podName":"lane-a","action":"Copy"}})";
@@ -708,8 +708,8 @@ void test_retention() {
     c.checkpoint("s2", "echo", "Save");
     c.pass();
     JsonValue p = c.pod("echo");
-    p.get_mut("metadata")->get_mut("annotations")->set(models::kAnnotationRestoreFrom, JsonValue{models::JsonType::String, false, 0, "s2", {}, {}});
-    p.get_mut("status")->set("phase", JsonValue{models::JsonType::String, false, 0, "Pending", {}, {}});
+    p.get_mut("metadata")->get_mut("annotations")->set(models::kAnnotationRestoreFrom, kube32::models::jstr("s2"));
+    p.get_mut("status")->set("phase", kube32::models::jstr("Pending"));
     c.put("/registry/pods/default/echo", p.to_string());
     c.pass(2 * 3600000);
     CHECK(!c.ck("s2").is_null());
@@ -770,7 +770,7 @@ void test_restore_after_node_loss() {
     CHECK(c.annotation(p, models::kAnnotationRestoreFrom) == name);
     CHECK(c.event("Evicted", "restores from checkpoint " + name));
     // The scheduler binds it to node-b, whose kubelet restores it
-    p.get_mut("spec")->set("nodeName", JsonValue{models::JsonType::String, false, 0, "node-b", {}, {}});
+    p.get_mut("spec")->set("nodeName", kube32::models::jstr("node-b"));
     c.put("/registry/pods/default/echo", p.to_string());
     c.running("echo");
     c.pass(7000);
@@ -863,7 +863,7 @@ void test_placement_hardware() {
     const std::string grants = R"("memory":"16Ki","hardware.kube32.io/tft-display":"1","hardware.kube32.io/keyboard":"1","hardware.kube32.io/speaker":"1","hardware.kube32.io/led":"1")";
     auto needs = [&](const std::string& value) {
         JsonValue p = c.pod("job");
-        p.get_mut("metadata")->get_mut("annotations")->set(models::kAnnotationNeeds, JsonValue{models::JsonType::String, false, 0, value, {}, {}});
+        p.get_mut("metadata")->get_mut("annotations")->set(models::kAnnotationNeeds, kube32::models::jstr(value));
         c.put("/registry/pods/default/job", p.to_string());
     };
     auto move_events = [&](const char* reason) {

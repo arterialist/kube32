@@ -39,7 +39,7 @@ std::string pod(const std::string& name, const std::string& containers = contain
 const JsonValue& resources(const JsonValue& doc) {
     auto* spec = doc.get("spec");
     assert(spec && spec->get("containers"));
-    const auto& c = spec->get("containers")->arr_val.at(0);
+    const auto& c = spec->get("containers")->items().at(0);
     assert(c.get("resources"));
     return *c.get("resources");
 }
@@ -76,7 +76,7 @@ void defaults_and_bounds() {
     c.ok(HttpMethod::Post, limits + "?dryRun=All", policy);
     assert(!c.count(controller::kLimitRangeRoot));
     auto added = c.ok(HttpMethod::Post, limits, policy);
-    const auto& effective = added.get("spec")->get("limits")->arr_val.front();
+    const auto& effective = added.get("spec")->get("limits")->items().front();
     assert(effective.get("default")->get_string("memory") == "48Ki");
     assert(effective.get("maxLimitRequestRatio")->get_string("memory") == "1500m");
     c.ok(HttpMethod::Post, quotas, R"({"metadata":{"name":"strict"},"spec":{"hard":{"requests.memory":"256Ki","limits.memory":"256Ki"}}})");
@@ -92,7 +92,7 @@ void defaults_and_bounds() {
     assert(resources(custom).get("requests")->get_string("memory") == "16Ki");
     auto board = c.ok(HttpMethod::Post, pods + "?dryRun=All", pod("io", container("reader",
         R"("limits":{"esp32.io/gpio-5":"1","esp.io/i2c-bus-0":"1","hardware.kube32.io/ipc":"1"})")));
-    const auto* grants = models::grant_list(board.get("spec")->get("containers")->arr_val.front());
+    const auto* grants = models::grant_list(board.get("spec")->get("containers")->items().front());
     assert(grants && grants->get_string("esp32.io/gpio-5") == "1" && grants->get_string("esp.io/i2c-bus-0") == "1");
     assert(grants->get_string("hardware.kube32.io/ipc") == "1" && grants->get_string("memory") == "32Ki");
     assert(c.call(HttpMethod::Post, pods, pod("explicit", container("reader",
@@ -186,7 +186,7 @@ void controller_children() {
         assert(child.get("spec")->get("overhead"));
     }
     auto parent = c.ok(HttpMethod::Get, deployments + "/app");
-    assert(!parent.get("spec")->get("template")->get("spec")->get("containers")->arr_val.front().get("resources"));
+    assert(!parent.get("spec")->get("template")->get("spec")->get("containers")->items().front().get("resources"));
 }
 } // namespace
 

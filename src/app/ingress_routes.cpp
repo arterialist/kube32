@@ -96,7 +96,7 @@ std::string annotation(const models::JsonValue* meta, const char* key) {
     const models::JsonValue* ann = meta->get("annotations");
     if (!ann || !ann->is_object()) return {};
     const models::JsonValue* v = ann->get(key);
-    return (v && v->is_string()) ? v->str_val : std::string();
+    return (v && v->is_string()) ? v->string() : std::string();
 }
 
 struct BackendRef {
@@ -263,10 +263,10 @@ void collect_services(const Ingress& ing, std::set<std::string>& keys) {
     add(spec->get("defaultBackend"));
     const auto* rules = spec->get("rules");
     if (!rules) return;
-    for (const auto& rule : rules->arr_val) {
+    for (const auto& rule : rules->items()) {
         const auto* http = rule.get("http");
         const auto* paths = http ? http->get("paths") : nullptr;
-        if (paths) for (const auto& path : paths->arr_val) add(path.get("backend"));
+        if (paths) for (const auto& path : paths->items()) add(path.get("backend"));
     }
 }
 
@@ -284,7 +284,7 @@ std::shared_ptr<RouteTable> assemble(const std::vector<Ingress>& ingresses, cons
         if (const models::JsonValue* st = ing.doc.get("status")) {
             if (const models::JsonValue* lb = st->get("loadBalancer")) {
                 const models::JsonValue* list = lb->get("ingress");
-                if (list && list->is_array() && !list->arr_val.empty()) info.address_ip = list->arr_val[0].get_string("ip", "");
+                if (list && list->is_array() && !list->items().empty()) info.address_ip = list->items()[0].get_string("ip", "");
             }
         }
         if (previous) {
@@ -315,14 +315,14 @@ std::shared_ptr<RouteTable> assemble(const std::vector<Ingress>& ingresses, cons
 
         const models::JsonValue* rules = spec ? spec->get("rules") : nullptr;
         if (rules && rules->is_array()) {
-            for (const auto& rule : rules->arr_val) {
+            for (const auto& rule : rules->items()) {
                 std::string host = normalize_host(rule.get_string("host", ""));
                 if (host.empty()) any_host = true;
                 else if (std::find(hosts.begin(), hosts.end(), host) == hosts.end()) hosts.push_back(host);
                 const models::JsonValue* http = rule.get("http");
                 const models::JsonValue* paths = http ? http->get("paths") : nullptr;
                 if (!paths || !paths->is_array()) continue;
-                for (const auto& p : paths->arr_val) {
+                for (const auto& p : paths->items()) {
                     BackendRef ref;
                     if (!parse_backend(p.get("backend"), ref)) continue;
                     std::string type = p.get_string("pathType", "Prefix");

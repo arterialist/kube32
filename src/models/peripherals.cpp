@@ -49,7 +49,7 @@ std::string validate_peripherals(const JsonValue& resources) {
     for (const char* field : {"requests", "limits"}) {
         const auto* list = resources.get(field);
         if (!list) continue;
-        for (const auto& item : list->obj_val) {
+        for (const auto& item : list->members()) {
             const auto key = peripheral_key(item.first);
             if (key.kind == PeripheralKind::Other) continue;
             auto error = [&](const char* detail) { return std::string(".") + field + "[" + item.first + "] " + detail; };
@@ -58,13 +58,13 @@ std::string validate_peripherals(const JsonValue& resources) {
             if (!amount.valid || amount.fractional || amount.value > UINT32_MAX)
                 return error("must be a non-negative whole number");
             if ((key.index >= 0 || key.channel()) && amount.value > 1) return error("must be 0 or 1");
-            for (const auto& prev : list->obj_val) {
+            for (const auto& prev : list->members()) {
                 if (&prev == &item) break;
                 if (peripheral_key(prev.first) == key) return error("duplicates another peripheral claim");
             }
             if (req && req->is_object() && list != req) {
                 const JsonValue* requested = nullptr;
-                for (const auto& r : req->obj_val) if (peripheral_key(r.first) == key) requested = &r.second;
+                for (const auto& r : req->members()) if (peripheral_key(r.first) == key) requested = &r.second;
                 if (quantity(requested).value != amount.value)
                     return error("must have an equal request when a requests map is present");
             }

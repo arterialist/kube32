@@ -668,7 +668,7 @@ static std::string condition_time(const std::string& json, const std::string& ty
     assert(kube32::models::parse_json(json, doc, err));
     const kube32::models::JsonValue* conds = kube32::models::node_conditions(doc);
     assert(conds);
-    for (const auto& c : conds->arr_val) {
+    for (const auto& c : conds->items()) {
         if (c.get_string("type", "") == type) return c.get_string(field, "");
     }
     return "";

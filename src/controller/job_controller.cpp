@@ -11,9 +11,9 @@ namespace {
 using models::JsonValue;
 using models::JsonType;
 
-JsonValue text(const std::string& value) { return {JsonType::String, false, 0, value, {}, {}}; }
-JsonValue number(int64_t value) { return {JsonType::Number, false, static_cast<double>(value), "", {}, {}}; }
-JsonValue object() { JsonValue o; o.type = JsonType::Object; return o; }
+JsonValue text(std::string_view value) { return models::jstr(value); }
+JsonValue number(int64_t value) { return models::jnum(static_cast<double>(value)); }
+JsonValue object() { return JsonValue(JsonType::Object); }
 
 bool decimal(std::string_view s, int32_t& value) {
     if (s.empty()) return false;
@@ -92,19 +92,18 @@ public:
 
 const JsonValue* condition(const JsonValue& status, const char* type) {
     if (const auto* conditions = status.get("conditions"))
-        for (const auto& c : conditions->arr_val)
+        for (const auto& c : conditions->items())
             if (c.get_string("type") == type && c.get_string("status") == "True") return &c;
     return nullptr;
 }
 
 void set_condition(JsonValue& status, const char* type, bool value, const std::string& reason,
                    const std::string& message, const std::string& now) {
-    if (!status.get("conditions")) {
-        JsonValue list;
-        list.type = JsonType::Array;
+    if (const auto* current = status.get("conditions"); !current || !current->is_array()) {
+        JsonValue list(JsonType::Array);
         status.set("conditions", std::move(list));
     }
-    auto& items = status.get_mut("conditions")->arr_val;
+    auto& items = status.get_mut("conditions")->mutable_items();
     auto it = std::find_if(items.begin(), items.end(), [&](const JsonValue& c) { return c.get_string("type") == type; });
     const char* state = value ? "True" : "False";
     if (it != items.end() && it->get_string("status") == state && it->get_string("reason") == reason) return;
@@ -130,7 +129,7 @@ struct Uncounted {
     void restore(const JsonValue& pending) {
         auto load = [&](const char* field, auto& dest) {
             if (const auto* list = pending.get(field))
-                for (const auto& id : list->arr_val) if (!id.str_val.empty()) dest.insert(id.str_val);
+                for (const auto& id : list->items()) if (!id.string().empty()) dest.insert(id.string());
         };
         load("succeeded", succeeded);
         load("failed", failed);
@@ -142,9 +141,8 @@ struct Uncounted {
         auto out = object();
         auto save = [&](const char* field, const auto& ids) {
             if (ids.empty()) return;
-            JsonValue list;
-            list.type = JsonType::Array;
-            for (const auto& uid : ids) list.arr_val.push_back(text(uid));
+            JsonValue list(JsonType::Array);
+            for (const auto& uid : ids) list.mutable_items().push_back(text(uid));
             out.set(field, std::move(list));
         };
         save("succeeded", succeeded);

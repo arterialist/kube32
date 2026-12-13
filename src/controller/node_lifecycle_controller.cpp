@@ -16,7 +16,7 @@ namespace kube32::controller {
 static const char* const kLeasePrefix = "/registry/leases/kube-node-lease/";
 static const char* const kUnreachableTaint = models::kTaintNodeUnreachable;
 
-static models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
+using models::jstr;
 
 NodeLifecycleController::NodeLifecycleController(storage::Store& store, NodeLifecycleConfig config)
     : store_(store), config_(config), events_(store, 64) {}
@@ -100,7 +100,7 @@ static void ready_condition(const models::JsonValue& node, std::string& status, 
     const models::JsonValue* st = node.get("status");
     const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
     if (!conds || !conds->is_array()) return;
-    for (const auto& c : conds->arr_val) {
+    for (const auto& c : conds->items()) {
         if (c.is_object() && c.get_string("type", "") == "Ready") {
             status = c.get_string("status", "");
             reason = c.get_string("reason", "");
@@ -115,7 +115,7 @@ static const models::JsonValue* unreachable_no_execute(const models::JsonValue& 
     const models::JsonValue* spec = node.get("spec");
     const models::JsonValue* taints = spec ? spec->get("taints") : nullptr;
     if (!taints || !taints->is_array()) return nullptr;
-    for (const auto& t : taints->arr_val) {
+    for (const auto& t : taints->items()) {
         if (t.is_object() && t.get_string("key", "") == kUnreachableTaint && t.get_string("effect", "") == "NoExecute") return &t;
     }
     return nullptr;
@@ -160,7 +160,7 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
         bool unreachable_schedule = false;
         const auto* node_spec = doc.get("spec");
         if (const auto* list = node_spec ? node_spec->get("taints") : nullptr) {
-            for (const auto& t : list->arr_val) {
+            for (const auto& t : list->items()) {
                 if (t.get_string("effect") == "NoSchedule" && t.get_string("key") == kUnreachableTaint)
                     unreachable_schedule = true;
                 if (t.get_string("effect") == "NoExecute" && t.get_string("key") != kUnreachableTaint)
@@ -295,31 +295,28 @@ bool NodeLifecycleController::update_node(const std::string& node_name, bool not
     if (not_ready) {
         models::JsonValue* status = doc.get_mut("status");
         if (!status || !status->is_object()) {
-            models::JsonValue s;
-            s.type = models::JsonType::Object;
+            models::JsonValue s(models::JsonType::Object);
             doc.set("status", std::move(s));
             status = doc.get_mut("status");
         }
         models::JsonValue* conds = status->get_mut("conditions");
         if (!conds || !conds->is_array()) {
-            models::JsonValue c;
-            c.type = models::JsonType::Array;
+            models::JsonValue c(models::JsonType::Array);
             status->set("conditions", std::move(c));
             conds = status->get_mut("conditions");
         }
         bool has_ready = false;
-        for (const auto& c : conds->arr_val) has_ready = has_ready || (c.is_object() && c.get_string("type", "") == "Ready");
+        for (const auto& c : conds->items()) has_ready = has_ready || (c.is_object() && c.get_string("type", "") == "Ready");
         if (!has_ready) {
-            models::JsonValue c;
-            c.type = models::JsonType::Object;
+            models::JsonValue c(models::JsonType::Object);
             c.set("type", jstr("Ready"));
-            conds->arr_val.push_back(std::move(c));
+            conds->mutable_items().push_back(std::move(c));
         }
         // As Kubernetes' node lifecycle controller: every condition the
         // kubelet posts becomes Unknown, lastHeartbeatTime stays the
         // kubelet's last and lastTransitionTime is now (left out without a
         // wall clock: the stored one belongs to the earlier status)
-        for (auto& c : conds->arr_val) {
+        for (auto& c : conds->mutable_items()) {
             const std::string type = c.is_object() ? c.get_string("type", "") : std::string();
             if (type != "Ready" && type != "MemoryPressure" && type != "DiskPressure" && type != "PIDPressure") continue;
             if (c.get_string("status", "") == "Unknown") continue;
@@ -333,18 +330,16 @@ bool NodeLifecycleController::update_node(const std::string& node_name, bool not
 
     models::JsonValue* spec = doc.get_mut("spec");
     if (!spec || !spec->is_object()) {
-        models::JsonValue s;
-        s.type = models::JsonType::Object;
+        models::JsonValue s(models::JsonType::Object);
         doc.set("spec", std::move(s));
         spec = doc.get_mut("spec");
     }
-    models::JsonValue taints;
-    taints.type = models::JsonType::Array;
+    models::JsonValue taints(models::JsonType::Array);
     models::JsonValue had_no_schedule, had_no_execute;
     if (const models::JsonValue* old = spec->get("taints"); old && old->is_array()) {
-        for (const auto& t : old->arr_val) {
+        for (const auto& t : old->items()) {
             if (t.get_string("key", "") != kUnreachableTaint) {
-                taints.arr_val.push_back(t);
+                taints.mutable_items().push_back(t);
                 continue;
             }
             const std::string effect = t.get_string("effect", "");
@@ -354,16 +349,16 @@ bool NodeLifecycleController::update_node(const std::string& node_name, bool not
     }
     auto add_taint = [&](const char* effect, models::JsonValue t, const std::string& added) {
         if (!t.is_object()) {
-            t.type = models::JsonType::Object;
+            t.reset(models::JsonType::Object);
             t.set("key", jstr(kUnreachableTaint));
             t.set("effect", jstr(effect));
         }
         if (t.get_string("timeAdded", "").empty() && !added.empty()) t.set("timeAdded", jstr(added));
-        taints.arr_val.push_back(std::move(t));
+        taints.mutable_items().push_back(std::move(t));
     };
     if (not_ready) add_taint("NoSchedule", had_no_schedule, had_no_schedule.is_object() ? std::string() : now);
     if (no_execute) add_taint("NoExecute", had_no_execute, wall > no_execute_for_ms ? models::format_rfc3339(wall - no_execute_for_ms) : std::string());
-    if (taints.arr_val.empty()) spec->remove("taints"); else spec->set("taints", std::move(taints));
+    if (taints.items().empty()) spec->remove("taints"); else spec->set("taints", std::move(taints));
 
     const std::string updated = doc.to_string();
     if (updated == json) return false;
@@ -387,8 +382,7 @@ void NodeLifecycleController::mark_recovered(const std::string& node_name) {
 // tolerationSeconds; a toleration without tolerationSeconds keeps it there.
 void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreachable>& lost, const Taints& custom, uint64_t now) {
     std::map<Timer, uint64_t> timers;
-    models::JsonValue taint;
-    taint.type = models::JsonType::Object;
+    models::JsonValue taint(models::JsonType::Object);
     taint.set("key", jstr(kUnreachableTaint));
     taint.set("effect", jstr("NoExecute"));
 
@@ -495,7 +489,6 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         if (latest_periodic_checkpoint(store_, meta ? meta->get_string("namespace", "default") : "default", pod_name, checkpoint)) {
             if (models::JsonValue* m = doc.get_mut("metadata")) {
                 models::JsonValue ann = m->get("annotations") && m->get("annotations")->is_object() ? *m->get("annotations") : models::JsonValue{};
-                ann.type = models::JsonType::Object;
                 ann.set(models::kAnnotationRestoreFrom, jstr(checkpoint));
                 m->set("annotations", std::move(ann));
             }
@@ -504,8 +497,7 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         if (mutable_spec) mutable_spec->set("nodeName", jstr(""));
         models::JsonValue* mutable_status = doc.get_mut("status");
         if (!mutable_status || !mutable_status->is_object()) {
-            models::JsonValue new_status;
-            new_status.type = models::JsonType::Object;
+            models::JsonValue new_status(models::JsonType::Object);
             doc.set("status", std::move(new_status));
             mutable_status = doc.get_mut("status");
         }
@@ -516,16 +508,14 @@ void NodeLifecycleController::reconcile_pods(const std::map<std::string, Unreach
         mutable_status->remove("podIPs");
         mutable_status->remove("containerStatuses");
 
-        models::JsonValue conds;
-        conds.type = models::JsonType::Array;
-        models::JsonValue disrupt;
-        disrupt.type = models::JsonType::Object;
+        models::JsonValue conds(models::JsonType::Array);
+        models::JsonValue disrupt(models::JsonType::Object);
         disrupt.set("type", jstr("DisruptionTarget"));
         disrupt.set("status", jstr("True"));
         disrupt.set("reason", jstr("EvictionByNodeLifecycleController"));
         const uint64_t wall = wall_clock_ms();
         if (wall) disrupt.set("lastTransitionTime", jstr(models::format_rfc3339(wall)));
-        conds.arr_val.push_back(std::move(disrupt));
+        conds.mutable_items().push_back(std::move(disrupt));
         mutable_status->set("conditions", std::move(conds));
 
         if (!store_.put_extended(pod_keys[i], doc.to_string(), true, true, version).ok()) continue;

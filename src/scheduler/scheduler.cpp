@@ -63,7 +63,7 @@ static ResourceSpec pod_resource_requests(const models::JsonValue& doc, Peripher
 
     uint64_t total_mem = 0;
     uint64_t total_psram = 0;
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         const auto memory = models::container_memory(c);
         add_resource(total_mem, memory.request);
         add_resource(total_psram, memory.psram);
@@ -137,8 +137,8 @@ static uint64_t resource_version_of(const models::JsonValue& doc) {
 
 static bool container_running(const models::JsonValue* status) {
     const models::JsonValue* css = status ? status->get("containerStatuses") : nullptr;
-    if (!css || !css->is_array() || css->arr_val.empty()) return false;
-    for (const auto& cs : css->arr_val) {
+    if (!css || !css->is_array() || css->items().empty()) return false;
+    for (const auto& cs : css->items()) {
         const models::JsonValue* state = cs.get("state");
         if (!state || !state->get("running")) return false;
     }
@@ -180,10 +180,10 @@ static void account_pods(storage::Store& store, NodeUsage& nodes, const std::str
         if (!spec || !spec->is_object()) return true;
         // A checkpoint preview transfers the same Pod. Counting its old
         // binding would make a move look like an additional replica.
-        if (moving && moving->is_string() && !moving->str_val.empty()) {
+        if (moving && moving->is_string() && !moving->string().empty()) {
             const auto* meta = doc.get("metadata");
             const auto* uid = meta ? meta->get("uid") : nullptr;
-            if (uid && uid->str_val == moving->str_val && meta->get_string("name") == preview->get_string("name") &&
+            if (uid && uid->string() == moving->string() && meta->get_string("name") == preview->get_string("name") &&
                 meta->get_string("namespace", "default") == preview->get_string("namespace", "default")) return true;
         }
 
@@ -260,7 +260,7 @@ static bool schedulable(const models::JsonValue& doc, const models::JsonValue* p
     }
 
     bool is_ready = false;
-    for (const auto& c : conds->arr_val) {
+    for (const auto& c : conds->items()) {
         if (c.is_object() && c.get_string("type") == "Ready") {
             if (c.get_string("status") == "True") {
                 is_ready = true;
@@ -507,7 +507,7 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
     std::string ready;
     const models::JsonValue* conds = status ? status->get("conditions") : nullptr;
     if (conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
+        for (const auto& c : conds->items()) {
             if (c.get_string("type", "") == "Ready") ready = c.get_string("status", "");
         }
     }
@@ -988,35 +988,32 @@ private:
             }
             if (!event) return {false, "", message};
             models::JsonValue* spec = pod_doc.get_mut("spec");
-            if (spec) spec->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, "", {}, {}});
+            if (spec) spec->set("nodeName", models::jstr(""));
 
             models::JsonValue* status_val = pod_doc.get_mut("status");
             if (!status_val || !status_val->is_object()) {
-                models::JsonValue new_status;
-                new_status.type = models::JsonType::Object;
+                models::JsonValue new_status(models::JsonType::Object);
                 pod_doc.set("status", std::move(new_status));
                 status_val = pod_doc.get_mut("status");
             }
 
-            status_val->set("phase", models::JsonValue{models::JsonType::String, false, 0, "Pending", {}, {}});
+            status_val->set("phase", models::jstr("Pending"));
 
             models::JsonValue* conds_arr = status_val->get_mut("conditions");
             if (!conds_arr || !conds_arr->is_array()) {
-                models::JsonValue new_conds;
-                new_conds.type = models::JsonType::Array;
+                models::JsonValue new_conds(models::JsonType::Array);
                 status_val->set("conditions", std::move(new_conds));
                 conds_arr = status_val->get_mut("conditions");
             }
 
-            models::JsonValue cond_item;
-            cond_item.type = models::JsonType::Object;
-            cond_item.set("type", models::JsonValue{models::JsonType::String, false, 0, "PodScheduled", {}, {}});
-            cond_item.set("status", models::JsonValue{models::JsonType::String, false, 0, "False", {}, {}});
-            cond_item.set("reason", models::JsonValue{models::JsonType::String, false, 0, "Unschedulable", {}, {}});
-            cond_item.set("message", models::JsonValue{models::JsonType::String, false, 0, message, {}, {}});
+            models::JsonValue cond_item(models::JsonType::Object);
+            cond_item.set("type", models::jstr("PodScheduled"));
+            cond_item.set("status", models::jstr("False"));
+            cond_item.set("reason", models::jstr("Unschedulable"));
+            cond_item.set("message", models::jstr(message));
 
             bool found_sched = false;
-            for (auto& c : conds_arr->arr_val) {
+            for (auto& c : conds_arr->mutable_items()) {
                 if (c.is_object() && c.get_string("type", "") == "PodScheduled") {
                     c = std::move(cond_item);
                     found_sched = true;
@@ -1024,7 +1021,7 @@ private:
                 }
             }
             if (!found_sched) {
-                conds_arr->arr_val.push_back(std::move(cond_item));
+                conds_arr->mutable_items().push_back(std::move(cond_item));
             }
 
             in_out_pod_json = pod_doc.to_string();
@@ -1048,7 +1045,7 @@ private:
         // Mutate spec.nodeName
         models::JsonValue* spec = pod_doc.get_mut("spec");
         if (spec) {
-            spec->set("nodeName", models::JsonValue{models::JsonType::String, false, 0, winner, {}, {}});
+            spec->set("nodeName", models::jstr(winner));
         }
 
         // Status after binding: Pending with PodScheduled=True. Phase, IPs,
@@ -1057,21 +1054,19 @@ private:
         models::JsonValue status_val;
         const models::JsonValue* prev_status = pod_doc.get("status");
         if (prev_status && prev_status->is_object()) status_val = *prev_status;
-        else status_val.type = models::JsonType::Object;
-        status_val.set("phase", models::JsonValue{models::JsonType::String, false, 0, "Pending", {}, {}});
+        else status_val.reset(models::JsonType::Object);
+        status_val.set("phase", models::jstr("Pending"));
         status_val.remove("reason");
         status_val.remove("message");
 
-        models::JsonValue conds_arr;
-        conds_arr.type = models::JsonType::Array;
+        models::JsonValue conds_arr(models::JsonType::Array);
         {
-            models::JsonValue c;
-            c.type = models::JsonType::Object;
-            c.set("type", models::JsonValue{models::JsonType::String, false, 0, "PodScheduled", {}, {}});
-            c.set("status", models::JsonValue{models::JsonType::String, false, 0, "True", {}, {}});
+            models::JsonValue c(models::JsonType::Object);
+            c.set("type", models::jstr("PodScheduled"));
+            c.set("status", models::jstr("True"));
             std::string now = models::now_rfc3339();
-            if (!now.empty()) c.set("lastTransitionTime", models::JsonValue{models::JsonType::String, false, 0, now, {}, {}});
-            conds_arr.arr_val.push_back(std::move(c));
+            if (!now.empty()) c.set("lastTransitionTime", models::jstr(now));
+            conds_arr.mutable_items().push_back(std::move(c));
         }
         status_val.set("conditions", std::move(conds_arr));
         status_val.remove("containerStatuses");

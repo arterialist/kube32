@@ -196,7 +196,7 @@ bool EgressGateway::accepts(const std::string& pod, const std::string& client_ip
         const models::JsonValue* status = doc.get("status");
         const models::JsonValue* addrs = status ? status->get("addresses") : nullptr;
         if (addrs && addrs->is_array()) {
-            for (const auto& a : addrs->arr_val) {
+            for (const auto& a : addrs->items()) {
                 if (a.get_string("type", "") == "InternalIP") { node_ip = a.get_string("address", ""); break; }
             }
         }

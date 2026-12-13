@@ -8,8 +8,8 @@
 
 namespace kube32::models {
 namespace {
-JsonValue text(const char* s) { return {JsonType::String, false, 0, s, {}, {}}; }
-JsonValue number(double n) { return {JsonType::Number, false, n, "", {}, {}}; }
+JsonValue text(const char* s) { return jstr(s); }
+JsonValue number(double n) { return jnum(n); }
 
 bool missing(const JsonValue* v) { return !v || v->is_null(); }
 
@@ -24,10 +24,10 @@ std::string claim_policy(const JsonValue& spec, const JsonValue& pod, const std:
                          StatefulSetPolicy& out) {
     const auto* claims = spec.get("volumeClaimTemplates");
     if (missing(claims)) return {};
-    if (!claims->is_array() || claims->arr_val.size() > 1)
+    if (!claims->is_array() || claims->items().size() > 1)
         return "spec.volumeClaimTemplates: the Wasm filesystem supports one claim per Pod";
-    if (claims->arr_val.empty()) return {};
-    const auto& claim = claims->arr_val.front();
+    if (claims->items().empty()) return {};
+    const auto& claim = claims->items().front();
     const auto* meta = claim.get("metadata");
     out.claim = meta ? meta->get_string("name") : "";
     if (!valid_namespace_name(out.claim) || !valid_volume_claim(out.claim + "-" + longest))
@@ -53,7 +53,7 @@ std::vector<std::string> stateful_identity(const JsonValue& pod) {
     const auto* meta = pod.get("metadata");
     const auto* refs = meta ? meta->get("ownerReferences") : nullptr;
     if (!refs) return {};
-    for (const auto& ref : refs->arr_val) {
+    for (const auto& ref : refs->items()) {
         if (!ref.get_bool("controller") || ref.get_string("kind") != "StatefulSet") continue;
         const auto* labels = meta->get("labels");
         const auto* spec = pod.get("spec");
@@ -71,16 +71,15 @@ void default_statefulset(JsonValue& doc) {
     if (missing(spec->get("replicas"))) spec->set("replicas", number(1));
     if (missing(spec->get("revisionHistoryLimit"))) spec->set("revisionHistoryLimit", number(10));
     auto* policy = spec->get("podManagementPolicy");
-    if (missing(policy) || (policy->is_string() && policy->str_val.empty()))
+    if (missing(policy) || (policy->is_string() && policy->string().empty()))
         spec->set("podManagementPolicy", text("OrderedReady"));
     if (missing(spec->get("updateStrategy"))) {
-        JsonValue v;
-        v.type = JsonType::Object;
+        JsonValue v(JsonType::Object);
         spec->set("updateStrategy", std::move(v));
     }
     auto* update = spec->get_mut("updateStrategy");
     const auto* type = update->get("type");
-    if (update->is_object() && (missing(type) || (type->is_string() && type->str_val.empty())))
+    if (update->is_object() && (missing(type) || (type->is_string() && type->string().empty())))
         update->set("type", text("RollingUpdate"));
 }
 
@@ -120,16 +119,16 @@ std::string statefulset_policy(const JsonValue& doc, StatefulSetPolicy& out, con
     const auto* tm = tmpl ? tmpl->get("metadata") : nullptr;
     const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
     const auto* containers = pod ? pod->get("containers") : nullptr;
-    if (!containers || !containers->is_array() || containers->arr_val.empty())
+    if (!containers || !containers->is_array() || containers->items().empty())
         return "spec.template.spec.containers: at least one container is required";
     if (!tm || !tm->is_object() || deleting(tm))
         return "spec.template.metadata must be an object without deletion fields";
-    for (const auto& c : containers->arr_val)
+    for (const auto& c : containers->items())
         if (c.get_string("name").empty() || c.get_string("image").empty())
             return "spec.template.spec.containers: each container needs a name and an image";
     if (!pod->get_string("nodeName").empty()) return "spec.template.spec.nodeName: use nodeSelector for placement";
     if (const auto* restart = pod->get("restartPolicy"); !missing(restart) &&
-        (!restart->is_string() || (!restart->str_val.empty() && restart->str_val != "Always")))
+        (!restart->is_string() || (!restart->string().empty() && restart->string() != "Always")))
         return "spec.template.spec.restartPolicy must be Always";
     if (!missing(pod->get("activeDeadlineSeconds")))
         return "spec.template.spec.activeDeadlineSeconds is unsupported for StatefulSets";
@@ -163,7 +162,7 @@ std::string statefulset_policy(const JsonValue& doc, StatefulSetPolicy& out, con
         if (!p->is_object()) return "spec.persistentVolumeClaimRetentionPolicy must be an object";
         for (auto* key : {"whenDeleted", "whenScaled"}) {
             auto* v = p->get(key);
-            if (!missing(v) && (!v->is_string() || (!v->str_val.empty() && v->str_val != "Retain")))
+            if (!missing(v) && (!v->is_string() || (!v->string().empty() && v->string() != "Retain")))
                 return "spec.persistentVolumeClaimRetentionPolicy: local claims only support Retain";
         }
     }

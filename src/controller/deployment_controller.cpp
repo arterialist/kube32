@@ -14,9 +14,9 @@
 
 namespace kube32::controller {
 
-static models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
-static models::JsonValue jnum(double v) { return models::JsonValue{models::JsonType::Number, false, v, "", {}, {}}; }
-static models::JsonValue jbool(bool v) { return models::JsonValue{models::JsonType::Boolean, v, 0, "", {}, {}}; }
+using models::jstr;
+using models::jnum;
+using models::jbool;
 
 // One pod a Deployment owns, as a pass needs it, parsed once per pass
 struct DeploymentController::PodView {
@@ -101,12 +101,10 @@ std::string DeploymentController::template_hash(const std::string& template_json
 storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
                                                   const std::string& uid, const std::string& hash, const std::string& set_uid,
                                                   std::string& pod_name) {
-    models::JsonValue pod;
-    pod.type = models::JsonType::Object;
+    models::JsonValue pod(models::JsonType::Object);
     pod.set("kind", jstr("Pod"));
     pod.set("apiVersion", jstr("v1"));
-    models::JsonValue pmeta;
-    pmeta.type = models::JsonType::Object;
+    models::JsonValue pmeta(models::JsonType::Object);
     const models::JsonValue* tmeta = tmpl.get("metadata");
     if (tmeta && tmeta->is_object()) pmeta = *tmeta;
     std::string suffix = models::generate_uid().substr(0, 5);
@@ -119,23 +117,20 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     if (!now.empty()) pmeta.set("creationTimestamp", jstr(now));
     models::JsonValue* labels = pmeta.get_mut("labels");
     if (!labels || !labels->is_object()) {
-        models::JsonValue l;
-        l.type = models::JsonType::Object;
+        models::JsonValue l(models::JsonType::Object);
         pmeta.set("labels", std::move(l));
         labels = pmeta.get_mut("labels");
     }
     labels->set("pod-template-hash", jstr(hash));
-    models::JsonValue refs;
-    refs.type = models::JsonType::Array;
-    models::JsonValue ref;
-    ref.type = models::JsonType::Object;
+    models::JsonValue refs(models::JsonType::Array);
+    models::JsonValue ref(models::JsonType::Object);
     ref.set("apiVersion", jstr("apps/v1"));
     ref.set("kind", jstr("ReplicaSet"));
     ref.set("name", jstr(name + "-" + hash));
     ref.set("uid", jstr(set_uid));
     ref.set("controller", jbool(true));
     ref.set("blockOwnerDeletion", jbool(true));
-    refs.arr_val.push_back(ref);
+    refs.mutable_items().push_back(ref);
     // Keep a non-controlling Deployment link for direct UID lookup on
     // constrained boards and for workers running earlier firmware.
     ref.remove("controller");
@@ -143,16 +138,15 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     ref.set("kind", jstr("Deployment"));
     ref.set("name", jstr(name));
     ref.set("uid", jstr(uid));
-    refs.arr_val.push_back(std::move(ref));
+    refs.mutable_items().push_back(std::move(ref));
     pmeta.set("ownerReferences", std::move(refs));
     pod.set("metadata", std::move(pmeta));
     const models::JsonValue* tspec = tmpl.get("spec");
     models::JsonValue pspec;
-    if (tspec && tspec->is_object()) pspec = *tspec; else pspec.type = models::JsonType::Object;
+    if (tspec && tspec->is_object()) pspec = *tspec; else pspec.reset(models::JsonType::Object);
     models::add_default_tolerations(pspec);   // as the API server's admission does for a created pod
     pod.set("spec", std::move(pspec));
-    models::JsonValue st;
-    st.type = models::JsonType::Object;
+    models::JsonValue st(models::JsonType::Object);
     st.set("phase", jstr("Pending"));
     pod.set("status", std::move(st));
     const std::string key = "/registry/pods/" + ns + "/" + pod_name;
@@ -433,7 +427,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     int64_t unavailable = desired > available ? desired - available : 0;
     models::JsonValue status;
     const models::JsonValue* prev = dep.get("status");
-    if (prev && prev->is_object()) status = *prev; else status.type = models::JsonType::Object;
+    if (prev && prev->is_object()) status = *prev; else status.reset(models::JsonType::Object);
     status.set("observedGeneration", jnum(static_cast<double>(generation)));
     status.set("replicas", jnum(static_cast<double>(active)));
     status.set("updatedReplicas", jnum(static_cast<double>(updated)));
@@ -446,8 +440,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     const std::string now = models::now_rfc3339();
     const models::JsonValue* prev_conds = (prev && prev->is_object()) ? prev->get("conditions") : nullptr;
     auto condition = [&](const char* type, const char* value, const std::string& reason, const std::string& message) {
-        models::JsonValue c;
-        c.type = models::JsonType::Object;
+        models::JsonValue c(models::JsonType::Object);
         c.set("type", jstr(type));
         c.set("status", jstr(value));
         c.set("reason", jstr(reason));
@@ -455,7 +448,7 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
         // Timestamps move only when the condition changes
         std::string since, last_update;
         if (prev_conds && prev_conds->is_array()) {
-            for (const auto& pc : prev_conds->arr_val) {
+            for (const auto& pc : prev_conds->items()) {
                 if (pc.get_string("type", "") == type && pc.get_string("status", "") == value) {
                     since = pc.get_string("lastTransitionTime", "");
                     if (pc.get_string("reason", "") == reason && pc.get_string("message", "") == message)
@@ -470,23 +463,22 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
         }
         return c;
     };
-    models::JsonValue conds;
-    conds.type = models::JsonType::Array;
-    conds.arr_val.push_back(condition("Available", min_available ? "True" : "False",
+    models::JsonValue conds(models::JsonType::Array);
+    conds.mutable_items().push_back(condition("Available", min_available ? "True" : "False",
                                       min_available ? "MinimumReplicasAvailable" : "MinimumReplicasUnavailable",
                                       min_available ? "Deployment has minimum availability." : "Deployment does not have minimum availability."));
     if (policy.paused) {
-        conds.arr_val.push_back(condition("Progressing", "Unknown", "DeploymentPaused", "Deployment is paused."));
+        conds.mutable_items().push_back(condition("Progressing", "Unknown", "DeploymentPaused", "Deployment is paused."));
     } else if (timed_out) {
-        conds.arr_val.push_back(condition("Progressing", "False", "ProgressDeadlineExceeded",
+        conds.mutable_items().push_back(condition("Progressing", "False", "ProgressDeadlineExceeded",
                                          "Deployment \"" + name + "\" exceeded its progress deadline."));
     } else {
-        conds.arr_val.push_back(condition("Progressing", "True", complete ? "NewReplicaSetAvailable" : "PodsUpdating",
+        conds.mutable_items().push_back(condition("Progressing", "True", complete ? "NewReplicaSetAvailable" : "PodsUpdating",
             complete ? "Deployment \"" + name + "\" has successfully progressed."
                      : "Deployment \"" + name + "\" is progressing: " + std::to_string(updated) + " of " +
                        std::to_string(desired) + " pods updated, " + std::to_string(available) + " available"));
     }
-    if (!failed.empty()) conds.arr_val.push_back(condition("ReplicaFailure", "True", failed, failure));
+    if (!failed.empty()) conds.mutable_items().push_back(condition("ReplicaFailure", "True", failed, failure));
     status.set("conditions", std::move(conds));
     std::string new_status = status.to_string();
     std::string old_status = (prev && prev->is_object()) ? prev->to_string() : "";

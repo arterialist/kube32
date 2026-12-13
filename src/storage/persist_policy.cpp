@@ -62,7 +62,7 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
             // The scheduler sees live availability in RAM. Rewriting the
             // Node on flash for each reading would defeat deferred flushes.
             if (!a->is_object() || key.rfind("/registry/nodes/", 0) != 0) h = fnv(h, a->to_string());
-            else for (const auto& [name, value] : a->obj_val) {
+            else for (const auto& [name, value] : a->members()) {
                 if (name == "kube32.io/memory-free" || name == "kube32.io/heap-free" ||
                     name == "kube32.io/psram-free" || name == "kube32.io/sd-free" ||
                     name == models::kStorageFree || name == models::kFreePeripherals) continue;
@@ -79,7 +79,7 @@ uint64_t durable_fingerprint(const std::string& key, const std::string& json) {
     h = models::hash_images(h, st);
     const models::JsonValue* conds = st ? st->get("conditions") : nullptr;
     if (conds && conds->is_array()) {
-        for (const auto& c : conds->arr_val) {
+        for (const auto& c : conds->items()) {
             if (c.is_object() && c.get_string("type", "") == "Ready") h = fnv(h, c.get_string("status", ""));
         }
     }

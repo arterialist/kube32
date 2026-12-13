@@ -31,7 +31,7 @@ std::map<int, JsonValue> history(Cluster& c) {
     auto list = c.ok(HttpMethod::Get, sets + "?labelSelector=app%3Dsampler");
     assert(list.get_string("kind") == "ReplicaSetList");
     std::map<int, JsonValue> result;
-    for (auto& rs : list.get_mut("items")->arr_val) {
+    for (auto& rs : list.get_mut("items")->mutable_items()) {
         int id = std::stoi(revision(rs));
         assert(result.emplace(id, std::move(rs)).second);
     }
@@ -141,7 +141,7 @@ void quota_and_availability() {
     c.ok(HttpMethod::Post, deployments, manifest);
     c.ok(HttpMethod::Patch, rollout, R"({"spec":{"replicas":1,"strategy":{"type":"Recreate"},"revisionHistoryLimit":0}})");
     dc.reconcile();
-    auto first = c.ok(HttpMethod::Get, pods).get("items")->arr_val.at(0);
+    auto first = c.ok(HttpMethod::Get, pods).get("items")->items().at(0);
     auto original = first.get("metadata")->get_string("uid");
     const std::string ready = R"({"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
     c.ok(HttpMethod::Patch, pods + "/" + first.get("metadata")->get_string("name") + "/status", ready);
@@ -152,11 +152,11 @@ void quota_and_availability() {
     auto failed = c.ok(HttpMethod::Get, rollout);
     assert(failed.get("status")->to_string().find("FailedCreate") != std::string::npos);
     assert(revision(failed) == "1" && history(c).size() == 1);
-    assert(c.ok(HttpMethod::Get, pods).get("items")->arr_val.at(0).get("metadata")->get_string("uid") == original);
+    assert(c.ok(HttpMethod::Get, pods).get("items")->items().at(0).get("metadata")->get_string("uid") == original);
     c.ok(HttpMethod::Delete, quotas + "/sets");
     dc.reconcile();
     assert(history(c).size() == 2); // Wait for availability even with a zero limit.
-    auto second = c.ok(HttpMethod::Get, pods).get("items")->arr_val.at(0);
+    auto second = c.ok(HttpMethod::Get, pods).get("items")->items().at(0);
     assert(second.get("metadata")->get_string("uid") != original);
     c.ok(HttpMethod::Patch, pods + "/" + second.get("metadata")->get_string("name") + "/status", ready);
     dc.reconcile();

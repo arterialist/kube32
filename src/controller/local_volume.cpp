@@ -12,7 +12,7 @@ using models::JsonValue;
 using models::JsonType;
 using models::volume_annotation;
 
-JsonValue text(const std::string& value) { return {JsonType::String, false, 0, value, {}, {}}; }
+JsonValue text(std::string_view value) { return models::jstr(value); }
 
 bool load(storage::Store& store, const std::string& key, JsonValue& doc, uint64_t& version) {
     std::string raw, err;
@@ -157,8 +157,7 @@ bool LocalVolume::bind(storage::Store& store, const std::string& node, JsonValue
         if (medium_ != "sd" && medium_ != "flash") return false;
         auto* spec = claim.get_mut("spec");
         spec->set("volumeName", text("pvc-" + uid_));
-        JsonValue status;
-        status.type = JsonType::Object;
+        JsonValue status(JsonType::Object);
         status.set("phase", text("Bound"));
         status.set("accessModes", *spec->get("accessModes"));
         status.set("capacity", *spec->get("resources")->get("requests"));

@@ -25,49 +25,110 @@ namespace kube32::models {
 // =============================================================================
 
 JsonValue::JsonValue() = default;
-JsonValue::JsonValue(JsonType t, bool flag, double number, std::string_view text, Array items, Object fields)
-    : type(t), bool_val(flag), num_val(number), str_val(text), arr_val(std::move(items)), obj_val(std::move(fields)) {}
+JsonValue::JsonValue(JsonType t) { reset(t); }
 JsonValue::JsonValue(const JsonValue&) = default;
 JsonValue::JsonValue(JsonValue&&) noexcept = default;
 JsonValue& JsonValue::operator=(const JsonValue&) = default;
 JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
 JsonValue::~JsonValue() = default;
 
+JsonValue jstr(std::string_view text) {
+    JsonValue out(JsonType::String);
+    if (!text.empty()) out.mutable_string().assign(text);
+    return out;
+}
+
+JsonValue jnum(double value) {
+    JsonValue out;
+    out.set_number(value);
+    return out;
+}
+
+JsonValue jbool(bool value) {
+    JsonValue out;
+    out.set_bool(value);
+    return out;
+}
+
+void JsonValue::reset(JsonType t) {
+    switch (t) {
+        case JsonType::Null: value_.emplace<std::monostate>(); break;
+        case JsonType::Boolean: value_.emplace<bool>(); break;
+        case JsonType::Number: value_.emplace<double>(); break;
+        case JsonType::String: value_.emplace<std::string>(); break;
+        case JsonType::Array: value_.emplace<Array>(); break;
+        case JsonType::Object: value_.emplace<Object>(); break;
+    }
+}
+
+void JsonValue::set_number(double value) { value_ = value; }
+void JsonValue::set_bool(bool value) { value_ = value; }
+std::string& JsonValue::mutable_string() { return std::get<std::string>(value_); }
+JsonValue::Array& JsonValue::mutable_items() { return std::get<Array>(value_); }
+JsonValue::Object& JsonValue::mutable_members() { return std::get<Object>(value_); }
+
+bool JsonValue::boolean() const {
+    const auto* v = std::get_if<bool>(&value_);
+    return v && *v;
+}
+double JsonValue::number() const {
+    const auto* v = std::get_if<double>(&value_);
+    return v ? *v : 0;
+}
+const std::string& JsonValue::string() const & {
+    static const std::string empty;
+    const auto* v = std::get_if<std::string>(&value_);
+    return v ? *v : empty;
+}
+const JsonValue::Array& JsonValue::items() const & {
+    static const Array empty;
+    const auto* v = std::get_if<Array>(&value_);
+    return v ? *v : empty;
+}
+const JsonValue::Object& JsonValue::members() const & {
+    static const Object empty;
+    const auto* v = std::get_if<Object>(&value_);
+    return v ? *v : empty;
+}
+
 const JsonValue* JsonValue::get(std::string_view key) const {
-    if (type != JsonType::Object) return nullptr;
-    for (const auto& kv : obj_val) {
-        if (kv.first == key) return &kv.second;
+    if (const auto* fields = std::get_if<Object>(&value_)) {
+        for (const auto& kv : *fields) if (kv.first == key) return &kv.second;
     }
     return nullptr;
 }
 
 JsonValue* JsonValue::get_mut(std::string_view key) {
-    if (type != JsonType::Object) return nullptr;
-    for (auto& kv : obj_val) {
-        if (kv.first == key) return &kv.second;
+    if (auto* fields = std::get_if<Object>(&value_)) {
+        for (auto& kv : *fields) if (kv.first == key) return &kv.second;
     }
     return nullptr;
 }
 
 void JsonValue::set(std::string_view key, JsonValue val) {
-    if (type != JsonType::Object) {
-        type = JsonType::Object;
-        obj_val.clear();
+    if (!is_object()) {
+        // The key can be a view into the value we are about to replace.
+        Object fields;
+        fields.emplace_back(key, std::move(val));
+        value_ = std::move(fields);
+        return;
     }
-    for (auto& kv : obj_val) {
+    auto& fields = mutable_members();
+    for (auto& kv : fields) {
         if (kv.first == key) {
             kv.second = std::move(val);
             return;
         }
     }
-    obj_val.emplace_back(key, std::move(val));
+    fields.emplace_back(key, std::move(val));
 }
 
 bool JsonValue::remove(std::string_view key) {
-    if (type != JsonType::Object) return false;
-    for (auto it = obj_val.begin(); it != obj_val.end(); ++it) {
+    if (!is_object()) return false;
+    auto& fields = mutable_members();
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
         if (it->first == key) {
-            obj_val.erase(it);
+            fields.erase(it);
             return true;
         }
     }
@@ -76,22 +137,24 @@ bool JsonValue::remove(std::string_view key) {
 
 std::string JsonValue::get_string(std::string_view key, std::string_view def) const {
     const JsonValue* v = get(key);
-    if (v && v->is_string()) return v->str_val;
+    if (v && v->is_string()) return v->string();
     return std::string(def);
 }
 
 int64_t JsonValue::get_int(std::string_view key, int64_t def) const {
     const JsonValue* v = get(key);
-    if (!v || !v->is_number() || std::isnan(v->num_val)) return def;
+    if (!v || !v->is_number()) return def;
+    const double n = v->number();
+    if (std::isnan(n)) return def;
     // Numbers outside int64_t clamp to its range: casting them is undefined.
-    if (v->num_val >= 9223372036854775808.0) return INT64_MAX;
-    if (v->num_val < -9223372036854775808.0) return INT64_MIN;
-    return static_cast<int64_t>(v->num_val);
+    if (n >= 9223372036854775808.0) return INT64_MAX;
+    if (n < -9223372036854775808.0) return INT64_MIN;
+    return static_cast<int64_t>(n);
 }
 
 bool JsonValue::get_bool(std::string_view key, bool def) const {
     const JsonValue* v = get(key);
-    if (v && v->is_bool()) return v->bool_val;
+    if (v && v->is_bool()) return v->boolean();
     return def;
 }
 
@@ -147,26 +210,26 @@ static size_t format_number(double v, char* buf, size_t cap) {
 // The text is written into one string, sized first: a document costs one
 // allocation, not one per member and level
 static size_t serialized_size(const JsonValue& v, bool pretty, int level) {
-    switch (v.type) {
+    switch (v.type()) {
         case JsonType::Null: return 4;
-        case JsonType::Boolean: return v.bool_val ? 4 : 5;
+        case JsonType::Boolean: return v.boolean() ? 4 : 5;
         case JsonType::Number: {
             char buf[64];
-            return format_number(v.num_val, buf, sizeof(buf));
+            return format_number(v.number(), buf, sizeof(buf));
         }
-        case JsonType::String: return escaped_size(v.str_val);
+        case JsonType::String: return escaped_size(v.string());
         case JsonType::Array: {
-            if (v.arr_val.empty()) return 2;
-            size_t n = 2 + (v.arr_val.size() - 1);
-            if (pretty) n += 1 + v.arr_val.size() * (1 + (level + 1) * 2) + level * 2;
-            for (const auto& item : v.arr_val) n += serialized_size(item, pretty, level + 1);
+            if (v.items().empty()) return 2;
+            size_t n = 2 + (v.items().size() - 1);
+            if (pretty) n += 1 + v.items().size() * (1 + (level + 1) * 2) + level * 2;
+            for (const auto& item : v.items()) n += serialized_size(item, pretty, level + 1);
             return n;
         }
         case JsonType::Object: {
-            if (v.obj_val.empty()) return 2;
-            size_t n = 2 + (v.obj_val.size() - 1) + v.obj_val.size();
-            if (pretty) n += 1 + v.obj_val.size() * (2 + (level + 1) * 2) + level * 2;
-            for (const auto& kv : v.obj_val) n += escaped_size(kv.first) + serialized_size(kv.second, pretty, level + 1);
+            if (v.members().empty()) return 2;
+            size_t n = 2 + (v.members().size() - 1) + v.members().size();
+            if (pretty) n += 1 + v.members().size() * (2 + (level + 1) * 2) + level * 2;
+            for (const auto& kv : v.members()) n += escaped_size(kv.first) + serialized_size(kv.second, pretty, level + 1);
             return n;
         }
     }
@@ -175,51 +238,51 @@ static size_t serialized_size(const JsonValue& v, bool pretty, int level) {
 
 static void write_json(const JsonValue& v, std::string& out, bool pretty, int level) {
     auto indent = [&](int l) { if (pretty) out.append(static_cast<size_t>(l) * 2, ' '); };
-    switch (v.type) {
+    switch (v.type()) {
         case JsonType::Null:
             out += "null";
             break;
         case JsonType::Boolean:
-            out += v.bool_val ? "true" : "false";
+            out += v.boolean() ? "true" : "false";
             break;
         case JsonType::Number: {
             char buf[64];
-            out.append(buf, format_number(v.num_val, buf, sizeof(buf)));
+            out.append(buf, format_number(v.number(), buf, sizeof(buf)));
             break;
         }
         case JsonType::String:
-            escape_json_string(v.str_val, out);
+            escape_json_string(v.string(), out);
             break;
         case JsonType::Array:
-            if (v.arr_val.empty()) {
+            if (v.items().empty()) {
                 out += "[]";
                 break;
             }
             out += '[';
             if (pretty) out += '\n';
-            for (size_t i = 0; i < v.arr_val.size(); ++i) {
+            for (size_t i = 0; i < v.items().size(); ++i) {
                 indent(level + 1);
-                write_json(v.arr_val[i], out, pretty, level + 1);
-                if (i + 1 < v.arr_val.size()) out += ',';
+                write_json(v.items()[i], out, pretty, level + 1);
+                if (i + 1 < v.items().size()) out += ',';
                 if (pretty) out += '\n';
             }
             indent(level);
             out += ']';
             break;
         case JsonType::Object:
-            if (v.obj_val.empty()) {
+            if (v.members().empty()) {
                 out += "{}";
                 break;
             }
             out += '{';
             if (pretty) out += '\n';
-            for (size_t i = 0; i < v.obj_val.size(); ++i) {
+            for (size_t i = 0; i < v.members().size(); ++i) {
                 indent(level + 1);
-                escape_json_string(v.obj_val[i].first, out);
+                escape_json_string(v.members()[i].first, out);
                 out += ':';
                 if (pretty) out += ' ';
-                write_json(v.obj_val[i].second, out, pretty, level + 1);
-                if (i + 1 < v.obj_val.size()) out += ',';
+                write_json(v.members()[i].second, out, pretty, level + 1);
+                if (i + 1 < v.members().size()) out += ',';
                 if (pretty) out += '\n';
             }
             indent(level);
@@ -309,8 +372,8 @@ private:
         if (c == '{') return parse_object(val, err);
         if (c == '[') return parse_array(val, err);
         if (c == '"') {
-            val.type = JsonType::String;
-            return parse_string(val.str_val, err);
+            val.reset(JsonType::String);
+            return parse_string(val.mutable_string(), err);
         }
         if (c == 't' || c == 'f') return parse_bool(val, err);
         if (c == 'n') return parse_null(val, err);
@@ -322,8 +385,7 @@ private:
 
     bool parse_object(JsonValue& val, std::string& err) {
         get(); // consume '{'
-        val.type = JsonType::Object;
-        val.obj_val.clear();
+        val.reset(JsonType::Object);
 
         skip_whitespace();
         if (peek() == '}') {
@@ -351,7 +413,7 @@ private:
             JsonValue item_val;
             if (!parse_value(item_val, err)) return false;
 
-            val.obj_val.emplace_back(std::move(key), std::move(item_val));
+            val.mutable_members().emplace_back(std::move(key), std::move(item_val));
 
             skip_whitespace();
             if (peek() == '}') {
@@ -377,8 +439,7 @@ private:
 
     bool parse_array(JsonValue& val, std::string& err) {
         get(); // consume '['
-        val.type = JsonType::Array;
-        val.arr_val.clear();
+        val.reset(JsonType::Array);
 
         skip_whitespace();
         if (peek() == ']') {
@@ -390,7 +451,7 @@ private:
             JsonValue item_val;
             if (!parse_value(item_val, err)) return false;
 
-            val.arr_val.push_back(std::move(item_val));
+            val.mutable_items().push_back(std::move(item_val));
 
             skip_whitespace();
             if (peek() == ']') {
@@ -574,22 +635,19 @@ private:
             err = "number outside supported range";
             return false;
         }
-        val.type = JsonType::Number;
-        val.num_val = d;
+        val.set_number(d);
         return true;
     }
 
     bool parse_bool(JsonValue& val, std::string& err) {
         if (input_.substr(pos_).rfind("true", 0) == 0) {
             pos_ += 4;
-            val.type = JsonType::Boolean;
-            val.bool_val = true;
+            val.set_bool(true);
             return true;
         }
         if (input_.substr(pos_).rfind("false", 0) == 0) {
             pos_ += 5;
-            val.type = JsonType::Boolean;
-            val.bool_val = false;
+            val.set_bool(false);
             return true;
         }
         err = "invalid boolean literal";
@@ -599,7 +657,7 @@ private:
     bool parse_null(JsonValue& val, std::string& err) {
         if (input_.substr(pos_).rfind("null", 0) == 0) {
             pos_ += 4;
-            val.type = JsonType::Null;
+            val.reset(JsonType::Null);
             return true;
         }
         err = "invalid null literal";
@@ -617,23 +675,20 @@ bool parse_json(std::string_view input, JsonValue& out_value, std::string& out_e
 }
 
 void merge_json(JsonValue& target, const JsonValue& patch) {
-    if (patch.type != JsonType::Object) {
+    if (patch.type() != JsonType::Object) {
         target = patch;
         return;
     }
-    if (target.type != JsonType::Object) {
-        target = JsonValue();
-        target.type = JsonType::Object;
-    }
+    if (!target.is_object()) target.reset(JsonType::Object);
 
-    for (const auto& kv : patch.obj_val) {
+    for (const auto& kv : patch.members()) {
         if (kv.second.is_null()) {
             target.remove(kv.first);
             continue;
         }
         JsonValue* existing = target.get_mut(kv.first);
         if (existing) {
-            if (existing->type == JsonType::Object && kv.second.type == JsonType::Object) {
+            if (existing->type() == JsonType::Object && kv.second.type() == JsonType::Object) {
                 merge_json(*existing, kv.second);
             } else {
                 *existing = kv.second;
@@ -662,20 +717,18 @@ bool is_directive(const std::string& key) {
 // A patch value without its directives, for members the target does not have
 JsonValue strip_directives(const JsonValue& v) {
     if (v.is_object()) {
-        JsonValue out;
-        out.type = JsonType::Object;
-        for (const auto& kv : v.obj_val) {
+        JsonValue out(JsonType::Object);
+        for (const auto& kv : v.members()) {
             if (is_directive(kv.first) || kv.second.is_null()) continue;
-            out.obj_val.emplace_back(kv.first, strip_directives(kv.second));
+            out.mutable_members().emplace_back(kv.first, strip_directives(kv.second));
         }
         return out;
     }
     if (v.is_array()) {
-        JsonValue out;
-        out.type = JsonType::Array;
-        for (const auto& e : v.arr_val) {
+        JsonValue out(JsonType::Array);
+        for (const auto& e : v.items()) {
             if (e.is_object() && e.get("$patch")) continue;
-            out.arr_val.push_back(strip_directives(e));
+            out.mutable_items().push_back(strip_directives(e));
         }
         return out;
     }
@@ -692,7 +745,7 @@ const char* list_merge_key(const std::string& field, const JsonValue& patch_list
     }
     if (field == "ports") {
         // Container ports merge by containerPort, Service ports by port
-        for (const auto& e : patch_list.arr_val) {
+        for (const auto& e : patch_list.items()) {
             if (e.is_object() && e.get("containerPort")) return "containerPort";
         }
         return "port";
@@ -707,11 +760,11 @@ const char* list_merge_key(const std::string& field, const JsonValue& patch_list
 }
 
 bool same_value(const JsonValue& a, const JsonValue& b) {
-    return a.type == b.type && a.to_string() == b.to_string();
+    return a.type() == b.type() && a.to_string() == b.to_string();
 }
 
 void merge_list(const std::string& field, JsonValue& target, const JsonValue& patch) {
-    for (const auto& e : patch.arr_val) {
+    for (const auto& e : patch.items()) {
         if (e.is_object() && e.get_string("$patch") == "replace") {
             target = strip_directives(patch);
             return;
@@ -721,33 +774,33 @@ void merge_list(const std::string& field, JsonValue& target, const JsonValue& pa
     if (!key) {
         if (field == "finalizers") {
             // A list of strings that merges: what the patch adds is kept with the rest
-            for (const auto& e : patch.arr_val) {
+            for (const auto& e : patch.items()) {
                 bool have = false;
-                for (const auto& t : target.arr_val) have = have || same_value(t, e);
-                if (!have) target.arr_val.push_back(e);
+                for (const auto& t : target.items()) have = have || same_value(t, e);
+                if (!have) target.mutable_items().push_back(e);
             }
         } else {
             target = strip_directives(patch);
         }
         return;
     }
-    for (const auto& e : patch.arr_val) {
+    for (const auto& e : patch.items()) {
         const JsonValue* k = e.is_object() ? e.get(key) : nullptr;
         if (!k) {
-            if (!(e.is_object() && e.get("$patch"))) target.arr_val.push_back(strip_directives(e));
+            if (!(e.is_object() && e.get("$patch"))) target.mutable_items().push_back(strip_directives(e));
             continue;
         }
-        auto it = target.arr_val.begin();
-        for (; it != target.arr_val.end(); ++it) {
+        auto it = target.mutable_items().begin();
+        for (; it != target.items().end(); ++it) {
             const JsonValue* tk = it->is_object() ? it->get(key) : nullptr;
             if (tk && same_value(*tk, *k)) break;
         }
         if (e.get_string("$patch") == "delete") {
-            if (it != target.arr_val.end()) target.arr_val.erase(it);
-        } else if (it != target.arr_val.end()) {
+            if (it != target.items().end()) target.mutable_items().erase(it);
+        } else if (it != target.items().end()) {
             strategic_merge_json(*it, e);
         } else {
-            target.arr_val.push_back(strip_directives(e));
+            target.mutable_items().push_back(strip_directives(e));
         }
     }
 }
@@ -756,21 +809,21 @@ void merge_list(const std::string& field, JsonValue& target, const JsonValue& pa
 // it does not name after them
 void order_list(JsonValue& list, const JsonValue& order, const char* key) {
     if (!list.is_array() || !order.is_array()) return;
-    std::vector<JsonValue> rest = std::move(list.arr_val);
-    list.arr_val.clear();
-    for (const auto& o : order.arr_val) {
+    std::vector<JsonValue> rest = std::move(list.mutable_items());
+    list.mutable_items().clear();
+    for (const auto& o : order.items()) {
         const JsonValue* want = (key && o.is_object()) ? o.get(key) : &o;
         if (!want) continue;
         for (auto it = rest.begin(); it != rest.end(); ++it) {
             const JsonValue* have = (key && it->is_object()) ? it->get(key) : &*it;
             if (have && same_value(*have, *want)) {
-                list.arr_val.push_back(std::move(*it));
+                list.mutable_items().push_back(std::move(*it));
                 rest.erase(it);
                 break;
             }
         }
     }
-    for (auto& r : rest) list.arr_val.push_back(std::move(r));
+    for (auto& r : rest) list.mutable_items().push_back(std::move(r));
 }
 
 } // namespace
@@ -784,7 +837,7 @@ void strategic_merge_json(JsonValue& target, const JsonValue& patch) {
         target = strip_directives(patch);
         return;
     }
-    for (const auto& kv : patch.obj_val) {
+    for (const auto& kv : patch.members()) {
         if (is_directive(kv.first)) continue;
         if (kv.second.is_null() || (kv.second.is_object() && kv.second.get_string("$patch") == "delete")) {
             target.remove(kv.first);
@@ -801,12 +854,12 @@ void strategic_merge_json(JsonValue& target, const JsonValue& patch) {
             *existing = strip_directives(kv.second);
         }
     }
-    for (const auto& kv : patch.obj_val) {
+    for (const auto& kv : patch.members()) {
         if (starts_with(kv.first, kDeleteFromPrimitiveList)) {
             JsonValue* list = target.get_mut(kv.first.substr(kDeleteFromPrimitiveList.size()));
             if (!list || !list->is_array() || !kv.second.is_array()) continue;
-            auto& a = list->arr_val;
-            for (const auto& gone : kv.second.arr_val) {
+            auto& a = list->mutable_items();
+            for (const auto& gone : kv.second.items()) {
                 for (auto it = a.begin(); it != a.end();) it = same_value(*it, gone) ? a.erase(it) : it + 1;
             }
         } else if (starts_with(kv.first, kSetElementOrder)) {
@@ -817,10 +870,10 @@ void strategic_merge_json(JsonValue& target, const JsonValue& patch) {
     }
     if (const JsonValue* retain = patch.get("$retainKeys")) {
         if (retain->is_array()) {
-            auto& members = target.obj_val;
+            auto& members = target.mutable_members();
             for (auto it = members.begin(); it != members.end();) {
                 bool keep = false;
-                for (const auto& r : retain->arr_val) keep = keep || (r.is_string() && r.str_val == it->first);
+                for (const auto& r : retain->items()) keep = keep || (r.is_string() && r.string() == it->first);
                 it = keep ? it + 1 : members.erase(it);
             }
         }
@@ -841,7 +894,7 @@ int apply_patch(JsonValue& target, const JsonValue& patch, std::string_view cont
 
 static const JsonValue* condition_of_type(const JsonValue* conditions, const std::string& type) {
     if (!conditions || !conditions->is_array()) return nullptr;
-    for (const auto& c : conditions->arr_val) {
+    for (const auto& c : conditions->items()) {
         if (c.is_object() && c.get_string("type", "") == type) return &c;
     }
     return nullptr;
@@ -860,9 +913,9 @@ void settle_node_condition_times(JsonValue& node, const JsonValue* stored, const
     const std::string now = now_ms ? format_rfc3339(now_ms) : std::string();
     auto set_time = [&](JsonValue& c, const char* field, const std::string& value) {
         if (value.empty()) c.remove(field);
-        else c.set(field, JsonValue{JsonType::String, false, 0, value, {}, {}});
+        else c.set(field, jstr(value));
     };
-    for (auto& c : conditions->arr_val) {
+    for (auto& c : conditions->mutable_items()) {
         if (!c.is_object()) continue;
         const std::string type = c.get_string("type", "");
         const JsonValue* written = condition_of_type(sent, type);
@@ -902,9 +955,9 @@ KubeNode parse_node_manifest(const std::string& json_str) {
         node.age_seconds = age_seconds_since(meta->get_string("creationTimestamp", ""));
         const JsonValue* labels = meta->get("labels");
         if (labels && labels->is_object()) {
-            for (const auto& kv : labels->obj_val) {
+            for (const auto& kv : labels->members()) {
                 if (kv.second.is_string()) {
-                    node.labels[kv.first] = kv.second.str_val;
+                    node.labels[kv.first] = kv.second.string();
                 }
             }
             if (node.labels.count("node-role.kubernetes.io/control-plane") ||
@@ -923,7 +976,7 @@ KubeNode parse_node_manifest(const std::string& json_str) {
         const JsonValue* conds = status->get("conditions");
         if (conds && conds->is_array()) {
             node.is_ready = false;
-            for (const auto& c : conds->arr_val) {
+            for (const auto& c : conds->items()) {
                 if (c.is_object() && c.get_string("type") == "Ready" && c.get_string("status") == "True") {
                     node.is_ready = true;
                     break;
@@ -933,7 +986,7 @@ KubeNode parse_node_manifest(const std::string& json_str) {
 
         const JsonValue* addrs = status->get("addresses");
         if (addrs && addrs->is_array()) {
-            for (const auto& a : addrs->arr_val) {
+            for (const auto& a : addrs->items()) {
                 if (a.is_object()) {
                     std::string atype = a.get_string("type");
                     std::string aaddr = a.get_string("address");
@@ -959,7 +1012,7 @@ bool has_owner(const JsonValue& obj, const std::string& kind, const std::string&
     const JsonValue* meta = obj.get("metadata");
     const JsonValue* refs = meta ? meta->get("ownerReferences") : nullptr;
     if (!refs || !refs->is_array()) return false;
-    for (const auto& r : refs->arr_val) {
+    for (const auto& r : refs->items()) {
         if (r.get_string("kind", "") == kind && (uid.empty() || r.get_string("uid", "") == uid)) return true;
     }
     return false;
@@ -1007,14 +1060,14 @@ KubePod parse_pod_manifest(const std::string& json_str) {
     if (meta && meta->is_object()) {
         const JsonValue* labels = meta->get("labels");
         if (labels && labels->is_object()) {
-            for (const auto& kv : labels->obj_val) {
-                if (kv.second.is_string()) pod.labels[kv.first] = kv.second.str_val;
+            for (const auto& kv : labels->members()) {
+                if (kv.second.is_string()) pod.labels[kv.first] = kv.second.string();
             }
         }
         const JsonValue* ann = meta->get("annotations");
         if (ann && ann->is_object()) {
-            for (const auto& kv : ann->obj_val) {
-                if (kv.second.is_string()) pod.annotations[kv.first] = kv.second.str_val;
+            for (const auto& kv : ann->members()) {
+                if (kv.second.is_string()) pod.annotations[kv.first] = kv.second.string();
             }
         }
     }
@@ -1026,34 +1079,34 @@ KubePod parse_pod_manifest(const std::string& json_str) {
         pod.invalid_probes = !parse_probes(*spec, pod.probes).empty();
         const JsonValue* sel = spec->get("nodeSelector");
         if (sel && sel->is_object()) {
-            for (const auto& kv : sel->obj_val) {
-                if (kv.second.is_string()) pod.node_selector[kv.first] = kv.second.str_val;
+            for (const auto& kv : sel->members()) {
+                if (kv.second.is_string()) pod.node_selector[kv.first] = kv.second.string();
             }
         }
         const JsonValue* containers = spec->get("containers");
         if (containers && containers->is_array()) {
-            pod.total_containers = static_cast<uint32_t>(containers->arr_val.size());
+            pod.total_containers = static_cast<uint32_t>(containers->items().size());
             uint64_t total_req = 0;
             uint64_t total_lim = 0;
             uint64_t cpu_request = milli_quantity(spec->get("overhead") ? spec->get("overhead")->get("cpu") : nullptr).value;
-            for (size_t ci = 0; ci < containers->arr_val.size(); ++ci) {
-                const JsonValue& c = containers->arr_val[ci];
+            for (size_t ci = 0; ci < containers->items().size(); ++ci) {
+                const JsonValue& c = containers->items()[ci];
                 if (!c.is_object()) continue;
                 if (ci == 0) {
                     pod.image = c.get_string("image", "");
                     pod.container_name = c.get_string("name", "");
                     const JsonValue* env = c.get("env");
                     if (env && env->is_array()) {
-                        for (const auto& e : env->arr_val) {
+                        for (const auto& e : env->items()) {
                             if (!e.is_object()) continue;
                             std::string name = e.get_string("name", "");
                             if (name.empty()) continue;
                             const JsonValue* v = e.get("value");
                             std::string value;
                             if (v) {
-                                if (v->is_string()) value = v->str_val;
-                                else if (v->is_number()) value = std::to_string(static_cast<long long>(v->num_val));
-                                else if (v->is_bool()) value = v->bool_val ? "true" : "false";
+                                if (v->is_string()) value = v->string();
+                                else if (v->is_number()) value = std::to_string(static_cast<long long>(v->number()));
+                                else if (v->is_bool()) value = v->boolean() ? "true" : "false";
                             }
                             pod.env.emplace_back(name, value);
                         }
@@ -1091,7 +1144,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
         // over the phase, and a deletionTimestamp shows as Terminating.
         const JsonValue* cst = status->get("containerStatuses");
         if (cst && cst->is_array()) {
-            for (const auto& cs : cst->arr_val) {
+            for (const auto& cs : cst->items()) {
                 const JsonValue* state = cs.get("state");
                 if (!state) continue;
                 if (const JsonValue* w = state->get("waiting")) {
@@ -1109,7 +1162,7 @@ KubePod parse_pod_manifest(const std::string& json_str) {
         if (cstatuses && cstatuses->is_array()) {
             uint32_t ready_c = 0;
             uint32_t restarts = 0;
-            for (const auto& cs : cstatuses->arr_val) {
+            for (const auto& cs : cstatuses->items()) {
                 if (cs.is_object()) {
                     if (cs.get_bool("ready", false)) ready_c++;
                     restarts += static_cast<uint32_t>(cs.get_int("restartCount", 0));
@@ -1121,8 +1174,8 @@ KubePod parse_pod_manifest(const std::string& json_str) {
             pod.ready_containers = (pod.status == "Running") ? pod.total_containers : 0;
         }
         pod.start_time = status->get_string("startTime", "");
-        const JsonValue* first = (cstatuses && cstatuses->is_array() && !cstatuses->arr_val.empty() && cstatuses->arr_val[0].is_object())
-                                     ? &cstatuses->arr_val[0] : nullptr;
+        const JsonValue* first = (cstatuses && cstatuses->is_array() && !cstatuses->items().empty() && cstatuses->items()[0].is_object())
+                                     ? &cstatuses->items()[0] : nullptr;
         if (first) {
             pod.first_restart_count = static_cast<uint32_t>(first->get_int("restartCount", 0));
             const JsonValue* state = first->get("state");
@@ -1157,15 +1210,15 @@ std::string format_label_selector(const JsonValue* sel) {
     std::vector<std::pair<std::string, std::string>> parts;
     if (sel && sel->is_object()) {
         if (const JsonValue* ml = sel->get("matchLabels"); ml && ml->is_object()) {
-            for (const auto& kv : ml->obj_val) parts.emplace_back(kv.first, kv.first + "=" + (kv.second.is_string() ? kv.second.str_val : ""));
+            for (const auto& kv : ml->members()) parts.emplace_back(kv.first, kv.first + "=" + (kv.second.is_string() ? kv.second.string() : ""));
         }
         if (const JsonValue* me = sel->get("matchExpressions"); me && me->is_array()) {
-            for (const auto& e : me->arr_val) {
+            for (const auto& e : me->items()) {
                 const std::string key = e.get_string("key", "");
                 const std::string op = e.get_string("operator", "");
                 std::vector<std::string> values;
                 if (const JsonValue* v = e.get("values"); v && v->is_array()) {
-                    for (const auto& s : v->arr_val) if (s.is_string()) values.push_back(s.str_val);
+                    for (const auto& s : v->items()) if (s.is_string()) values.push_back(s.string());
                 }
                 std::sort(values.begin(), values.end());
                 std::string list;
@@ -1194,8 +1247,8 @@ KubeDeployment parse_deployment_manifest(const std::string& json_str) {
     const JsonValue* meta = doc.get("metadata");
     if (meta && meta->is_object()) {
         if (const auto* labels = meta->get("labels"); labels && labels->is_object()) {
-            for (const auto& kv : labels->obj_val) {
-                if (kv.second.is_string()) deploy.labels[kv.first] = kv.second.str_val;
+            for (const auto& kv : labels->members()) {
+                if (kv.second.is_string()) deploy.labels[kv.first] = kv.second.string();
             }
         }
         deploy.name = meta->get_string("name", "");
@@ -1212,7 +1265,7 @@ KubeDeployment parse_deployment_manifest(const std::string& json_str) {
             if (tspec && tspec->is_object()) {
                 const JsonValue* containers = tspec->get("containers");
                 if (containers && containers->is_array()) {
-                    for (const auto& c : containers->arr_val) {
+                    for (const auto& c : containers->items()) {
                         if (!c.is_object()) continue;
                         if (!deploy.containers.empty()) deploy.containers += ",";
                         if (!deploy.images.empty()) deploy.images += ",";
@@ -1290,7 +1343,7 @@ bool deleting(const JsonValue* metadata) {
     const auto* grace = metadata->get("deletionGracePeriodSeconds");
     if (grace && grace->is_number()) return true;
     const auto* time = metadata->get("deletionTimestamp");
-    return time && time->is_string() && !time->str_val.empty();
+    return time && time->is_string() && !time->string().empty();
 }
 
 uint32_t pod_grace_period(const JsonValue* spec) {
@@ -1300,8 +1353,8 @@ uint32_t pod_grace_period(const JsonValue* spec) {
 
 void mark_deleting(JsonValue& metadata, uint64_t grace, const std::string& now) {
     if (!now.empty() && metadata.get_string("deletionTimestamp").empty())
-        metadata.set("deletionTimestamp", JsonValue{JsonType::String, false, 0, now, {}, {}});
-    metadata.set("deletionGracePeriodSeconds", JsonValue{JsonType::Number, false, static_cast<double>(grace), {}, {}, {}});
+        metadata.set("deletionTimestamp", jstr(now));
+    metadata.set("deletionGracePeriodSeconds", jnum(static_cast<double>(grace)));
 }
 
 bool parse_rfc3339(std::string_view t, uint64_t& out_unix_ms) {

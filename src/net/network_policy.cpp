@@ -12,7 +12,7 @@ namespace kube32::net {
 
 namespace {
 
-models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
+using models::jstr;
 
 const LabelMap::value_type* find_label(const LabelMap& labels, const std::string& key) {
     for (const auto& kv : labels) {
@@ -76,8 +76,8 @@ constexpr const char* kBadCidr = "\": must be a valid CIDR value, (e.g. 10.9.8.0
 bool validate_peers(const models::JsonValue* peers, const std::string& field, std::string& why) {
     if (!peers || peers->is_null()) return true;
     if (!peers->is_array()) return fail(why, {field, ": must be a list"});
-    for (size_t i = 0; i < peers->arr_val.size(); ++i) {
-        const models::JsonValue& p = peers->arr_val[i];
+    for (size_t i = 0; i < peers->items().size(); ++i) {
+        const models::JsonValue& p = peers->items()[i];
         const std::string at = item(field, i);
         const models::JsonValue* ps = p.get("podSelector");
         const models::JsonValue* ns = p.get("namespaceSelector");
@@ -95,8 +95,8 @@ bool validate_peers(const models::JsonValue* peers, const std::string& field, st
         const models::JsonValue* ex = ib->get("except");
         if (!ex || ex->is_null()) continue;
         if (!ex->is_array()) return fail(why, {at, ".ipBlock.except: must be a list"});
-        for (size_t k = 0; k < ex->arr_val.size(); ++k) {
-            const std::string e = ex->arr_val[k].is_string() ? ex->arr_val[k].str_val : std::string();
+        for (size_t k = 0; k < ex->items().size(); ++k) {
+            const std::string e = ex->items()[k].is_string() ? ex->items()[k].string() : std::string();
             uint32_t enet = 0, emask = 0;
             if (parse_cidr(e, enet, emask)) {
                 // A strict subset of cidr: a longer prefix inside the block
@@ -114,8 +114,8 @@ bool validate_peers(const models::JsonValue* peers, const std::string& field, st
 bool validate_ports(const models::JsonValue* ports, const std::string& field, std::string& why) {
     if (!ports || ports->is_null()) return true;
     if (!ports->is_array()) return fail(why, {field, ": must be a list"});
-    for (size_t i = 0; i < ports->arr_val.size(); ++i) {
-        const models::JsonValue& p = ports->arr_val[i];
+    for (size_t i = 0; i < ports->items().size(); ++i) {
+        const models::JsonValue& p = ports->items()[i];
         const std::string at = item(field, i);
         const std::string proto = p.get_string("protocol", "TCP");
         if (proto != "TCP" && proto != "UDP" && proto != "SCTP") {
@@ -126,13 +126,13 @@ bool validate_ports(const models::JsonValue* ports, const std::string& field, st
         const bool has_end = end && !end->is_null();
         int64_t number = 0;
         if (port && port->is_number()) {
-            number = static_cast<int64_t>(port->num_val);
+            number = static_cast<int64_t>(port->number());
             if (number < 1 || number > 65535) {
                 return fail(why, {at, ".port: Invalid value: ", std::to_string(number), ": must be between 1 and 65535, inclusive"});
             }
         } else if (port && port->is_string()) {
-            if (!valid_port_name(port->str_val)) {
-                return fail(why, {at, ".port: Invalid value: \"", port->str_val, "\": must be a valid port name (IANA_SVC_NAME)"});
+            if (!valid_port_name(port->string())) {
+                return fail(why, {at, ".port: Invalid value: \"", port->string(), "\": must be a valid port name (IANA_SVC_NAME)"});
             }
             if (has_end) return fail(why, {at, ".endPort: Invalid value: may not be specified when `port` is non-numeric"});
         } else if (port && !port->is_null()) {
@@ -141,7 +141,7 @@ bool validate_ports(const models::JsonValue* ports, const std::string& field, st
             return fail(why, {at, ".endPort: Required value: may not be specified when `port` is not specified"});
         }
         if (has_end) {
-            const int64_t e = end->is_number() ? static_cast<int64_t>(end->num_val) : -1;
+            const int64_t e = end->is_number() ? static_cast<int64_t>(end->number()) : -1;
             if (e < number || e > 65535) {
                 return fail(why, {at, ".endPort: Invalid value: ", std::to_string(e), ": must be greater than or equal to `port`"});
             }
@@ -153,8 +153,8 @@ bool validate_ports(const models::JsonValue* ports, const std::string& field, st
 bool validate_rules(const models::JsonValue* rules, const std::string& field, const char* peer_key, std::string& why) {
     if (!rules || rules->is_null()) return true;
     if (!rules->is_array()) return fail(why, {field, ": must be a list"});
-    for (size_t i = 0; i < rules->arr_val.size(); ++i) {
-        const models::JsonValue& r = rules->arr_val[i];
+    for (size_t i = 0; i < rules->items().size(); ++i) {
+        const models::JsonValue& r = rules->items()[i];
         const std::string at = item(field, i);
         if (!r.is_object()) return fail(why, {at, ": must be an object"});
         if (!validate_ports(r.get("ports"), at + ".ports", why)) return false;
@@ -167,16 +167,16 @@ LabelSelector compile_selector(const models::JsonValue* sel) {
     LabelSelector out;
     if (!sel || !sel->is_object()) return out;
     if (const models::JsonValue* ml = sel->get("matchLabels"); ml && ml->is_object()) {
-        for (const auto& kv : ml->obj_val) {
+        for (const auto& kv : ml->members()) {
             LabelRequirement r;
             r.key = kv.first;
             r.op = LabelRequirement::Op::In;
-            r.values.push_back(kv.second.is_string() ? kv.second.str_val : std::string());
+            r.values.push_back(kv.second.is_string() ? kv.second.string() : std::string());
             out.requirements.push_back(std::move(r));
         }
     }
     if (const models::JsonValue* me = sel->get("matchExpressions"); me && me->is_array()) {
-        for (const auto& e : me->arr_val) {
+        for (const auto& e : me->items()) {
             LabelRequirement r;
             r.key = e.get_string("key", "");
             const std::string op = e.get_string("operator", "");
@@ -185,7 +185,7 @@ LabelSelector compile_selector(const models::JsonValue* sel) {
                  : op == "DoesNotExist" ? LabelRequirement::Op::DoesNotExist
                  : LabelRequirement::Op::In;
             if (const models::JsonValue* v = e.get("values"); v && v->is_array()) {
-                for (const auto& s : v->arr_val) if (s.is_string()) r.values.push_back(s.str_val);
+                for (const auto& s : v->items()) if (s.is_string()) r.values.push_back(s.string());
             }
             out.requirements.push_back(std::move(r));
         }
@@ -195,14 +195,14 @@ LabelSelector compile_selector(const models::JsonValue* sel) {
 
 bool has_policy_type(const models::JsonValue* spec, const char* type) {
     const models::JsonValue* types = spec ? spec->get("policyTypes") : nullptr;
-    if (!types || !types->is_array() || types->arr_val.empty()) {
+    if (!types || !types->is_array() || types->items().empty()) {
         // Unset: Ingress always, Egress when there are egress rules
         if (std::string(type) == "Ingress") return true;
         const models::JsonValue* eg = spec ? spec->get("egress") : nullptr;
-        return eg && eg->is_array() && !eg->arr_val.empty();
+        return eg && eg->is_array() && !eg->items().empty();
     }
-    for (const auto& t : types->arr_val) {
-        if (t.is_string() && t.str_val == type) return true;
+    for (const auto& t : types->items()) {
+        if (t.is_string() && t.string() == type) return true;
     }
     return false;
 }
@@ -320,8 +320,8 @@ LabelMap labels_of(const models::JsonValue& obj) {
     const models::JsonValue* meta = obj.get("metadata");
     const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
     if (!labels || !labels->is_object()) return out;
-    for (const auto& kv : labels->obj_val) {
-        if (kv.second.is_string()) out.emplace_back(kv.first, kv.second.str_val);
+    for (const auto& kv : labels->members()) {
+        if (kv.second.is_string()) out.emplace_back(kv.first, kv.second.string());
     }
     return out;
 }
@@ -339,10 +339,10 @@ PeerPod peer_pod_of(const models::JsonValue& pod, const models::JsonValue* ns, s
     const models::JsonValue* spec = pod.get("spec");
     const models::JsonValue* containers = spec ? spec->get("containers") : nullptr;
     if (!containers || !containers->is_array()) return out;
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         const models::JsonValue* ports = c.get("ports");
         if (!ports || !ports->is_array()) continue;
-        for (const auto& p : ports->arr_val) {
+        for (const auto& p : ports->items()) {
             const std::string name = p.get_string("name", "");
             const int64_t number = p.get_int("containerPort", 0);
             if (name.empty() || number <= 0 || number > 65535 || p.get_string("protocol", "TCP") != "TCP") continue;
@@ -358,14 +358,14 @@ bool validate_network_policy(const models::JsonValue& doc, std::string& why) {
     if (!spec->is_object()) { why = "spec: must be an object"; return false; }
     if (!models::validate_label_selector(spec->get("podSelector"), "spec.podSelector", why)) return false;
     if (const models::JsonValue* types = spec->get("policyTypes"); types && !types->is_null()) {
-        if (!types->is_array() || types->arr_val.size() > 2) { why = "spec.policyTypes: Invalid value: may not have more than 2 values"; return false; }
-        for (size_t i = 0; i < types->arr_val.size(); ++i) {
-            const std::string t = types->arr_val[i].is_string() ? types->arr_val[i].str_val : std::string();
+        if (!types->is_array() || types->items().size() > 2) { why = "spec.policyTypes: Invalid value: may not have more than 2 values"; return false; }
+        for (size_t i = 0; i < types->items().size(); ++i) {
+            const std::string t = types->items()[i].is_string() ? types->items()[i].string() : std::string();
             if (t != "Ingress" && t != "Egress") {
                 why = "spec.policyTypes[" + std::to_string(i) + "]: Unsupported value: \"" + t + "\": supported values: \"Egress\", \"Ingress\"";
                 return false;
             }
-            if (i == 1 && types->arr_val[0].str_val == t) { why = "spec.policyTypes[1]: Duplicate value: \"" + t + "\""; return false; }
+            if (i == 1 && types->items()[0].string() == t) { why = "spec.policyTypes[1]: Duplicate value: \"" + t + "\""; return false; }
         }
     }
     return validate_rules(spec->get("ingress"), "spec.ingress", "from", why) &&
@@ -376,25 +376,23 @@ void default_network_policy(models::JsonValue& doc) {
     models::JsonValue* spec = doc.get_mut("spec");
     if (!spec || !spec->is_object()) return;
     if (!spec->get("podSelector")) {
-        models::JsonValue empty;
-        empty.type = models::JsonType::Object;
+        models::JsonValue empty(models::JsonType::Object);
         spec->set("podSelector", std::move(empty));
     }
     const models::JsonValue* types = spec->get("policyTypes");
-    if (!types || !types->is_array() || types->arr_val.empty()) {
-        models::JsonValue list;
-        list.type = models::JsonType::Array;
-        list.arr_val.push_back(jstr("Ingress"));
-        if (has_policy_type(spec, "Egress")) list.arr_val.push_back(jstr("Egress"));
+    if (!types || !types->is_array() || types->items().empty()) {
+        models::JsonValue list(models::JsonType::Array);
+        list.mutable_items().push_back(jstr("Ingress"));
+        if (has_policy_type(spec, "Egress")) list.mutable_items().push_back(jstr("Egress"));
         spec->set("policyTypes", std::move(list));
     }
     for (const char* key : {"ingress", "egress"}) {
         models::JsonValue* rules = spec->get_mut(key);
         if (!rules || !rules->is_array()) continue;
-        for (auto& r : rules->arr_val) {
+        for (auto& r : rules->mutable_items()) {
             models::JsonValue* ports = r.get_mut("ports");
             if (!ports || !ports->is_array()) continue;
-            for (auto& p : ports->arr_val) {
+            for (auto& p : ports->mutable_items()) {
                 if (p.is_object() && p.get_string("protocol", "").empty()) p.set("protocol", jstr("TCP"));
             }
         }
@@ -417,10 +415,10 @@ NetworkPolicyRules compile_network_policy(const models::JsonValue& doc) {
     out.egress = has_policy_type(spec, "Egress");
     const models::JsonValue* rules = spec->get("egress");
     if (!out.egress || !rules || !rules->is_array()) return out;
-    for (const auto& r : rules->arr_val) {
+    for (const auto& r : rules->items()) {
         EgressRule rule;
         if (const models::JsonValue* to = r.get("to"); to && to->is_array()) {
-            for (const auto& p : to->arr_val) {
+            for (const auto& p : to->items()) {
                 PolicyPeer peer;
                 if (const models::JsonValue* ib = p.get("ipBlock"); ib && ib->is_object()) {
                     peer.ip_block = true;
@@ -430,9 +428,9 @@ NetworkPolicyRules compile_network_policy(const models::JsonValue& doc) {
                         peer.mask = 0xFFFFFFFFu;
                     }
                     if (const models::JsonValue* ex = ib->get("except"); ex && ex->is_array()) {
-                        for (const auto& e : ex->arr_val) {
+                        for (const auto& e : ex->items()) {
                             uint32_t enet = 0, emask = 0;
-                            if (e.is_string() && parse_cidr(e.str_val, enet, emask)) peer.except.emplace_back(enet, emask);
+                            if (e.is_string() && parse_cidr(e.string(), enet, emask)) peer.except.emplace_back(enet, emask);
                         }
                     }
                 } else {
@@ -447,12 +445,12 @@ NetworkPolicyRules compile_network_policy(const models::JsonValue& doc) {
             }
         }
         if (const models::JsonValue* ports = r.get("ports"); ports && ports->is_array()) {
-            for (const auto& p : ports->arr_val) {
+            for (const auto& p : ports->items()) {
                 PolicyPort port;
                 port.tcp = p.get_string("protocol", "TCP") == "TCP";
-                if (const models::JsonValue* v = p.get("port"); v && v->is_number()) port.port = static_cast<uint16_t>(v->num_val);
-                else if (v && v->is_string()) port.name = v->str_val;
-                if (const models::JsonValue* e = p.get("endPort"); e && e->is_number()) port.end_port = static_cast<uint16_t>(e->num_val);
+                if (const models::JsonValue* v = p.get("port"); v && v->is_number()) port.port = static_cast<uint16_t>(v->number());
+                else if (v && v->is_string()) port.name = v->string();
+                if (const models::JsonValue* e = p.get("endPort"); e && e->is_number()) port.end_port = static_cast<uint16_t>(e->number());
                 rule.ports.push_back(std::move(port));
             }
         }

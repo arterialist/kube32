@@ -18,8 +18,8 @@ const JsonValue* field(const JsonValue& obj, const char* key) {
 }
 
 bool integer(const JsonValue* value, int64_t& result) {
-    if (!value || !value->is_string() || value->str_val.empty()) return false;
-    const auto& s = value->str_val;
+    if (!value || !value->is_string() || value->string().empty()) return false;
+    const auto& s = value->string();
     const auto end = s.data() + s.size();
     const auto parsed = std::from_chars(s.data(), end, result);
     return parsed.ec == std::errc{} && parsed.ptr == end;
@@ -31,7 +31,7 @@ bool effect_known(const std::string& effect) {
 
 std::string check_tolerations(const JsonValue& list) {
     if (!list.is_array()) return "tolerations must be an array";
-    for (const auto& t : list.arr_val) {
+    for (const auto& t : list.items()) {
         if (!t.is_object()) return "tolerations must contain objects";
         for (const char* field_name : {"key", "value", "operator", "effect"}) {
             if (const auto* v = field(t, field_name); v && !v->is_string())
@@ -45,8 +45,8 @@ std::string check_tolerations(const JsonValue& list) {
         if (op == "Exists" && !t.get_string("value").empty()) return "tolerations with Exists cannot specify a value";
         if (const auto* seconds = field(t, "tolerationSeconds")) {
             if (effect != "NoExecute") return "tolerations.tolerationSeconds requires NoExecute";
-            if (!seconds->is_number() || std::abs(seconds->num_val) > 9007199254740991.0 ||
-                seconds->num_val != std::trunc(seconds->num_val))
+            if (!seconds->is_number() || std::abs(seconds->number()) > 9007199254740991.0 ||
+                seconds->number() != std::trunc(seconds->number()))
                 return "tolerations.tolerationSeconds must be an integer";
         }
     }
@@ -59,26 +59,26 @@ std::string check_selector_keys(const JsonValue& term, const JsonValue* selector
     const auto* keys = field(term, key);
     if (!keys) return {};
     if (!keys->is_array()) return std::string(key) + " must be a list";
-    if (!keys->arr_val.empty() && !selector) return std::string(key) + " requires labelSelector";
-    for (const auto& k : keys->arr_val) {
-        if (!k.is_string() || k.str_val.empty()) return std::string(key) + " must contain nonempty label keys";
-        if (selector_has_key(*selector, k.str_val)) return std::string(key) + " conflicts with labelSelector for " + k.str_val;
-        for (const auto& prev : keys->arr_val) {
+    if (!keys->items().empty() && !selector) return std::string(key) + " requires labelSelector";
+    for (const auto& k : keys->items()) {
+        if (!k.is_string() || k.string().empty()) return std::string(key) + " must contain nonempty label keys";
+        if (selector_has_key(*selector, k.string())) return std::string(key) + " conflicts with labelSelector for " + k.string();
+        for (const auto& prev : keys->items()) {
             if (&prev == &k) break;
-            if (k.str_val == prev.str_val) return std::string(key) + " must contain unique keys";
+            if (k.string() == prev.string()) return std::string(key) + " must contain unique keys";
         }
     }
     return {};
 }
 
 bool positive_int(const JsonValue* v) {
-    return v && v->is_number() && v->num_val >= 1 && v->num_val <= INT32_MAX && v->num_val == std::trunc(v->num_val);
+    return v && v->is_number() && v->number() >= 1 && v->number() <= INT32_MAX && v->number() == std::trunc(v->number());
 }
 
 std::string check_spread(const JsonValue& list) {
     if (!list.is_array()) return "topologySpreadConstraints must be an array";
     size_t i = 0;
-    for (const auto& rule : list.arr_val) {
+    for (const auto& rule : list.items()) {
         const std::string path = "topologySpreadConstraints[" + std::to_string(i++) + "].";
         const auto key = rule.get_string("topologyKey");
         if (key.empty()) return path + "topologyKey is required";
@@ -91,10 +91,10 @@ std::string check_spread(const JsonValue& list) {
             if (action != "DoNotSchedule") return path + "minDomains requires DoNotSchedule";
         }
         for (const auto* policy : {"nodeTaintsPolicy", "nodeAffinityPolicy"}) {
-            if (const auto* v = field(rule, policy); v && v->str_val != "Honor" && v->str_val != "Ignore")
+            if (const auto* v = field(rule, policy); v && v->string() != "Honor" && v->string() != "Ignore")
                 return path + policy + " must be Honor or Ignore";
         }
-        for (const auto& prev : list.arr_val) {
+        for (const auto& prev : list.items()) {
             if (&prev == &rule) break;
             if (key == prev.get_string("topologyKey") && action == prev.get_string("whenUnsatisfiable"))
                 return path + "topologyKey and whenUnsatisfiable must be unique together";
@@ -117,8 +117,8 @@ std::string check_peer_term(const JsonValue& term, const std::string& path) {
         !validate_label_selector(field(term, "namespaceSelector"), path + ".namespaceSelector", why)) return why;
     if (const auto* list = field(term, "namespaces")) {
         if (!list->is_array()) return path + ".namespaces must be an array";
-        for (const auto& ns : list->arr_val) {
-            if (!ns.is_string() || !valid_namespace_name(ns.str_val))
+        for (const auto& ns : list->items()) {
+            if (!ns.is_string() || !valid_namespace_name(ns.string()))
                 return path + ".namespaces must contain namespace names";
         }
     }
@@ -128,8 +128,8 @@ std::string check_peer_term(const JsonValue& term, const std::string& path) {
     const auto* same = field(term, "matchLabelKeys");
     const auto* other = field(term, "mismatchLabelKeys");
     if (same && other) {
-        for (const auto& a : same->arr_val) for (const auto& b : other->arr_val) {
-            if (a.str_val == b.str_val) return path + ".mismatchLabelKeys conflicts with matchLabelKeys for " + a.str_val;
+        for (const auto& a : same->items()) for (const auto& b : other->items()) {
+            if (a.string() == b.string()) return path + ".mismatchLabelKeys conflicts with matchLabelKeys for " + a.string();
         }
     }
     return {};
@@ -147,7 +147,7 @@ std::string check_peer_affinity(const JsonValue& affinity, const char* key) {
         const auto prefix = path + "." + phase;
         if (!list->is_array()) return prefix + " must be an array";
         size_t i = 0;
-        for (const auto& item : list->arr_val) {
+        for (const auto& item : list->items()) {
             const auto at = prefix + "[" + std::to_string(i++) + "]";
             const auto* term = weighted ? field(item, "podAffinityTerm") : &item;
             if (!term) return at + ".podAffinityTerm is required";
@@ -165,14 +165,14 @@ const char* check_term(const JsonValue& term) {
         const auto* expressions = field(term, fields ? "matchFields" : "matchExpressions");
         if (!expressions) continue;
         if (!expressions->is_array()) return "matchExpressions and matchFields must be arrays";
-        for (const auto& e : expressions->arr_val) {
+        for (const auto& e : expressions->items()) {
             const auto key = e.get_string("key");
             const auto op = e.get_string("operator");
             if (key.empty()) return "selector key is required";
             const auto* values = field(e, "values");
             if (values && !values->is_array()) return "selector values must be an array";
-            const auto count = values ? values->arr_val.size() : 0;
-            if (values) for (const auto& v : values->arr_val) {
+            const auto count = values ? values->items().size() : 0;
+            if (values) for (const auto& v : values->items()) {
                 if (!v.is_string()) return "selector values must be strings";
             }
             if (fields) {
@@ -182,7 +182,7 @@ const char* check_term(const JsonValue& term) {
                 if (!count) return "In and NotIn require one or more values";
             } else if (op == "Gt" || op == "Lt") {
                 int64_t n = 0;
-                if (count != 1 || !integer(&values->arr_val.front(), n)) return "Gt and Lt require one integer string";
+                if (count != 1 || !integer(&values->items().front(), n)) return "Gt and Lt require one integer string";
             } else if (op == "Exists" || op == "DoesNotExist") {
                 if (count) return "Exists and DoesNotExist do not accept values";
             } else {
@@ -198,15 +198,15 @@ bool matches_expression(const JsonValue& e, const JsonValue* actual) {
     if (op == "Exists") return actual != nullptr;
     if (op == "DoesNotExist") return actual == nullptr;
     const auto* values = e.get("values");
-    if (!values || values->arr_val.empty()) return false;
+    if (!values || values->items().empty()) return false;
     if (op == "In" || op == "NotIn") {
         if (actual && actual->is_string()) {
-            for (const auto& v : values->arr_val) if (v.is_string() && v.str_val == actual->str_val) return op == "In";
+            for (const auto& v : values->items()) if (v.is_string() && v.string() == actual->string()) return op == "In";
         }
         return op == "NotIn";
     }
     int64_t a = 0, b = 0;
-    if (values->arr_val.size() != 1 || !integer(actual, a) || !integer(&values->arr_val.front(), b)) return false;
+    if (values->items().size() != 1 || !integer(actual, a) || !integer(&values->items().front(), b)) return false;
     return (op == "Gt" && a > b) || (op == "Lt" && a < b);
 }
 
@@ -214,13 +214,13 @@ bool matches_term(const JsonValue& term, const JsonValue& meta) {
     bool any = false;
     const auto* labels = meta.get("labels");
     if (const auto* expr = field(term, "matchExpressions")) {
-        for (const auto& e : expr->arr_val) {
+        for (const auto& e : expr->items()) {
             if (!matches_expression(e, labels ? labels->get(e.get_string("key")) : nullptr)) return false;
             any = true;
         }
     }
     if (const auto* fields = field(term, "matchFields")) {
-        for (const auto& e : fields->arr_val) {
+        for (const auto& e : fields->items()) {
             if (e.get_string("key") != "metadata.name" || !matches_expression(e, meta.get("name"))) return false;
             any = true;
         }
@@ -241,13 +241,13 @@ std::string validate_node_placement(const JsonValue& spec) {
     const auto* taints = field(spec, "taints");
     if (!taints) return {};
     if (!taints->is_array()) return "taints must be an array";
-    for (const auto& t : taints->arr_val) {
+    for (const auto& t : taints->items()) {
         if (t.get_string("key").empty()) return "taints.key is required";
         if (!effect_known(t.get_string("effect"))) return "taints.effect must be NoSchedule, PreferNoSchedule or NoExecute";
         if (const auto* v = field(t, "value"); v && !v->is_string()) return "taints.value must be a string";
-        for (const auto& prev : taints->arr_val) {
+        for (const auto& prev : taints->items()) {
             if (&t == &prev) break;
-            if (t.get("key")->str_val == prev.get("key")->str_val && t.get("effect")->str_val == prev.get("effect")->str_val)
+            if (t.get("key")->string() == prev.get("key")->string() && t.get("effect")->string() == prev.get("effect")->string())
                 return "taints must have unique key and effect pairs";
         }
     }
@@ -258,7 +258,7 @@ std::string validate_pod_placement(const JsonValue& spec) {
     if (auto why = validate_pod_resources(spec); !why.empty()) return why;
     if (const auto* sel = field(spec, "nodeSelector")) {
         if (!sel->is_object()) return "nodeSelector must be an object";
-        for (const auto& [key, v] : sel->obj_val) {
+        for (const auto& [key, v] : sel->members()) {
             if (key.empty() || !v.is_string()) return "nodeSelector requires label keys and string values";
         }
     }
@@ -279,17 +279,17 @@ std::string validate_pod_placement(const JsonValue& spec) {
     if (!na->is_object()) return "affinity.nodeAffinity must be an object";
     if (const auto* req = field(*na, kRequired)) {
         const auto* terms = field(*req, "nodeSelectorTerms");
-        if (!terms || !terms->is_array() || terms->arr_val.empty()) return "affinity.nodeAffinity requires at least one nodeSelectorTerm";
-        for (const auto& term : terms->arr_val) {
+        if (!terms || !terms->is_array() || terms->items().empty()) return "affinity.nodeAffinity requires at least one nodeSelectorTerm";
+        for (const auto& term : terms->items()) {
             if (auto why = check_term(term)) return std::string("affinity.nodeAffinity.nodeSelectorTerms: ") + why;
         }
     }
     if (const auto* pref = field(*na, kPreferred)) {
         if (!pref->is_array()) return "affinity.nodeAffinity preferences must be an array";
-        for (const auto& rule : pref->arr_val) {
+        for (const auto& rule : pref->items()) {
             const auto* weight = rule.get("weight");
-            if (!weight || !weight->is_number() || !(weight->num_val >= 1 && weight->num_val <= 100) ||
-                weight->num_val != std::trunc(weight->num_val))
+            if (!weight || !weight->is_number() || !(weight->number() >= 1 && weight->number() <= 100) ||
+                weight->number() != std::trunc(weight->number()))
                 return "affinity.nodeAffinity weight must be an integer between 1 and 100";
             const auto* term = rule.get("preference");
             if (!term) return "affinity.nodeAffinity preference is required";
@@ -303,9 +303,9 @@ bool matches_node_selector(const JsonValue& spec, const JsonValue& node) {
     const auto* meta = node.get("metadata");
     if (const auto* sel = field(spec, "nodeSelector")) {
         const auto* labels = meta ? meta->get("labels") : nullptr;
-        for (const auto& [key, value] : sel->obj_val) {
+        for (const auto& [key, value] : sel->members()) {
             const auto* v = labels ? labels->get(key) : nullptr;
-            if (!v || !v->is_string() || !value.is_string() || v->str_val != value.str_val) return false;
+            if (!v || !v->is_string() || !value.is_string() || v->string() != value.string()) return false;
         }
     }
     const auto* na = node_affinity(spec);
@@ -313,7 +313,7 @@ bool matches_node_selector(const JsonValue& spec, const JsonValue& node) {
     if (!req) return true;
     const auto* terms = req->get("nodeSelectorTerms");
     if (!terms || !meta) return false;
-    for (const auto& term : terms->arr_val) if (matches_term(term, *meta)) return true;
+    for (const auto& term : terms->items()) if (matches_term(term, *meta)) return true;
     return false;
 }
 
@@ -322,11 +322,11 @@ int64_t node_affinity_score(const JsonValue& spec, const JsonValue& node) {
     const auto* pref = na ? field(*na, kPreferred) : nullptr;
     const auto* meta = node.get("metadata");
     int64_t score = 0;
-    if (pref && meta) for (const auto& rule : pref->arr_val) {
+    if (pref && meta) for (const auto& rule : pref->items()) {
         const auto* term = rule.get("preference");
         const auto* w = rule.get("weight");
-        if (term && w && w->num_val >= 1 && w->num_val <= 100 && matches_term(*term, *meta))
-            score += static_cast<int64_t>(w->num_val);
+        if (term && w && w->number() >= 1 && w->number() <= 100 && matches_term(*term, *meta))
+            score += static_cast<int64_t>(w->number());
     }
     return score;
 }
@@ -337,9 +337,9 @@ TaintMatch match_taints(const JsonValue& pod_spec, const JsonValue& node) {
     const auto* taints = spec ? spec->get("taints") : nullptr;
     if (!taints) return result;
     const auto* list = pod_spec.get("tolerations");
-    for (const auto& taint : taints->arr_val) {
+    for (const auto& taint : taints->items()) {
         bool tolerates = false;
-        if (list) for (const auto& t : list->arr_val) {
+        if (list) for (const auto& t : list->items()) {
             if (tolerates_taint(t, taint)) { tolerates = true; break; }
         }
         if (tolerates) continue;
@@ -357,7 +357,7 @@ TaintMatch match_taints(const JsonValue& pod_spec, const JsonValue& node) {
 bool tolerates_cordon(const JsonValue& spec) {
     const auto* list = spec.get("tolerations");
     if (!list) return false;
-    for (const auto& t : list->arr_val) {
+    for (const auto& t : list->items()) {
         if (tolerates_taint(t, "node.kubernetes.io/unschedulable", "", "NoSchedule")) return true;
     }
     return false;

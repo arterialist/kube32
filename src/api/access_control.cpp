@@ -33,14 +33,11 @@ HttpResponse unavailable(std::string_view reason) {
 
 std::string_view field(const JsonValue& v, std::string_view key) {
     const auto* item = v.get(key);
-    return item && item->is_string() ? std::string_view(item->str_val) : std::string_view();
+    return item && item->is_string() ? std::string_view(item->string()) : std::string_view();
 }
 
 std::string json_text(std::string_view s) {
-    JsonValue v;
-    v.type = models::JsonType::String;
-    v.str_val.assign(s);
-    return v.to_string();
+    return models::jstr(s).to_string();
 }
 
 bool active(const StreamGrant& grant, uint64_t uptime, uint64_t utc) {
@@ -189,15 +186,15 @@ HttpResponse AccessControl::issue(const HttpRequest& req, const RouteMatch& rout
     const auto* spec = doc.get("spec");
     if (!spec || !spec->is_object()) return invalid("spec is required");
     if (const auto* claims = spec->get("attestations"); claims && !claims->is_null() &&
-        (!claims->is_object() || !claims->obj_val.empty())) return invalid("spec.attestations is not supported");
+        (!claims->is_object() || !claims->members().empty())) return invalid("spec.attestations is not supported");
     if (const auto* aud = spec->get("audiences"); aud && !aud->is_null()) {
-        if (!aud->is_array() || aud->arr_val.size() > 1 ||
-            (!aud->arr_val.empty() && aud->arr_val.front().str_val != kAudience))
+        if (!aud->is_array() || aud->items().size() > 1 ||
+            (!aud->items().empty() && aud->items().front().string() != kAudience))
             return invalid("spec.audiences must be empty or contain only https://kube32-apiserver");
     }
     int64_t seconds = 3600;
     if (const auto* duration = spec->get("expirationSeconds"); duration && !duration->is_null()) {
-        if (!duration->is_number() || duration->num_val < 1 || duration->num_val != std::floor(duration->num_val))
+        if (!duration->is_number() || duration->number() < 1 || duration->number() != std::floor(duration->number()))
             return invalid("spec.expirationSeconds must be a positive integer");
         seconds = std::min<int64_t>(86400, spec->get_int("expirationSeconds"));
     }
@@ -223,7 +220,7 @@ HttpResponse AccessControl::issue(const HttpRequest& req, const RouteMatch& rout
             return RouteHandler::make_status(404, "NotFound", "Bound object not found");
         if (!read.ok()) return unavailable("Cannot verify the bound object");
         const auto* uid = bound->get("uid");
-        if (uid && (!uid->is_string() || (!uid->str_val.empty() && uid->str_val != token.bound_uid)))
+        if (uid && (!uid->is_string() || (!uid->string().empty() && uid->string() != token.bound_uid)))
             return RouteHandler::make_status(409, "Conflict", "Bound object UID does not match");
         bound_ref = R"(,"boundObjectRef":{"kind":")" + kind + R"(","apiVersion":"v1","name":)" +
                           json_text(name) + R"(,"uid":)" + json_text(token.bound_uid) + "}";
@@ -285,7 +282,7 @@ bool AccessControl::rules(const Account& account, std::string_view ns, const Res
         if (models::deleting(role.get("metadata"))) continue;
         const auto* list = role.get("rules");
         if (!list) continue;
-        for (const auto& rule : list->arr_val) {
+        for (const auto& rule : list->items()) {
             if (request && models::rule_allows(rule, *request)) return account.grant.valid();
             if (summary) {
                 if (!summary->empty()) *summary += ',';

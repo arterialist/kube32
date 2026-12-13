@@ -143,7 +143,7 @@ size_t TimestampBackfill::run() {
             bool changed = false;
             auto stamp = [&](models::JsonValue& obj, const char* field, uint64_t at) {
                 if (!obj.get_string(field).empty()) return;
-                obj.set(field, models::JsonValue{models::JsonType::String, false, 0, wall(at), {}, {}});
+                obj.set(field, models::jstr(wall(at)));
                 changed = true;
             };
             if (note.created_ms != UINT64_MAX) stamp(*meta, "creationTimestamp", note.created_ms);

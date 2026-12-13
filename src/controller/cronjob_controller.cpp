@@ -11,9 +11,9 @@ namespace {
 using models::JsonType;
 using models::JsonValue;
 
-JsonValue text(const std::string& s) { return {JsonType::String, false, 0, s, {}, {}}; }
-JsonValue object() { JsonValue v; v.type = JsonType::Object; return v; }
-JsonValue array() { JsonValue v; v.type = JsonType::Array; return v; }
+JsonValue text(std::string_view s) { return models::jstr(s); }
+JsonValue object() { return JsonValue(JsonType::Object); }
+JsonValue array() { return JsonValue(JsonType::Array); }
 
 uint64_t time_field(const JsonValue* obj, const char* key) {
     uint64_t result = 0;
@@ -22,7 +22,7 @@ uint64_t time_field(const JsonValue* obj, const char* key) {
 
 const JsonValue* cron_owner(const JsonValue& meta) {
     const auto* refs = meta.get("ownerReferences");
-    if (refs) for (const auto& r : refs->arr_val) {
+    if (refs) for (const auto& r : refs->items()) {
         if (r.get_bool("controller") && r.get_string("kind") == "CronJob" && r.get_string("apiVersion") == "batch/v1")
             return &r;
     }
@@ -72,9 +72,9 @@ std::string make_job(const JsonValue& tmpl, const api::EventRef& parent, uint64_
     owner.set("name", text(parent.name));
     owner.set("uid", text(parent.uid));
     for (const auto* key : {"controller", "blockOwnerDeletion"})
-        owner.set(key, JsonValue{JsonType::Boolean, true, 0, "", {}, {}});
+        owner.set(key, models::jbool(true));
     auto refs = array();
-    refs.arr_val.push_back(std::move(owner));
+    refs.mutable_items().push_back(std::move(owner));
     meta.set("ownerReferences", std::move(refs));
     auto job = object();
     job.set("apiVersion", text("batch/v1"));
@@ -179,7 +179,7 @@ bool CronJobPass::reconcile_one(const std::string& key, JsonValue& doc, uint64_t
         if (scheduled && child.name == job_name(name, scheduled)) last = std::max(last, scheduled);
         const auto* status = job.get("status");
         const auto* conditions = status ? status->get("conditions") : nullptr;
-        if (conditions) for (const auto& condition : conditions->arr_val) {
+        if (conditions) for (const auto& condition : conditions->items()) {
             if (condition.get_string("status") != "True") continue;
             const auto type = condition.get_string("type");
             if (type != "Complete" && type != "Failed") continue;
@@ -263,7 +263,7 @@ bool CronJobPass::reconcile_one(const std::string& key, JsonValue& doc, uint64_t
 
     std::sort(active.begin(), active.end(), [](const Child& a, const Child& b) { return a.name < b.name; });
     auto status = object(), refs = array();
-    for (const auto& child : active) refs.arr_val.push_back(reference(child, ns));
+    for (const auto& child : active) refs.mutable_items().push_back(reference(child, ns));
     status.set("active", std::move(refs));
     if (last) status.set("lastScheduleTime", text(models::format_rfc3339(last)));
     if (succeeded) status.set("lastSuccessfulTime", text(models::format_rfc3339(succeeded)));

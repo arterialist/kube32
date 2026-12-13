@@ -122,7 +122,7 @@ void test_admission() {
     assert(c.call(HttpMethod::Patch, path, R"({"status":{"phase":"Bound"},"metadata":{"finalizers":null}})").status_code == 200);
     const auto doc = c.get(path + "/status");
     assert(doc.get("status")->get_string("phase") == "Pending");
-    assert(doc.get("metadata")->get("finalizers")->arr_val.size() == 1);
+    assert(doc.get("metadata")->get("finalizers")->items().size() == 1);
     c.node("a");
     assert(c.call(HttpMethod::Post, pods, writer("bad", "samples", R"(,"nodeName":"a")")).status_code == 422);
     auto test = writer("dry", "samples");
@@ -130,7 +130,7 @@ void test_admission() {
     assert(preview.scheduled && preview.target_node == "a");
     assert(c.call(HttpMethod::Post, pods + "?dryRun=All", test).status_code == 201);
     assert(c.get(path).get("status")->get_string("phase") == "Pending");
-    assert(c.get("/api/v1/persistentvolumeclaims").get("items")->arr_val.size() == 1);
+    assert(c.get("/api/v1/persistentvolumeclaims").get("items")->items().size() == 1);
     assert(c.call(HttpMethod::Delete, path).status_code == 200);
 }
 
@@ -231,19 +231,19 @@ void test_independent_finalizers() {
         assert(c.scheduler->schedule_pod("writer", "default").scheduled);
         assert(c.board("writer") == "a");
         assert(c.call(HttpMethod::Delete, path).status_code == 202);
-        assert(c.get(path).get("metadata")->get("finalizers")->arr_val.size() == 2);
+        assert(c.get(path).get("metadata")->get("finalizers")->items().size() == 2);
         if (archive_first) {
             assert(c.call(HttpMethod::Patch, path, release).status_code == 200);
             auto meta = *c.get(path).get("metadata");
-            assert(meta.get("finalizers")->arr_val.at(0).str_val == "kubernetes.io/pvc-protection");
+            assert(meta.get("finalizers")->items().at(0).string() == "kubernetes.io/pvc-protection");
             assert(c.call(HttpMethod::Patch, path, hold).status_code == 422);
         }
         assert(c.call(HttpMethod::Delete, pods + "/writer?gracePeriodSeconds=0").status_code == 200);
         c.scheduler->reconcile_cluster();
         if (!archive_first) {
             auto meta = *c.get(path).get("metadata");
-            assert(meta.get("finalizers")->arr_val.size() == 1);
-            assert(meta.get("finalizers")->arr_val.at(0).str_val == "lab.example/archive");
+            assert(meta.get("finalizers")->items().size() == 1);
+            assert(meta.get("finalizers")->items().at(0).string() == "lab.example/archive");
             assert(c.call(HttpMethod::Patch, path, release).status_code == 200);
         }
         assert(c.call(HttpMethod::Get, path).status_code == 404);

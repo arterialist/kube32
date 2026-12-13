@@ -23,16 +23,12 @@ using storage::Store;
 constexpr const char* kSystem[] = {"default", "kube-system", "kube-public", "kube-node-lease", "kube32-cluster"};
 constexpr const char* kFinalizer = "kubernetes";
 
-JsonValue text(const std::string& s) {
-    return {JsonType::String, false, 0, s, {}, {}};
-}
+JsonValue text(std::string_view s) { return models::jstr(s); }
 
 JsonValue& child(JsonValue& doc, const char* name, JsonType kind = JsonType::Object) {
     auto* field = doc.get_mut(name);
-    if (!field || field->type != kind) {
-        JsonValue fresh;
-        fresh.type = kind;
-        doc.set(name, std::move(fresh));
+    if (!field || field->type() != kind) {
+        doc.set(name, JsonValue(kind));
         field = doc.get_mut(name);
     }
     return *field;
@@ -40,7 +36,7 @@ JsonValue& child(JsonValue& doc, const char* name, JsonType kind = JsonType::Obj
 
 bool contains(const JsonValue* list, const std::string& value) {
     if (!list) return false;
-    for (const auto& item : list->arr_val) if (item.str_val == value) return true;
+    for (const auto& item : list->items()) if (item.string() == value) return true;
     return false;
 }
 
@@ -49,8 +45,7 @@ Status ensure_one(Store& store, const std::string& name) {
     std::string json;
     auto found = store.get(key, json);
     if (found.code != StatusCode::NotFound) return found;
-    JsonValue doc;
-    doc.type = JsonType::Object;
+    JsonValue doc(JsonType::Object);
     doc.set("apiVersion", text("v1"));
     doc.set("kind", text("Namespace"));
     auto& meta = child(doc, "metadata");
@@ -142,7 +137,7 @@ std::string prepare_namespace(JsonValue& doc) {
     auto& spec = child(doc, "spec");
     if (auto error = models::validate_finalizers(spec.get("finalizers"), nullptr, true); !error.empty()) return error;
     auto& list = child(spec, "finalizers", JsonType::Array);
-    if (!contains(&list, kFinalizer)) list.arr_val.push_back(text(kFinalizer));
+    if (!contains(&list, kFinalizer)) list.mutable_items().push_back(text(kFinalizer));
     doc.remove("status");
     child(doc, "status").set("phase", text("Active"));
     return {};
@@ -151,7 +146,7 @@ std::string prepare_namespace(JsonValue& doc) {
 void mark_namespace_deleting(JsonValue& doc) {
     models::mark_deleting(child(doc, "metadata"), 0);
     auto& list = child(child(doc, "spec"), "finalizers", JsonType::Array);
-    if (!contains(&list, kFinalizer)) list.arr_val.push_back(text(kFinalizer));
+    if (!contains(&list, kFinalizer)) list.mutable_items().push_back(text(kFinalizer));
     child(doc, "status").set("phase", text("Terminating"));
 }
 
@@ -165,13 +160,12 @@ std::string update_namespace(const JsonValue& old, JsonValue& next, bool finaliz
         const auto* pending = desired ? desired->get("finalizers") : nullptr;
         if (!desired || !desired->is_object()) return "spec must be an object";
         if (auto error = models::validate_finalizers(pending, nullptr, true); !error.empty()) return error;
-        JsonValue kept;
-        kept.type = JsonType::Array;
+        JsonValue kept(JsonType::Array);
         if (pending && pending->is_array()) kept = *pending;
-        for (const auto& f : kept.arr_val)
-            if (!contains(list, f.str_val)) return "finalization may only remove finalizers";
+        for (const auto& f : kept.items())
+            if (!contains(list, f.string())) return "finalization may only remove finalizers";
         // A client may finish its own cleanup, never skip the content sweep.
-        if (contains(list, kFinalizer) && !contains(&kept, kFinalizer)) kept.arr_val.push_back(text(kFinalizer));
+        if (contains(list, kFinalizer) && !contains(&kept, kFinalizer)) kept.mutable_items().push_back(text(kFinalizer));
         next = old;
         child(next, "spec").set("finalizers", std::move(kept));
         return {};
@@ -181,8 +175,8 @@ std::string update_namespace(const JsonValue& old, JsonValue& next, bool finaliz
     if (auto error = models::validate_finalizers(meta.get("finalizers")); !error.empty()) return error;
     if (terminating_namespace(old)) {
         if (const auto* requested = meta.get("finalizers")) {
-            for (const auto& f : requested->arr_val)
-                if (!contains(prior_meta->get("finalizers"), f.str_val)) return "cannot add finalizers to a terminating Namespace";
+            for (const auto& f : requested->items())
+                if (!contains(prior_meta->get("finalizers"), f.string())) return "cannot add finalizers to a terminating Namespace";
         }
     }
     for (const char* field : {"uid", "creationTimestamp", "generation", "deletionTimestamp", "deletionGracePeriodSeconds"}) {
@@ -302,10 +296,9 @@ void report_wait(Store& store, const std::string& key, uint64_t version, JsonVal
                        sweep.finalizers ? "NamespaceFinalizersRemaining" : "NamespaceContentRemaining";
     auto& conditions = child(child(doc, "status"), "conditions", JsonType::Array);
     const std::string message = sweep.waiting.empty() ? "Waiting for namespace finalizers" : "Waiting for " + sweep.waiting;
-    if (conditions.arr_val.size() == 1 && conditions.arr_val.front().get_string("type") == type &&
-        conditions.arr_val.front().get_string("message") == message) return;
-    JsonValue condition;
-    condition.type = JsonType::Object;
+    if (conditions.items().size() == 1 && conditions.items().front().get_string("type") == type &&
+        conditions.items().front().get_string("message") == message) return;
+    JsonValue condition(JsonType::Object);
     condition.set("type", text(type));
     condition.set("status", text("True"));
     condition.set("reason", text(sweep.failed ? "ContentDeletionFailed" :
@@ -313,8 +306,8 @@ void report_wait(Store& store, const std::string& key, uint64_t version, JsonVal
     condition.set("message", text(message));
     const auto now = models::now_rfc3339();
     if (!now.empty()) condition.set("lastTransitionTime", text(now));
-    conditions.arr_val.clear();
-    conditions.arr_val.push_back(std::move(condition));
+    conditions.mutable_items().clear();
+    conditions.mutable_items().push_back(std::move(condition));
     store.put_extended(key, doc.to_string(), true, true, version);
 }
 
@@ -348,13 +341,13 @@ void reconcile_one(Store& store, const std::string& key) {
     auto* spec = doc.get_mut("spec");
     auto* list = spec ? spec->get_mut("finalizers") : nullptr;
     const auto* extra = meta->get("finalizers");
-    if (list) {
-        auto& values = list->arr_val;
+    if (list && list->is_array()) {
+        auto& values = list->mutable_items();
         values.erase(std::remove_if(values.begin(), values.end(), [](const JsonValue& f) {
-            return f.str_val == kFinalizer;
+            return f.string() == kFinalizer;
         }), values.end());
     }
-    if ((list && !list->arr_val.empty()) || (extra && !extra->arr_val.empty())) {
+    if ((list && !list->items().empty()) || (extra && !extra->items().empty())) {
         sweep.finalizers = true;
         report_wait(store, key, version, doc, sweep);
     } else {

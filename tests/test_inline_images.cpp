@@ -119,7 +119,7 @@ static std::string annotation(const std::string& object_json, const std::string&
     const models::JsonValue* meta = doc.get("metadata");
     const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
     const models::JsonValue* v = ann ? ann->get(key) : nullptr;
-    return v && v->is_string() ? v->str_val : std::string("<none>");
+    return v && v->is_string() ? v->string() : std::string("<none>");
 }
 
 static void test_filter_takes_values_out_as_they_stream() {

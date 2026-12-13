@@ -79,7 +79,7 @@ struct Cluster {
         for (const auto& [key, doc] : all()) {
             const auto* spec = doc.get("spec");
             if (spec->get("nodeSelector")->get_string("kubernetes.io/hostname") == board &&
-                spec->get("containers")->arr_val.at(0).get_string("image") == image) return key;
+                spec->get("containers")->items().at(0).get_string("image") == image) return key;
         }
         return {};
     }
@@ -146,7 +146,7 @@ std::map<int64_t, JsonValue> history(Cluster& c) {
     auto list = parse(response.body);
     assert(list.get_string("kind") == "ControllerRevisionList");
     std::map<int64_t, JsonValue> result;
-    for (auto& doc : list.get_mut("items")->arr_val) {
+    for (auto& doc : list.get_mut("items")->mutable_items()) {
         auto n = doc.get_int("revision");
         assert(n > 0 && result.emplace(n, std::move(doc)).second);
     }

@@ -52,8 +52,8 @@
 
 namespace kube32::api {
 
-static models::JsonValue jstr(const std::string& v) { return models::JsonValue{models::JsonType::String, false, 0, v, {}, {}}; }
-static models::JsonValue jnum(double v) { return models::JsonValue{models::JsonType::Number, false, v, "", {}, {}}; }
+using models::jstr;
+using models::jnum;
 
 namespace {
 
@@ -88,8 +88,8 @@ bool valid_resource_segment(std::string_view name, size_t limit = 253) {
 bool matches_path(const models::JsonValue& meta, const std::string& name, const std::string& ns) {
     const auto* n = meta.get("name");
     const auto* space = meta.get("namespace");
-    return (!n || (n->is_string() && n->str_val == name)) &&
-           (!space || (space->is_string() && (space->str_val.empty() || space->str_val == ns)));
+    return (!n || (n->is_string() && n->string() == name)) &&
+           (!space || (space->is_string() && (space->string().empty() || space->string() == ns)));
 }
 
 void restore_identity(const models::JsonValue& old, models::JsonValue& meta, const std::string& name, const std::string& ns) {
@@ -109,9 +109,9 @@ bool identity_matches(const models::JsonValue* conditions, const std::string& ui
     if (!conditions || conditions->is_null()) return true;
     if (!conditions->is_object()) return false;
     const auto* id = conditions->get("uid");
-    if (id && (!id->is_string() || id->str_val != uid)) return false;
+    if (id && (!id->is_string() || id->string() != uid)) return false;
     const auto* rv = conditions->get("resourceVersion");
-    return !rv || (rv->is_string() && rv->str_val == std::to_string(version));
+    return !rv || (rv->is_string() && rv->string() == std::to_string(version));
 }
 
 bool matches_node(const HttpRequest& req, const models::JsonValue& pod) {
@@ -148,8 +148,7 @@ void carry_server_fields(const models::JsonValue& old_doc, models::JsonValue& do
     const models::JsonValue* om = old_doc.get("metadata");
     models::JsonValue* nm = doc.get_mut("metadata");
     if (!nm || !nm->is_object()) {
-        models::JsonValue m;
-        m.type = models::JsonType::Object;
+        models::JsonValue m(models::JsonType::Object);
         doc.set("metadata", std::move(m));
         nm = doc.get_mut("metadata");
     }
@@ -1400,8 +1399,8 @@ HttpResponse RouteHandler::handle_request(const HttpRequest& req, mem::Monotonic
             return make_status(400, "BadRequest", "Expected a DeleteOptions object");
         if (const auto* d = opts.get("dryRun"); d && !d->is_null()) {
             if (!d->is_array()) return make_status(400, "BadRequest", "dryRun must be an array");
-            for (const auto& v : d->arr_val) {
-                if (!v.is_string() || v.str_val != "All")
+            for (const auto& v : d->items()) {
+                if (!v.is_string() || v.string() != "All")
                     return make_status(400, "BadRequest", "dryRun: Unsupported value: supported values: \"All\"");
                 scope.state.dry_run = true;
             }
@@ -1716,7 +1715,7 @@ static CpuResources container_cpus(const models::JsonValue* spec) {
     const auto* containers = spec ? spec->get("containers") : nullptr;
     if (containers) {
         size_t i = 0;
-        for (const auto& c : containers->arr_val) {
+        for (const auto& c : containers->items()) {
             const auto cpu = models::container_cpu(c);
             if (cpu.request || cpu.limit) {
                 values.resize(i + 1);
@@ -1750,7 +1749,7 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
     }
     auto why = models::validate_pod_placement(*spec);
     if (const auto* grace = spec->get("terminationGracePeriodSeconds"); grace && !grace->is_null()) {
-        if (!grace->is_number() || grace->num_val != models::pod_grace_period(spec))
+        if (!grace->is_number() || grace->number() != models::pod_grace_period(spec))
             why = "terminationGracePeriodSeconds must be a non-negative integer in range";
     }
     models::PodVolume volume;
@@ -2053,7 +2052,7 @@ static bool pod_status_patch(const models::JsonValue& input) {
         const auto allowed = [](std::string_view path) {
             return path == "/status" || path.substr(0, 8) == "/status/" || path == "/metadata/annotations/kube32.io~1needs";
         };
-        for (const auto& op : input.arr_val) {
+        for (const auto& op : input.items()) {
             const auto verb = op.get_string("op");
             if (verb != "test" && !allowed(op.get_string("path"))) return false;
             if (verb == "move" && !allowed(op.get_string("from"))) return false;
@@ -2061,14 +2060,14 @@ static bool pod_status_patch(const models::JsonValue& input) {
         return true;
     }
     if (!input.is_object()) return false;
-    for (const auto& [key, value] : input.obj_val) {
-        if (key == "status" || (key == "kind" && value.str_val == "Pod") ||
-            (key == "apiVersion" && value.str_val == "v1")) continue;
+    for (const auto& [key, value] : input.members()) {
+        if (key == "status" || (key == "kind" && value.string() == "Pod") ||
+            (key == "apiVersion" && value.string() == "v1")) continue;
         if (key != "metadata" || !value.is_object()) return false;
-        for (const auto& [field, v] : value.obj_val) {
+        for (const auto& [field, v] : value.members()) {
             if (field == "uid" || field == "resourceVersion" || field == "name" || field == "namespace") continue;
             if (field != "annotations" || !v.is_object()) return false;
-            for (const auto& [annotation, data] : v.obj_val) {
+            for (const auto& [annotation, data] : v.members()) {
                 if (annotation != models::kAnnotationNeeds || (!data.is_string() && !data.is_null())) return false;
             }
         }
@@ -2085,7 +2084,7 @@ struct PodReadyWindow {
 
     void read(const models::JsonValue& pod) {
         if (const auto* conditions = models::node_conditions(pod)) {
-            for (const auto& c : conditions->arr_val) {
+            for (const auto& c : conditions->items()) {
                 if (c.get_string("type") != "Ready") continue;
                 state = c.get_string("status");
                 since = c.get_string("lastTransitionTime");
@@ -2096,8 +2095,8 @@ struct PodReadyWindow {
     void stamp(models::JsonValue& pod) const {
         auto* status = pod.get_mut("status");
         auto* conditions = status ? status->get_mut("conditions") : nullptr;
-        if (!conditions) return;
-        for (auto& c : conditions->arr_val) {
+        if (!conditions || !conditions->is_array()) return;
+        for (auto& c : conditions->mutable_items()) {
             if (c.get_string("type") != "Ready") continue;
             if (!since.empty() && c.get_string("status") == state) {
                 c.set("lastTransitionTime", jstr(since));
@@ -2211,8 +2210,7 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
             for (const char* field : {"uid", "generation", "creationTimestamp", "resourceVersion",
                                       "deletionTimestamp", "deletionGracePeriodSeconds"}) new_meta->remove(field);
             stamp_new_object(doc, ns, pinfo);
-            models::JsonValue st;
-            st.type = models::JsonType::Object;
+            models::JsonValue st(models::JsonType::Object);
             st.set("phase", jstr("Pending"));
             doc.set("status", std::move(st));
             // DefaultTolerationSeconds admission: 300 s on a not-ready or
@@ -2399,8 +2397,8 @@ HttpResponse RouteHandler::handle_pods(const HttpRequest& req, const RouteMatch&
                 return make_status(422, "Invalid", "Expected non-negative integer gracePeriodSeconds in range");
         } else {
             if (const auto* seconds = opts.get("gracePeriodSeconds"); seconds && !seconds->is_null()) {
-                if (!seconds->is_number() || seconds->num_val < 0 || seconds->num_val > UINT32_MAX ||
-                    seconds->num_val != static_cast<double>(opts.get_int("gracePeriodSeconds", -1)))
+                if (!seconds->is_number() || seconds->number() < 0 || seconds->number() > UINT32_MAX ||
+                    seconds->number() != static_cast<double>(opts.get_int("gracePeriodSeconds", -1)))
                     return make_status(422, "Invalid", "Expected non-negative integer gracePeriodSeconds");
                 grace = static_cast<uint64_t>(opts.get_int("gracePeriodSeconds"));
             }
@@ -2505,8 +2503,7 @@ static void preserve_revision(models::JsonValue& meta, const models::JsonValue* 
         return;
     }
     if (!annotations || !annotations->is_object()) {
-        models::JsonValue empty;
-        empty.type = models::JsonType::Object;
+        models::JsonValue empty(models::JsonType::Object);
         meta.set("annotations", std::move(empty));
         annotations = meta.get_mut("annotations");
     }
@@ -2656,8 +2653,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             // No pods exist yet: status reflects that until the deployment
             // controller observes real pods (never the requested count).
             {
-                models::JsonValue st;
-                st.type = models::JsonType::Object;
+                models::JsonValue st(models::JsonType::Object);
                 st.set("observedGeneration", jnum(0));
                 st.set("replicas", jnum(0));
                 st.set("readyReplicas", jnum(0));
@@ -2936,7 +2932,7 @@ bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api
         return false;
     };
     const std::string kind = info.kind;
-    for (const auto& kv : doc.obj_val) {
+    for (const auto& kv : doc.members()) {
         const std::string& key = kv.first;
         bool ok = in(key, kCommon, 3);
         if (!ok) {
@@ -2954,7 +2950,7 @@ bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api
     }
     if (const models::JsonValue* meta = doc.get("metadata")) {
         if (meta->is_object()) {
-            for (const auto& kv : meta->obj_val) {
+            for (const auto& kv : meta->members()) {
                 if (!in(kv.first, kMeta, sizeof(kMeta) / sizeof(kMeta[0]))) { out_unknown = "metadata." + kv.first; return false; }
             }
         }
@@ -3100,8 +3096,7 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
 static void stamp_namespace_name(models::JsonValue& meta, const std::string& name) {
     models::JsonValue* labels = meta.get_mut("labels");
     if (!labels || !labels->is_object()) {
-        models::JsonValue empty;
-        empty.type = models::JsonType::Object;
+        models::JsonValue empty(models::JsonType::Object);
         meta.set("labels", std::move(empty));
         labels = meta.get_mut("labels");
     }
@@ -3113,8 +3108,7 @@ void RouteHandler::stamp_new_object(models::JsonValue& doc, const std::string& n
     if (!doc.get("apiVersion")) doc.set("apiVersion", jstr(info.api_version));
     models::JsonValue* meta = doc.get_mut("metadata");
     if (!meta || !meta->is_object()) {
-        models::JsonValue m;
-        m.type = models::JsonType::Object;
+        models::JsonValue m(models::JsonType::Object);
         doc.set("metadata", std::move(m));
         meta = doc.get_mut("metadata");
     }
@@ -3247,13 +3241,12 @@ static void default_service(models::JsonValue& svc) {
     if (spec->get_string("internalTrafficPolicy", "").empty()) spec->set("internalTrafficPolicy", jstr("Cluster"));
     if (spec->get_string("ipFamilyPolicy", "").empty()) spec->set("ipFamilyPolicy", jstr("SingleStack"));
     if (!spec->get("ipFamilies")) {
-        models::JsonValue fam;
-        fam.type = models::JsonType::Array;
-        fam.arr_val.push_back(jstr("IPv4"));
+        models::JsonValue fam(models::JsonType::Array);
+        fam.mutable_items().push_back(jstr("IPv4"));
         spec->set("ipFamilies", std::move(fam));
     }
     if (models::JsonValue* ports = spec->get_mut("ports"); ports && ports->is_array()) {
-        for (auto& p : ports->arr_val) {
+        for (auto& p : ports->mutable_items()) {
             if (!p.is_object()) continue;
             if (p.get_string("protocol", "").empty()) p.set("protocol", jstr("TCP"));
             if (!p.get("targetPort") && p.get("port")) p.set("targetPort", *p.get("port"));
@@ -3590,8 +3583,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
 // events.k8s.io/v1 -> core/v1, field for field (see EventRecorder::to_events_v1
 // for the way back).
 static std::string events_v1_to_core(const models::JsonValue& in) {
-    models::JsonValue out;
-    out.type = models::JsonType::Object;
+    models::JsonValue out(models::JsonType::Object);
     out.set("kind", jstr("Event"));
     out.set("apiVersion", jstr("v1"));
     if (const auto* m = in.get("metadata")) out.set("metadata", *m);
@@ -3620,8 +3612,7 @@ static std::string events_v1_to_core(const models::JsonValue& in) {
     if (const auto* src = in.get("deprecatedSource")) {
         out.set("source", *src);
     } else if (!in.get_string("reportingController", "").empty()) {
-        models::JsonValue src_obj;
-        src_obj.type = models::JsonType::Object;
+        models::JsonValue src_obj(models::JsonType::Object);
         src_obj.set("component", jstr(in.get_string("reportingController", "")));
         out.set("source", std::move(src_obj));
     }
@@ -3775,10 +3766,10 @@ HttpResponse RouteHandler::handle_pod_log(const HttpRequest& req, const RouteMat
         if (const auto* st = pod.get("status")) phase = st->get_string("phase");
         const auto* spec = pod.get("spec");
         const auto* cs = spec ? spec->get("containers") : nullptr;
-        if (cs && cs->is_array() && !cs->arr_val.empty()) container_name = cs->arr_val[0].get_string("name");
+        if (cs && cs->is_array() && !cs->items().empty()) container_name = cs->items()[0].get_string("name");
         std::string requested;
         if (req.method != HttpMethod::Post && query_param(req.query_string, "container", requested) && !requested.empty()) {
-            if (!cs || !cs->is_array() || std::none_of(cs->arr_val.begin(), cs->arr_val.end(),
+            if (!cs || !cs->is_array() || std::none_of(cs->items().begin(), cs->items().end(),
                                                        [&](const auto& c) { return c.get_string("name") == requested; }))
                 return make_status(400, "BadRequest", "container " + requested + " is not valid for pod " + name);
             container_name = std::move(requested);
@@ -3919,9 +3910,9 @@ struct ResolvedPort {
     }
 };
 
-models::JsonValue jobject() { models::JsonValue o; o.type = models::JsonType::Object; return o; }
-models::JsonValue jarray() { models::JsonValue a; a.type = models::JsonType::Array; return a; }
-models::JsonValue jboolean(bool v) { return models::JsonValue{models::JsonType::Boolean, v, 0, "", {}, {}}; }
+models::JsonValue jobject() { return models::JsonValue(models::JsonType::Object); }
+models::JsonValue jarray() { return models::JsonValue(models::JsonType::Array); }
+models::JsonValue jboolean(bool v) { return models::jbool(v); }
 
 models::JsonValue target_ref(const EndpointPod* p) {
     models::JsonValue ref = jobject();
@@ -3970,7 +3961,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
             if (!p.name.empty()) o.set("name", jstr(p.name));
             o.set("port", jnum(static_cast<double>(p.port)));
             o.set("protocol", jstr(p.protocol));
-            arr.arr_val.push_back(std::move(o));
+            arr.mutable_items().push_back(std::move(o));
         }
         return arr;
     };
@@ -3980,7 +3971,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
         ep.set("kind", jstr("Endpoints"));
         ep.set("apiVersion", jstr("v1"));
         models::JsonValue m = base_meta(name);
-        if (!labels.obj_val.empty()) m.set("labels", labels);
+        if (!labels.members().empty()) m.set("labels", labels);
         if (!drivers.empty()) {
             std::vector<models::OnDemandDevice> on_demand;
             models::select_on_demand(drivers, ns, svc.selector, on_demand);
@@ -4001,16 +3992,16 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
                 if (svc.publishes_hostname(*p)) a.set("hostname", jstr(p->hostname));
                 if (!p->node.empty()) a.set("nodeName", jstr(p->node));
                 a.set("targetRef", target_ref(p));
-                (p->ready ? ready : not_ready).arr_val.push_back(std::move(a));
+                (p->ready ? ready : not_ready).mutable_items().push_back(std::move(a));
             }
-            if (ready.arr_val.empty() && not_ready.arr_val.empty()) continue;
+            if (ready.items().empty() && not_ready.items().empty()) continue;
             models::JsonValue sub = jobject();
-            if (!ready.arr_val.empty()) sub.set("addresses", std::move(ready));
-            if (!not_ready.arr_val.empty()) sub.set("notReadyAddresses", std::move(not_ready));
+            if (!ready.items().empty()) sub.set("addresses", std::move(ready));
+            if (!not_ready.items().empty()) sub.set("notReadyAddresses", std::move(not_ready));
             sub.set("ports", ports_json(g.first));
-            subsets.arr_val.push_back(std::move(sub));
+            subsets.mutable_items().push_back(std::move(sub));
         }
-        if (!subsets.arr_val.empty()) ep.set("subsets", std::move(subsets));
+        if (!subsets.items().empty()) ep.set("subsets", std::move(subsets));
         out.push_back(ep.to_string());
         return;
     }
@@ -4036,7 +4027,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
             ref.set("uid", jstr(uid));
             ref.set("controller", jboolean(true));
             ref.set("blockOwnerDeletion", jboolean(true));
-            refs.arr_val.push_back(std::move(ref));
+            refs.mutable_items().push_back(std::move(ref));
             m.set("ownerReferences", std::move(refs));
         }
         sl.set("metadata", std::move(m));
@@ -4045,7 +4036,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
         for (const EndpointPod* p : g.second) {
             models::JsonValue e = jobject();
             models::JsonValue addrs = jarray();
-            addrs.arr_val.push_back(jstr(p->ip));
+            addrs.mutable_items().push_back(jstr(p->ip));
             e.set("addresses", std::move(addrs));
             if (svc.publishes_hostname(*p)) e.set("hostname", jstr(p->hostname));
             models::JsonValue c = jobject();
@@ -4055,7 +4046,7 @@ void build_service_endpoints(const models::ServiceInfo& svc, bool slices, const 
             e.set("conditions", std::move(c));
             if (!p->node.empty()) e.set("nodeName", jstr(p->node));
             e.set("targetRef", target_ref(p));
-            eps.arr_val.push_back(std::move(e));
+            eps.mutable_items().push_back(std::move(e));
         }
         sl.set("endpoints", std::move(eps));
         sl.set("ports", ports_json(g.first));
@@ -4111,17 +4102,17 @@ HttpResponse RouteHandler::handle_pod_eviction(const HttpRequest& req, const Rou
     if (opts && !opts->is_null() && !opts->is_object()) return make_status(400, "BadRequest", "Expected a DeleteOptions object");
     if (const auto* dry = opts ? opts->get("dryRun") : nullptr; dry && !dry->is_null()) {
         if (!dry->is_array()) return make_status(400, "BadRequest", "deleteOptions.dryRun must be an array");
-        for (const auto& value : dry->arr_val) {
-            if (!value.is_string() || value.str_val != "All")
+        for (const auto& value : dry->items()) {
+            if (!value.is_string() || value.string() != "All")
                 return make_status(400, "BadRequest", "deleteOptions.dryRun supports only All");
             t_request->dry_run = true;
         }
     }
     uint32_t grace = models::pod_grace_period(pod.get("spec"));
     if (const auto* g = opts ? opts->get("gracePeriodSeconds") : nullptr; g && !g->is_null()) {
-        if (!g->is_number() || !(g->num_val >= 0 && g->num_val <= UINT32_MAX) || static_cast<uint32_t>(g->num_val) != g->num_val)
+        if (!g->is_number() || !(g->number() >= 0 && g->number() <= UINT32_MAX) || static_cast<uint32_t>(g->number()) != g->number())
             return make_status(422, "Invalid", "deleteOptions.gracePeriodSeconds must be a non-negative integer in range");
-        grace = static_cast<uint32_t>(g->num_val);
+        grace = static_cast<uint32_t>(g->number());
     }
     const auto* preconditions = opts ? opts->get("preconditions") : nullptr;
     if (!identity_matches(preconditions, uid, version))

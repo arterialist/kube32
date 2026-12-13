@@ -23,7 +23,7 @@ const JsonValue* deployment_owner(const JsonValue& meta) {
     if (!refs) return nullptr;
     bool replica_set = false;
     const JsonValue* deployment = nullptr;
-    for (const auto& ref : refs->arr_val) {
+    for (const auto& ref : refs->items()) {
         if (ref.get_string("apiVersion") != "apps/v1") continue;
         if (ref.get_string("kind") == "Deployment") {
             if (ref.get_bool("controller")) return &ref;
@@ -42,9 +42,9 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
     const auto* tmpl = spec->get("template");
     const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
     const auto* containers = pod ? pod->get("containers") : nullptr;
-    if (!containers || !containers->is_array() || containers->arr_val.empty())
+    if (!containers || !containers->is_array() || containers->items().empty())
         return "spec.template.spec.containers: at least one container is required";
-    for (const auto& c : containers->arr_val) {
+    for (const auto& c : containers->items()) {
         if (c.get_string("name", "").empty() || c.get_string("image", "").empty())
             return "spec.template.spec.containers: each container needs a name and an image";
     }
@@ -55,23 +55,23 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
     }
     if (const auto* v = spec->get("replicas"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.replicas: expected a non-negative integer";
-        out.replicas = static_cast<int64_t>(v->num_val);
+        out.replicas = static_cast<int64_t>(v->number());
     }
     if (const auto* v = spec->get("revisionHistoryLimit"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.revisionHistoryLimit: expected a non-negative integer";
-        out.history_limit = static_cast<int64_t>(v->num_val);
+        out.history_limit = static_cast<int64_t>(v->number());
     }
     if (const auto* v = spec->get("paused"); v && !v->is_null()) {
         if (!v->is_bool()) return "spec.paused: expected a boolean";
-        out.paused = v->bool_val;
+        out.paused = v->boolean();
     }
     if (const auto* v = spec->get("minReadySeconds"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.minReadySeconds: expected a non-negative integer";
-        out.min_ready_ms = static_cast<uint64_t>(v->num_val) * 1000;
+        out.min_ready_ms = static_cast<uint64_t>(v->number()) * 1000;
     }
     if (const auto* v = spec->get("progressDeadlineSeconds"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.progressDeadlineSeconds: expected a positive integer";
-        out.deadline_ms = static_cast<uint64_t>(v->num_val) * 1000;
+        out.deadline_ms = static_cast<uint64_t>(v->number()) * 1000;
     }
     if (out.deadline_ms <= out.min_ready_ms) return "spec.progressDeadlineSeconds: must exceed minReadySeconds";
 
@@ -80,9 +80,9 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
     const auto* type = strategy ? strategy->get("type") : nullptr;
     const auto* ru = strategy ? strategy->get("rollingUpdate") : nullptr;
     if (type && !type->is_null()) {
-        if (!type->is_string() || (type->str_val != "RollingUpdate" && type->str_val != "Recreate"))
+        if (!type->is_string() || (type->string() != "RollingUpdate" && type->string() != "Recreate"))
             return "spec.strategy.type: expected RollingUpdate or Recreate";
-        out.recreate = type->str_val == "Recreate";
+        out.recreate = type->string() == "Recreate";
     }
     if (ru && !ru->is_null()) {
         if (out.recreate) return "spec.strategy.rollingUpdate: cannot be set with Recreate";

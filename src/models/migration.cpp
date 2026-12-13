@@ -11,7 +11,7 @@ std::string_view annotation(const JsonValue& obj, const char* key) {
     const JsonValue* meta = obj.get("metadata");
     const JsonValue* ann = meta ? meta->get("annotations") : nullptr;
     const JsonValue* v = ann ? ann->get(key) : nullptr;
-    return v && v->is_string() ? std::string_view(v->str_val) : std::string_view();
+    return v && v->is_string() ? std::string_view(v->string()) : std::string_view();
 }
 
 constexpr std::string_view kHardwarePrefix = "hardware.kube32.io/";
@@ -103,11 +103,11 @@ uint32_t node_devices(const JsonValue& node) {
     const JsonValue* res = st ? st->get("allocatable") : nullptr;
     if (!res || !res->is_object()) res = st ? st->get("capacity") : nullptr;
     uint32_t devices = 0;
-    for (size_t i = 0; res && res->is_object() && i < res->obj_val.size(); ++i) {
-        const auto& kv = res->obj_val[i];
+    for (size_t i = 0; res && res->is_object() && i < res->members().size(); ++i) {
+        const auto& kv = res->members()[i];
         // A count the kubelet writes ("8"), a number, or "0" when it has none
         const JsonValue& v = kv.second;
-        if (v.is_string() ? !v.str_val.empty() && v.str_val != "0" : v.num_val > 0) devices |= device_bit(kv.first);
+        if (v.is_string() ? !v.string().empty() && v.string() != "0" : v.number() > 0) devices |= device_bit(kv.first);
     }
     return devices;
 }
@@ -121,12 +121,12 @@ int preferred_rank(const JsonValue& pod, const JsonValue& node) {
         const size_t eq = entry.find('=');
         bool match = false;
         if (eq == std::string_view::npos) {
-            match = name && name->is_string() && entry == name->str_val;
+            match = name && name->is_string() && entry == name->string();
         } else {
             const std::string_view key = trim(entry.substr(0, eq)), value = trim(entry.substr(eq + 1));
-            for (size_t i = 0; labels && labels->is_object() && i < labels->obj_val.size() && !match; ++i) {
-                const auto& kv = labels->obj_val[i];
-                match = kv.first == key && kv.second.is_string() && kv.second.str_val == value;
+            for (size_t i = 0; labels && labels->is_object() && i < labels->members().size() && !match; ++i) {
+                const auto& kv = labels->members()[i];
+                match = kv.first == key && kv.second.is_string() && kv.second.string() == value;
             }
         }
         if (match) found = rank;
@@ -162,7 +162,7 @@ std::string checkpoint_json(const std::string& ns, const std::string& name, cons
     const std::string now = now_rfc3339();
     std::string source;
     if (!pod_uid.empty()) {
-        const JsonValue id{JsonType::String, false, 0, pod_uid, {}, {}};
+        const auto id = jstr(pod_uid);
         source = str_cat({R"(,"podUID":)", id.to_string(), R"(,"gracePeriodSeconds":)", std::to_string(grace)});
     }
     return str_cat({R"({"apiVersion":"kube32.io/v1","kind":"Checkpoint","metadata":{"name":")", name, R"(","namespace":")", ns, R"(","uid":")",

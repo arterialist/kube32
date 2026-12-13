@@ -21,12 +21,12 @@ bool workload_name(std::string_view name) {
 }
 
 bool positive(const JsonValue* v) {
-    return v && valid_replica_count(*v) && v->num_val > 0;
+    return v && valid_replica_count(*v) && v->number() > 0;
 }
 
 bool has_only(const JsonValue& obj, std::initializer_list<std::string_view> allowed) {
     if (!obj.is_object()) return false;
-    for (const auto& [key, value] : obj.obj_val) {
+    for (const auto& [key, value] : obj.members()) {
         if (value.is_null()) continue;
         bool found = false;
         for (auto name : allowed) if (name == key) found = true;
@@ -41,14 +41,14 @@ std::string read_direction(const JsonValue* rules, bool up, ScalingDirection& ou
         if (!has_only(*rules, {"selectPolicy", "stabilizationWindowSeconds", "policies", "tolerance"}))
             return "expected a scaling rule with supported fields";
         if (const auto* s = rules->get("selectPolicy"); !missing(s)) {
-            if (s->str_val == "Disabled") out.selection = ScalingDirection::Disabled;
-            else if (s->str_val == "Min") out.selection = ScalingDirection::Min;
-            else if (s->str_val != "Max") return "selectPolicy must be Max, Min or Disabled";
+            if (s->string() == "Disabled") out.selection = ScalingDirection::Disabled;
+            else if (s->string() == "Min") out.selection = ScalingDirection::Min;
+            else if (s->string() != "Max") return "selectPolicy must be Max, Min or Disabled";
         }
         if (const auto* v = rules->get("stabilizationWindowSeconds"); !missing(v)) {
-            if (!valid_replica_count(*v) || v->num_val > 3600)
+            if (!valid_replica_count(*v) || v->number() > 3600)
                 return "stabilizationWindowSeconds must be an integer from 0 to 3600";
-            out.window_ms = static_cast<uint32_t>(v->num_val) * 1000;
+            out.window_ms = static_cast<uint32_t>(v->number()) * 1000;
         }
         if (const auto* v = rules->get("tolerance"); !missing(v)) {
             auto q = milli_quantity(v);
@@ -57,16 +57,16 @@ std::string read_direction(const JsonValue* rules, bool up, ScalingDirection& ou
             out.tolerance_milli = static_cast<uint32_t>(q.value);
         }
         if (const auto* list = rules->get("policies"); !missing(list)) {
-            if (!list->is_array() || list->arr_val.empty()) return "policies must be a non-empty array";
-            for (const auto& p : list->arr_val) {
+            if (!list->is_array() || list->items().empty()) return "policies must be a non-empty array";
+            for (const auto& p : list->items()) {
                 const auto type = p.get_string("type");
                 const auto* value = p.get("value");
                 const auto* period = p.get("periodSeconds");
                 if (!has_only(p, {"type", "value", "periodSeconds"}) || (type != "Pods" && type != "Percent") ||
-                    !positive(value) || !positive(period) || period->num_val > 1800)
+                    !positive(value) || !positive(period) || period->number() > 1800)
                     return "policies require Pods or Percent, a positive value and periodSeconds from 1 to 1800";
-                out.policies.push_back({type == "Percent", static_cast<int32_t>(value->num_val),
-                                        static_cast<uint32_t>(period->num_val) * 1000});
+                out.policies.push_back({type == "Percent", static_cast<int32_t>(value->number()),
+                                        static_cast<uint32_t>(period->number()) * 1000});
             }
         }
     }
@@ -91,7 +91,7 @@ std::string read_target(const JsonValue& metric, ResourceTarget& out) {
         const auto* v = target->get("averageUtilization");
         if (!has_only(*target, {"type", "averageUtilization"}) || !positive(v))
             return "averageUtilization must be a positive integer percentage";
-        out.target = static_cast<uint64_t>(v->num_val);
+        out.target = static_cast<uint64_t>(v->number());
     } else if (type == "AverageValue") {
         out.utilization = false;
         const auto* v = target->get("averageValue");
@@ -113,12 +113,12 @@ std::string AutoscalerPolicy::target_key(const std::string& ns) const {
 void default_autoscaler(JsonValue& doc) {
     auto* spec = doc.get_mut("spec");
     if (!spec || !spec->is_object()) return;
-    if (missing(spec->get("minReplicas"))) spec->set("minReplicas", {JsonType::Number, false, 1, "", {}, {}});
+    if (missing(spec->get("minReplicas"))) spec->set("minReplicas", jnum(1));
     auto* ref = spec->get_mut("scaleTargetRef");
     if (ref && ref->is_object() && missing(ref->get("apiVersion")))
-        ref->set("apiVersion", {JsonType::String, false, 0, "apps/v1", {}, {}});
+        ref->set("apiVersion", jstr("apps/v1"));
     const auto* metrics = spec->get("metrics");
-    if (missing(metrics) || (metrics->is_array() && metrics->arr_val.empty())) {
+    if (missing(metrics) || (metrics->is_array() && metrics->items().empty())) {
         JsonValue defaults;
         std::string err;
         if (parse_json(R"([{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":80}}}])",
@@ -146,8 +146,8 @@ std::string autoscaler_policy(const JsonValue& doc, AutoscalerPolicy& out) {
     out.minimum = static_cast<int32_t>(spec->get_int("minReplicas"));
     out.maximum = static_cast<int32_t>(spec->get_int("maxReplicas"));
     const auto* metrics = spec->get("metrics");
-    if (!metrics || !metrics->is_array() || metrics->arr_val.empty()) return "spec.metrics must be a non-empty array";
-    for (const auto& m : metrics->arr_val) {
+    if (!metrics || !metrics->is_array() || metrics->items().empty()) return "spec.metrics must be a non-empty array";
+    for (const auto& m : metrics->items()) {
         ResourceTarget target;
         if (auto why = read_target(m, target); !why.empty()) return "spec.metrics: " + why;
         for (const auto& other : out.metrics)

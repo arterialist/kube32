@@ -252,20 +252,20 @@ private:
             headless = spec && spec->get_string("clusterIP") == "None";
             const models::JsonValue* ports = spec ? spec->get("ports") : nullptr;
             if (ports && ports->is_array()) {
-                nports = ports->arr_val.size();
-                for (const auto& p : ports->arr_val) {
+                nports = ports->items().size();
+                for (const auto& p : ports->items()) {
                     if (port == 0 || p.get_int("port", 0) == port) {
                         port_name = p.get_string("name", "");
                         // The pod's own port, for NetworkPolicy: the Endpoints
                         // carry where its node's pod server answers
                         const models::JsonValue* tp = p.get("targetPort");
                         if (!tp || tp->is_null()) target_number = p.get_int("port", 0);
-                        else if (tp->is_number()) target_number = static_cast<int64_t>(tp->num_val);
+                        else if (tp->is_number()) target_number = static_cast<int64_t>(tp->number());
                         else if (tp->is_string()) {
                             char* end = nullptr;
-                            const long v = std::strtol(tp->str_val.c_str(), &end, 10);
-                            if (end && *end == '\0' && !tp->str_val.empty()) target_number = v;
-                            else target_name = tp->str_val;
+                            const long v = std::strtol(tp->string().c_str(), &end, 10);
+                            if (end && *end == '\0' && !tp->string().empty()) target_number = v;
+                            else target_name = tp->string();
                         }
                         found = true;
                         break;
@@ -285,17 +285,17 @@ private:
         }
         const models::JsonValue* subsets = doc.get("subsets");
         if (subsets && subsets->is_array()) {
-            for (const auto& sub : subsets->arr_val) {
+            for (const auto& sub : subsets->items()) {
                 const models::JsonValue* ports = sub.get("ports");
                 int64_t target = 0;
                 if (ports && ports->is_array()) {
-                    for (const auto& p : ports->arr_val) {
-                        if (p.get_string("name", "") == port_name || (nports == 1 && ports->arr_val.size() == 1)) { target = p.get_int("port", 0); break; }
+                    for (const auto& p : ports->items()) {
+                        if (p.get_string("name", "") == port_name || (nports == 1 && ports->items().size() == 1)) { target = p.get_int("port", 0); break; }
                     }
                 }
                 const models::JsonValue* addrs = sub.get("addresses");
                 if (target <= 0 || target > 65535 || !addrs || !addrs->is_array()) continue;
-                for (const auto& a : addrs->arr_val) {
+                for (const auto& a : addrs->items()) {
                     IngressEndpoint ep;
                     ep.ip = a.get_string("ip", "");
                     if (headless) ep.hostname = a.get_string("hostname");
