@@ -12,9 +12,11 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <unistd.h>
 
 using namespace kube32;
 using k32test::http;
@@ -27,15 +29,16 @@ static std::string slurp(const std::string& path) {
 int main() {
     std::cout << "=== node storage over HTTP ===" << std::endl;
     osal::Socket::init_networking();
-    const std::string root = "/tmp/kube32_test_node_storage";
-    std::system(("rm -rf " + root).c_str());
+    char directory[] = "/tmp/kube32_node_storage_XXXXXX";
+    assert(mkdtemp(directory));
+    const std::string root(directory);
     assert(hal::node_storage_mount(false, root));
     const std::string token = "node-token-0123456789";
     const std::string auth = "Authorization: Bearer " + token + "\r\n";
 
     // The node: its pod HTTP server, small buffers, a 1 MiB upload limit
     app::PodServerOptions po;
-    po.port = 18693;
+    po.port = 0;
     po.workers = 1;
     po.rx_buffer = 2048;
     po.worker_stack = 262144;
@@ -43,6 +46,8 @@ int main() {
     po.max_upload_bytes = 1024 * 1024;
     app::PodServer node(po);
     assert(node.start());
+    po.port = node.server()->local_port();
+    assert(po.port);
 
     std::string data(300 * 1024, '\0');
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>((i * 7919) >> 3);
@@ -109,13 +114,13 @@ int main() {
     }
 
     // The API server's node proxy: w1 is the node above, cp the API server's own
-    auto store = storage::create_radix_store(storage::StoreOptions{"/tmp/kube32_test_node_proxy", false});
+    auto store = storage::create_radix_store(storage::StoreOptions{root + "/proxy", false});
     store->put("/registry/nodes/w1", "{\"kind\":\"Node\",\"metadata\":{\"name\":\"w1\"},\"status\":{\"addresses\":[{\"type\":\"InternalIP\",\"address\":\"127.0.0.1\"}],"
                "\"daemonEndpoints\":{\"kubeletEndpoint\":{\"Port\":" + std::to_string(po.port) + "}}}}", true);
     store->put("/registry/nodes/cp", "{\"kind\":\"Node\",\"metadata\":{\"name\":\"cp\"},\"status\":{}}", true);
     store->put("/registry/nodes/old", "{\"kind\":\"Node\",\"metadata\":{\"name\":\"old\"},\"status\":{\"addresses\":[{\"type\":\"InternalIP\",\"address\":\"127.0.0.1\"}]}}", true);
     api::HttpServerOptions ao;
-    ao.port = 18694;
+    ao.port = 0;
     ao.rx_buffer_size = 4096;
     ao.worker_stack_bytes = 262144;
     ao.watch_streams = 0;
@@ -123,7 +128,6 @@ int main() {
     api::HttpServer apiserver(ao, *store);
     const std::string api_token = "api-token-abcdefghijklmn";
     apiserver.route_handler().set_bearer_token(api_token);
-    std::string local_root = "/tmp/kube32_test_node_proxy_local";
     api::NodeProxyHandler proxy(*store, apiserver.route_handler(), "cp", [&](api::HttpConnection& conn, std::string_view path) {
         if (!app::is_node_storage_path(path)) return false;
         return app::serve_node_storage(conn, path, std::string(), 1024 * 1024);
@@ -131,6 +135,8 @@ int main() {
     proxy.set_node_token(token);
     apiserver.set_handler(&proxy);
     assert(apiserver.start());
+    ao.port = apiserver.local_port();
+    assert(ao.port);
     const std::string api_auth = "Authorization: Bearer " + api_token + "\r\n";
 
     r = http(ao.port, "PUT", "/api/v1/nodes/w1/proxy/storage/images/sdnote.wasm", api_auth, data);
@@ -217,6 +223,7 @@ int main() {
 
     apiserver.stop();
     node.stop();
+    std::filesystem::remove_all(root);
     std::cout << "[PASS] node storage: PUT/GET/DELETE, limits, auth, node proxy" << std::endl;
     return 0;
 }
