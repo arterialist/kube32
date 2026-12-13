@@ -91,7 +91,6 @@ ImageUpload::ImageUpload(InlineImages& images, bool keep) : images_(images), kee
     std::string uid = models::generate_uid();
     uid.erase(std::remove(uid.begin(), uid.end(), '-'), uid.end());
     blob_ = uid.substr(0, 16);
-    piece_.reserve(InlineImages::kPieceBytes);
 }
 
 ImageUpload::~ImageUpload() {
@@ -104,6 +103,7 @@ bool ImageUpload::write(const uint8_t* data, size_t len) {
     size_ += len;
     if (!keep_) return true;
     while (len > 0) {
+        if (piece_.empty()) piece_.reserve(InlineImages::kPieceBytes);
         const size_t n = std::min(len, InlineImages::kPieceBytes - piece_.size());
         piece_.append(reinterpret_cast<const char*>(data), n);
         data += n;
@@ -116,16 +116,22 @@ bool ImageUpload::write(const uint8_t* data, size_t len) {
 // One piece to the store and on to flash, so a request holds one piece at most
 bool ImageUpload::store_piece() {
     const std::string key = piece_key(blob_, pieces_);
-    storage::Status s = images_.store().put_extended(key, piece_, false, true);
+    // Hand the existing allocation to the store. Avoid pinning an entire
+    // 8 KiB buffer for a small final fragment in a RAM-only store.
+    auto bytes = piece_.size() < InlineImages::kPieceBytes / 2
+        ? std::make_shared<const std::string>(piece_)
+        : std::make_shared<const std::string>(std::move(piece_));
+    std::string().swap(piece_);
+    storage::Status s = images_.store().create_blob(key, bytes);
     if (s.code == storage::StatusCode::StorageFull && images_.collect_garbage() > 0) {
-        s = images_.store().put_extended(key, piece_, false, true);
+        s = images_.store().create_blob(key, bytes);
     }
     if (!s.ok()) {
         error_ = "the image could not be stored: " + (s.message.empty() ? std::string("the object store refused it") : s.message);
         return false;
     }
     ++pieces_;
-    piece_.clear();
+    bytes.reset();
     storage::Status c = images_.store().commit();
     if (!c.ok()) {
         error_ = "the image could not be written to the object store journal: " + c.message;
@@ -152,7 +158,6 @@ bool ImageUpload::finish(std::string& digest) {
         return true;
     }
     if (!piece_.empty() && !store_piece()) return false;
-    std::string().swap(piece_);
     char manifest[96];
     snprintf(manifest, sizeof manifest, "{\"size\":%zu,\"blob\":\"%s\",\"chunks\":%zu}", size_, blob_.c_str(), pieces_);
     const std::string key = image_key(digest);

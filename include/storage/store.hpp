@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "mem/function_ref.hpp"
+#include "storage/persist_policy.hpp"
 #include "storage/stored_value.hpp"
 
 namespace kube32::storage {
@@ -146,6 +147,13 @@ public:
     // Base contract (matches PROJECT.md Section 4.1)
     virtual Status get(const std::string& key, std::string& out_json) = 0;
     virtual Status put(const std::string& key, const std::string& json, bool overwrite) = 0;
+    // Transfer immutable module bytes without a second piece-sized
+    // allocation. A refused create leaves the bytes available for retry.
+    Status create_blob(const std::string& key, const StoredValue& bytes) {
+        if (!bytes || persist_class(key) != PersistClass::FlashOnly)
+            return Status::InvalidArgument("Expected an immutable blob and a /blobs/ key");
+        return create_blob_value(key, bytes);
+    }
     // A nonzero revision guards a controller delete against a concurrent
     // change, including a replacement that reused the same name.
     virtual Status remove(const std::string& key, uint64_t expected_version = 0) = 0;
@@ -201,7 +209,7 @@ public:
     // journal. A no-op for the file journal and RAM-only stores.
     virtual Status flush(bool all = false) { (void)all; return Status::Ok(); }
     // Returns once every change made before the call is durable in the flash
-    // journal, except derived status (Node, ResourceQuota, ReplicaSet)
+    // journal, except derived status (Node, ResourceQuota, ReplicaSet, HPA)
     // and RAM-only keys.
     // Callers that overlap share one journal write and one sync. Not OK when
     // a change could not be written; it stays pending and is retried.
@@ -209,6 +217,11 @@ public:
     virtual JournalState journal_state() const { return JournalState::Disabled; }
     // False when the store has no flash journal.
     virtual bool persistence_stats(PersistenceStats& out) const { (void)out; return false; }
+
+protected:
+    virtual Status create_blob_value(const std::string& key, const StoredValue& bytes) {
+        return put_extended(key, *bytes, false, true);
+    }
 };
 
 // Factory to create standard store instance

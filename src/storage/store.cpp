@@ -276,6 +276,16 @@ public:
     Status put_extended(const std::string& key, const std::string& json,
                         bool overwrite, bool persist_to_flash,
                         uint64_t expected_version, uint64_t* out_version) override {
+        return write_value(key, json, overwrite, persist_to_flash, expected_version, out_version, {});
+    }
+
+private:
+    Status create_blob_value(const std::string& key, const StoredValue& bytes) override {
+        return write_value(key, *bytes, false, true, 0, nullptr, bytes);
+    }
+
+    Status write_value(const std::string& key, const std::string& json, bool overwrite, bool persist_to_flash,
+                       uint64_t expected_version, uint64_t* out_version, StoredValue value) {
         if (key.empty()) {
             return Status::InvalidArgument("Storage key cannot be empty");
         }
@@ -317,12 +327,13 @@ public:
 
             const PersistClass pclass = persist_class(key);
             uint64_t new_ver = current_version_ + 1;
-            // FlashOnly values are opaque bytes, stored as given
-            // Mixing a const lvalue and a temporary string in a conditional
-            // expression materializes another full copy of an upload chunk.
-            auto value = pclass == PersistClass::FlashOnly
-                ? std::make_shared<const std::string>(json)
-                : std::make_shared<const std::string>(inject_resource_version(json, new_ver));
+            // An inline upload already supplied the exact immutable bytes.
+            // JSON resources always take the revision-stamping path.
+            if (!value) {
+                value = pclass == PersistClass::FlashOnly
+                    ? std::make_shared<const std::string>(json)
+                    : std::make_shared<const std::string>(inject_resource_version(json, new_ver));
+            }
             const auto& stored = *value;
 
             // A key in the journal stays there: a write that skips persistence
@@ -393,7 +404,8 @@ public:
         return Status::Ok();
     }
 
-    Status list_extended(const std::string& prefix, std::vector<std::string>& out_jsons, 
+public:
+    Status list_extended(const std::string& prefix, std::vector<std::string>& out_jsons,
                          std::vector<std::string>* out_keys) override {
         std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
         tree_.list(prefix, out_jsons, out_keys);

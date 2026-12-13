@@ -801,6 +801,54 @@ static void test_unpersisted_write_keeps_key_in_journal() {
 // Keys under /blobs/ (PersistClass::FlashOnly) leave RAM once the journal
 // holds them: reads come back from flash, survive a restart and reclamation,
 // and count against the journal's capacity like any object.
+static void test_blob_ownership_and_retry() {
+    RamFlashRegion flash(32 * 4096);
+    const std::string key = "/blobs/transfer/0";
+    std::string expected(8192, '\0');
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<char>(i);
+    {
+        auto opts = log_options(flash);
+        opts.flush_delay_ms = 3600000;
+        auto store = create_radix_store(opts);
+        assert(store->recover().ok());
+        auto piece = std::make_shared<const std::string>(expected);
+        std::weak_ptr<const std::string> life = piece;
+        assert(store->create_blob("/registry/pods/default/not-a-blob", piece).code == StatusCode::InvalidArgument);
+        assert(store->create_blob(key, {}).code == StatusCode::InvalidArgument);
+
+        // Refusal and reclamation must leave the original piece usable.
+        for (int i = 0; i < 32; ++i) {
+            auto s = store->put_extended("/blobs/occupied/" + std::to_string(i), expected, false, true);
+            if (s.code == StatusCode::StorageFull) break;
+            assert(s.ok());
+        }
+        assert(store->create_blob(key, piece).code == StatusCode::StorageFull);
+        assert(*piece == expected);
+        assert(store->remove("/blobs/occupied/0").ok());
+        assert(store->remove("/blobs/occupied/1").ok());
+        {
+            LargestBlock fragmented(4096);
+            assert(store->create_blob(key, piece).ok());
+        }
+        assert(store->create_blob(key, piece).code == StatusCode::AlreadyExists);
+        uint64_t version = 0;
+        bool shared = false;
+        assert(store->visit_snapshot(key, [&](const std::string& found, const StoredValue& data) {
+            shared = found == key && data == piece;
+            return false;
+        }, version).ok());
+        assert(shared);
+        piece.reset();
+        assert(!life.expired());
+        assert(store->commit().ok());
+        assert(life.expired());
+    }
+    auto recovered = create_radix_store(log_options(flash));
+    assert(recovered->recover().ok());
+    std::string bytes;
+    assert(recovered->get(key, bytes).ok() && bytes == expected);
+}
+
 static void test_flash_only_values_leave_ram() {
     std::cout << "[RUN] test_flash_only_values_leave_ram" << std::endl;
     RamFlashRegion flash(64 * 4096);
@@ -1151,6 +1199,7 @@ int main() {
     test_journal_with_no_free_sector();
     test_journal_out_of_memory_is_reported();
     test_flash_only_values_leave_ram();
+    test_blob_ownership_and_retry();
     test_out_of_memory_writes_change_nothing();
     test_store_survives_restart();
     test_writes_coalesce_and_unchanged_values_skip();
