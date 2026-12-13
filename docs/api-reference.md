@@ -10,17 +10,12 @@ Bearer token authentication is optional and off by default. Set or disable a tok
 
 - Unauthenticated requests receive `401 Unauthorized` with a Status body.
 - `/healthz`, `/livez`, `/readyz` and `/version` do not require authentication.
-- Worker kubelets read the same NVS `token` key. [Configure worker HTTPS](cluster-access.md#worker-https) before provisioning this credential. Workers default to plain HTTP.
+- [Enroll each worker](cluster-access.md#enroll-a-worker) over HTTPS with a credential for its Node. A legacy worker with the administrator token has full cluster access.
 - With a board administrator token configured, [issue a scoped ServiceAccount token](cluster-access.md#namespace-access-for-an-operator) over HTTPS. `kubectl auth whoami` shows the identity. `kubectl auth can-i` evaluates its namespace permissions. With authentication off every caller has administrative access.
 
 On first boot, the control plane generates an ECDSA P-256 key and self-signed certificate in NVS for `kube32-apiserver`, `localhost`, the node name and the node IP. Run `K32_CMD:CERT` on the console to print the PEM certificate.
 
-`kubectl` only sends bearer tokens over HTTPS. Configure `kubeconfig` with TLS:
-
-```
-kubectl config set-cluster kube32 --server=https://<control-plane-ip>:6443 --tls-server-name=kube32-apiserver --certificate-authority=<pem file> --embed-certs
-kubectl config set-credentials kube32 --token=<token>
-```
+`kubectl` only sends bearer tokens over HTTPS. [Configure kubeconfig](cluster-access.md#configuring-kubeconfig-for-tls-and-token-auth) with the board certificate and a private token file.
 
 Without authentication, use `http://<control-plane-ip>:6443` and no credentials.
 
@@ -71,9 +66,23 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 | `rbac.authorization.k8s.io/v1` | Role, RoleBinding | | get, list, watch, create, update, patch, delete | Namespaced. RoleBinding subjects are ServiceAccounts. The Role reference is immutable. Writes require the administrator. |
 | `authentication.k8s.io/v1` | SelfSubjectReview | | create | Current username, UID and groups |
 | `authorization.k8s.io/v1` | SelfSubjectAccessReview, SelfSubjectRulesReview | | create | Check an operation or list rules in a namespace |
+| `kube32.io/v1` | WorkerCredential | | get, list, create, update, delete | Cluster-scoped. One [worker credential](#worker-credentials) per Node name. Requires administrator access over HTTPS. |
 | `kube32.io/v1` | FirmwareRollout | `fwr` | get, list, watch, create, update, patch, delete | Cluster-scoped. `spec.sha256` names the staged firmware image. Select boards with `spec.nodeSelector` and hold assignments with `spec.paused`. The controller records Node UIDs in `status.targets` and checks disruption budgets before each update. The API server serves staged firmware at `GET`/`DELETE /apis/kube32.io/v1/firmware` and `GET`/`PUT /apis/kube32.io/v1/firmware/image`. See [Firmware updates](firmware-updates.md#api). |
 | `kube32.io/v1` | Device | `dev` | get, list, watch, create, update, patch, delete; `status`; `activate` (create) | A part wired to a node. `spec.driver` must be a driver of the catalog. The API server checks I2C addresses, multiplexer channels, pins, `activation` and `idleSeconds`, and stores addresses as `"0x77"`. A write to the object keeps `status`. A write to `status` changes nothing else. The Device controller runs the driver pod and Service and writes `status`. `POST .../devices/<name>/activate` reports a use of an `OnDemand` Device and stores nothing. See [Devices](devices.md). |
 | `kube32.io/v1` | Checkpoint | `ckpt` | get, list, watch, create, update, patch, delete; `status`, `data` | A pod's snapshot. `spec.podName` is required and `spec.action` is `Save`, `Move` or `Copy`; a `Copy` names the pod it restores into in `spec.target.podName`. A write to the object keeps `status`. `GET` and `PUT` of `checkpoints/<name>/data` read and store the snapshot (`application/octet-stream`), kept in memory outside the object store. See [Pod migration](migration.md#checkpoint-objects-and-data). |
+
+## Worker credentials
+
+Prefer [`kube32 worker enroll`](cluster-access.md#enroll-a-worker) for provisioning. The API base path is `/apis/kube32.io/v1/workercredentials`. Use the Node's DNS label for `metadata.name`. The control plane owns all other fields.
+
+| Request | Result |
+| --- | --- |
+| `POST` to the collection | Create with `{"metadata":{"name":"lab-worker"}}`. A duplicate name returns `409`. |
+| `GET` on the collection or `/<name>` | Public metadata only. No token or verifier. |
+| `PUT /<name>` | Rotate using the current `metadata.resourceVersion`. Include `metadata.uid` to check identity too. A stale revision returns `409`. |
+| `DELETE /<name>` | Revoke the credential. Accepts `DeleteOptions.preconditions.uid` and `resourceVersion`. |
+
+Successful creation and rotation return the new bearer credential once in `status.token` with `Cache-Control: no-store`. Keep the response out of logs. `dryRun=All` checks the request without issuing a token or changing the record. See [worker access](cluster-access.md#what-a-worker-can-do) for permissions, persistence and revocation.
 
 ## Namespace lifecycle
 

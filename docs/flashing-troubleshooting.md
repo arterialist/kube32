@@ -102,7 +102,7 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | `K32_CMD:BOARD:<profile>` | Set the board profile: `cardputer` (`display`), `atoms3-lite`, `s31-coreboard`, `esp-mosaico` (`kit`), or `generic` (stores `"generic"` in NVS and overrides eFuse auto-detection). `auto` or an empty value (`K32_CMD:BOARD:`) erases the setting and restores auto-detection. |
 | `K32_CMD:ROLE:control-plane` / `worker` | Override the PSRAM-based role. `auto` erases it. |
 | `K32_CMD:NAME:<name>` | Set the node name to a DNS-1123 label, up to 63 characters of `a-z`, `0-9`, and `-`. `auto` erases it and falls back to `esp32-<mac>`. |
-| `K32_CMD:TOKEN:<token>` | Set the API server and kubelet bearer token, 16 to 128 printable characters without spaces. `off` disables authentication. |
+| `K32_CMD:TOKEN:<token>` | Set the API server or kubelet bearer token. Prefer `kube32 console --admin-token-file` on the control board and [`kube32 worker enroll`](cluster-access.md#enroll-a-worker) on workers. `off` clears the local credential. Revoke the server record separately. |
 | `K32_CMD:REBOOT` | Reboot without changing settings. |
 | `K32_CMD:BOOTLOADER` | Reboot into ROM download mode for flashing with `KUBE32_FLASH_BEFORE=no-reset`. |
 | `K32_CMD:SYSRESERVE:<size>` | Set the PSRAM that the node keeps back for the system, from `16Ki` to `8Mi` (for example `256Ki` or `2Mi`), from the next boot on and reboot. `auto` returns to the default: 192 KiB (control plane) / 64 KiB (worker) on `< 8 MiB` PSRAM boards, or 2 MiB / 1 MiB on `>= 8 MiB` PSRAM boards. See [hardware spec](hardware-spec.md#node-and-pod-memory-figures). |
@@ -113,7 +113,7 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 
 | Command | Output |
 | --- | --- |
-| `K32_CMD:STATUS` | `K32_STATUS node=... board=... chip=... arch=... role=... mac=... free_heap=... min_free_heap=... largest_block=... pod_pool_free=... free_psram=... total_psram=... uptime_ms=... pods=... storage=... auth=... tls=...` |
+| `K32_CMD:STATUS` | `K32_STATUS node=... board=... chip=... arch=... role=... mac=... free_heap=... min_free_heap=... largest_block=... pod_pool_free=... free_psram=... total_psram=... uptime_ms=... pods=... storage=... auth=... tls=... worker_auth=... api_ca_pem_sha256=... api_tls=...`. `worker_auth=scoped` means the board has a per-Node credential. The digest covers the stored public PEM bytes. |
 | `K32_CMD:STORE` | `K32_STORE journal=... keys=... live_bytes=... capacity_bytes=... sectors=.../... pending=... records=... bytes=... moved=... via_ram=... unchanged=... errors=... refused_full=... refused_no_space=... refused_io=... refused_oom=... last_error=... revision=...` on the control plane, or `K32_STORE journal=none`. `refused_*` count journal appends refused by cause and `last_error` names the last cause (`none`, `full`, `too-large`, `no-space`, `io`, `out-of-memory`, `unreadable`). |
 | `K32_CMD:CERT` | The API server's self-signed TLS certificate in PEM format as `K32_CERT <line>` lines followed by `K32_OK cert`. |
 | `K32_CMD:APICA:<length>` | Worker only. Send the header with a newline and immediately send exactly 1–4095 PEM bytes. Saves API trust and reboots. Use [`kube32 console --api-ca`](cluster-access.md#worker-https) to handle framing. `APICA:off` clears trust after the token has been removed. |

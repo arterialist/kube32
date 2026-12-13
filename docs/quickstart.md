@@ -160,13 +160,13 @@ kubectl config use-context kube32
 kubectl get nodes
 ```
 
-Before enabling bearer tokens, [export the control board certificate and install it on each worker](cluster-access.md#worker-https). Set `K32_CMD:TOKEN:<token>` over USB and configure HTTPS with the exported certificate.
+For an authenticated cluster, [create the administrator token and configure kubectl](cluster-access.md#bearer-token-authentication) on your workstation. In the directory with the exported certificate, [install it on each worker](cluster-access.md#worker-https) and enroll the Node name reported by `K32_CMD:STATUS`.
 
 ```sh
-kubectl config set-cluster kube32 --server=https://<control-plane-ip>:6443 --tls-server-name=kube32-apiserver --certificate-authority=<ca.crt> --embed-certs
-kubectl config set-credentials kube32 --token=<token>
-kubectl config set-context kube32 --cluster=kube32 --user=kube32
-kubectl config use-context kube32
+kube32 console --port /dev/ttyACM1 --api-ca kube32-ca.pem
+# After the worker reboots, replace lab-worker with its Node name.
+kube32 worker enroll lab-worker --port /dev/ttyACM1 --context kube32
+kubectl get workercredentials
 ```
 
 See [Cluster access](cluster-access.md) for authentication, TLS, and serial gateway options.

@@ -242,7 +242,7 @@ GET https://example.com/path HTTP/1.1
 
 The gateway makes calls only for pods, and only on behalf of nodes:
 
-- When the API server has a bearer token (`K32_CMD:TOKEN`), the request must carry it, as kubelets do. A holder of the token can name any pod, since the token already grants full access to the API.
+- An [enrolled worker](cluster-access.md#enroll-a-worker) uses its own credential over HTTPS. The caller must be a Pod assigned to that Node with `SERVICE_CALL`. A legacy worker holding the administrator token can name any bound Pod.
 - Without a token, the request must come from the `InternalIP` of the node the named pod is bound to. This keeps out devices that are not nodes, but the API server itself then accepts any client, including one that registers a Node of its own.
 - In both cases the named pod must exist and be bound to a node, and the gateway checks the call against that pod's NetworkPolicies in the object store, as it checks the control plane's own pods.
 
