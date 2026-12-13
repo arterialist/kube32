@@ -13,10 +13,14 @@ kubectl --context kube32 -n apply-demo apply --server-side --field-manager=fleet
 kubectl --context kube32 -n apply-demo apply --server-side --field-manager=site \
   -f examples/apply-site.yaml
 kubectl --context kube32 -n apply-demo rollout status deployment/echo-fleet
+kubectl --context kube32 -n apply-demo wait deployment/echo-fleet --timeout=30s \
+  '--for=jsonpath={.status.conditions[?(@.type=="Progressing")].reason}=NewReplicaSetAvailable'
 kubectl --context kube32 -n apply-demo logs -l app=echo-fleet --tail=5
 ```
 
-Each new Pod logs `hello from the packing line` during startup. The site file names just the Deployment, the container and the `GREETING` variable. The board merges the entry into the existing `echo` container. Applying the fleet file again leaves the greeting and Deployment generation unchanged.
+The last old Pod can still be terminating when `rollout status` reports success. On kube32, `NewReplicaSetAvailable` confirms that cleanup has finished. Each of the three new Pods logs `hello from the packing line` during startup.
+
+The site file names just the Deployment, the container and the `GREETING` variable. The board merges the entry into the existing `echo` container. Applying the fleet file again leaves the greeting and Deployment generation unchanged.
 
 ```sh
 kubectl --context kube32 -n apply-demo apply --server-side --field-manager=fleet \

@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 
 from kube32_under_test import REPO
 from test_kube32_operations_sim import Simulator
@@ -78,15 +79,53 @@ class ServerSideApply(Simulator):
                      "rs/" + created["metadata"]["name"], "--timeout=30s")
         self.assertEqual(created["metadata"]["uid"], json.loads(self.kubectl(*opts))["metadata"]["uid"])
 
+    def test_dry_run_all_apply_resources(self):
+        # Let kubectl parse the same multi-document YAML operators use.
+        # Supply the remaining kinds as individual JSON files, so every
+        # manifest goes through discovery and server field validation.
+        files = []
+        for example in ("echo.yaml", "board-temperature.json", "replica-set.yaml", "stateful/recorder.json",
+                        "indexed-job.json", "scheduled-job.json", "autoscaling.yaml", "board-quota.yaml",
+                        "board-limits.yaml", "disruption-budget.yaml", "egress-policy.yaml", "local-volume/claim.json",
+                        "namespace-observer.yaml", "mosaico-camera-device.yaml"):
+            files.extend(("-f", os.path.join(REPO, "examples", example)))
+        extra = [
+            ("v1", "ConfigMap", {"data": {"zone": "west"}}),
+            ("v1", "Secret", {"data": {"zone": "d2VzdA=="}}),
+            ("v1", "Namespace", {"metadata": {"name": "test-stage", "labels": {"stage": "test"}}}),
+            ("kube32.io/v1", "Checkpoint", {"spec": {"action": "Save", "podName": "echo"}}),
+            ("kube32.io/v1", "FirmwareRollout", {"metadata": {"name": "firmware"},
+                                                "spec": {"sha256": "0" * 64, "nodeTimeoutSeconds": 60}}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for version, kind, fields in extra:
+                path = os.path.join(tmp, kind + ".json")
+                with open(path, "w") as out:
+                    json.dump({"apiVersion": version, "kind": kind, "metadata": {"name": "sample"}, **fields}, out)
+                files.extend(("-f", path))
+            result = json.loads(self.kubectl("apply", "--server-side", "--dry-run=server", "--field-manager=verify",
+                                             "--show-managed-fields", *files, "-o", "json"))
+        self.assertEqual(len({obj["kind"] for obj in result["items"]}), 24)
+        for obj in result["items"]:
+            with self.subTest(kind=obj["kind"]):
+                record, = obj["metadata"]["managedFields"]
+                self.assertEqual((record["manager"], record["operation"]), ("verify", "Apply"))
+                self.assertTrue(record["fieldsV1"])
+
     def test_fleet_and_site_manifests(self):
         def send(manager, file):
             return json.loads(self.kubectl("apply", "--server-side", "--field-manager", manager, "-f",
                                            os.path.join(REPO, "examples", file), "-o", "json"))
 
         fleet = send("fleet", "rolling-update.yaml")
+        self.kubectl("rollout", "status", "deployment/echo-fleet", "--timeout=45s", timeout=50)
         site = send("site", "apply-site.yaml")
         self.assertGreater(site["metadata"]["generation"], fleet["metadata"]["generation"])
-        self.kubectl("rollout", "status", "deployment/echo-fleet", "--timeout=45s")
+        self.kubectl("rollout", "status", "deployment/echo-fleet", "--timeout=45s", timeout=50)
+        # kubectl counts available replicas. The old Pod can still be
+        # serving its termination grace period when rollout status returns.
+        self.kubectl("wait", "deployment/echo-fleet", "--timeout=20s",
+                     '--for=jsonpath={.status.conditions[?(@.type=="Progressing")].reason}=NewReplicaSetAvailable')
         before = json.loads(self.kubectl("get", "pods", "-l", "app=echo-fleet", "-o", "json"))
         self.assertEqual(len(before["items"]), 3)
         for item in before["items"]:
