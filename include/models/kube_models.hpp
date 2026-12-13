@@ -24,12 +24,25 @@ enum class JsonType {
 };
 
 struct JsonValue {
+    using Array = std::vector<JsonValue>;
+    using Object = std::vector<std::pair<std::string, JsonValue>>;
+
+    // Centralize vector/string construction and unwinding. Emitting them at
+    // every call site consumes a substantial part of the S3 OTA slot.
+    JsonValue();
+    JsonValue(JsonType type, bool flag, double number, std::string_view text, Array items, Object fields);
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+    ~JsonValue();
+
     JsonType type{JsonType::Null};
     bool bool_val{false};
     double num_val{0.0};
     std::string str_val;
-    std::vector<JsonValue> arr_val;
-    std::vector<std::pair<std::string, JsonValue>> obj_val;
+    Array arr_val;
+    Object obj_val;
 
     bool is_null() const { return type == JsonType::Null; }
     bool is_bool() const { return type == JsonType::Boolean; }
@@ -40,10 +53,11 @@ struct JsonValue {
 
     const JsonValue* get(std::string_view key) const;
     JsonValue* get_mut(std::string_view key);
-    void set(const std::string& key, JsonValue val);
-    bool remove(const std::string& key);
-
-    std::string get_string(std::string_view key, const std::string& def = "") const;
+    // Arguments are borrowed only for the duration of a call. The DOM
+    // owns every key and value, and get_string returns an owning copy.
+    void set(std::string_view key, JsonValue val);
+    bool remove(std::string_view key);
+    std::string get_string(std::string_view key, std::string_view def = {}) const;
     int64_t get_int(std::string_view key, int64_t def = 0) const;
     bool get_bool(std::string_view key, bool def = false) const;
 

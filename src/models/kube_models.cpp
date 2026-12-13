@@ -23,6 +23,15 @@ namespace kube32::models {
 // JsonValue Methods
 // =============================================================================
 
+JsonValue::JsonValue() = default;
+JsonValue::JsonValue(JsonType t, bool flag, double number, std::string_view text, Array items, Object fields)
+    : type(t), bool_val(flag), num_val(number), str_val(text), arr_val(std::move(items)), obj_val(std::move(fields)) {}
+JsonValue::JsonValue(const JsonValue&) = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(const JsonValue&) = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+JsonValue::~JsonValue() = default;
+
 const JsonValue* JsonValue::get(std::string_view key) const {
     if (type != JsonType::Object) return nullptr;
     for (const auto& kv : obj_val) {
@@ -39,7 +48,7 @@ JsonValue* JsonValue::get_mut(std::string_view key) {
     return nullptr;
 }
 
-void JsonValue::set(const std::string& key, JsonValue val) {
+void JsonValue::set(std::string_view key, JsonValue val) {
     if (type != JsonType::Object) {
         type = JsonType::Object;
         obj_val.clear();
@@ -53,7 +62,7 @@ void JsonValue::set(const std::string& key, JsonValue val) {
     obj_val.emplace_back(key, std::move(val));
 }
 
-bool JsonValue::remove(const std::string& key) {
+bool JsonValue::remove(std::string_view key) {
     if (type != JsonType::Object) return false;
     for (auto it = obj_val.begin(); it != obj_val.end(); ++it) {
         if (it->first == key) {
@@ -64,10 +73,10 @@ bool JsonValue::remove(const std::string& key) {
     return false;
 }
 
-std::string JsonValue::get_string(std::string_view key, const std::string& def) const {
+std::string JsonValue::get_string(std::string_view key, std::string_view def) const {
     const JsonValue* v = get(key);
     if (v && v->is_string()) return v->str_val;
-    return def;
+    return std::string(def);
 }
 
 int64_t JsonValue::get_int(std::string_view key, int64_t def) const {

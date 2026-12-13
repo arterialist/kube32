@@ -300,7 +300,36 @@ static void test_json_patch_failures_leave_the_document() {
     std::cout << "[PASS] test_json_patch_failures_leave_the_document" << std::endl;
 }
 
+static void test_borrowed_keys_and_values() {
+    using kube32::models::JsonType;
+    JsonValue doc;
+    const std::string key(64, 'k');
+    std::string fallback, found;
+    {
+        std::string input = key + "owned-suffix";
+        const auto part = std::string_view(input).substr(0, key.size());
+        doc.set(part, {JsonType::String, false, 0, part, {}, {}});
+        fallback = doc.get_string("missing", part);
+        found = doc.get_string(part);
+        input.assign(input.size(), 'x');
+    }
+    assert(doc.get_string(key) == key && fallback == key && found == key);
+    doc.set(key, parse(R"("literal")"));
+    // The new key aliases the document. Inserting it may move the string
+    // that supplied the view, including small inline strings.
+    doc.set(doc.get(key)->str_val, parse(R"({"list":[2]})"));
+    JsonValue copy = doc;
+    assert(doc.remove(doc.get(key)->str_val));
+    assert(!doc.get("literal") && copy.get("literal"));
+    assert(copy.get_string("missing").empty());
+    auto moved = std::move(copy);
+    assert(moved.get_string(key) == "literal");
+    assert(moved.get("literal")->get("list")->arr_val.front().num_val == 2);
+    assert(found == key);
+}
+
 int main() {
+    test_borrowed_keys_and_values();
     test_apply_changes_one_container_field();
     test_keyed_lists_add_delete_order();
     test_null_and_directives_on_maps();
