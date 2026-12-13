@@ -790,6 +790,31 @@ static void test_node_condition_times_through_api() {
     std::cout << "[PASS] test_node_condition_times_through_api" << std::endl;
 }
 
+static void test_unicode_configmap() {
+    auto store = ram_store();
+    RouteHandler h(*store);
+    const std::string maps = "/api/v1/namespaces/default/configmaps";
+    const auto doc = R"({"metadata":{"name":"sign","annotations":{"plant.example/site":"\u5409\u9686\u5761 \uD83C\uDDF2\uD83C\uDDFE"}},
+        "data":{"label":"Suhu \ud83c\udf21\ufe0f 28\u00b0C","line":"\u0000A","zone":"\ud840\udc00"}})";
+    assert(call(h, HttpMethod::Post, maps, doc).status_code == 201);
+    const auto get = call(h, HttpMethod::Get, maps + "/sign");
+    assert(get.status_code == 200);
+    const auto saved = parse(get.body);
+    assert(saved.get("metadata")->get("annotations")->get_string("plant.example/site") == "吉隆坡 🇲🇾");
+    assert(saved.get("data")->get_string("label") == "Suhu 🌡️ 28°C");
+    assert(saved.get("data")->get_string("line") == std::string("\0A", 2));
+    assert(saved.get("data")->get_string("zone") == "\xf0\xa0\x80\x80");
+    // A client may use either literal UTF-8 or JSON escapes, including
+    // in a JSON Patch test against an earlier write.
+    assert(jpatch_call(h, maps + "/sign", R"([{"op":"test","path":"/data/label","value":"Suhu 🌡️ 28°C"}])").status_code == 200);
+    for (auto escape : {R"(\ud800)", R"(\udfff)", R"(\ud800\uD800)", R"(\ud800\u0041)", R"(\u+041)",
+                        R"(\u-001)", R"(\u0x12)", R"(\u 041)", R"(\u0z00)", R"(\u12)"}) {
+        const auto patch = std::string(R"({"data":{"label":")") + escape + R"("}})";
+        assert(call(h, HttpMethod::Patch, maps + "/sign", patch, {}, {}, "application/merge-patch+json").status_code == 400);
+    }
+    assert(parse(call(h, HttpMethod::Get, maps + "/sign").body).get("data")->get_string("label") == "Suhu 🌡️ 28°C");
+}
+
 static void test_json_int_out_of_range() {
     // A log record's epoch can exceed int64_t; reading it must not be undefined.
     models::JsonValue v;
@@ -971,6 +996,7 @@ int main() {
     test_timestamp_backfill();
     test_full_store_refuses_creates();
     test_json_int_out_of_range();
+    test_unicode_configmap();
     std::cout << "All control plane API tests passed" << std::endl;
     return 0;
 }

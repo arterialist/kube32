@@ -9,6 +9,7 @@
 #endif
 
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -307,7 +308,10 @@ private:
         char c = peek();
         if (c == '{') return parse_object(val, err);
         if (c == '[') return parse_array(val, err);
-        if (c == '"') return parse_string(val, err);
+        if (c == '"') {
+            val.type = JsonType::String;
+            return parse_string(val.str_val, err);
+        }
         if (c == 't' || c == 'f') return parse_bool(val, err);
         if (c == 'n') return parse_null(val, err);
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number(val, err);
@@ -334,8 +338,8 @@ private:
                 return false;
             }
 
-            JsonValue key_val;
-            if (!parse_string(key_val, err)) return false;
+            std::string key;
+            if (!parse_string(key, err)) return false;
 
             skip_whitespace();
             if (peek() != ':') {
@@ -347,7 +351,7 @@ private:
             JsonValue item_val;
             if (!parse_value(item_val, err)) return false;
 
-            val.obj_val.emplace_back(std::move(key_val.str_val), std::move(item_val));
+            val.obj_val.emplace_back(std::move(key), std::move(item_val));
 
             skip_whitespace();
             if (peek() == '}') {
@@ -410,11 +414,50 @@ private:
         return false;
     }
 
-    bool parse_string(JsonValue& val, std::string& err) {
-        get(); // consume opening '"'
-        val.type = JsonType::String;
-        val.str_val.clear();
+    bool hex_quad(uint32_t& value) {
+        if (input_.size() - pos_ < 4) return false;
+        const auto* p = input_.data() + pos_;
+        const auto converted = std::from_chars(p, p + 4, value, 16);
+        if (converted.ec != std::errc{} || converted.ptr != p + 4) return false;
+        pos_ += 4;
+        return true;
+    }
 
+    // JSON escapes encode UTF-16 code units. Decode a pair before emitting
+    // any bytes so an unpaired surrogate cannot enter the object store.
+    bool append_unicode(std::string& out) {
+        uint32_t code;
+        if (!hex_quad(code)) return false;
+        if (code >= 0xd800 && code <= 0xdbff) {
+            if (input_.substr(pos_, 2) != "\\u") return false;
+            pos_ += 2;
+            uint32_t low;
+            if (!hex_quad(low) || low < 0xdc00 || low > 0xdfff) return false;
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+
+        if (code < 0x80) {
+            out.push_back(static_cast<char>(code));
+            return true;
+        }
+        if (code < 0x800) {
+            out.push_back(static_cast<char>(0xc0 | (code >> 6)));
+        } else {
+            if (code < 0x10000) {
+                out.push_back(static_cast<char>(0xe0 | (code >> 12)));
+            } else {
+                out.push_back(static_cast<char>(0xf0 | (code >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3f)));
+            }
+            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
+        }
+        out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
+        return true;
+    }
+
+    bool parse_string(std::string& out, std::string& err) {
+        get(); // opening quote
+        out.clear();
         // The text decodes to at most its raw length: the string is
         // allocated once, at that size, not grown a character at a time
         size_t end = pos_;
@@ -431,11 +474,11 @@ private:
         }
         if (end < input_.size() && !control) {
             if (!escapes) {
-                val.str_val.assign(input_.data() + pos_, end - pos_);
+                out.assign(input_.data() + pos_, end - pos_);
                 pos_ = end + 1;
                 return true;
             }
-            val.str_val.reserve(end - pos_);
+            out.reserve(end - pos_);
         }
 
         while (pos_ < input_.size()) {
@@ -450,40 +493,20 @@ private:
                 }
                 char esc = get();
                 switch (esc) {
-                    case '"': val.str_val.push_back('"'); break;
-                    case '\\': val.str_val.push_back('\\'); break;
-                    case '/': val.str_val.push_back('/'); break;
-                    case 'b': val.str_val.push_back('\b'); break;
-                    case 'f': val.str_val.push_back('\f'); break;
-                    case 'n': val.str_val.push_back('\n'); break;
-                    case 'r': val.str_val.push_back('\r'); break;
-                    case 't': val.str_val.push_back('\t'); break;
-                    case 'u': {
-                        if (pos_ + 4 > input_.size()) {
-                            err = "unterminated unicode escape";
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u':
+                        if (!append_unicode(out)) {
+                            err = "invalid Unicode escape or surrogate pair";
                             return false;
-                        }
-                        char hex_buf[5] = { input_[pos_], input_[pos_+1], input_[pos_+2], input_[pos_+3], '\0' };
-                        pos_ += 4;
-                        char* end_p = nullptr;
-                        long uval = std::strtol(hex_buf, &end_p, 16);
-                        if (end_p != hex_buf + 4) {
-                            err = "invalid unicode escape";
-                            return false;
-                        }
-                        // Output UTF-8
-                        if (uval <= 0x7F) {
-                            val.str_val.push_back(static_cast<char>(uval));
-                        } else if (uval <= 0x7FF) {
-                            val.str_val.push_back(static_cast<char>(0xC0 | ((uval >> 6) & 0x1F)));
-                            val.str_val.push_back(static_cast<char>(0x80 | (uval & 0x3F)));
-                        } else {
-                            val.str_val.push_back(static_cast<char>(0xE0 | ((uval >> 12) & 0x0F)));
-                            val.str_val.push_back(static_cast<char>(0x80 | ((uval >> 6) & 0x3F)));
-                            val.str_val.push_back(static_cast<char>(0x80 | (uval & 0x3F)));
                         }
                         break;
-                    }
                     default:
                         err = std::string("invalid escape character '\\") + esc + "'";
                         return false;
@@ -492,7 +515,7 @@ private:
                 err = "control character inside unescaped string";
                 return false;
             } else {
-                val.str_val.push_back(c);
+                out.push_back(c);
             }
         }
 

@@ -1200,16 +1200,20 @@ def main():
             })
             check_quota(control)
             namespace_uid = begin_namespace_cleanup()
+            # json.dumps sends ASCII escapes, including pairs of UTF-16 code
+            # units. Compare the recovered values with the original strings.
+            offsets = {"value": "saved", "site": "吉隆坡 🇲🇾", "label": "Suhu 🌡️ 28°C"}
             # Stop the VM immediately after the acknowledgement. No graceful
             # shutdown or final flush. Keep the same emulated flash and eFuses.
             saved = request(maps, "POST", {"kind": "ConfigMap", "apiVersion": "v1",
-                                           "metadata": {"name": "telemetry-offsets"}, "data": {"value": "saved"}})
+                                           "metadata": {"name": "telemetry-offsets"}, "data": offsets})
             control.kill()
             control.wait(timeout=5)
         with process("recovery", control_cmd, work) as control:
             restored = wait_for("S3 journal recovery", control_ready, control, timeout=150)
             after = request(maps + "/telemetry-offsets")
-            if restored != cp or saved["metadata"]["uid"] != after["metadata"]["uid"] or after["data"] != saved["data"]:
+            if (restored != cp or saved["metadata"]["uid"] != after["metadata"]["uid"]
+                    or after["data"] != offsets or saved["data"] != offsets):
                 raise RuntimeError("An acknowledged ConfigMap did not survive a control-plane restart")
             if request(PODS + "/local")["metadata"]["uid"] != pod_uid:
                 raise RuntimeError("The recovered Pod identity changed")
