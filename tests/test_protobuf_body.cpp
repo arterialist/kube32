@@ -170,6 +170,10 @@ int main() {
     expect(envelope("v1", "DeleteOptions", opts + pb(4, "Background")),
            R"({"apiVersion":"v1","kind":"DeleteOptions","gracePeriodSeconds":0,"propagationPolicy":"Background",
                "preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]})");
+    for (std::string group : {"apps/v1", "batch/v1", "autoscaling/v2", "rbac.authorization.k8s.io/v1"})
+        expect(envelope(group, "DeleteOptions", opts + pb(4, "Orphan")),
+               R"({"apiVersion":")" + group + R"(","kind":"DeleteOptions","gracePeriodSeconds":0,"propagationPolicy":"Orphan",
+                   "preconditions":{"uid":"abc","resourceVersion":"27"},"dryRun":["All"]})");
     expect(envelope("v1", "Pod", pb(3, pb(1, "Running") + pb(7, pbv(1, 0)) +
                pb(8, pb(1, "reader") + pbv(4, 0) + pb(2, pb(2, pb(1, pbv(1, 1))))))),
            R"({"apiVersion":"v1","kind":"Pod","status":{"phase":"Running","startTime":"1970-01-01T00:00:00Z",
@@ -215,6 +219,8 @@ int main() {
         assert(!api::protobuf_body_to_json(envelope("v1", "DeleteOptions", bad), out, why));
     for (const auto& bad : {pbv(1, 253402300800ULL), pbv(2, 1000000000), pb(1, "1"), std::string("\x08\x80", 2)})
         assert(!api::protobuf_body_to_json(envelope("v1", "Pod", pb(3, pb(7, bad))), out, why));
+    for (auto* version : {"apps", "apps/v9", "/v1", "apps/v1/pods", "other/v1"})
+        assert(!api::protobuf_body_to_json(envelope(version, "DeleteOptions", opts), out, why));
     assert(!api::protobuf_body_to_json(envelope("apps/v1", "ControllerRevision", ""), out, why));
     assert(why.find("apps/v1 ControllerRevision in protobuf is not supported") != std::string::npos);
     std::string full(kDeployment, sizeof kDeployment - 1);

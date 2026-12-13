@@ -54,6 +54,7 @@ set(KUBE32_APP_SRCS
     api/inline_images.cpp
     controller/node_lifecycle_controller.cpp
     controller/deployment_controller.cpp
+    controller/replica_set.cpp
     controller/deployment_history.cpp
     controller/controller_revision.cpp
     controller/statefulset_controller.cpp

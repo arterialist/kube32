@@ -1,6 +1,6 @@
 # Scale Wasm Pods from board measurements
 
-The control board runs an `autoscaling/v2` HorizontalPodAutoscaler (HPA) alongside the other controllers. It reads the kubelet samples behind `kubectl top pods` and changes the replica count of a Deployment or StatefulSet in the same namespace. A cluster can scale while offline. It needs neither a metrics-server Pod nor a connection to a host.
+The control board runs an `autoscaling/v2` HorizontalPodAutoscaler (HPA) alongside the other controllers. It reads the kubelet samples behind `kubectl top pods` and changes the replica count of a Deployment, standalone ReplicaSet or StatefulSet in the same namespace. A cluster can scale while offline. It needs neither a metrics-server Pod nor a connection to a host.
 
 ## Try a CPU target
 
@@ -64,4 +64,4 @@ The control board keeps recent changes and recommendations in RAM. On boot or wo
 - **Desired replicas exceed Ready replicas**. Inspect `kubectl describe deployment` or `kubectl describe statefulset`, then `kubectl describe pod` for pending replicas. [Placement](architecture/scheduler.md), [namespace quotas](api-reference.md#resource-quotas), peripherals and [volume bindings](storage.md#bind-a-claim-to-a-board) still apply. A StatefulSet retains claims when it shrinks.
 - **A controller keeps changing a workload**. Check who can create or edit HPAs in the namespace. These permissions allow changing a target's scale indirectly. Grant read-only access to observers.
 
-This implementation uses the kube32 single-container Pod model. It supports `autoscaling/v2` HPAs for `apps/v1` Deployments and StatefulSets. Custom, external, object and per-container metric sources, scaling from zero and the legacy `autoscaling/v1` HPA endpoint are outside this API.
+This implementation uses the kube32 single-container Pod model. It supports `autoscaling/v2` HPAs for `apps/v1` Deployments, standalone ReplicaSets and StatefulSets. Target the owning Deployment to scale a rollout. Custom, external, object and per-container metric sources, scaling from zero and the legacy `autoscaling/v1` HPA endpoint are outside this API.

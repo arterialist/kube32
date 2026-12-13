@@ -8,6 +8,7 @@
 // generated.proto files of k8s.io/api and k8s.io/apimachinery).
 
 #include "api/protobuf_body.hpp"
+#include "api/discovery.hpp"
 #include "models/kube_models.hpp"
 
 #include <cstdint>
@@ -382,6 +383,10 @@ constexpr Field deployment_spec[] = {
     {4, "strategy", F::Message, strategy}, {5, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int},
     {7, "paused", F::TrueOnly}, {9, "progressDeadlineSeconds", F::Int}, {}
 };
+constexpr Field replica_set_spec[] = {
+    {1, "replicas", F::Int}, {2, "selector", F::Message, selector}, {3, "template", F::Message, pod_template},
+    {4, "minReadySeconds", F::Nonzero}, {}
+};
 constexpr Field daemonset_spec[] = {
     {1, "selector", F::Message, selector}, {2, "template", F::Message, pod_template},
     {3, "updateStrategy", F::Message, strategy}, {4, "minReadySeconds", F::Nonzero}, {6, "revisionHistoryLimit", F::Int}, {}
@@ -500,6 +505,7 @@ const Field* spec_fields(std::string_view version, std::string_view kind) {
     if (version == "v1" && kind == "PersistentVolumeClaim") return claim_spec;
     if (version == "v1" && kind == "Pod") return pod_spec;
     if (version == "apps/v1" && kind == "Deployment") return deployment_spec;
+    if (version == "apps/v1" && kind == "ReplicaSet") return replica_set_spec;
     if (version == "apps/v1" && kind == "DaemonSet") return daemonset_spec;
     if (version == "apps/v1" && kind == "StatefulSet") return statefulset_spec;
     if (version == "autoscaling/v1" && kind == "Scale") return scale_spec;
@@ -641,7 +647,9 @@ bool protobuf_body_to_json(std::string_view body, std::string& out_json, std::st
         out_json = doc.to_string();
         return true;
     }
-    if (api_version == "v1" && kind == "DeleteOptions") {
+    // client-go serializes metav1.DeleteOptions with the target API group
+    // (apps/v1, batch/v1, ...). Its wire fields are shared across groups.
+    if (kind == "DeleteOptions" && advertised_api_version(api_version)) {
         models::JsonValue opts;
         if (!delete_options(raw, opts)) {
             out_error = "malformed protobuf DeleteOptions";

@@ -69,10 +69,12 @@ void lifecycle() {
     assert(spec.get("template")->get("metadata")->get("labels")->get_string("pod-template-hash") == h);
     const auto path = sets + "/" + meta.get_string("name");
     assert(c.ok(HttpMethod::Get, path + "/status").get("status")->get_int("replicas", -1) == 0);
+    assert(c.ok(HttpMethod::Get, path + "/scale").get("spec")->get_int("replicas", -1) == 0);
     assert(c.call(HttpMethod::Post, sets, rs.to_string()).status_code == 405);
     for (auto verb : {HttpMethod::Delete, HttpMethod::Put, HttpMethod::Patch}) {
         assert(c.call(verb, path, "{}").status_code == 405);
         assert(c.call(verb, path + "/status", "{}").status_code == 405);
+        assert(c.call(verb, path + "/scale", R"({"spec":{"replicas":3}})").status_code == 405);
     }
     assert(revision(c.ok(HttpMethod::Patch, rollout,
         R"({"metadata":{"annotations":{"deployment.kubernetes.io/revision":"900","kubernetes.io/change-cause":"annotated"}}})")) == "1");

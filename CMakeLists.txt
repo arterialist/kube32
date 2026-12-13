@@ -175,6 +175,7 @@ else()
         src/net/kubelet_endpoint.cpp
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
+        src/controller/replica_set.cpp
         src/controller/deployment_history.cpp
         src/controller/controller_revision.cpp
         src/controller/statefulset_controller.cpp
@@ -440,6 +441,10 @@ else()
     add_executable(test_deployment_history tests/test_deployment_history.cpp)
     target_link_libraries(test_deployment_history PRIVATE kube32_core)
     add_test(NAME test_deployment_history COMMAND test_deployment_history)
+
+    add_executable(test_replica_set tests/test_replica_set.cpp)
+    target_link_libraries(test_replica_set PRIVATE kube32_core)
+    add_test(NAME test_replica_set COMMAND test_replica_set)
 
     add_executable(test_topology tests/test_topology.cpp)
     target_link_libraries(test_topology PRIVATE kube32_core)

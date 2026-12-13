@@ -7,6 +7,7 @@
 #include "controller/disruption_budget.hpp"
 #include "models/availability.hpp"
 #include "models/daemonset.hpp"
+#include "models/deployment.hpp"
 #include "models/job.hpp"
 #include "models/json_view.hpp"
 #include "models/firmware.hpp"
@@ -92,6 +93,7 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
     trigger_.watch(kBudgetPrefix);
     auto has_budget = [this](const storage::WatchEvent&) { return budgets_.load(); };
     trigger_.watch("/registry/deployments/", has_budget);
+    trigger_.watch(models::kReplicaSets, has_budget);
     trigger_.watch(models::kCheckpointPrefix, has_budget);
     trigger_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
         return budgets_.load() || ev.json.find("\"DaemonSet\"") != std::string::npos ||

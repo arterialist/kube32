@@ -1,6 +1,7 @@
 #include "models/autoscaler.hpp"
 
 #include "models/availability.hpp"
+#include "models/deployment.hpp"
 #include "models/label_selector.hpp"
 #include "models/resources.hpp"
 #include "models/statefulset.hpp"
@@ -9,16 +10,6 @@ namespace kube32::models {
 namespace {
 
 bool missing(const JsonValue* v) { return !v || v->is_null(); }
-
-bool workload_name(std::string_view name) {
-    if (name.size() > 253) return false;
-    for (;;) {
-        const auto dot = name.find('.');
-        if (!valid_namespace_name(name.substr(0, dot))) return false;
-        if (dot == name.npos) return true;
-        name.remove_prefix(dot + 1);
-    }
-}
 
 bool positive(const JsonValue* v) {
     return v && valid_replica_count(*v) && v->number() > 0;
@@ -107,7 +98,8 @@ std::string read_target(const JsonValue& metric, ResourceTarget& out) {
 } // namespace
 
 std::string AutoscalerPolicy::target_key(const std::string& ns) const {
-    return std::string(kind == "StatefulSet" ? kStatefulSets : "/registry/deployments/") + ns + "/" + name;
+    const auto* prefix = kind == "StatefulSet" ? kStatefulSets : kind == "ReplicaSet" ? kReplicaSets : "/registry/deployments/";
+    return std::string(prefix) + ns + "/" + name;
 }
 
 void default_autoscaler(JsonValue& doc) {
@@ -136,9 +128,9 @@ std::string autoscaler_policy(const JsonValue& doc, AutoscalerPolicy& out) {
         return "spec.scaleTargetRef must reference apps/v1";
     out.kind = ref->get_string("kind");
     out.name = ref->get_string("name");
-    if (out.kind != "Deployment" && out.kind != "StatefulSet")
-        return "spec.scaleTargetRef.kind must be Deployment or StatefulSet";
-    if (!workload_name(out.name))
+    if (out.kind != "Deployment" && out.kind != "StatefulSet" && out.kind != "ReplicaSet")
+        return "spec.scaleTargetRef.kind must be Deployment, ReplicaSet or StatefulSet";
+    if (!valid_dns_subdomain(out.name))
         return "spec.scaleTargetRef.name must be a workload name in this namespace";
     if (!positive(spec->get("minReplicas")) || !positive(spec->get("maxReplicas")) ||
         spec->get_int("minReplicas") > spec->get_int("maxReplicas"))

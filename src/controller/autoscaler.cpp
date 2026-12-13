@@ -21,8 +21,8 @@ JsonValue array() { return JsonValue(JsonType::Array); }
 JsonValue text(std::string_view s) { return models::jstr(s); }
 JsonValue number(int64_t n) { return models::jnum(static_cast<double>(n)); }
 
-bool controlled_by(const JsonValue& meta, const std::string& uid, bool stateful) {
-    if (!stateful) {
+bool controlled_by(const JsonValue& meta, const std::string& uid, const std::string& kind) {
+    if (kind == "Deployment") {
         // Deployment Pods carry both the controlling ReplicaSet and the
         // Deployment UID, including during a rolling update.
         const auto* owner = models::deployment_owner(meta);
@@ -30,7 +30,7 @@ bool controlled_by(const JsonValue& meta, const std::string& uid, bool stateful)
     }
     if (const auto* refs = meta.get("ownerReferences")) {
         for (const auto& ref : refs->items())
-            if (ref.get_bool("controller") && ref.get_string("kind") == "StatefulSet" &&
+            if (ref.get_bool("controller") && ref.get_string("kind") == kind &&
                 ref.get_string("apiVersion") == "apps/v1" && ref.get_string("uid") == uid) return true;
     }
     return false;
@@ -103,7 +103,7 @@ int32_t recommend(storage::Store& store, api::MetricsRegistry* registry, const s
         std::string err;
         if (!models::parse_json(raw, pod, err) || !pod.get("metadata")) return complete = false;
         const auto& meta = *pod.get("metadata");
-        if (models::deleting(&meta) || !controlled_by(meta, uid, policy.kind == "StatefulSet")) return true;
+        if (models::deleting(&meta) || !controlled_by(meta, uid, policy.kind)) return true;
         const auto* st = pod.get("status");
         const auto phase = st ? st->get_string("phase") : std::string();
         if (phase == "Failed" || phase == "Succeeded") return true;
@@ -292,6 +292,7 @@ void Autoscaler::evaluate(storage::Store& store, api::MetricsRegistry* metrics, 
     int32_t current = 0, desired = 0;
     const bool found = store.get_extended(state.target, raw, &target_version).ok() &&
         models::parse_json(raw, target, err) && target.get("metadata") && !models::deleting(target.get("metadata")) &&
+        (policy.kind != "ReplicaSet" || !models::managed_replica_set(target)) &&
         !target.get("metadata")->get_string("uid").empty() && target.get("spec") &&
         (!target.get("spec")->get("replicas") || models::valid_replica_count(*target.get("spec")->get("replicas")));
     if (found) {

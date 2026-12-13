@@ -84,8 +84,9 @@ constexpr Resource kAuthorizationResources[] = {
 
 constexpr Resource kAppsResources[] = {
     {"deployments", "deployment", "Deployment", kReadWrite, Namespaced | All, "deploy"},
-    {"replicasets", "replicaset", "ReplicaSet", kReadOnly, Namespaced | All, "rs"},
+    {"replicasets", "replicaset", "ReplicaSet", kReadWrite, Namespaced | All, "rs"},
     {"replicasets/status", "", "ReplicaSet", kGet},
+    {"replicasets/scale", "replicaset", "Scale", kStatus, Namespaced, "", "autoscaling"},
     {"controllerrevisions", "controllerrevision", "ControllerRevision", kReadOnly, Namespaced | All},
     {"daemonsets", "daemonset", "DaemonSet", kReadWrite, Namespaced | All, "ds"},
     {"daemonsets/status", "", "DaemonSet", kGet},
@@ -163,10 +164,7 @@ constexpr Group kGroups[] = {
     {"kube32.io", "v1", kKube32Resources, std::size(kKube32Resources)},
 };
 
-const Group* named_group(View path) {
-    constexpr View prefix = "/apis/";
-    if (path.substr(0, prefix.size()) != prefix) return nullptr;
-    path.remove_prefix(prefix.size());
+const Group* group_by_name(View path) {
     const auto slash = path.find('/');
     const View name = path.substr(0, slash);
     if (name.empty()) return nullptr;
@@ -176,6 +174,12 @@ const Group* named_group(View path) {
         if (name == group.name && (slash == View::npos || version == group.version)) return &group;
     }
     return nullptr;
+}
+
+const Group* named_group(View path) {
+    constexpr View prefix = "/apis/";
+    if (path.substr(0, prefix.size()) != prefix) return nullptr;
+    return group_by_name(path.substr(prefix.size()));
 }
 
 View trim(View value) {
@@ -388,6 +392,11 @@ void serialize(Writer& out, Cat category, const Group* group, bool v2) {
 }
 
 } // namespace
+
+bool advertised_api_version(View version) {
+    if (version.find('/') == View::npos) return version == kGroups[0].version;
+    return group_by_name(version) != nullptr;
+}
 
 RouteCategory group_discovery_route(View path) {
     auto* group = named_group(path);

@@ -1,6 +1,6 @@
 #pragma once
 
-// apps/v1 Deployment reconciliation on the control plane: keeps
+// apps/v1 Deployment and ReplicaSet reconciliation on the control plane: keeps
 // spec.replicas pods alive from spec.template (owned through
 // ownerReferences), rolls pods within availability and surge budgets,
 // garbage-collects pods whose Deployment is gone, and writes a status that
@@ -53,10 +53,28 @@ public:
     static std::string template_hash(const std::string& template_json);
 
 private:
-    struct PodView;
+    // Keep labels only on the candidates a standalone set might claim.
+    // A rollout history with no user-created sets pays no label-cache cost.
+    struct PodView {
+        std::string key, ns, owner_uid, hash;
+        uint64_t version{0}, ready_id{0}, created_ms{0}, board{0};
+        int32_t cost{0};
+        bool terminating{false}, ready{false}, available{false}, terminal{false};
+
+        void read(const std::string& path, uint64_t revision, const models::JsonValue& pod, const models::JsonValue& meta);
+        bool remove_before(const PodView& other, size_t replicas_here = 0, size_t replicas_there = 0) const;
+    };
+    struct SetPod : PodView {
+        models::JsonValue labels;
+        bool fully_labeled{false};
+    };
     static void task_entry(void* arg);
     void run_loop();
     void reconcile_one(const std::string& key, uint64_t version, models::JsonValue& dep, std::vector<PodView>& pods, uint64_t now_ms);
+    void reconcile_set(const std::string& key, uint64_t version, models::JsonValue& set, std::vector<SetPod>& pods, uint64_t now_ms);
+    void finalize_set(const std::string& key, uint64_t version, models::JsonValue& set, std::vector<SetPod>& pods, uint64_t now_ms);
+    storage::Status change_owner(SetPod& pod, const std::string& name, const std::string& uid, bool adopt);
+    static models::JsonValue set_reference(const std::string& name, const std::string& uid);
     storage::Status delete_pod(const PodView& pod, bool& terminating);
     storage::Status create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
                                const std::string& uid, const std::string& hash, const std::string& set_uid,
@@ -74,6 +92,7 @@ private:
         uint64_t retry_ms{0};
         uint32_t delay_ms{2000};
     };
+    int64_t retry_finished(Progress& progress, int64_t finished, int64_t missing, uint64_t now_ms);
     std::map<std::string, Progress> progress_;
     PodAvailability availability_;
 
@@ -81,6 +100,7 @@ private:
     scheduler::Scheduler* scheduler_;
     DeploymentControllerConfig cfg_;
     api::EventRecorder events_;
+    std::atomic<bool> standalone_sets_{false};
     ReconcileTrigger trigger_;
     std::unique_ptr<osal::Thread> thread_;
     std::atomic<bool> running_{false};

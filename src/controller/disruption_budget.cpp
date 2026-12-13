@@ -101,9 +101,10 @@ bool count(storage::Store& store, const std::string& ns, const JsonValue* select
             if (!owner) {
                 const auto* refs = meta.get("ownerReferences");
                 if (refs) for (const auto& ref : refs->items()) {
+                    const auto kind = ref.get_string("kind");
                     if (ref.get_bool("controller") && ref.get_string("apiVersion") == "apps/v1" &&
-                        ref.get_string("kind") == "StatefulSet") {
-                        prefix = models::kStatefulSets;
+                        (kind == "StatefulSet" || kind == "ReplicaSet")) {
+                        prefix = kind == "StatefulSet" ? models::kStatefulSets : models::kReplicaSets;
                         owner = &ref;
                         break;
                     }
@@ -233,7 +234,7 @@ EvictionCheck check_eviction(storage::Store& store, const std::string& ns, const
     const auto name = matched.get("metadata")->get_string("name");
     const auto why = counts.scale_known ?
         str_cat({std::to_string(counts.healthy), " healthy, ", std::to_string(counts.desired), " required"}) :
-        "cannot determine Deployment scale, use integer minAvailable for unmanaged Pods";
+        "cannot determine controller scale, use integer minAvailable for unmanaged Pods";
     return {EvictionCheck::Exhausted, str_cat({"Cannot evict pod as it would violate the pod's disruption budget \"", name, "\" (", why, ")"})};
 }
 
@@ -264,7 +265,7 @@ EvictionCheck check_node_disruption(storage::Store& store, const std::string& no
             return {EvictionCheck::InProgress, "PodDisruptionBudget " + name + " has a Pod moving from " + node};
         if (!counts.healthy_on_node && (!counts.unhealthy_on_node || budget.always_allow_unhealthy)) continue;
         if (!counts.scale_known)
-            return {EvictionCheck::Exhausted, "Cannot determine Deployment scale for PodDisruptionBudget " + name};
+            return {EvictionCheck::Exhausted, "Cannot determine controller scale for PodDisruptionBudget " + name};
         if (counts.healthy_on_node > counts.allowed || counts.healthy - counts.healthy_on_node < counts.desired)
             return {EvictionCheck::Exhausted, str_cat({"PodDisruptionBudget ", name, " would have ",
                     std::to_string(counts.healthy - counts.healthy_on_node), " healthy Pods, ", std::to_string(counts.desired),

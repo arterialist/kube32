@@ -2,7 +2,9 @@
 #include "controller/deployment_history.hpp"
 #include "controller/finalization.hpp"
 #include "models/kube_models.hpp"
+#include "models/json_view.hpp"
 #include "models/deployment.hpp"
+#include "models/label_selector.hpp"
 #include "models/tolerations.hpp"
 #include "controller/limit_range.hpp"
 #include "osal/system.hpp"
@@ -18,27 +20,47 @@ using models::jstr;
 using models::jnum;
 using models::jbool;
 
-// One pod a Deployment owns, as a pass needs it, parsed once per pass
-struct DeploymentController::PodView {
-    std::string key;
-    std::string ns;
-    std::string owner_uid;
-    std::string hash;          // pod-template-hash label
-    bool terminating{false};
-    bool ready{false};
-    bool available{false};
-    bool terminal{false};
-    uint64_t version{0};
-    uint64_t ready_id{0};
-};
+void DeploymentController::PodView::read(const std::string& path, uint64_t revision,
+                                         const models::JsonValue& pod, const models::JsonValue& meta) {
+    key = path;
+    ns = meta.get_string("namespace", "default");
+    version = revision ? revision : std::strtoull(meta.get_string("resourceVersion").c_str(), nullptr, 10);
+    terminating = models::deleting(&meta);
+    const auto* st = pod.get("status");
+    const auto phase = st ? st->get_string("phase") : "";
+    terminal = phase == "Failed" || phase == "Succeeded";
+    if (const auto* cond = models::pod_ready_condition(pod)) {
+        ready = true;
+        ready_id = PodAvailability::identity(key, meta, *cond, version);
+    }
+    if (const auto* spec = pod.get("spec")) {
+        const auto node = spec->get_string("nodeName");
+        if (!node.empty() && node != "<none>") board = ReconcileTrigger::hash({node});
+    }
+    models::deletion_cost(&meta, cost);
+    if (auto* created = meta.get("creationTimestamp")) models::parse_rfc3339(created->string(), created_ms);
+}
+
+bool DeploymentController::PodView::remove_before(const PodView& other, size_t here, size_t there) const {
+    if (terminal != other.terminal) return terminal;
+    if ((board == 0) != (other.board == 0)) return !board;
+    if (available != other.available) return !available;
+    if (ready != other.ready) return !ready;
+    if (cost != other.cost) return cost < other.cost;
+    if (here != there) return here > there;
+    if (created_ms != other.created_ms) return created_ms > other.created_ms;
+    return key > other.key;
+}
 
 DeploymentController::DeploymentController(storage::Store& store, scheduler::Scheduler* scheduler, DeploymentControllerConfig cfg)
     : store_(store), scheduler_(scheduler), cfg_(cfg), events_(store, 64),
       trigger_(store, ReconcileTriggerConfig{cfg.reconcile_interval_ms, cfg.resync_interval_ms}) {
     trigger_.watch("/registry/deployments/");
-    // Pods with a Deployment owner reference, or that had one (a deleted pod
-    // arrives as it was)
-    trigger_.watch("/registry/pods/", [](const storage::WatchEvent& ev) { return ev.json.find("\"Deployment\"") != std::string::npos; });
+    trigger_.watch(models::kReplicaSets);
+    trigger_.watch("/registry/pods/", [this](const storage::WatchEvent& ev) {
+        return standalone_sets_.load() || ev.json.find("\"Deployment\"") != std::string::npos ||
+               ev.json.find("\"ReplicaSet\"") != std::string::npos;
+    });
 }
 
 DeploymentController::~DeploymentController() {
@@ -98,6 +120,17 @@ std::string DeploymentController::template_hash(const std::string& template_json
     return out;
 }
 
+models::JsonValue DeploymentController::set_reference(const std::string& name, const std::string& uid) {
+    models::JsonValue ref(models::JsonType::Object);
+    ref.set("apiVersion", jstr("apps/v1"));
+    ref.set("kind", jstr("ReplicaSet"));
+    ref.set("name", jstr(name));
+    ref.set("uid", jstr(uid));
+    ref.set("controller", jbool(true));
+    ref.set("blockOwnerDeletion", jbool(true));
+    return ref;
+}
+
 storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, const std::string& ns, const std::string& name,
                                                   const std::string& uid, const std::string& hash, const std::string& set_uid,
                                                   std::string& pod_name) {
@@ -108,37 +141,33 @@ storage::Status DeploymentController::create_pod(const models::JsonValue& tmpl, 
     const models::JsonValue* tmeta = tmpl.get("metadata");
     if (tmeta && tmeta->is_object()) pmeta = *tmeta;
     std::string suffix = models::generate_uid().substr(0, 5);
-    pod_name = name + "-" + hash + "-" + suffix;
+    const auto set_name = hash.empty() ? name : name + "-" + hash;
+    const auto prefix = set_name.substr(0, 247) + "-";
+    pod_name = prefix + suffix;
     pmeta.set("name", jstr(pod_name));
     pmeta.set("namespace", jstr(ns));
-    pmeta.set("generateName", jstr(name + "-" + hash + "-"));
+    pmeta.set("generateName", jstr(prefix));
     pmeta.set("uid", jstr(models::generate_uid()));
     std::string now = models::now_rfc3339();
     if (!now.empty()) pmeta.set("creationTimestamp", jstr(now));
-    models::JsonValue* labels = pmeta.get_mut("labels");
-    if (!labels || !labels->is_object()) {
-        models::JsonValue l(models::JsonType::Object);
-        pmeta.set("labels", std::move(l));
-        labels = pmeta.get_mut("labels");
-    }
-    labels->set("pod-template-hash", jstr(hash));
     models::JsonValue refs(models::JsonType::Array);
-    models::JsonValue ref(models::JsonType::Object);
-    ref.set("apiVersion", jstr("apps/v1"));
-    ref.set("kind", jstr("ReplicaSet"));
-    ref.set("name", jstr(name + "-" + hash));
-    ref.set("uid", jstr(set_uid));
-    ref.set("controller", jbool(true));
-    ref.set("blockOwnerDeletion", jbool(true));
-    refs.mutable_items().push_back(ref);
-    // Keep a non-controlling Deployment link for direct UID lookup on
-    // constrained boards and for workers running earlier firmware.
-    ref.remove("controller");
-    ref.remove("blockOwnerDeletion");
-    ref.set("kind", jstr("Deployment"));
-    ref.set("name", jstr(name));
-    ref.set("uid", jstr(uid));
-    refs.mutable_items().push_back(std::move(ref));
+    refs.mutable_items().push_back(set_reference(set_name, set_uid));
+    if (!hash.empty()) {
+        auto* labels = pmeta.get_mut("labels");
+        if (!labels || !labels->is_object()) {
+            pmeta.set("labels", models::JsonValue(models::JsonType::Object));
+            labels = pmeta.get_mut("labels");
+        }
+        labels->set("pod-template-hash", jstr(hash));
+        // Keep the non-controlling Deployment link for direct UID lookup
+        // on constrained boards and for workers running earlier firmware.
+        models::JsonValue ref(models::JsonType::Object);
+        ref.set("apiVersion", jstr("apps/v1"));
+        ref.set("kind", jstr("Deployment"));
+        ref.set("name", jstr(name));
+        ref.set("uid", jstr(uid));
+        refs.mutable_items().push_back(std::move(ref));
+    }
     pmeta.set("ownerReferences", std::move(refs));
     pod.set("metadata", std::move(pmeta));
     const models::JsonValue* tspec = tmpl.get("spec");
@@ -180,35 +209,83 @@ void DeploymentController::reconcile() {
 
 void DeploymentController::reconcile_at(uint64_t now_ms) {
     passes_.fetch_add(1);
-    std::vector<PodView> pods;
     bool complete = true;
-    auto read = store_.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
-        if (json.find("\"Deployment\"") == std::string::npos) return true;
+    // Keep selectors, never Pod templates, across the Pod scan. Otherwise
+    // one small set makes us retain every unrelated bare Pod on the board.
+    struct SetFilter {
+        std::string key, ns;
+        models::JsonValue selector;
+        uint64_t version;
+    };
+    std::vector<SetFilter> filters;
+    const auto boundary = store_.current_version();
+    auto sets = store_.visit_versioned(models::kReplicaSets, [&](const std::string& key, const std::string& raw, uint64_t version) {
+        auto refs = models::member_view(models::member_view(raw, "metadata"), "ownerReferences");
+        std::string error;
+        if (!refs.empty()) {
+            models::JsonValue owners;
+            if (!models::parse_json(refs, owners, error)) return complete = false;
+            for (const auto& ref : owners.items()) if (ref.get_bool("controller")) return true;
+        }
+        const auto begin = sizeof(models::kReplicaSets) - 1;
+        const auto end = key.find('/', begin);
+        if (end == std::string::npos) return complete = false;
+        SetFilter f{key, key.substr(begin, end - begin), {}, version};
+        auto selector = models::member_view(models::member_view(raw, "spec"), "selector");
+        if (!selector.empty() && !models::parse_json(selector, f.selector, error)) return complete = false;
+        filters.push_back(std::move(f));
+        return true;
+    });
+    if (!sets.ok() || !complete) return;
+    standalone_sets_.store(!filters.empty());
+    std::vector<PodView> pods;
+    std::vector<SetPod> candidates;
+    constexpr char prefix[] = "/registry/pods/";
+    auto read = store_.visit_versioned(prefix, [&](const std::string& key, const std::string& json, uint64_t version) {
+        auto ns = std::string_view(key).substr(sizeof(prefix) - 1);
+        ns = ns.substr(0, ns.find('/'));
+        if (json.find("\"Deployment\"") == std::string::npos && json.find("\"ReplicaSet\"") == std::string::npos &&
+            std::none_of(filters.begin(), filters.end(), [&](const auto& f) { return f.ns == ns; })) return true;
         models::JsonValue p;
         std::string err;
         if (!models::parse_json(json, p, err) || !p.is_object()) { complete = false; return false; }
-        const auto* pm = p.get("metadata");
-        const auto* owner = pm ? models::deployment_owner(*pm) : nullptr;
-        if (!owner) return true;
-        PodView v;
-        v.owner_uid = owner->get_string("uid");
-        if (v.owner_uid.empty()) return true;
-        const auto* labels = pm->get("labels");
-        v.key = key;
-        v.ns = pm->get_string("namespace", "default");
-        v.version = version ? version : std::strtoull(pm->get_string("resourceVersion", "").c_str(), nullptr, 10);
-        v.terminating = models::deleting(pm);
-        // A cleanup record has no live task to reserve surge capacity for.
-        if (v.terminating && models::pod_stopped(p)) return true;
-        const auto* st = p.get("status");
-        const std::string phase = st ? st->get_string("phase", "") : "";
-        v.terminal = phase == "Failed" || phase == "Succeeded";
-        if (const auto* cond = models::pod_ready_condition(p)) {
-            v.ready = true;
-            v.ready_id = PodAvailability::identity(key, *pm, *cond, v.version);
+        auto* pm = p.get_mut("metadata");
+        if (!pm) return true;
+        if (const auto* owner = models::deployment_owner(*pm)) {
+            // A cleanup record has no live task to reserve surge capacity for.
+            if (models::deleting(pm) && models::pod_stopped(p)) return true;
+            PodView v;
+            v.owner_uid = owner->get_string("uid");
+            if (v.owner_uid.empty()) return true;
+            v.read(key, version, p, *pm);
+            if (const auto* labels = pm->get("labels")) v.hash = labels->get_string("pod-template-hash");
+            pods.push_back(std::move(v));
+            return true;
         }
-        v.hash = labels ? labels->get_string("pod-template-hash", "") : "";
-        pods.push_back(std::move(v));
+        std::string uid;
+        if (const auto* refs = pm->get("ownerReferences")) {
+            if (!refs->is_array()) return true;
+            for (const auto& ref : refs->items()) {
+                if (ref.get_string("kind") == "Deployment") return true;
+                if (!ref.get_bool("controller")) continue;
+                if (ref.get_string("apiVersion") != "apps/v1" || ref.get_string("kind") != "ReplicaSet" ||
+                    !uid.empty() || ref.get_string("uid").empty()) return true;
+                uid = ref.get_string("uid");
+            }
+        }
+        if (uid.empty()) {
+            if (pm->get_string("uid").empty() || models::deleting(pm)) return true;
+            if (std::none_of(filters.begin(), filters.end(), [&](const auto& f) {
+                return f.ns == ns && models::matches_labels(&f.selector, pm->get("labels"));
+            })) return true;
+        }
+        SetPod v;
+        v.read(key, version, p, *pm);
+        if (uid.empty() && v.terminal) return true;
+        if (v.terminating && models::pod_stopped(p)) v.terminal = true;
+        v.owner_uid = std::move(uid);
+        if (auto* labels = pm->get_mut("labels")) v.labels = std::move(*labels);
+        candidates.push_back(std::move(v));
         return true;
     });
     if (!read.ok() || !complete) return;
@@ -239,17 +316,60 @@ void DeploymentController::reconcile_at(uint64_t now_ms) {
     // Never infer a deleted owner from a partial scan.
     if (!complete) return;
     DeploymentHistory::collect_orphans(store_, live);
-    for (const auto& p : pods) {
-        if (!p.terminating && !live.count(p.owner_uid)) {
-            bool terminating = false;
-            delete_pod(p, terminating);
+    for (const auto& filter : filters) {
+        const auto& key = filter.key;
+        osal::Thread::yield();
+        std::string raw, error;
+        uint64_t version = 0;
+        models::JsonValue set;
+        if (!store_.get_extended(key, raw, &version).ok() || !models::parse_json(raw, set, error) ||
+            !set.get("metadata") || models::managed_replica_set(set)) return;
+        std::string().swap(raw);
+        const auto* meta = set.get("metadata");
+        const auto uid = meta->get_string("uid");
+        if (uid.empty()) return;
+        live.insert(uid);
+        // A concurrent replacement or deletion needs its own fresh Pod
+        // snapshot, especially before releasing a deletion finalizer.
+        if (version != filter.version) {
+            trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);
+            continue;
         }
+        if (models::deleting(meta)) finalize_set(key, version, set, candidates, now_ms);
+        else reconcile_set(key, version, set, candidates, now_ms);
     }
+    auto collect = [&](const PodView& p) {
+        if (p.terminating || p.owner_uid.empty() || live.count(p.owner_uid)) return;
+        // Its owner may have been posted between the two scans.
+        if (p.version > boundary) {
+            trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);
+            return;
+        }
+        bool terminating = false;
+        if (!delete_pod(p, terminating).ok()) trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);
+    };
+    for (const auto& p : candidates) collect(p);
+    for (const auto& p : pods) collect(p);
     for (auto it = progress_.begin(); it != progress_.end();) {
         if (!live.count(it->first)) it = progress_.erase(it);
         else ++it;
     }
     availability_.finish_pass();
+}
+
+int64_t DeploymentController::retry_finished(Progress& progress, int64_t finished, int64_t missing, uint64_t now_ms) {
+    if (!finished || missing <= 0) {
+        progress.retry_ms = 0;
+        return 0;
+    }
+    if (!progress.retry_ms) progress.retry_ms = now_ms + progress.delay_ms;
+    if (now_ms < progress.retry_ms) {
+        trigger_.wake_at(progress.retry_ms);
+        return std::min(finished, missing);
+    }
+    progress.retry_ms = 0;
+    progress.delay_ms = std::min<uint32_t>(60000, progress.delay_ms * 2);
+    return 0;
 }
 
 void DeploymentController::reconcile_one(const std::string& key, uint64_t version, models::JsonValue& dep,
@@ -322,27 +442,14 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
         // A bad image can fail before the next pass. Keep those pods for
         // diagnosis and reserve their places during an exponential backoff.
         // Changing the template or scaling down must still work immediately.
-        if (finished && updated < desired) {
-            if (!progress.retry_ms) progress.retry_ms = now_ms + progress.delay_ms;
-            if (now_ms < progress.retry_ms) {
-                deferred = std::min(finished, desired - updated);
-                trigger_.wake_at(progress.retry_ms);
-            } else {
-                progress.retry_ms = 0;
-                progress.delay_ms = std::min<uint32_t>(60000, progress.delay_ms * 2);
-            }
-        } else {
-            progress.retry_ms = 0;
-        }
+        deferred = retry_finished(progress, finished, desired - updated, now_ms);
         // Remove finished pods first. Within each revision, prefer pods that
         // do not count toward availability. Never discard a pending surge
         // pod just because the old revision is still serving.
         std::sort(owned.begin(), owned.end(), [&](const PodView* a, const PodView* b) {
             if (a->terminal != b->terminal) return a->terminal;
             if ((a->hash == hash) != (b->hash == hash)) return a->hash != hash;
-            if (a->available != b->available) return !a->available;
-            if (a->ready != b->ready) return !a->ready;
-            return a->key > b->key;
+            return a->remove_before(*b);
         });
         int64_t keep = deferred;
         for (const auto* p : owned) {

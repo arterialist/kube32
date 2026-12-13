@@ -159,6 +159,38 @@ void admission() {
     assert(storage::durable_fingerprint(key, c.get().to_string()) != original);
 }
 
+void replica_sets() {
+    Cluster c;
+    const std::string path = "/registry/replicasets/default/stream";
+    const std::string scale = "/apis/apps/v1/namespaces/default/replicasets/stream/scale";
+    auto set = parse(R"({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"stream",
+       "namespace":"default","generation":1,"uid":"rs"},"spec":{"replicas":1}})");
+    assert(c.store->put(path, set.to_string(), true).ok());
+    assert(c.create(R"({"scaleTargetRef":{"kind":"ReplicaSet"}})") == 201);
+    c.pod(1);
+    // Standalone Pods have just one controller, with no Deployment link.
+    std::string raw;
+    const std::string key = "/registry/pods/default/p1";
+    assert(c.store->get(key, raw).ok());
+    auto pod = parse(raw);
+    auto& refs = pod.get_mut("metadata")->get_mut("ownerReferences")->mutable_items();
+    refs.erase(refs.begin());
+    assert(c.store->put(key, pod.to_string(), true).ok());
+    c.sample(1, 160);
+    c.at();
+    assert(c.get(scale).get("spec")->get_int("replicas") == 2);
+
+    // The same path can subsequently point at a protected rollout revision.
+    set.get_mut("metadata")->set("uid", models::jstr("new"));
+    set.get_mut("metadata")->set("ownerReferences", parse(R"([{"controller":true,"apiVersion":"apps/v1",
+          "kind":"Deployment","name":"stream","uid":"parent"}])"));
+    assert(c.store->put(path, set.to_string(), true).ok());
+    c.edit(R"({"minReplicas":3})");
+    c.at(15000);
+    assert(c.condition("AbleToScale").get_string("reason") == "FailedGetScale");
+    assert(c.get(scale).get("spec")->get_int("replicas") == 1);
+}
+
 void identity_and_missing_readings() {
     Cluster c;
     c.deploy(2);
@@ -335,6 +367,7 @@ void ownership_and_range() {
 
 int main() {
     admission();
+    replica_sets();
     identity_and_missing_readings();
     weights_and_tolerance();
     two_resources();

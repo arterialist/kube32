@@ -84,6 +84,8 @@ func TestAggregatedDiscovery(t *testing.T) {
 		{"v1/pods/eviction", "policy", "v1", "Eviction", true},
 		{"v1/serviceaccounts/token", "authentication.k8s.io", "v1", "TokenRequest", true},
 		{"apps/v1/deployments/scale", "autoscaling", "v1", "Scale", true},
+		{"apps/v1/replicasets", "apps", "v1", "ReplicaSet", true},
+		{"apps/v1/replicasets/scale", "autoscaling", "v1", "Scale", true},
 		{"apps/v1/statefulsets", "apps", "v1", "StatefulSet", true},
 		{"apps/v1/statefulsets/scale", "autoscaling", "v1", "Scale", true},
 		{"apps/v1/controllerrevisions", "apps", "v1", "ControllerRevision", true},
@@ -279,6 +281,81 @@ func TestDaemonSetRevisionWatch(t *testing.T) {
 		if err := json.Unmarshal(record.Data.Raw, &patch); err != nil || patch.Spec.Template["$patch"] != "replace" {
 			t.Fatalf("expected a template replacement patch, got %s", record.Data.Raw)
 		}
+	}
+}
+
+func TestReplicaSetOverProtobuf(t *testing.T) {
+	client := typedClient(t)
+	sets, pods := client.AppsV1().ReplicaSets("default"), client.CoreV1().Pods("default")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const name = "typed-replicaset"
+	zero := int32(0)
+	labels := map[string]string{"app": name}
+	spec := appsv1.ReplicaSetSpec{
+		Replicas: &zero, MinReadySeconds: 5, Selector: &metav1.LabelSelector{MatchLabels: labels},
+		Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"kubernetes.io/hostname": "unattached-board"},
+			Containers:   []v1.Container{{Name: "sample", Image: "embedded/echo"}},
+		}},
+	}
+	set, err := sets.Create(ctx, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sets.Delete(context.Background(), name, metav1.DeleteOptions{})
+	if !equality.Semantic.DeepEqual(spec, set.Spec) {
+		t.Fatal("ReplicaSet fields changed on the wire", diff.Diff(spec, set.Spec))
+	}
+	for {
+		scale, err := sets.GetScale(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scale.UID != set.UID || scale.Spec.Replicas != 0 || scale.Status.Selector != "app="+name {
+			t.Fatalf("unexpected Scale: %+v", scale)
+		}
+		scale.Spec.Replicas = 1
+		if _, err = sets.UpdateScale(ctx, name, scale, metav1.UpdateOptions{}); apierrors.IsConflict(err) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	var child *v1.Pod
+	for {
+		state, err := sets.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.Status.Replicas == 1 && state.Status.ObservedGeneration == state.Generation {
+			found, err := pods.List(ctx, metav1.ListOptions{LabelSelector: "app=" + name})
+			if err != nil || len(found.Items) != 1 || !metav1.IsControlledBy(&found.Items[0], set) {
+				t.Fatalf("expected one controlled Pod, got %+v (%v)", found, err)
+			}
+			child = &found.Items[0]
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	defer pods.Delete(context.Background(), child.Name, metav1.DeleteOptions{})
+	orphan := metav1.DeletePropagationOrphan
+	if err := sets.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &orphan,
+		Preconditions: &metav1.Preconditions{UID: &set.UID}}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := sets.Get(ctx, name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if kept, err := pods.Get(ctx, child.Name, metav1.GetOptions{}); err != nil ||
+		kept.UID != child.UID || len(kept.OwnerReferences) != 0 || kept.DeletionTimestamp != nil {
+		t.Fatalf("expected the original Pod without an owner, got %+v (%v)", kept, err)
 	}
 }
 

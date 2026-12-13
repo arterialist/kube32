@@ -5,6 +5,8 @@
 namespace kube32::models {
 
 inline constexpr char kReplicaSets[] = "/registry/replicasets/";
+inline constexpr char kOrphanReplicas[] = "kube32.io/orphan-replicas";
+inline constexpr char kDeleteReplicas[] = "kube32.io/delete-replicas";
 inline constexpr char kDeploymentRevision[] = "deployment.kubernetes.io/revision";
 
 // Admission and reconciliation share the same defaults and rounding rules.
@@ -26,5 +28,13 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out);
 // A Deployment controlled its Pods directly before ReplicaSets. New Pods
 // carry a secondary Deployment link next to the ReplicaSet controller.
 const JsonValue* deployment_owner(const JsonValue& pod_metadata);
+
+// Deployment revisions and standalone ReplicaSets share an API collection.
+// A revision is written only by the Deployment controller.
+bool managed_replica_set(const JsonValue& doc);
+void default_replica_set(JsonValue& doc);
+std::string validate_replica_set(const JsonValue& doc, const JsonValue* old = nullptr);
+std::string prepare_replica_set_deletion(JsonValue& metadata, const JsonValue& options);
+bool deletion_cost(const JsonValue* meta, int32_t& cost);
 
 } // namespace kube32::models

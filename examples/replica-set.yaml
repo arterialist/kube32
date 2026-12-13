@@ -1,0 +1,34 @@
+# Any unowned Pod with this app label in the same namespace can be adopted.
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: echo-relays
+spec:
+  replicas: 2
+  minReadySeconds: 1
+  selector:
+    matchLabels:
+      app: echo-relays
+  template:
+    metadata:
+      labels:
+        app: echo-relays
+        track: stable
+    spec:
+      terminationGracePeriodSeconds: 1
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: echo-relays
+      containers:
+        - name: echo
+          image: embedded/echo
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Ki
+            limits:
+              memory: 32Ki

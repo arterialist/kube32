@@ -1,4 +1,5 @@
 #include "models/availability.hpp"
+#include "models/deployment.hpp"
 #include "models/label_selector.hpp"
 #include "models/statefulset.hpp"
 
@@ -10,6 +11,7 @@ bool valid_replica_count(const JsonValue& v) {
 
 std::string set_workload_scale(JsonValue& doc, int32_t replicas, bool stateful) {
     if (replicas < 0 || !doc.get("metadata")) return "invalid scale target";
+    if (doc.get_string("kind") == "ReplicaSet" && managed_replica_set(doc)) return "Scale the owning Deployment";
     auto* spec = doc.get_mut("spec");
     if (!spec || !spec->is_object()) {
         JsonValue empty(JsonType::Object);

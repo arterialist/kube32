@@ -293,6 +293,10 @@ storage::Status save_or_finalize(storage::Store& store, const std::string& key,
     return store.put_extended(key, json, true, true, version, written);
 }
 
+HttpResponse protected_revision() {
+    return RouteHandler::make_status(405, "MethodNotAllowed", "Change the owning Deployment to modify this ReplicaSet");
+}
+
 HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const std::string& key,
                            const std::string& plural, const std::string& name) {
     models::JsonValue opts;
@@ -304,6 +308,7 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
         models::JsonValue doc;
         HttpResponse failure;
         if (!write.read(store, key, plural, name, doc, failure)) return failure;
+        if (key.rfind(models::kReplicaSets, 0) == 0 && models::managed_replica_set(doc)) return protected_revision();
         if (!identity_matches(opts.get("preconditions"), write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), plural, name);
         if (plural == "namespaces") {
@@ -321,6 +326,10 @@ HttpResponse delete_object(storage::Store& store, const HttpRequest& req, const 
             return resp;
         }
         auto* meta = doc.get_mut("metadata");
+        if (key.rfind(models::kReplicaSets, 0) == 0) {
+            if (auto why = models::prepare_replica_set_deletion(*meta, opts); !why.empty())
+                return RouteHandler::make_status(422, "Invalid", why);
+        }
         const bool claim = plural == "persistentvolumeclaims";
         const bool in_use = claim && controller::claim_in_use(store, doc);
         if (in_use || models::has_finalizers(meta, claim ? models::kClaimProtection : "")) {
@@ -352,6 +361,8 @@ bool carries_pod_template(RouteCategory c) {
         case RouteCategory::PodItem:
         case RouteCategory::DeploymentsNsCollection:
         case RouteCategory::DeploymentItem:
+        case RouteCategory::ReplicaSetsNsCollection:
+        case RouteCategory::ReplicaSetItem:
         case RouteCategory::DaemonSetsNsCollection:
         case RouteCategory::DaemonSetItem:
         case RouteCategory::StatefulSetsNsCollection:
@@ -923,7 +934,9 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
                 if (!valid_resource_segment(item.substr(0, slash))) return match;
                 if (slash == std::string_view::npos) match.category = RouteCategory::ReplicaSetItem;
                 else if (item.substr(slash) == "/status") match.category = RouteCategory::ReplicaSetStatus;
+                else if (item.substr(slash) == "/scale") match.category = RouteCategory::ReplicaSetScale;
                 else return match;
+                if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
                 match.resource_name = item.substr(0, slash);
                 return match;
             } else if (rest == "controllerrevisions" || rest.rfind("controllerrevisions/", 0) == 0) {
@@ -1670,14 +1683,11 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::JobItem: {
             ResourceInfo info;
             resource_info(match.category, info);
-            if (info.root == std::string_view(models::kReplicaSets) &&
-                req.method != HttpMethod::Get && req.method != HttpMethod::Head)
-                return make_status(405, "MethodNotAllowed", "ReplicaSets are managed by their Deployment");
             if (info.root == std::string_view(models::kControllerRevisions) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "ControllerRevisions are managed by their controller");
             if ((match.category == RouteCategory::JobStatus || match.category == RouteCategory::DaemonSetStatus ||
-                 match.category == RouteCategory::StatefulSetStatus ||
+                 match.category == RouteCategory::StatefulSetStatus || match.category == RouteCategory::ReplicaSetStatus ||
                  match.category == RouteCategory::CronJobStatus) &&
                 req.method != HttpMethod::Get && req.method != HttpMethod::Head)
                 return make_status(405, "MethodNotAllowed", "The workload controller owns status");
@@ -1704,6 +1714,7 @@ HttpResponse RouteHandler::dispatch(const HttpRequest& req, const RouteMatch& ma
         case RouteCategory::DeploymentStatus:
             return handle_deployments(req, match, arena, client_sock);
         case RouteCategory::DeploymentScale:
+        case RouteCategory::ReplicaSetScale:
         case RouteCategory::StatefulSetScale:
             return handle_scale(req, match);
 
@@ -1763,6 +1774,10 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
                                   const std::shared_ptr<const models::ProbePlan>* previous = nullptr,
                                   const models::PodVolume* old_volume = nullptr, std::string_view claim_template = {}) {
     const auto* spec = object.get("spec");
+    const auto* pod = is_template ? (spec ? spec->get("template") : nullptr) : &object;
+    int32_t cost = 0;
+    if (pod && !models::deletion_cost(pod->get("metadata"), cost))
+        return "controller.kubernetes.io/pod-deletion-cost must be a signed 32-bit decimal string";
     if (spec && is_template) {
         const auto* tmpl = spec->get("template");
         if (tmpl && models::deleting(tmpl->get("metadata")))
@@ -1788,7 +1803,6 @@ static std::string pod_spec_error(const models::JsonValue& object, bool is_templ
     if (why.empty()) why = models::parse_volume(*spec, volume, claim_template);
     if (why.empty() && !old_volume && volume.managed() && !spec->get_string("nodeName").empty())
         why = "nodeName bypasses local volume binding. Use nodeSelector instead";
-    const auto* pod = is_template ? object.get("spec")->get("template") : &object;
     if (why.empty() && !models::required_image(*pod).valid)
         why = "containers[0].image must use embedded/<name>[:tag] with an optional @sha256: followed by 64 lowercase hex digits";
     if (why.empty() && !old_volume && models::volume_binding(*pod) != models::VolumeBinding{})
@@ -2584,6 +2598,8 @@ HttpResponse RouteHandler::handle_scale(const HttpRequest& req, const RouteMatch
         if (req.method == HttpMethod::Put || req.method == HttpMethod::Patch) {
             // kubectl scale: the desired count lands in spec.replicas; the
             // workload controller does the rest
+            if (match.category == RouteCategory::ReplicaSetScale && models::managed_replica_set(doc))
+                return protected_revision();
             models::JsonValue in;
             std::string perr;
             const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
@@ -2843,6 +2859,7 @@ bool RouteHandler::resource_info(RouteCategory c, ResourceInfo& out) {
         case RouteCategory::StatefulSetStatus: case RouteCategory::StatefulSetScale:
             out = {"StatefulSet", "apps/v1", "StatefulSetList", "statefulsets", models::kStatefulSets, true}; return true;
         case RouteCategory::ReplicaSetsNsCollection: case RouteCategory::ReplicaSetItem: case RouteCategory::ReplicaSetStatus:
+        case RouteCategory::ReplicaSetScale:
             out = {"ReplicaSet", "apps/v1", "ReplicaSetList", "replicasets", models::kReplicaSets, true}; return true;
         case RouteCategory::ControllerRevisionsNsCollection: case RouteCategory::ControllerRevisionItem:
             out = {"ControllerRevision", "apps/v1", "ControllerRevisionList", "controllerrevisions", models::kControllerRevisions, true}; return true;
@@ -3263,6 +3280,7 @@ static std::string workload_error(models::JsonValue& doc, std::string_view kind,
     }
     if (auto why = pod_spec_error(doc, true); !why.empty()) return why;
     if (kind == "Job") return models::prepare_job(doc, old);
+    if (kind == "ReplicaSet") return models::validate_replica_set(doc, old);
     models::DaemonSetPolicy policy;
     return models::daemonset_policy(doc, policy, old);
 }
@@ -3376,7 +3394,10 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
                 return make_status(422, "Invalid", why);
             if (match.category == RouteCategory::LeasesNsCollection && models::has_finalizers(meta))
                 return make_status(422, "Invalid", "ephemeral Leases do not support finalizers");
+            if (match.category == RouteCategory::ReplicaSetsNsCollection && models::managed_replica_set(doc))
+                return protected_revision();
             if (match.category == RouteCategory::NamespacesCollection || match.category == RouteCategory::ClaimsCollection ||
+                match.category == RouteCategory::ReplicaSetsNsCollection ||
                 match.category == RouteCategory::PodDisruptionBudgetsCollection ||
                 match.category == RouteCategory::AutoscalersCollection ||
                 match.category == RouteCategory::FirmwareRolloutsCollection ||
@@ -3428,7 +3449,9 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (match.category == RouteCategory::ServicesNsCollection) default_service(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection) models::default_daemonset(doc);
             if (match.category == RouteCategory::StatefulSetsNsCollection) models::default_statefulset(doc);
+            if (match.category == RouteCategory::ReplicaSetsNsCollection) models::default_replica_set(doc);
             if (match.category == RouteCategory::DaemonSetsNsCollection || match.category == RouteCategory::JobsNsCollection ||
+                match.category == RouteCategory::ReplicaSetsNsCollection ||
                 match.category == RouteCategory::CronJobsNsCollection || match.category == RouteCategory::StatefulSetsNsCollection) {
                 if (auto why = workload_error(doc, info.kind); !why.empty())
                     return make_status(422, "Invalid", why);
@@ -3520,6 +3543,8 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         // after boot. Never turn an update of an observed Lease into a create.
         if (!exists && !(lease && req.method == HttpMethod::Put && failure.status_code == 404 && write.first_attempt()))
             return failure;
+        if (match.category == RouteCategory::ReplicaSetItem && models::managed_replica_set(old_doc))
+            return protected_revision();
         if (req.method == HttpMethod::Patch) {
             target = old_doc;
             if (int code = models::apply_patch(target, in, req.content_type, &err)) return patch_failure(code, err);
@@ -3528,6 +3553,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         }
         if (match.category == RouteCategory::DaemonSetItem) models::default_daemonset(target);
         if (match.category == RouteCategory::StatefulSetItem) models::default_statefulset(target);
+        if (match.category == RouteCategory::ReplicaSetItem) models::default_replica_set(target);
         if (match.category == RouteCategory::AutoscalerItem) models::default_autoscaler(target);
         carry_server_fields(old_doc, target, req.method != HttpMethod::Patch);
         auto* meta = target.get_mut("metadata");
@@ -3573,6 +3599,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
         if (match.category == RouteCategory::ClaimItem || match.category == RouteCategory::PodDisruptionBudgetItem ||
             match.category == RouteCategory::AutoscalerItem ||
             match.category == RouteCategory::FirmwareRolloutItem ||
+            match.category == RouteCategory::ReplicaSetItem ||
             match.category == RouteCategory::JobItem || match.category == RouteCategory::DaemonSetItem ||
             match.category == RouteCategory::CronJobItem || match.category == RouteCategory::StatefulSetItem) {
             if (match.category == RouteCategory::FirmwareRolloutItem) {
@@ -3591,6 +3618,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             if (auto why = models::admit_claim(target, &old_doc); !why.empty()) return make_status(422, "Invalid", why);
         }
         if (match.category == RouteCategory::DaemonSetItem || match.category == RouteCategory::JobItem ||
+            match.category == RouteCategory::ReplicaSetItem ||
             match.category == RouteCategory::CronJobItem || match.category == RouteCategory::StatefulSetItem) {
             if (auto why = workload_error(target, info.kind, &old_doc); !why.empty())
                 return make_status(422, "Invalid", why);

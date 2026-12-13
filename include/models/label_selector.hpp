@@ -9,6 +9,7 @@ namespace kube32::models {
 bool validate_label_selector(const JsonValue* selector, const std::string& field, std::string& error);
 bool matches_labels(const JsonValue* selector, const JsonValue* labels);
 bool valid_namespace_name(std::string_view name);
+bool valid_dns_subdomain(std::string_view name);
 
 // A selector key bound to the incoming Pod's value must not also appear
 // explicitly in the selector.

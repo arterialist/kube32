@@ -1,6 +1,9 @@
 #include "models/deployment.hpp"
+#include "models/finalizers.hpp"
+#include "models/label_selector.hpp"
 
 #include <algorithm>
+#include <charconv>
 
 namespace kube32::models {
 
@@ -35,9 +38,29 @@ const JsonValue* deployment_owner(const JsonValue& meta) {
     return replica_set ? deployment : nullptr;
 }
 
-std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
-    out = DeploymentPolicy{};
-    const auto* spec = doc.get("spec");
+bool managed_replica_set(const JsonValue& doc) {
+    const auto* meta = doc.get("metadata");
+    const auto* refs = meta ? meta->get("ownerReferences") : nullptr;
+    if (refs) for (const auto& ref : refs->items())
+        if (ref.get_bool("controller")) return true;
+    return false;
+}
+
+bool deletion_cost(const JsonValue* meta, int32_t& cost) {
+    cost = 0;
+    const auto* annotations = meta ? meta->get("annotations") : nullptr;
+    const auto* value = annotations ? annotations->get("controller.kubernetes.io/pod-deletion-cost") : nullptr;
+    if (!value) return true;
+    if (!value->is_string() || value->string().empty()) return false;
+    const auto& text = value->string();
+    const auto* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, cost);
+    if (parsed.ec == std::errc{} && parsed.ptr == end) return true;
+    cost = 0;
+    return false;
+}
+
+static std::string validate_template(const JsonValue* spec) {
     if (!spec || !spec->is_object()) return "spec: expected an object";
     const auto* tmpl = spec->get("template");
     const auto* pod = tmpl ? tmpl->get("spec") : nullptr;
@@ -53,6 +76,69 @@ std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
         if (m->get("deletionTimestamp") && !m->get("deletionTimestamp")->is_null())
             return "spec.template.metadata.deletionTimestamp: cannot create a terminating pod";
     }
+    return {};
+}
+
+void default_replica_set(JsonValue& doc) {
+    auto* spec = doc.get_mut("spec");
+    if (!spec || !spec->is_object()) return;
+    if (const auto* count = spec->get("replicas"); !count || count->is_null())
+        spec->set("replicas", jnum(1));
+}
+
+// Keep the deletion intent on the owner. Recovery can resume a partially
+// completed orphan or foreground delete without guessing from Pod labels.
+std::string prepare_replica_set_deletion(JsonValue& meta, const JsonValue& options) {
+    auto* policy = options.get("propagationPolicy");
+    auto* legacy = options.get("orphanDependents");
+    if (policy && policy->is_null()) policy = nullptr;
+    if (legacy && legacy->is_null()) legacy = nullptr;
+    if (policy && legacy) return "Choose either propagationPolicy or orphanDependents";
+    if (legacy && !legacy->is_bool()) return "orphanDependents must be a boolean";
+    if (policy && policy->string() != "Foreground" && policy->string() != "Orphan" && policy->string() != "Background")
+        return "propagationPolicy must be Foreground, Background or Orphan";
+    if (deleting(&meta)) return {};
+    const bool orphan = (legacy && legacy->boolean()) || (policy && policy->string() == "Orphan");
+    if (!orphan && (!policy || policy->string() != "Foreground")) return {};
+    auto* finalizers = meta.get_mut("finalizers");
+    if (!finalizers || !finalizers->is_array()) {
+        meta.set("finalizers", JsonValue(JsonType::Array));
+        finalizers = meta.get_mut("finalizers");
+    }
+    finalizers->mutable_items().push_back(jstr(orphan ? kOrphanReplicas : kDeleteReplicas));
+    return {};
+}
+
+std::string validate_replica_set(const JsonValue& doc, const JsonValue* old) {
+    const auto* meta = doc.get("metadata");
+    if (!meta || !valid_dns_subdomain(meta->get_string("name"))) return "metadata.name must be a DNS subdomain";
+    if (managed_replica_set(doc)) return "Standalone ReplicaSets cannot specify a controlling owner";
+    for (auto name : {kOrphanReplicas, kDeleteReplicas}) {
+        if (has_finalizer(meta, name) != has_finalizer(old ? old->get("metadata") : nullptr, name))
+            return "ReplicaSet deletion finalizers are controller managed";
+    }
+    const auto* spec = doc.get("spec");
+    if (auto why = validate_template(spec); !why.empty()) return why;
+    if (!spec->get("selector")) return "spec.selector is required";
+    const auto* tmpl = spec->get("template");
+    if (auto why = workload_selector(*spec, tmpl->get("metadata"), old, {}); !why.empty()) return why;
+    if (const auto* count = spec->get("replicas"); !count || !valid_replica_count(*count))
+        return "spec.replicas must be a non-negative integer";
+    if (const auto* min = spec->get("minReadySeconds"); min && !min->is_null() && !valid_replica_count(*min))
+        return "spec.minReadySeconds must be a non-negative integer";
+    const auto* pod = tmpl->get("spec");
+    if (const auto* policy = pod->get("restartPolicy"); policy && !policy->is_null() &&
+        (!policy->is_string() || (!policy->string().empty() && policy->string() != "Always")))
+        return "ReplicaSet spec.template.spec.restartPolicy must be Always";
+    if (const auto* deadline = pod->get("activeDeadlineSeconds"); deadline && !deadline->is_null())
+        return "spec.template.spec.activeDeadlineSeconds is not supported for ReplicaSets";
+    return {};
+}
+
+std::string deployment_policy(const JsonValue& doc, DeploymentPolicy& out) {
+    out = DeploymentPolicy{};
+    const auto* spec = doc.get("spec");
+    if (auto why = validate_template(spec); !why.empty()) return why;
     if (const auto* v = spec->get("replicas"); v && !v->is_null()) {
         if (!valid_replica_count(*v)) return "spec.replicas: expected a non-negative integer";
         out.replicas = static_cast<int64_t>(v->number());

@@ -377,6 +377,53 @@ def check_cpu_capacity(control, worker, node):
     print("S3 placement and C3 admission enforced single-core CPU capacity", flush=True)
 
 
+def check_replica_set(control, worker, cp, node):
+    # The C3 already serves a client. Adopt it, add a second replica on
+    # the S3, then scale down and orphan the C3 without resetting its Wasm.
+    path = REPLICA_SETS + "/edge"
+    labels = {"app": "edge"}
+
+    def spec(board):
+        return {"nodeSelector": {"kubernetes.io/hostname": board}, "terminationGracePeriodSeconds": 0,
+                "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "32Ki"}}}]}
+
+    kept = request(PODS, "POST", {"metadata": {"name": "kept", "labels": labels,
+                    "annotations": {"controller.kubernetes.io/pod-deletion-cost": "100"}}, "spec": spec(node)}, expected=201)
+    wait_for("the C3 to serve the original Pod", lambda: ready(request(PODS + "/kept")), control, worker)
+    if request("/before", pod="kept").get("requests") != 1:
+        raise RuntimeError("Unexpected starting counter on the C3")
+    manifest = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "edge"}, "spec": {
+        "replicas": 2, "selector": {"matchLabels": labels},
+        "template": {"metadata": {"labels": dict(labels, track="v2")}, "spec": spec(cp)}}}
+    owner = request(REPLICA_SETS, "POST", manifest, expected=201)
+
+    def serving():
+        status = request(path).get("status", {})
+        return status.get("readyReplicas") == 2 and status.get("fullyLabeledReplicas") == 1
+
+    wait_for("one adopted C3 Pod and one new S3 Pod", serving, control, worker)
+    request(path + "/scale", "PATCH", {"spec": {"replicas": 1}})
+    wait_for("ReplicaSet scale-down", lambda: len(request(PODS)["items"]) == 1, control, worker)
+    meta = request(PODS + "/kept")["metadata"]
+    if meta["uid"] != kept["metadata"]["uid"] or meta["ownerReferences"][0]["uid"] != owner["metadata"]["uid"]:
+        raise RuntimeError(f"Lost the adopted C3 Pod during scale-down: {meta}")
+    request(path, "DELETE", {"propagationPolicy": "Orphan"}, expected=202)
+    wait_for("the S3 to finish orphaning the Pod", lambda: not request(REPLICA_SETS)["items"], control, worker)
+    meta = request(PODS + "/kept")["metadata"]
+    if meta.get("ownerReferences") or meta["uid"] != kept["metadata"]["uid"] or request("/after", pod="kept").get("requests") != 2:
+        raise RuntimeError(f"The original Pod did not keep serving after orphan deletion: {meta}")
+    manifest["spec"]["replicas"] = 1
+    owner = request(REPLICA_SETS, "POST", manifest, expected=201)
+    wait_for("the replacement ReplicaSet to adopt the C3 Pod",
+             lambda: any(r["uid"] == owner["metadata"]["uid"] for r in
+                         request(PODS + "/kept")["metadata"].get("ownerReferences", [])), control, worker)
+    request(path, "DELETE", {"propagationPolicy": "Foreground"}, expected=202)
+    wait_for("the S3 to finish foreground deletion", lambda: not request(REPLICA_SETS)["items"], control, worker)
+    if request(PODS)["items"]:
+        raise RuntimeError("The ReplicaSet disappeared before the C3 acknowledged deletion")
+    print("S3 adopted a running C3 Pod, scaled, orphaned and re-adopted it before foreground deletion", flush=True)
+
+
 def check_driver_history(control, worker, node):
     sets = "/apis/apps/v1/namespaces/default/daemonsets"
     records = "/apis/apps/v1/namespaces/default/controllerrevisions"
@@ -509,6 +556,7 @@ def exercise(control, worker, cp, monitor, partitions):
     worker_path = "/api/v1/nodes/" + node
     check_image_placement(control, worker, cp, node)
     check_cpu_capacity(control, worker, node)
+    check_replica_set(control, worker, cp, node)
     # Select the S3's current firmware. The single-slot C3 must stay
     # outside the rollout, even when both chips are Ready together.
     rollouts = "/apis/kube32.io/v1/firmwarerollouts"

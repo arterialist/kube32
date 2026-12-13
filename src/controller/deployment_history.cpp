@@ -137,7 +137,7 @@ storage::Status DeploymentHistory::open(const JsonValue& deployment, bool paused
         JsonValue rs;
         std::string error;
         if (!models::parse_json(raw, rs, error)) return valid = false;
-        if (!models::has_owner(rs, "Deployment", uid)) return true;
+        if (!models::managed_replica_set(rs) || !models::has_owner(rs, "Deployment", uid)) return true;
         auto* info = rs.get("metadata");
         auto* labels = info->get("labels");
         auto* spec = rs.get_mut("spec");

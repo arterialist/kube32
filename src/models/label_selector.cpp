@@ -7,6 +7,16 @@ bool valid_namespace_name(std::string_view name) {
            name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
 }
 
+bool valid_dns_subdomain(std::string_view name) {
+    if (name.size() > 253) return false;
+    for (;;) {
+        const auto dot = name.find('.');
+        if (!valid_namespace_name(name.substr(0, dot))) return false;
+        if (dot == name.npos) return true;
+        name.remove_prefix(dot + 1);
+    }
+}
+
 bool validate_label_selector(const JsonValue* sel, const std::string& field, std::string& why) {
     auto fail = [](std::string& error, std::initializer_list<std::string_view> parts) {
         error.clear();
@@ -72,7 +82,7 @@ std::string workload_selector(const JsonValue& spec, const JsonValue* meta, cons
         const auto* expressions = selector->get("matchExpressions");
         if ((!labels || labels->members().empty()) && (!expressions || expressions->items().empty()))
             return "spec.selector may not be empty";
-        if (selector_has_key(*selector, revision_label))
+        if (!revision_label.empty() && selector_has_key(*selector, revision_label))
             return "spec.selector cannot select the controller's revision label";
         if (!matches_labels(selector, meta ? meta->get("labels") : nullptr))
             return "spec.selector must match spec.template.metadata.labels";

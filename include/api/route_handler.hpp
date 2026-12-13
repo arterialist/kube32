@@ -47,6 +47,7 @@ enum class RouteCategory {
     ReplicaSetsNsCollection,
     ReplicaSetItem,
     ReplicaSetStatus,
+    ReplicaSetScale,
     ControllerRevisionsNsCollection,
     ControllerRevisionItem,
     ServiceAccountsCollection,

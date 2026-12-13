@@ -1122,6 +1122,39 @@ static void quota_memory() {
     assert(usage.peak_total <= 24 * 1024 && usage.largest <= 4096);
 }
 
+// The only adoption candidate shares a namespace with unrelated bare Pods.
+// Holding a DOM or even copies of the labels of every Pod exceeds this budget.
+static void replica_set_memory() {
+    storage::StoreOptions opts;
+    opts.enable_flash_persistence = false;
+    auto store = storage::create_radix_store(opts);
+    controller::DeploymentController dc(*store);
+    const std::string key = "/registry/replicasets/default/edge";
+    assert(store->put(key, R"({"metadata":{"name":"edge","namespace":"default","uid":"rs"},"spec":{"replicas":1,
+        "selector":{"matchLabels":{"app":"edge"}},"template":{"metadata":{"labels":{"app":"edge"}},
+        "spec":{"containers":[{"name":"echo","image":"embedded/echo"}]}}}})", false).ok());
+    const std::string detail(1024, 'a');
+    const std::string labels(63, 'L');
+    for (int i = 0; i < 64; ++i) {
+        const auto id = "p-" + std::to_string(i);
+        const auto app = i == 0 ? "edge" : "other";
+        const auto pod = R"({"metadata":{"name":")" + id + R"(","uid":")" + id +
+            R"(","labels":{"app":")" + app + R"(","site":")" + labels + R"(","room":")" + labels +
+            R"(","floor":")" + labels + R"(","board":")" + labels + R"("},"annotations":{"detail":")" + detail +
+            R"("}},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})";
+        assert(store->put("/registry/pods/default/" + id, pod, false).ok());
+    }
+    const auto mark = board::mark();
+    dc.reconcile();
+    const auto usage = board::since(mark);
+    std::printf("Standalone ReplicaSet (64 Pods): %zu bytes peak, %zu largest\n", usage.peak_total, usage.largest);
+    assert(usage.peak_total <= 24 * 1024 && usage.largest <= 4096);
+    std::string raw, why;
+    models::JsonValue set;
+    assert(store->get(key, raw).ok() && models::parse_json(raw, set, why));
+    assert(set.get("status")->get_int("readyReplicas") == 1);
+}
+
 // Budget accounting must also stream the Pod set. One 1 KiB annotation
 // per replica makes retaining all the raw manifests exceed this limit.
 static void disruption_memory() {
@@ -1255,6 +1288,7 @@ static void routing_memory() {
 int main(int argc, char** argv) {
     routing_memory();
     quota_memory();
+    replica_set_memory();
     disruption_memory();
     const auto single = placement_memory(1);
     const auto fleet = placement_memory(32);
