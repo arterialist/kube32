@@ -41,6 +41,17 @@ jobs:
         shell: bash
         run: uv run --python 3.12 tools/generate_cron_zones.py --check --samples | build/test_cronjob --samples
 
+  sanitizers:
+    name: Wasm pool and request handling (ASan, UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash tools/ci/test_sanitizers.sh
+        env:
+          CC: clang
+          CXX: clang++
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
+
   tessera:
     name: Tessera native tests (db, api, web)
     runs-on: ubuntu-24.04

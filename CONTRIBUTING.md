@@ -142,6 +142,10 @@ Run the local test suites before opening a pull request:
 # C++ unit tests
 ctest --test-dir build --output-on-failure
 
+# Exercise the board's Wasm memory allocator under ASan and UBSan.
+# The normal desktop build uses OS guard pages for guest memory.
+CC=clang CXX=clang++ bash tools/ci/test_sanitizers.sh
+
 # Tessera native tests (db, api, web) and model checks
 make -C apps/tessera test
 make -C models check
