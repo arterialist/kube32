@@ -78,6 +78,10 @@ public:
     virtual void header(std::string_view name, std::string_view value) = 0;
     virtual bool write(const uint8_t* data, size_t len) = 0;
     virtual void end() = 0;
+    // A failed handler may already have written part of a successful answer.
+    // Return true only if a replacement response can still be sent. A sink
+    // that has started streaming must leave that response incomplete.
+    virtual bool discard_partial() { return false; }
     // Length of the whole body, announced after begin() when the host knows
     // it (k32_resp_asset); a sink may frame the body with it.
     virtual void body_length(size_t len) { (void)len; }
@@ -92,6 +96,7 @@ public:
     void header(std::string_view, std::string_view) override {}
     bool write(const uint8_t* data, size_t len) override;
     void end() override { ended_ = true; }
+    bool discard_partial() override { reset(); return true; }
     int status() const { return status_; }
     size_t capacity() const { return cap_; }
     size_t copied() const { return len_; }

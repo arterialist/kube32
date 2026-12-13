@@ -31,6 +31,7 @@ public:
     void header(std::string_view name, std::string_view value) override;
     bool write(const uint8_t* data, size_t len) override;
     void end() override;
+    bool discard_partial() override;
     void body_length(size_t len) override;
     int status() const { return status_; }
     size_t bytes() const { return bytes_; }

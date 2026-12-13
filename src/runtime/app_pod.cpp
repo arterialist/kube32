@@ -335,7 +335,12 @@ static const void* raw_resp_write(IM3Runtime rt, IM3ImportContext, uint64_t* sp,
         *reinterpret_cast<int32_t*>(sp) = K32_ERR_INVAL;
         return m3Err_none;
     }
+    if (c->write_failed) {
+        *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_IO;
+        return m3Err_none;
+    }
     if (!guest_range_ok(mem, off, len)) {
+        c->write_failed = true;
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_FAULT;
         return m3Err_none;
     }
@@ -353,7 +358,7 @@ static const void* raw_resp_end(IM3Runtime rt, IM3ImportContext, uint64_t*, void
     CallContext* c = ctx_for(rt);
     if (!c || !c->sink || !c->began || c->ended) return m3Err_none;
     c->ended = true;
-    c->sink->end();
+    if (!c->write_failed) c->sink->end();
     return m3Err_none;
 }
 
@@ -1320,6 +1325,12 @@ int32_t AppPodHost::init_pod(const std::string& pod_id) {
     return init_rc;
 }
 
+static void send_error(AppResponseSink& sink, int status, const char* body) {
+    sink.begin(status, "application/json");
+    sink.write(reinterpret_cast<const uint8_t*>(body), std::strlen(body));
+    sink.end();
+}
+
 // Copies a block into guest memory via k32_alloc and calls `fn(ptr,len)` or
 // `fn(topic_ptr, topic_len, ptr, len)` for events.
 int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic,
@@ -1342,11 +1353,16 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
     arm_call_budget(ctrl);
     int32_t ptr = ctrl->call_function(K32_EXPORT_ALLOC, {static_cast<int32_t>(total + 1)});
     arm_call_budget(ctrl);   // the entry point itself gets a full budget too
-    if (ptr <= 0) return -1;
+    if (ptr < 0) return -1;
 
     size_t mem_size = 0;
     uint8_t* mem = ctrl->guest_memory(mem_size);
-    if (!mem || static_cast<uint64_t>(static_cast<uint32_t>(ptr)) + total + 1 > mem_size) return -1;
+    if (!mem || static_cast<uint32_t>(ptr) > mem_size) return -1;
+    if (!ptr || total >= mem_size - static_cast<uint32_t>(ptr)) {
+        if (!sink) return -1;
+        send_error(*sink, 413, "{\"error\":\"too_large\",\"message\":\"request does not fit the Pod's input buffer\"}");
+        return 413;
+    }
 
     uint8_t* dst = mem + static_cast<uint32_t>(ptr);
     if (!topic.empty()) std::memcpy(dst, topic.data(), topic.size());
@@ -1412,12 +1428,12 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
     }
 
     if (sink) {
-        if (!ctx.began) {
-            // Guest trapped or forgot to answer: synthesize a 500
-            sink->begin(500, "application/json");
-            const char* body = "{\"error\":\"pod_failure\",\"message\":\"workload produced no response\"}";
-            sink->write(reinterpret_cast<const uint8_t*>(body), std::strlen(body));
-            sink->end();
+        if (!ctx.began || ctx.write_failed || (!ctx.ended && result < 0)) {
+            // Never mark a partial result successful. This also covers a
+            // probe or a nested Service call whose caller owns the buffer.
+            if (ctx.began && !sink->discard_partial()) return -1;
+            send_error(*sink, 500, ctx.began ? "{\"error\":\"pod_failure\",\"message\":\"workload response interrupted\"}"
+                                            : "{\"error\":\"pod_failure\",\"message\":\"workload produced no response\"}");
             return -1;
         }
         if (!ctx.ended) sink->end();
@@ -1432,12 +1448,6 @@ int32_t AppPodHost::handle(const std::string& pod_id, const AppRequest& req, App
 
 int32_t AppPodHost::call_nested(const std::string& pod_id, const AppRequest& req, AppResponseSink& sink, uint32_t timeout_ms) {
     return dispatch(pod_id, req, sink, timeout_ms ? timeout_ms : 1, true);
-}
-
-static void send_error(AppResponseSink& sink, int status, const char* body) {
-    sink.begin(status, "application/json");
-    sink.write(reinterpret_cast<const uint8_t*>(body), std::strlen(body));
-    sink.end();
 }
 
 // A frozen pod (a checkpoint or a move in progress) asks the client to retry

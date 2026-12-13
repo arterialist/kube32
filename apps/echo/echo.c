@@ -6,7 +6,9 @@
  * /echo/events. */
 #include "../../include/runtime/k32_app_abi.h"
 
-static unsigned char scratch[8192];
+/* Keep the stack and counter below the request block. The host checks
+ * each block against the Pod's actual allocation, including sub-page caps. */
+extern unsigned char __heap_base;
 static unsigned long requests;
 
 static unsigned slen(const char* s) { unsigned n = 0; while (s[n]) n++; return n; }
@@ -27,8 +29,8 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
 }
 
 K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
-    if (size > sizeof scratch) return 0;
-    return (uint32_t)(uintptr_t)scratch;
+    if (size > K32_MAX_REQUEST_BYTES + 1u) return 0;
+    return (uint32_t)(uintptr_t)&__heap_base;
 }
 
 static void put_escaped(const unsigned char* p, uint32_t len) {

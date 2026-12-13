@@ -316,6 +316,43 @@ def scheduled_job(board):
     print(f"Scheduled Rust sample at {scheduled}, suspension and cascade passed", flush=True)
 
 
+def check_http_responses(board):
+    # A tiny echo instance keeps serving after rejecting an input that
+    # cannot fit its actual sub-page allocation.
+    name = "tiny"
+    pod = {"metadata": {"name": name}, "spec": {"restartPolicy": "Never", "terminationGracePeriodSeconds": 0,
+           "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "4Ki"}}}]}}
+    board.request(PODS, "POST", pod, expected=201)
+    board.wait("the 4 KiB echo Pod", PODS + "/" + name, ready)
+    if board.request("/first", pod=name).get("requests") != 1:
+        raise RuntimeError("Missing initial response")
+    if board.request("/large", "POST", b"x" * 1536, pod=name, expected=413).get("error") != "too_large":
+        raise RuntimeError("An oversized input must fail before the guest is called")
+    if board.request("/second", pod=name).get("requests") != 2:
+        raise RuntimeError("Lost the Pod after rejecting an oversized input")
+    board.request(PODS + "/" + name, "DELETE")
+    board.wait("the small Pod to exit", PODS, lambda obj: not obj["items"])
+
+    # k32_alloc returns 1024. k32_handle begins a 200, writes the first
+    # five bytes of the request block, then executes unreachable.
+    code = bytes.fromhex(
+        "0061736d01000000 011c0560037f7f7f0060047f7f7f7f0060027f7f017f60000060017f017f"
+        " 02540403656e760e6b33325f726573705f626567696e000003656e760f6b33325f726573705f6865616465720001"
+        " 03656e760e6b33325f726573705f7772697465000203656e760c6b33325f726573705f656e640003"
+        " 0303020402050401010101072303096b33325f616c6c6f6300040a6b33325f68616e646c650005066d656d6f72790200"
+        " 0a2a0205004180080b220041c801410041001000200041032000410310012000410510021a00100341c8010b")
+    name = "interrupted"
+    pod["metadata"] = {"name": name, "annotations": {"kube32.io/wasm-base64": base64.b64encode(code).decode()}}
+    pod["spec"]["containers"][0]["image"] = "inline/interrupted"
+    board.request(PODS, "POST", pod, expected=201)
+    board.wait("a request handler that traps", PODS + "/" + name, ready)
+    if board.request("/trap", pod=name, expected=500).get("error") != "pod_failure":
+        raise RuntimeError("Expected a complete error response after a guest trap")
+    board.request(PODS + "/" + name, "DELETE")
+    board.wait("the interrupted Pod to exit", PODS, lambda obj: not obj["items"])
+    print("FreeRTOS served a 4 KiB echo Pod, rejected oversized input and discarded a trapped reply", flush=True)
+
+
 def failed_probe(board):
     # Echo returns 404 for a missing asset. The board itself remains healthy.
     path = PODS + "/unhealthy"
@@ -425,6 +462,7 @@ def exercise(board, initial, upgrade):
     interrupt_guest(board)
     scheduled_job(board)
     indexed_job(board)
+    check_http_responses(board)
     failed_probe(board)
     temperature_daemonset(board, node["name"])
     boots = record_boot(board, node["name"])

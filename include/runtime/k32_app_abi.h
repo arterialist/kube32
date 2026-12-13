@@ -26,7 +26,9 @@
  * k32_resp_asset()) are kept and sent with the response; setting a name to
  * an empty value before the response starts withdraws the headers of that
  * name set so far (names compare without case). If k32_handle() returns
- * without a response the host replies 500.
+ * without a response the host replies 500. A trap before the response
+ * ends discards a buffered reply or interrupts a stream already sent.
+ * If k32_alloc returns zero for the request block the host replies 413.
  *
  * Pod annotation kube32.io/wasm-stack (e.g. "2Ki", 512 bytes to 64Ki) sets
  * the module's operand stack, by default 4 KiB for pods of at most one page;

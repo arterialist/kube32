@@ -69,6 +69,7 @@ For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout insid
 - The [ESP32-S3](https://github.com/espressif/esp-toolchain-docs/blob/main/qemu/esp32s3/README.md) gets 8 MiB flash, 2 MiB quad PSRAM and a temporary virtual eFuse file specifying a MAC and the factory ADC calibration version. Its normal boot logic makes it the control plane. A paused rollout selects the S3 by chip and confirms its existing image while the single-slot C3 stays outside the selection.
 - An ESP32-C3 with 4 MiB flash joins as a worker through the forwarded API port. The test checks that the running slot is unavailable for blobs and OTA. A Deployment requiring RISC-V waits for a reservation to lift. The next revision tolerates the reservation. Both serve two requests. A `NoExecute` taint then evicts the Pod and holds its replacement Pending.
 - A two-replica Deployment requires two hostnames. One Pod becomes Ready on the S3. Its sibling waits until the test removes the C3 taint. The test then requires a Ready replica on each chip.
+- A standalone ReplicaSet adopts a running C3 Pod and adds a second replica on the S3. The original Pod must keep its UID and request counter across scale-down and orphan deletion. A replacement set adopts it again and waits for the C3 to stop it during foreground deletion.
 - The S3 rejects a drain under a 100% PodDisruptionBudget and accepts a dry run after the budget allows one disruption. QEMU then disconnects the C3 Ethernet link. The S3 marks its Pod unready when the lease expires and refuses to evict the last healthy Pod. After reconnection, the original C3 container must serve the next request.
 - The C3 rejects a PSRAM requirement and admits an echo Pod requesting GPIO 0, which the S3 reserves for input only. A second Pod waits for the C3 to release the pin. The test checks the heartbeat and both Pod identities. The echo module does no electrical I/O.
 - A companion waits for a Pod that requests PSRAM. Both must run on the S3. The companion blocks a later Pod through anti-affinity. After removing the companion, the test calls the PSRAM Pod through a Service and Ingress, writes a ConfigMap and kills the S3 emulator immediately after acknowledgement. A second boot from the same flash must recover the ConfigMap, Pod identity and working Ingress.
@@ -87,6 +88,8 @@ bash tools/ci/test_esp_emu.sh
 ```
 
 The test packages two standard ESP32-S3 builds with the release script. It runs the first with 8 MiB of PSRAM, provisions the emulator's Wi-Fi access point over virtual UART and checks the DHCP address on the Node. It resumes a suspended Indexed Job, checks each Rust Pod's output and waits for TTL cleanup. All API requests use the board's serial gateway on a temporary loopback port.
+
+The test gives an echo Pod 4 KiB of linear memory, sends an oversized request, then checks that it still serves the next request. A second module traps after writing the start of a successful reply. The client must receive a complete HTTP 500 response.
 
 The test deploys `examples/board-temperature.json`. It checks that the original sensor keeps sampling while the replacement fails its readiness check and then rolls out a working revision. This exercises the ESP-IDF sensor API on the emulator. Temperature accuracy needs a physical board.
 

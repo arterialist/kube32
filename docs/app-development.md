@@ -26,6 +26,10 @@ body bytes
 
 The host forwards `Cookie`, `Content-Type`, `X-Request-Id`, and `X-Forwarded-For`. The guest writes the response with `k32_resp_begin`, optional `k32_resp_header` calls, zero or more `k32_resp_write` calls, and `k32_resp_end`. Headers set with `k32_resp_header` before `k32_resp_begin` or `k32_resp_asset` are kept and sent with the response; headers that repeat (such as `Set-Cookie`) accumulate, and passing an empty value before the response starts withdraws pending headers of that name (case-insensitive). The host streams the body with HTTP chunked transfer encoding. If `k32_handle` returns without starting a response, the client receives `500 {"error":"pod_failure","message":"workload produced no response"}`.
 
+The request block, including headers and a trailing zero byte, must fit in the memory left after the module's data and stack. If `k32_alloc` returns zero or the block would extend past the allocation, HTTP callers receive `413` and the host skips `k32_handle`. The embedded echo module can serve small requests with `4Ki` of linear memory. Give it `32Ki` to handle the full 16 KiB request block.
+
+If the handler traps or a write fails before the first chunk leaves the board, the server discards the partial response and returns `500`. Once streaming has started, the server closes the connection without a final chunk. Clients must check that the transfer completed before using the body. Local probes and Service calls also treat interrupted responses as failures.
+
 `k32_event(topic_ptr, topic_len, ptr, len)` receives its topic and payload through `k32_alloc` in the same way. It receives messages published on topics listed in the pod's `kube32.io/event-topics` annotation.
 
 ---

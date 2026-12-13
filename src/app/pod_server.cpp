@@ -24,7 +24,7 @@ void HttpAppSink::begin(int status, std::string_view content_type) {
 }
 
 void HttpAppSink::header(std::string_view name, std::string_view value) {
-    if (head_sent_) return;
+    if (head_sent_ || bytes_ || ended_) return;
     extra_headers_.append(name.data(), name.size());
     extra_headers_.append(": ");
     extra_headers_.append(value.data(), value.size());
@@ -32,7 +32,7 @@ void HttpAppSink::header(std::string_view name, std::string_view value) {
 }
 
 void HttpAppSink::body_length(size_t len) {
-    if (head_sent_) return;
+    if (head_sent_ || bytes_ || ended_) return;
     fixed_ = true;
     fixed_len_ = len;
 }
@@ -48,6 +48,7 @@ bool HttpAppSink::flush_head() {
 
 bool HttpAppSink::flush_buffer() {
     if (buf_len_ == 0) return true;
+    if (!flush_head()) return false;
     uint64_t t0 = osal::Thread::get_time_us();
     bool ok = conn_.write_chunk(buf_, buf_len_);
     socket_us_ += static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
@@ -58,11 +59,13 @@ bool HttpAppSink::flush_buffer() {
 
 bool HttpAppSink::write(const uint8_t* data, size_t len) {
     if (ended_) return false;
-    if (!flush_head()) return false;
+    // Delay the status line until the first full chunk or end(). If the
+    // guest traps, the existing chunk buffer can still be discarded.
     bytes_ += len;
     if (conn_.request().method == api::HttpMethod::Head) return true;   // head only
     if (fixed_) {
         // Known length: straight to the socket, no chunk framing or copy
+        if (!flush_head()) return false;
         uint64_t t0 = osal::Thread::get_time_us();
         bool ok = bytes_ <= fixed_len_ && conn_.send_raw(data, len);
         socket_us_ += static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
@@ -91,8 +94,24 @@ void HttpAppSink::end() {
         return;
     }
     if (conn_.request().method == api::HttpMethod::Head) return;
-    flush_buffer();
-    conn_.end_chunked();
+    if (!flush_buffer() || !conn_.end_chunked()) conn_.set_close();
+}
+
+bool HttpAppSink::discard_partial() {
+    if (ended_) return false;
+    buf_len_ = 0;
+    if (head_sent_) {
+        // No final zero chunk: clients must see an interrupted transfer.
+        conn_.set_close();
+        ended_ = true;
+        return false;
+    }
+    extra_headers_.clear();
+    content_type_.clear();
+    bytes_ = fixed_len_ = 0;
+    fixed_ = false;
+    status_ = 0;
+    return true;
 }
 
 runtime::AppRequest app_request_from(const api::HttpRequest& req) {

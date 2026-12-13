@@ -385,7 +385,7 @@ def check_replica_set(control, worker, cp, node):
 
     def spec(board):
         return {"nodeSelector": {"kubernetes.io/hostname": board}, "terminationGracePeriodSeconds": 0,
-                "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "32Ki"}}}]}
+                "containers": [{"name": "echo", "image": "embedded/echo", "resources": {"limits": {"memory": "8Ki"}}}]}
 
     kept = request(PODS, "POST", {"metadata": {"name": "kept", "labels": labels,
                     "annotations": {"controller.kubernetes.io/pod-deletion-cost": "100"}}, "spec": spec(node)}, expected=201)

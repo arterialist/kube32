@@ -6,7 +6,7 @@ OUT ?= ../../images/echo.wasm
 BUNDLE ?= ../../images/web/echo
 
 CFLAGS = --target=wasm32 -O2 -nostdlib -ffreestanding -fno-exceptions -mcpu=mvp -msign-ext -mbulk-memory -Wall -Wextra
-LDFLAGS = -flavor wasm --no-entry --export-dynamic --allow-undefined -z stack-size=8192 --initial-memory=65536 --max-memory=65536
+LDFLAGS = -flavor wasm --no-entry --export-dynamic --allow-undefined -z stack-size=2048 --initial-memory=65536 --max-memory=65536
 
 all: $(OUT) $(BUNDLE)/index.html $(BUNDLE)/index.html.gz
 
@@ -14,7 +14,7 @@ build/echo.o: echo.c ../../include/runtime/k32_app_abi.h
 	@mkdir -p build
 	$(CLANG) $(CFLAGS) -c echo.c -o $@
 
-$(OUT): build/echo.o
+$(OUT): build/echo.o Makefile
 	$(RUST_LLD) $(LDFLAGS) -o $@ build/echo.o
 	@ls -la $@
 
