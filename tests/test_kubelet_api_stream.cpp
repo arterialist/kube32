@@ -4,6 +4,7 @@
 // typed-client protobuf bodies (kubectl create configmap|secret|namespace).
 
 #include "api/http_server.hpp"
+#include "tracked_new.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "storage/store.hpp"
 #include "models/kube_models.hpp"
@@ -35,11 +36,6 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32;
 

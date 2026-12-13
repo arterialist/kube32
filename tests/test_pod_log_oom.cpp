@@ -3,6 +3,7 @@
 // nothing may unwind through the interpreter's C frames.
 
 #include "pod_test_util.hpp"
+#include "tracked_new.hpp"
 #include "runtime/pod_log.hpp"
 
 #include <cassert>
@@ -17,11 +18,6 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32;
 using runtime::AppPodHost;

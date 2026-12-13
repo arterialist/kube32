@@ -1,4 +1,5 @@
 #include "kubelet/kubelet.hpp"
+#include "tracked_new.hpp"
 #include "kubelet/node_status_reporter.hpp"
 #include "kubelet/kube_api_client.hpp"
 #include "runtime/wasm_runtime.hpp"
@@ -28,11 +29,6 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32::kubelet;
 using namespace kube32::models;

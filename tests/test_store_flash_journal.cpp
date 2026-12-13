@@ -6,6 +6,7 @@
 // allocator below.
 
 #include "storage/store.hpp"
+#include "tracked_new.hpp"
 #include "storage/flash_log.hpp"
 #include "storage/persist_policy.hpp"
 #include "api/route_handler.hpp"
@@ -38,11 +39,6 @@ void* operator new(size_t n) {
     if (void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 struct LargestBlock {
     explicit LargestBlock(size_t n) { g_largest_block = n; }

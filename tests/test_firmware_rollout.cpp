@@ -12,6 +12,7 @@
 //   - an image that never reaches the API server rejects itself in time
 
 #include "api/firmware_api.hpp"
+#include "tracked_new.hpp"
 #include "api/http_server.hpp"
 #include "controller/firmware_rollout_controller.hpp"
 #include "embedded/embedded_blobs.hpp"
@@ -53,11 +54,6 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32;
 

@@ -6,6 +6,7 @@
 // the block on the pod's account.
 
 #include "pod_test_util.hpp"
+#include "tracked_new.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "runtime/container_lifecycle.hpp"
 #include "kubelet/kube_api_client.hpp"
@@ -19,6 +20,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <new>
 #include <thread>
@@ -33,11 +35,6 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 using namespace kube32;
 
@@ -475,11 +472,12 @@ int main() {
         std::vector<uint8_t> interp(28 * 1024);
         kube32_interp_stack_set(interp.data(), interp.size());
         static std::vector<std::vector<uint8_t>> embedded;   // the registry keeps pointers into them
+        static std::deque<std::string> names;                 // and borrows the names too
         for (const char* name : {"tessera-db", "rfid", "driver-bme688"}) {
             embedded.push_back(k32test::read_file(std::string(KUBE32_SOURCE_DIR) + "/images/" + name + ".wasm"));
             const std::vector<uint8_t>& image = embedded.back();
-            const std::string key = std::string("fit-") + name;
-            runtime::ImageRegistry::instance().add({strdup(key.c_str()), image.data(), image.size()});
+            const auto& key = names.emplace_back(std::string("fit-") + name);
+            runtime::ImageRegistry::instance().add({key.c_str(), image.data(), image.size()});
             const runtime::EmbeddedImage* mapped = runtime::ImageRegistry::instance().resolve("wasm://embedded/" + key);
             assert(mapped && mapped->data == image.data());
             const std::vector<uint8_t> copy = image;
