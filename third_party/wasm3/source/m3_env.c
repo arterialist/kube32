@@ -2145,7 +2145,7 @@ _   (InitDataSegments(io_module));
     // so it will be called before a function call is attempted (in m3_FindFunction)
 
 #ifdef DEBUG
-    Module_GenerateNames(io_module);
+_   (Module_GenerateNames(io_module));
 #endif
 
     io_module->next     = io_runtime->modules;

@@ -1,6 +1,6 @@
 // Memory limits below one 64 KiB Wasm page: the page is backed by the limit
 // only (wasm3 memoryLimit), accesses past it trap, memory.grow fails, and
-// such pods come from the general heap rather than the pod pool's block.
+// small pods share the block with other pod allocations.
 
 #include "pod_test_util.hpp"
 #include "runtime/pod_memory_pool.h"
@@ -146,10 +146,15 @@ int main() {
     rt->terminate("default/small-a");
     rt->terminate("default/small-b");
 #if !d_m3GuardedMemory
-    // A one-page pod still takes the pool block (on the board; the host
-    // backs linear memory with guard-paged reservations instead)
+    // On the board and in sanitizer builds a full page takes the bottom of
+    // the block. Its remaining tail can still serve small allocations.
     k32test::deploy(*rt, "default/page", probe, 64 * 1024);
-    assert(kube32_pool_available(nullptr) == 0);
+    const size_t page = (64 * 1024 + sizeof(M3MemoryHeader) + 7) & ~size_t(7);
+    assert(kube32_pool_available(nullptr) == block - page);
+    void* tail = kube32_pool_sub_alloc(1024);
+    assert(tail && kube32_pool_available(nullptr) < block - page - 1024);
+    assert(kube32_pool_sub_free(tail) == 1);
+    assert(kube32_pool_available(nullptr) == block - page);
     assert(rt->terminate("default/page"));
     assert(kube32_pool_available(nullptr) == block);
 #endif
@@ -243,10 +248,10 @@ int main() {
     }
 
     // With a modelled board heap (the simulator's --psram 0) pods may hold at
-    // most the budget less 16 KiB in the general heap: a pod that fits
+    // most the budget less the system reserve in the general heap: a pod that fits
     // neither there nor in the pool fails to load, cleanly
     {
-        kube32_pool_set_heap_budget(20 * 1024);
+        kube32_pool_set_heap_budget(kube32_pool_system_reserve() + 4 * 1024);
         int placed = 0;
         std::string err;
         for (int i = 0; i < 8; ++i) {
@@ -289,7 +294,9 @@ int main() {
     // fits once memory is free waits Pending (InsufficientMemory) with the
     // reason in its status and one Event, and starts when there is room
     {
-        kube32_pool_set_heap_budget(24 * 1024);
+        // Include room to compile the first 32 KiB Pod even when the
+        // simulator charges its linear memory to the board's allocator.
+        kube32_pool_set_heap_budget(kube32_pool_system_reserve() + 16 * 1024);
         auto client = std::make_unique<ListClient>();
         ListClient* c = client.get();
         const std::string img = base64(probe);

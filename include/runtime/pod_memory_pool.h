@@ -51,8 +51,8 @@ size_t kube32_pool_threshold(void);
  * the threshold and half the block): its pod keeps its other allocations
  * out of the block while it loads (kube32_pool_prefer_general). */
 int   kube32_pool_wants_block(size_t memory_bytes);
-/* Bytes the pool could still hand to pods (0 when one holds it whole, the
- * free part while small pods share it), and whether it is external RAM. */
+/* Bytes the pool could still hand to pods, including the unused tail
+ * above a large linear memory, and whether the pool is external RAM. */
 size_t kube32_pool_available(int* out_external);
 // The largest free piece of the pool block, and the size of the last
 // allocation a pod was refused (both for load errors)
@@ -61,8 +61,8 @@ size_t kube32_pool_largest_free(void);
 // (offset from the block, size with header, in use); returns the count
 size_t kube32_pool_chunks(void (*each)(size_t offset, size_t size, int used, void* ctx), void* ctx);
 size_t kube32_pool_last_refused(void);
-/* The block as a heap for small allocations (NULL when a pod holds it whole
- * or nothing fits); zero-filled. kube32_pool_sub_free returns 1 when the
+/* The block as a heap for small allocations (NULL when nothing fits),
+ * zero-filled. kube32_pool_sub_free returns 1 when the
  * pointer was one of these. */
 void* kube32_pool_sub_alloc(size_t bytes);
 int   kube32_pool_sub_free(void* ptr);

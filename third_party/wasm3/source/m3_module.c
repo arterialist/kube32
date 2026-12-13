@@ -390,18 +390,20 @@ _   (Module_PreallocFunctions(io_module, index + 1));
 }
 
 #ifdef DEBUG
-void Module_GenerateNames (IM3Module i_module)
+M3Result Module_GenerateNames (IM3Module i_module)
 {
     for (u32 i = 0; i < i_module->numFunctions; ++i) {
         IM3Function func = &i_module->functions[i];
 
         if (func->numNames == 0) {
             char* buff = m3_AllocArray(char, 16);
-            snprintf(buff, 16, "$func%d", i);
+            if (not buff) return m3Err_mallocFailed;
+            snprintf(buff, 16, "$func%u", (unsigned)i);
             func->names[0] = buff;
             func->numNames = 1;
         }
     }
+    return m3Err_none;
 }
 #endif
 

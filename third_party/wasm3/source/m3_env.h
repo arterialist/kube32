@@ -544,7 +544,7 @@ M3Result    Module_AddFunction (IM3Module io_module, u32 i_typeIndex, IM3ImportI
 IM3Function Module_GetFunction (IM3Module i_module, u32 i_functionIndex);
 bool        Module_HasLinkedHostImport (IM3Module i_module, cstr_t i_importModule);
 
-void        Module_GenerateNames (IM3Module i_module);
+M3Result    Module_GenerateNames (IM3Module i_module);
 
 void        FreeImportInfo (M3ImportInfo* i_info);
 

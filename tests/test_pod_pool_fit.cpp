@@ -535,7 +535,17 @@ int main() {
             const size_t general = kube32_pool_general_allocations();
             std::cout << "[owner] " << img.name << ": " << chunks << " allocations in the block (owner in the chunk header), " << general
                       << " in the general heap (" << general * 8 << " bytes of owner headers)" << std::endl;
-            assert(kube32_pod_account_bytes(pod.memory_account()) == used_chunk_bytes() + kube32_pool_general_bytes());
+            size_t expected = used_chunk_bytes() + kube32_pool_general_bytes();
+#if !d_m3GuardedMemory
+            // A large linear memory has no small-heap chunk header. Count
+            // the aligned allocation at the start of the pool separately.
+            if (kube32_pool_wants_block(img.memory)) {
+                const size_t page = (img.memory + sizeof(M3MemoryHeader) + 7) & ~size_t(7);
+                assert(kube32_pool_available(nullptr) == block - page);
+                expected += page;
+            }
+#endif
+            assert(kube32_pod_account_bytes(pod.memory_account()) == expected);
         }
         assert(kube32_pool_general_allocations() == 0 && kube32_pool_available(nullptr) == block);
         kube32_interp_stack_set(nullptr, 0);
@@ -553,7 +563,9 @@ int main() {
             const uint32_t memory = std::strcmp(name, "tessera-api") == 0 ? 1280 * 1024 : 16 * 1024;
             int failed = 0;
             bool loaded = false;
-            for (size_t extra = 0; !loaded && extra < 1024 * 1024; extra += 1024) {
+            // Without guard pages the guest's linear memory also has
+            // to fit in this budget, including tessera-api's 1280 KiB.
+            for (size_t extra = 0; !loaded && extra < 1024 * 1024 + memory; extra += 1024) {
                 kube32_pool_set_heap_budget(kube32_pool_system_reserve() + extra);
                 std::vector<void*> held;
                 while (void* p = kube32_pool_sub_alloc(256)) held.push_back(p);
