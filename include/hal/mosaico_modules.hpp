@@ -109,13 +109,20 @@ public:
     int32_t camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, uint32_t flags, MosaicoCameraInfo* out_info = nullptr);
     int32_t camera_preview_to_display(Board& board);
 
+    // Returns zero for unsupported formats or reserved flag bits.
+    static uint32_t tensor_channels(uint32_t flags);
+
     // Pure YUV422 (UYVY or YUYV) strided box downsampler to packed HWC int8
-    // [Y-128, Cb-128, Cr-128] clamped to [-127, 127]. Exposed for unit tests.
+    // [Y-128, Cb-128, Cr-128] or just [Y-128], clamped to [-127, 127]. Exposed for unit tests.
     // rot_q: clockwise 90-deg steps (0=0, 1=90, 2=180, 3=270).
     // Optional inv_row(row_ptr, row_bytes) callback invalidates CPU cache before
     // reading each sampled source row from DMA PSRAM.
     using RowCacheInvFn = void (*)(const uint8_t* row_ptr, size_t row_bytes);
     static int32_t downsample_yuv422_to_ycbcr_i8(
+        const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t bpl, bool is_yuyv,
+        int8_t* dst, uint32_t out_w, uint32_t out_h, uint32_t rot_q,
+        RowCacheInvFn inv_row = nullptr);
+    static int32_t downsample_yuv422_to_gray_i8(
         const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t bpl, bool is_yuyv,
         int8_t* dst, uint32_t out_w, uint32_t out_h, uint32_t rot_q,
         RowCacheInvFn inv_row = nullptr);

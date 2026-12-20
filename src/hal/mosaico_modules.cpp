@@ -11,10 +11,22 @@
 
 namespace kube32::hal {
 
-int32_t MosaicoModules::downsample_yuv422_to_ycbcr_i8(
+uint32_t MosaicoModules::tensor_channels(uint32_t flags) {
+    if (flags & ~0x3FU) return 0;
+    switch (flags & 0xFU) {
+        case K32_CAM_TENSOR_YCBCR_I8: return 3;
+        case K32_CAM_TENSOR_GRAY_I8: return 1;
+        default: return 0;
+    }
+}
+
+namespace {
+
+template <bool GrayOnly>
+int32_t downsample_yuv422_impl(
     const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t bpl, bool is_yuyv,
     int8_t* dst, uint32_t out_w, uint32_t out_h, uint32_t rot_q,
-    RowCacheInvFn inv_row) {
+    MosaicoModules::RowCacheInvFn inv_row) {
     if (!src || !dst || src_w < 2U || src_h == 0U || out_w == 0U || out_h == 0U ||
         out_w > 320U || out_h > 240U || rot_q > 3U) {
         return HAL_ERR_INVAL;
@@ -87,14 +99,18 @@ int32_t MosaicoModules::downsample_yuv422_to_ycbcr_i8(
                     std::memcpy(&mp, row + offs[k], 4U);
                     if (!is_yuyv) {
                         // UYVY little-endian: byte0=U(Cb), byte1=Y0, byte2=V(Cr), byte3=Y1
-                        sum_cb += (mp & 0xFFU);
-                        sum_y  += ((mp >> 8) & 0xFFU) + ((mp >> 24) & 0xFFU);
-                        sum_cr += ((mp >> 16) & 0xFFU);
+                        sum_y += ((mp >> 8) & 0xFFU) + ((mp >> 24) & 0xFFU);
+                        if constexpr (!GrayOnly) {
+                            sum_cb += (mp & 0xFFU);
+                            sum_cr += ((mp >> 16) & 0xFFU);
+                        }
                     } else {
                         // YUYV little-endian: byte0=Y0, byte1=U(Cb), byte2=Y1, byte3=V(Cr)
-                        sum_y  += (mp & 0xFFU) + ((mp >> 16) & 0xFFU);
-                        sum_cb += ((mp >> 8) & 0xFFU);
-                        sum_cr += ((mp >> 24) & 0xFFU);
+                        sum_y += (mp & 0xFFU) + ((mp >> 16) & 0xFFU);
+                        if constexpr (!GrayOnly) {
+                            sum_cb += ((mp >> 8) & 0xFFU);
+                            sum_cr += ((mp >> 24) & 0xFFU);
+                        }
                     }
                 }
             };
@@ -166,14 +182,34 @@ int32_t MosaicoModules::downsample_yuv422_to_ycbcr_i8(
                 oy = (out_h - 1U) - sx;
             }
 
-            int8_t* out_px = dst + (static_cast<size_t>(oy) * out_w + ox) * 3U;
-            out_px[0] = clamp_i8(y_i8);
-            out_px[1] = clamp_i8(cb_i8);
-            out_px[2] = clamp_i8(cr_i8);
+            if constexpr (GrayOnly) {
+                dst[static_cast<size_t>(oy) * out_w + ox] = clamp_i8(y_i8);
+            } else {
+                int8_t* out_px = dst + (static_cast<size_t>(oy) * out_w + ox) * 3U;
+                out_px[0] = clamp_i8(y_i8);
+                out_px[1] = clamp_i8(cb_i8);
+                out_px[2] = clamp_i8(cr_i8);
+            }
         }
     }
 
-    return static_cast<int32_t>(out_w * out_h * 3U);
+    return static_cast<int32_t>(out_w * out_h * (GrayOnly ? 1U : 3U));
+}
+
+}  // namespace
+
+int32_t MosaicoModules::downsample_yuv422_to_ycbcr_i8(
+    const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t bpl, bool is_yuyv,
+    int8_t* dst, uint32_t out_w, uint32_t out_h, uint32_t rot_q,
+    RowCacheInvFn inv_row) {
+    return downsample_yuv422_impl<false>(src, src_w, src_h, bpl, is_yuyv, dst, out_w, out_h, rot_q, inv_row);
+}
+
+int32_t MosaicoModules::downsample_yuv422_to_gray_i8(
+    const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t bpl, bool is_yuyv,
+    int8_t* dst, uint32_t out_w, uint32_t out_h, uint32_t rot_q,
+    RowCacheInvFn inv_row) {
+    return downsample_yuv422_impl<true>(src, src_w, src_h, bpl, is_yuyv, dst, out_w, out_h, rot_q, inv_row);
 }
 
 }  // namespace kube32::hal
@@ -870,7 +906,8 @@ int32_t MosaicoModules::camera_capture_jpeg(std::vector<uint8_t>& out_jpeg, Mosa
 int32_t MosaicoModules::camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, uint32_t flags, MosaicoCameraInfo* out_info) {
     if (!has_camera()) return HAL_ERR_NODEV;
     if (!out || out_w == 0U || out_h == 0U || out_w > 320U || out_h > 240U) return HAL_ERR_INVAL;
-    if ((flags & 0xFU) != K32_CAM_TENSOR_YCBCR_I8 || (flags & ~0x3FU) != 0U) return HAL_ERR_INVAL;
+    const uint32_t channels = tensor_channels(flags);
+    if (!channels) return HAL_ERR_INVAL;
 
     std::lock_guard<std::mutex> lock(s_camera_mutex);
     if (!s_camera || s_shutting_down.load()) return HAL_ERR_NODEV;
@@ -889,7 +926,8 @@ int32_t MosaicoModules::camera_capture_tensor(int8_t* out, uint32_t out_w, uint3
         const uint32_t bpl = frame.bytes_per_line ? frame.bytes_per_line : frame.width * 2U;
         const bool is_yuyv = (frame.pixel_format == V4L2_PIX_FMT_YUYV);
         const uint32_t rot_q = (flags >> 4) & 3U;
-        rc = downsample_yuv422_to_ycbcr_i8(
+        const auto downsample = channels == 1U ? downsample_yuv422_to_gray_i8 : downsample_yuv422_to_ycbcr_i8;
+        rc = downsample(
             static_cast<const uint8_t*>(frame.data),
             frame.width, frame.height, bpl, is_yuyv,
             out, out_w, out_h, rot_q, &invalidate_dma_row);

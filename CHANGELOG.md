@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Added
+
+- ESP-Mosaico camera pods can request `K32_CAM_TENSOR_GRAY_I8` for one byte per pixel with the same luminance and rotation as YCbCr.
+
 ## [0.2.0] - 2026-12-23
 
 The control board now manages rolling updates, per-replica storage and autoscaling. A fleet operator can update the Wasm image while a site manages local settings and the autoscaler controls the replica count. Try the [two-manager walkthrough](docs/server-side-apply.md) with stock `kubectl`.

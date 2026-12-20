@@ -242,6 +242,7 @@ static inline float k32_expf(float x) {
 
 /* Format & clockwise rotation flags for k32_camera_capture_tensor */
 #define K32_CAM_TENSOR_YCBCR_I8  0u
+#define K32_CAM_TENSOR_GRAY_I8   1u
 #define K32_CAM_TENSOR_ROT_0     (0u << 4)
 #define K32_CAM_TENSOR_ROT_90    (1u << 4)
 #define K32_CAM_TENSOR_ROT_180   (2u << 4)
@@ -736,8 +737,10 @@ K32_IMPORT("k32_interact_ir_send_nec") int32_t k32_interact_ir_send_nec(uint32_t
  *     K32_CAM_TENSOR_YCBCR_I8 (0): packed HWC int8 [Y-128, Cb-128, Cr-128]
  *                                  clamped to [-127, 127], BT.601 YCbCr,
  *                                  size = out_w * out_h * 3 bytes.
+ *     K32_CAM_TENSOR_GRAY_I8  (1): packed HW int8 [Y-128] luminance only
+ *                                  clamped to [-127, 127], size = out_w * out_h.
  *   flags bits 4..5: clockwise rotation (0=0 deg, 1=90 deg, 2=180 deg, 3=270 deg).
- * Returns bytes written (out_w * out_h * 3) or a negative K32_ERR_*.
+ * Returns bytes written or a negative K32_ERR_*.
  * k32_camera_preview (also requires hardware.kube32.io/tft-display) captures
  * a frame and blits an RGB565 preview directly to the 480x480 AMOLED. */
 typedef struct {

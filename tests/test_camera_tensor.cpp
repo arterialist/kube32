@@ -151,6 +151,50 @@ int main() {
     assert(MosaicoModules::instance().camera_capture_tensor(
                out.data(), 48, 32, K32_CAM_TENSOR_YCBCR_I8) == kube32::hal::HAL_ERR_NODEV);
 
+    // 5. Grayscale (K32_CAM_TENSOR_GRAY_I8 / downsample_yuv422_to_gray_i8)
+    fill_uyvy_solid(frame, 1280, 720, 192, 96, 160);
+    std::vector<int8_t> gray_out(48U * 32U, 0);
+    s_inv_calls = 0;
+    rc = MosaicoModules::downsample_yuv422_to_gray_i8(
+        frame.data(), 1280, 720, 1280 * 2U, false, gray_out.data(), 48, 32, 0, &count_inv);
+    assert(rc == 48 * 32);
+    assert(s_inv_calls == 64);
+    for (uint32_t i = 0; i < 48U * 32U; ++i) {
+        assert(gray_out[i] == 64);
+    }
+    fill_uyvy_quadrants(frame, 1280, 720);
+    rc = MosaicoModules::downsample_yuv422_to_gray_i8(
+        frame.data(), 1280, 720, 1280 * 2U, false, gray_out.data(), 48, 32, 1);
+    assert(rc == 48 * 32);
+    assert(gray_out[4 * 48 + 43] == 72);
+    assert(gray_out[27 * 48 + 43] == -68);
+    assert(gray_out[4 * 48 + 4] == 0);
+    assert(gray_out[27 * 48 + 4] == -127);
+    assert(MosaicoModules::instance().camera_capture_tensor(
+               gray_out.data(), 48, 32, K32_CAM_TENSOR_GRAY_I8) == kube32::hal::HAL_ERR_NODEV);
+
+    // The one-byte format must preserve Y for both byte orders and rotations,
+    // even with padded rows and a destination exactly as large as promised.
+    assert(MosaicoModules::tensor_channels(2U) == 0);
+    assert(MosaicoModules::tensor_channels(0x41U) == 0);
+    constexpr uint32_t stride = 66, pixels = 7 * 5;
+    std::vector<uint8_t> padded(stride * 13);
+    for (size_t i = 0; i < padded.size(); ++i) padded[i] = static_cast<uint8_t>(i * 73U);
+    for (uint32_t rot = 0; rot < 4; ++rot) {
+        assert(MosaicoModules::tensor_channels(K32_CAM_TENSOR_GRAY_I8 | (rot << 4)) == 1);
+        assert(MosaicoModules::tensor_channels(K32_CAM_TENSOR_YCBCR_I8 | (rot << 4)) == 3);
+        for (bool yuyv : {false, true}) {
+            int8_t color[pixels * 3], gray[pixels + 2]{};
+            gray[0] = gray[pixels + 1] = 42;
+            assert(MosaicoModules::downsample_yuv422_to_ycbcr_i8(
+                       padded.data(), 32, 13, stride, yuyv, color, 7, 5, rot) == 3 * pixels);
+            assert(MosaicoModules::downsample_yuv422_to_gray_i8(
+                       padded.data(), 32, 13, stride, yuyv, gray + 1, 7, 5, rot) == pixels);
+            assert(gray[0] == 42 && gray[pixels + 1] == 42);
+            for (uint32_t i = 0; i < pixels; ++i) assert(gray[1 + i] == color[3 * i]);
+        }
+    }
+
     printf("test_camera_tensor: PASS\n");
     return 0;
 }

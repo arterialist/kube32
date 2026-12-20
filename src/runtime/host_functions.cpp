@@ -673,7 +673,7 @@ static const void* raw_k32_camera_capture_jpeg(IM3Runtime runtime, IM3ImportCont
 
 // k32_camera_capture_tensor: signature "i(iiii)" -> returns bytes written or K32_ERR_*
 // Captures a raw frame from the persistent camera stream and downsamples it
-// natively into packed HWC int8 YCbCr ([Y-128, Cb-128, Cr-128] in [-127, 127]).
+// natively into packed int8 YCbCr or grayscale.
 static const void* raw_k32_camera_capture_tensor(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
     (void)_ctx;
     const uint32_t out_offset = static_cast<uint32_t>(_sp[1]);
@@ -691,11 +691,12 @@ static const void* raw_k32_camera_capture_tensor(IM3Runtime runtime, IM3ImportCo
         ret = hal::HAL_ERR_INVAL;
         return m3Err_none;
     }
-    if ((flags & 0xFu) != K32_CAM_TENSOR_YCBCR_I8 || (flags & ~0x3Fu) != 0u) {
+    const uint32_t channels = hal::MosaicoModules::tensor_channels(flags);
+    if (!channels) {
         ret = hal::HAL_ERR_INVAL;
         return m3Err_none;
     }
-    const uint64_t need_bytes = static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h) * 3ULL;
+    const uint64_t need_bytes = static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h) * channels;
     const size_t mem_size = m3_GetMemorySizeAt(_mem);
     if (static_cast<uint64_t>(out_offset) + need_bytes > mem_size) {
         ret = hal::HAL_ERR_FAULT;
