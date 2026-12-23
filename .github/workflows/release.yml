@@ -131,7 +131,7 @@ jobs:
       matrix:
         include:
           # Test both macOS binaries on native runners, including Intel.
-          - { platform: macos-arm64, os: macos-26, arch: arm64 }
+          - { platform: macos-arm64, os: macos-15, arch: arm64 }
           - { platform: macos-x86_64, os: macos-15-intel, arch: x86_64 }
           # Linux: the Dockerfile's static musl build, on native runners
           - { platform: linux-x86_64, os: ubuntu-24.04, arch: amd64 }
@@ -162,7 +162,7 @@ jobs:
           cmake --build build --parallel 4 --target kube32-sim
           mkdir -p out
           strip -o out/kube32-sim build/kube32-sim
-          lipo -verify_arch "${{ matrix.arch }}" out/kube32-sim
+          lipo out/kube32-sim -verify_arch "${{ matrix.arch }}"
           otool -L out/kube32-sim
           # Only the system's libraries
           if otool -L out/kube32-sim | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then exit 1; fi
