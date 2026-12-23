@@ -2,11 +2,7 @@
 
 ## Supported versions
 
-Only the latest release (`v0.1.0`) and the `main` branch receive security updates.
-
-| Version | Supported |
-| --- | --- |
-| `main`, `v0.1.0` | Yes |
+Security updates cover the [latest stable release](https://github.com/arterialist/kube32/releases/latest) and the `main` branch. Upgrade older installations to the latest stable version.
 
 ## Deployment model
 

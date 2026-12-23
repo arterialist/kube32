@@ -1,11 +1,16 @@
 # kube32
 
+[![Latest release](https://img.shields.io/github/v/release/arterialist/kube32)](https://github.com/arterialist/kube32/releases/latest)
 [![CI](https://github.com/arterialist/kube32/actions/workflows/ci.yml/badge.svg)](https://github.com/arterialist/kube32/actions/workflows/ci.yml)
 [![Docs](https://github.com/arterialist/kube32/actions/workflows/docs.yaml/badge.svg)](https://github.com/arterialist/kube32/actions/workflows/docs.yaml)
 
 kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers.
 
 `kubectl` and k9s manage a cluster of boards over Wi-Fi or USB serial. Pods are WebAssembly modules executed by the [wasm3](https://github.com/wasm3/wasm3) interpreter. Each chip target uses the same firmware for both roles. A board with PSRAM acts as the control plane and runs a local kubelet, while boards without PSRAM join as workers. The same sources build `kube32-sim`, a host simulator for macOS and Linux.
+
+[Quick start](#quick-start) · [Flash an ESP32-S3](https://arterialist.github.io/kube32/flash/) · [Documentation](https://arterialist.github.io/kube32/) · [Release notes](CHANGELOG.md)
+
+This README follows `main`. For the examples and instructions that match a published build, open the [latest release](https://github.com/arterialist/kube32/releases/latest) and select its tag.
 
 ## Features
 

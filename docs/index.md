@@ -17,6 +17,10 @@ flowchart LR
 | Install the `kube32` command with uv | [Install](install.md) |
 | Run the simulator or boot a board cluster | [Quick start](quickstart.md) |
 | Flash the latest ESP32-S3 release from the browser | [Install from the browser](flash.md) |
+| Share a workload between a fleet operator and a site | [Server-side apply](server-side-apply.md) |
+| Update a Deployment, undo a rollout or adopt running Pods | [Deployments and ReplicaSets](deployments.md) |
+| Give each replica a stable name and volume | [StatefulSets](statefulsets.md) |
+| Scale replicas using CPU and memory measurements | [Autoscaling](autoscaling.md) |
 | Supported boards, memory layout, and pin capacities | [Hardware specification](hardware-spec.md) |
 | Flash firmware and configure nodes over USB serial | [Flashing and the serial console](flashing-troubleshooting.md) |
 | Cluster OTA firmware rollouts and bootloader rollback | [Firmware updates](firmware-updates.md) |

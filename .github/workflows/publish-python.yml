@@ -7,6 +7,13 @@ name: Publish Python package
 on:
   release:
     types: [published]
+  # A release created with GITHUB_TOKEN can leave the release event suppressed.
+  # Allow a maintainer to recover from the same published tag.
+  workflow_dispatch:
+
+concurrency:
+  group: pypi-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -15,7 +22,17 @@ jobs:
   build:
     name: Build the sdist and the wheel
     runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
     steps:
+      - name: Require a published release on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the version comes from the release tag
@@ -24,8 +41,6 @@ jobs:
         working-directory: python
         run: uv build --out-dir ../dist
       - name: The package version is the release's
-        env:
-          TAG: ${{ github.event.release.tag_name }}
         run: |
           version="${TAG#v}"
           test -f "dist/kube32-${version}.tar.gz"

@@ -9,6 +9,7 @@ Fails when the section is missing or empty; --fallback-unreleased prints the
 """
 import argparse
 import os
+import re
 import sys
 
 CHANGELOG = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "CHANGELOG.md")
@@ -41,6 +42,12 @@ def main():
         notes = section(lines, "Unreleased")
     if not notes:
         sys.exit("%s has no section \"## [%s]\"" % (os.path.basename(args.changelog), args.version))
+    # Release pages have no source tree for relative links. Keep the
+    # walkthroughs and examples pinned to the exact build under review.
+    repo, sha = os.getenv("GITHUB_REPOSITORY"), os.getenv("GITHUB_SHA")
+    if repo and sha:
+        base = f"https://github.com/{repo}/blob/{sha}/"
+        notes = re.sub(r"\]\((?=(?:docs/|apps/|CONTRIBUTING\.md))", f"]({base}", notes)
     print(notes)
 
 

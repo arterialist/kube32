@@ -85,6 +85,12 @@ Nothing is published until the firmware, simulator and C SDK jobs succeed. A tag
 
 Run the workflow by hand from the Actions tab to rehearse a release. With **dry-run** on (the default), it builds everything as version `0.0.0-dev` (or the version given) and keeps the assets as the workflow artifact `release-dry-run`. Run on a tag with **dry-run** off, it publishes that tag's release again: it replaces the release's assets, and skips the crate when crates.io has that version.
 
+### Verify publication
+
+Check the GitHub Release, the versioned container image, the Rust crate and the [Python package](https://pypi.org/project/kube32/). Compare the version in the [browser installer manifest](https://arterialist.github.io/kube32/firmware/latest/manifest.json) with the latest stable release.
+
+If the release workflow created the GitHub Release but no Python workflow started, first check that the version is absent from PyPI and no publish job is running. Dispatch the Python workflow on the published stable tag with `gh workflow run publish-python.yml --ref vX.Y.Z`. The workflow checks the release and the wheel version before publishing.
+
 ### Repository settings
 
 | Setting | Value |
