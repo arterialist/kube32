@@ -126,12 +126,13 @@ jobs:
     needs: version
     runs-on: ${{ matrix.os }}
     strategy:
+      # Retain the other builds if a hosted runner cannot be allocated.
+      fail-fast: false
       matrix:
         include:
-          # macOS: one runner builds both architectures against a static
-          # OpenSSL; Rosetta runs the x86_64 binary for its check
-          - { platform: macos-arm64, os: macos-15, arch: arm64 }
-          - { platform: macos-x86_64, os: macos-15, arch: x86_64, launch: arch -x86_64 }
+          # Test both macOS binaries on native runners, including Intel.
+          - { platform: macos-arm64, os: macos-26, arch: arm64 }
+          - { platform: macos-x86_64, os: macos-15-intel, arch: x86_64 }
           # Linux: the Dockerfile's static musl build, on native runners
           - { platform: linux-x86_64, os: ubuntu-24.04, arch: amd64 }
           - { platform: linux-arm64, os: ubuntu-24.04-arm, arch: arm64 }
@@ -161,6 +162,7 @@ jobs:
           cmake --build build --parallel 4 --target kube32-sim
           mkdir -p out
           strip -o out/kube32-sim build/kube32-sim
+          lipo -verify_arch "${{ matrix.arch }}" out/kube32-sim
           otool -L out/kube32-sim
           # Only the system's libraries
           if otool -L out/kube32-sim | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then exit 1; fi
@@ -175,13 +177,8 @@ jobs:
           file out/kube32-sim | grep -q 'statically linked'
       - name: Check the binary
         run: |
-          if [ -n "${{ matrix.launch }}" ] && ! ${{ matrix.launch }} /usr/bin/true 2> /dev/null; then
-            echo "::warning::this runner cannot start ${{ matrix.platform }} binaries; checked the architecture only"
-            lipo -info out/kube32-sim | grep -q "${{ matrix.arch }}"
-            exit 0
-          fi
-          test "$(${{ matrix.launch }} out/kube32-sim --version)" = "$VERSION"
-          scripts/release/smoke-sim.sh "$VERSION" ${{ matrix.launch }} out/kube32-sim \
+          test "$(out/kube32-sim --version)" = "$VERSION"
+          scripts/release/smoke-sim.sh "$VERSION" out/kube32-sim \
             --workers "" --pod-port 17000 --data-dir "$RUNNER_TEMP/sim"
       - name: Archive
         run: |
