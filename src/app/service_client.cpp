@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -444,6 +445,7 @@ int32_t read_response(osal::Socket& sock, const runtime::ServiceCallRequest& req
     ChunkDecoder chunks;
     size_t body_read = 0;
     bool done = false;
+    uint32_t last_rcv_ms = 0;
     while (!done) {
         if (left_ms() == 0) return K32_ERR_TIMEOUT;
         if (call_stopped(req)) return K32_ERR_IO;
@@ -451,7 +453,11 @@ int32_t read_response(osal::Socket& sock, const runtime::ServiceCallRequest& req
         size_t room = (head_end == std::string::npos) ? buf_size - 1 - have : buf_size;
         if (room == 0) return K32_ERR_IO;   // the head does not fit
         uint32_t slice = left_ms();
-        sock.set_timeout(slice < 250 ? (slice ? slice : 1) : 250, 1000);
+        const uint32_t want_rcv = slice < 250 ? (slice ? slice : 1) : 250;
+        if (want_rcv != last_rcv_ms) {
+            sock.set_timeout(want_rcv, 1000);
+            last_rcv_ms = want_rcv;
+        }
         ssize_t r = sock.recv(dst, room);
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
         if (r <= 0) {
@@ -488,11 +494,17 @@ int32_t read_response(osal::Socket& sock, const runtime::ServiceCallRequest& req
             if (status < 100 || status > 599) return K32_ERR_IO;
             size_t line_end = hv.find("\r\n");
             long egress_result = LONG_MIN;
+            auto parse_long_prefix = [](std::string_view s, long fallback) -> long {
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+                long v = 0;
+                const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+                return res.ec == std::errc{} ? v : fallback;
+            };
             each_header(hv.substr(line_end + 2), [&](std::string_view name, std::string_view value) {
-                if (name_is(name, "Content-Length")) content_length = std::strtol(std::string(value).c_str(), nullptr, 10);
+                if (name_is(name, "Content-Length")) content_length = parse_long_prefix(value, 0);
                 else if (name_is(name, "Transfer-Encoding")) chunked = value.find("chunked") != std::string_view::npos;
                 else if (name_is(name, "Connection")) server_close = (value.size() >= 5 && strncasecmp(value.data(), "close", 5) == 0);
-                else if (name_is(name, "X-Kube32-Egress-Result")) egress_result = std::strtol(std::string(value).c_str(), nullptr, 10);
+                else if (name_is(name, "X-Kube32-Egress-Result")) egress_result = parse_long_prefix(value, 0);
             });
             if (from_gateway) {
                 if (egress_result == LONG_MIN) return gateway_refusal(status);
@@ -989,8 +1001,9 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
 
     const std::string pool_key = (t.https ? "https://" : "http://") + t.host;
 
+    const bool coalesce_body = !req.body.empty() && req.body.size() <= 1024;
     std::string head;
-    head.reserve(128 + t.path.size() + t.host.size() + req.headers.size());
+    head.reserve(128 + t.path.size() + t.host.size() + req.headers.size() + (coalesce_body ? req.body.size() : 0));
     head.append(req.method.data(), req.method.size()).append(" ").append(t.path).append(" HTTP/1.1\r\nHost: ").append(t.host);
     if (t.port && t.port != default_port) head.append(":").append(std::to_string(t.port));
     head.append("\r\nContent-Length: ").append(std::to_string(req.body.size())).append("\r\nConnection: keep-alive\r\n");
@@ -999,6 +1012,7 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
         head.append(name.data(), name.size()).append(": ").append(value.data(), value.size()).append("\r\n");
     });
     head.append("\r\n");
+    if (coalesce_body) head.append(req.body.data(), req.body.size());
     const size_t buf_size = opts_.response_head_bytes > kRecvBuf ? opts_.response_head_bytes : kRecvBuf;
     std::unique_ptr<char[]> buf(new (std::nothrow) char[buf_size]);
     if (!buf) return fail(K32_ERR_NOMEM);
@@ -1069,7 +1083,7 @@ int32_t ServiceClient::call_external(const runtime::ServiceCallRequest& req, con
         }
 
         sock.set_timeout(250, left_ms() ? left_ms() : 1);
-        if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
+        if (!sock.send_all(head.data(), head.size()) || (!coalesce_body && !req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
             sock.close();
             if (reused && net::can_replay_http(req.method)) continue;
             return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
@@ -1128,8 +1142,9 @@ int32_t ServiceClient::call_gateway(const runtime::ServiceCallRequest& req, cons
         if (result == osal::TlsStatus::Timeout || !left_ms()) return fail(K32_ERR_TIMEOUT);
         if (result != osal::TlsStatus::Ok) return fail(K32_ERR_IO);
     }
+    const bool coalesce_body = !req.body.empty() && req.body.size() <= 1024;
     std::string head;
-    head.reserve(256 + req.caller_pod.size() + opts_.gateway_token.size());
+    head.reserve(256 + req.caller_pod.size() + opts_.gateway_token.size() + message.size() + (coalesce_body ? req.body.size() : 0));
     head.append("POST /apis/kube32.io/v1/egress?pod=").append(req.caller_pod.data(), req.caller_pod.size());
     // The gateway ends the call a little before this node does, so its
     // answer (a timeout included) arrives while the pod still waits
@@ -1139,11 +1154,12 @@ int32_t ServiceClient::call_gateway(const runtime::ServiceCallRequest& req, cons
     if (!opts_.gateway_token.empty()) head.append("Authorization: Bearer ").append(opts_.gateway_token).append("\r\n");
     head.append("Content-Type: message/http\r\nContent-Length: ").append(std::to_string(message.size() + req.body.size()));
     head.append("\r\nConnection: close\r\n\r\n");
+    head.append(message);
+    if (coalesce_body) head.append(req.body.data(), req.body.size());
     std::unique_ptr<char[]> buf(new (std::nothrow) char[kRecvBuf]);
     if (!buf) return fail(K32_ERR_NOMEM);
     sock.set_timeout(250, left_ms() ? left_ms() : 1);
-    if (!sock.send_all(head.data(), head.size()) || !sock.send_all(message.data(), message.size()) ||
-        (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
+    if (!sock.send_all(head.data(), head.size()) || (!coalesce_body && !req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
         return fail(left_ms() == 0 ? K32_ERR_TIMEOUT : K32_ERR_IO);
     }
     bool reusable = false;
@@ -1188,8 +1204,9 @@ int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const
         uint64_t now = osal::System::get_uptime_ms();
         return now >= deadline ? 0 : static_cast<uint32_t>(deadline - now);
     };
+    const bool coalesce_body = !req.body.empty() && req.body.size() <= 1024;
     std::string head;
-    head.reserve(192 + path.size() + req.headers.size() + req.call_chain.size());
+    head.reserve(192 + path.size() + req.headers.size() + req.call_chain.size() + (coalesce_body ? req.body.size() : 0));
     head.append(req.method.data(), req.method.size()).append(" ").append(path).append(" HTTP/1.1\r\nHost: ").append(host);
     head.append("\r\nX-Kube32-Pod: ").append(ep.pod);
     head.append("\r\nX-Kube32-Call-Chain: ").append(req.call_chain.data(), req.call_chain.size());
@@ -1199,6 +1216,7 @@ int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const
         head.append(name.data(), name.size()).append(": ").append(value.data(), value.size()).append("\r\n");
     });
     head.append("\r\n");
+    if (coalesce_body) head.append(req.body.data(), req.body.size());
 
     std::unique_ptr<char[]> buf(new (std::nothrow) char[kRecvBuf]);
     if (!buf) return K32_ERR_NOMEM;
@@ -1217,7 +1235,7 @@ int32_t ServiceClient::call_remote(const runtime::ServiceCallRequest& req, const
             stats_.reused.fetch_add(1, std::memory_order_relaxed);
         }
         sock.set_timeout(250, left_ms() ? left_ms() : 1);
-        if (!sock.send_all(head.data(), head.size()) || (!req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
+        if (!sock.send_all(head.data(), head.size()) || (!coalesce_body && !req.body.empty() && !sock.send_all(req.body.data(), req.body.size()))) {
             sock.close();
             if (reused && net::can_replay_http(req.method)) continue;
             return K32_ERR_IO;

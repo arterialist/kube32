@@ -10,7 +10,9 @@
 
 namespace kube32::app {
 
-std::string normalize_host(std::string_view host_header) {
+namespace {
+
+std::string_view normalize_host_into(std::string_view host_header, char* stack_buf, size_t stack_cap, std::string& overflow) {
     std::string_view h = host_header;
     while (!h.empty() && h.front() == ' ') h.remove_prefix(1);
     while (!h.empty() && h.back() == ' ') h.remove_suffix(1);
@@ -22,9 +24,26 @@ std::string normalize_host(std::string_view host_header) {
         if (colon != std::string_view::npos) h = h.substr(0, colon);
     }
     if (!h.empty() && h.back() == '.') h.remove_suffix(1);
-    std::string out(h);
-    for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
+    if (h.size() <= stack_cap) {
+        for (size_t i = 0; i < h.size(); ++i) {
+            stack_buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(h[i])));
+        }
+        return std::string_view(stack_buf, h.size());
+    }
+    overflow.resize(h.size());
+    for (size_t i = 0; i < h.size(); ++i) {
+        overflow[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(h[i])));
+    }
+    return overflow;
+}
+
+} // namespace
+
+std::string normalize_host(std::string_view host_header) {
+    char stack_buf[256];
+    std::string overflow;
+    std::string_view v = normalize_host_into(host_header, stack_buf, sizeof(stack_buf), overflow);
+    return overflow.empty() ? std::string(v) : std::move(overflow);
 }
 
 bool path_matches(PathMatch match, std::string_view rule_path, std::string_view path) {
@@ -44,21 +63,29 @@ static bool host_matches_wildcard(std::string_view pattern, std::string_view hos
 }
 
 const IngressRoute* RouteTable::match(std::string_view host_header, std::string_view path) const {
-    const std::string host = normalize_host(host_header);
-    // 0: exact host, 1: wildcard host, 2: any host
-    auto group_of = [&](const IngressRoute& r) -> int {
-        if (r.host.empty()) return 2;
-        if (r.host[0] == '*') return host_matches_wildcard(r.host, host) ? 1 : -1;
-        return r.host == host ? 0 : -1;
-    };
+    char host_buf[256];
+    std::string host_overflow;
+    const std::string_view host = normalize_host_into(host_header, host_buf, sizeof(host_buf), host_overflow);
+    // Single pass: exact host (0) beats wildcard host (1) which beats any host (2).
+    // Note: Kubernetes Ingress semantics restrict path matching to routes in the
+    // best host specificity group that exists in `routes` (even if no path matches
+    // in that group), so track `best_group` independently of path match.
     int best_group = 3;
-    for (const auto& r : routes) {
-        int g = group_of(r);
-        if (g >= 0 && g < best_group) best_group = g;
-    }
     const IngressRoute* best = nullptr;
     for (const auto& r : routes) {
-        if (group_of(r) != best_group) continue;
+        int g = -1;
+        if (r.host.empty()) {
+            g = 2;
+        } else if (r.host[0] == '*') {
+            if (best_group >= 1 && host_matches_wildcard(r.host, host)) g = 1;
+        } else if (r.host == host) {
+            g = 0;
+        }
+        if (g < 0 || g > best_group) continue;
+        if (g < best_group) {
+            best_group = g;
+            best = nullptr;
+        }
         if (!path_matches(r.match, r.path, path)) continue;
         if (!best || r.path.size() > best->path.size() ||
             (r.path.size() == best->path.size() && r.match == PathMatch::Exact && best->match == PathMatch::Prefix)) {

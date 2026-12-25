@@ -4,6 +4,7 @@
 #include "osal/system.hpp"
 
 #if !defined(KUBE32_TARGET_ESP32)
+#include <cerrno>
 #include <sstream>
 #endif
 #include <cstring>
@@ -200,8 +201,9 @@ public:
                         return true;
                     }
                 }
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                osal::Thread::sleep_ms(50);
             }
-            osal::Thread::sleep_ms(50);
         }
 
         return false;
@@ -230,8 +232,9 @@ private:
                         sock_.sendto(resp_msg.data(), resp_msg.size(), sender_ip.c_str(), sender_port);
                     }
                 }
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                osal::Thread::sleep_ms(50);
             }
-            osal::Thread::sleep_ms(50);
         }
     }
 

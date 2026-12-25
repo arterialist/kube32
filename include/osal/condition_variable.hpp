@@ -3,6 +3,18 @@
 #include "osal/mutex.hpp"
 #include "osal/thread.hpp"
 
+#include <atomic>
+
+#if defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include <freertos/task.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#else
+#include <condition_variable>
+#endif
+
 namespace kube32::osal {
 
 class ConditionVariable {
@@ -44,8 +56,24 @@ public:
     }
 
 private:
-    struct Impl;
-    Impl* impl_{nullptr};
+#if defined(ESP_PLATFORM)
+    struct Waiter {
+        SemaphoreHandle_t sem{nullptr};
+        Waiter* next{nullptr};
+        bool signaled{false};
+    };
+    portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
+    Waiter* head_{nullptr};
+    Waiter* tail_{nullptr};
+    std::atomic<uint32_t> waiters_{0};
+    bool wait_ticks(UniqueLock<Mutex>& lock, TickType_t ticks);
+#elif defined(__linux__)
+    pthread_cond_t cond_;
+    std::atomic<uint32_t> waiters_{0};
+#else
+    std::condition_variable cv_;
+    std::atomic<uint32_t> waiters_{0};
+#endif
 };
 
 } // namespace kube32::osal

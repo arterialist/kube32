@@ -53,9 +53,10 @@ private:
     uint32_t flushes_{0};
     // Four full segments per write: a sub-MSS write per chunk left lwIP's
     // Nagle logic waiting one delayed-ACK round trip per 1400 bytes.
+    // Allocated lazily off-stack so worker stacks stay small on ESP32.
     static constexpr size_t kChunk = 5760;
     size_t buf_len_{0};
-    uint8_t buf_[kChunk];
+    std::unique_ptr<uint8_t[]> buf_;
 };
 
 // Builds the AppRequest for a k32_handle call from an HTTP request.

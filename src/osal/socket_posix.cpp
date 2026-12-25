@@ -10,6 +10,8 @@
 #include <new>
 
 #if defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 #include <lwip/inet.h>
@@ -26,6 +28,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #define KUBE32_CLOSE_SOCKET ::close
 #endif
@@ -179,7 +184,12 @@ struct DnsQuery {
     std::atomic<int> refs{2};
     std::atomic<int> state{0};    // 0 pending, 1 found, 2 failed
     uint32_t addr{0};             // host byte order
+    SemaphoreHandle_t done{nullptr};
     char name[DNS_MAX_NAME_LENGTH + 1];
+
+    ~DnsQuery() {
+        if (done) vSemaphoreDelete(done);
+    }
 };
 
 void dns_release(DnsQuery* q) {
@@ -190,10 +200,11 @@ void dns_found(const char*, const ip_addr_t* ip, void* arg) {
     auto* q = static_cast<DnsQuery*>(arg);
     if (ip && IP_IS_V4(ip)) {
         q->addr = lwip_ntohl(ip_2_ip4(ip)->addr);
-        q->state.store(1);
+        q->state.store(1, std::memory_order_release);
     } else {
-        q->state.store(2);
+        q->state.store(2, std::memory_order_release);
     }
+    if (q->done) xSemaphoreGive(q->done);
     dns_release(q);
 }
 
@@ -204,7 +215,8 @@ void dns_start(void* arg) {
     if (e == ERR_OK) {
         dns_found(q->name, &ip, q);   // cached: no callback follows
     } else if (e != ERR_INPROGRESS) {
-        q->state.store(2);
+        q->state.store(2, std::memory_order_release);
+        if (q->done) xSemaphoreGive(q->done);
         dns_release(q);
     }
 }
@@ -213,8 +225,14 @@ void dns_start(void* arg) {
 int Socket::resolve_ipv4(const char* host, uint32_t timeout_ms, mem::FunctionRef<bool()> stop, uint32_t& out) {
     const size_t len = host ? std::strlen(host) : 0;
     if (len == 0 || len > DNS_MAX_NAME_LENGTH) return ENOENT;
+    struct in_addr literal;
+    if (inet_pton(AF_INET, host, &literal) == 1) {
+        out = ntohl(literal.s_addr);
+        return 0;
+    }
     auto* q = new (std::nothrow) DnsQuery;
     if (!q) return ENOMEM;
+    q->done = xSemaphoreCreateBinary();
     std::memcpy(q->name, host, len + 1);
     if (tcpip_callback(dns_start, q) != ERR_OK) {
         delete q;
@@ -223,12 +241,21 @@ int Socket::resolve_ipv4(const char* host, uint32_t timeout_ms, mem::FunctionRef
     const uint64_t deadline = System::get_uptime_ms() + timeout_ms;
     int rc = 0;
     for (;;) {
-        const int st = q->state.load();
+        const int st = q->state.load(std::memory_order_acquire);
         if (st == 1) { out = q->addr; break; }
         if (st == 2) { rc = ENOENT; break; }
-        if (System::get_uptime_ms() >= deadline) { rc = ETIMEDOUT; break; }
+        const uint64_t now = System::get_uptime_ms();
+        if (now >= deadline) { rc = ETIMEDOUT; break; }
         if (stop()) { rc = ECANCELED; break; }
-        Thread::sleep_ms(10);
+        const uint64_t rem = deadline - now;
+        const uint32_t slice = static_cast<uint32_t>(rem < 50 ? rem : 50);
+        if (q->done) {
+            TickType_t ticks = pdMS_TO_TICKS(slice);
+            if (ticks == 0) ticks = 1;
+            xSemaphoreTake(q->done, ticks);
+        } else {
+            Thread::sleep_ms(slice < 10 ? slice : 10);
+        }
     }
     dns_release(q);
     return rc;
@@ -236,10 +263,17 @@ int Socket::resolve_ipv4(const char* host, uint32_t timeout_ms, mem::FunctionRef
 #else
 int Socket::resolve_ipv4(const char* host, uint32_t timeout_ms, mem::FunctionRef<bool()> stop, uint32_t& out) {
     if (!host || !*host) return ENOENT;
+    struct in_addr literal;
+    if (inet_pton(AF_INET, host, &literal) == 1) {
+        out = ntohl(literal.s_addr);
+        return 0;
+    }
     // getaddrinfo cannot be interrupted: it runs on a thread of its own that
     // a caller who gave up leaves to finish
     struct Query {
-        std::atomic<int> state{0};    // 0 pending, 1 found, 2 failed
+        std::mutex mtx;
+        std::condition_variable cv;
+        int state{0};    // 0 pending, 1 found, 2 failed
         uint32_t addr{0};
         std::string name;
     };
@@ -251,22 +285,31 @@ int Socket::resolve_ipv4(const char* host, uint32_t timeout_ms, mem::FunctionRef
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         struct addrinfo* res = nullptr;
+        uint32_t resolved = 0;
+        int next_state = 2;
         if (::getaddrinfo(q->name.c_str(), nullptr, &hints, &res) == 0 && res) {
-            q->addr = ntohl(reinterpret_cast<struct sockaddr_in*>(res->ai_addr)->sin_addr.s_addr);
-            q->state.store(1);
-        } else {
-            q->state.store(2);
+            resolved = ntohl(reinterpret_cast<struct sockaddr_in*>(res->ai_addr)->sin_addr.s_addr);
+            next_state = 1;
         }
         if (res) ::freeaddrinfo(res);
+        {
+            std::lock_guard<std::mutex> lk(q->mtx);
+            q->addr = resolved;
+            q->state = next_state;
+        }
+        q->cv.notify_one();
     }).detach();
     const uint64_t deadline = System::get_uptime_ms() + timeout_ms;
+    std::unique_lock<std::mutex> lk(q->mtx);
     for (;;) {
-        const int st = q->state.load();
-        if (st == 1) { out = q->addr; return 0; }
-        if (st == 2) return ENOENT;
-        if (System::get_uptime_ms() >= deadline) return ETIMEDOUT;
+        if (q->state == 1) { out = q->addr; return 0; }
+        if (q->state == 2) return ENOENT;
+        const uint64_t now = System::get_uptime_ms();
+        if (now >= deadline) return ETIMEDOUT;
         if (stop()) return ECANCELED;
-        Thread::sleep_ms(5);
+        const uint64_t rem = deadline - now;
+        const uint32_t slice = static_cast<uint32_t>(rem < 25 ? rem : 25);
+        q->cv.wait_for(lk, std::chrono::milliseconds(slice), [&q] { return q->state != 0; });
     }
 }
 #endif

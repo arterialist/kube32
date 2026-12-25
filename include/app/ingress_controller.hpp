@@ -105,12 +105,13 @@ private:
     void queue_to(Client& c, const char* data, size_t len);
     // Writes what the socket takes; true while bytes are left
     bool flush(Client& c, uint64_t now_ms);
-    void remove_dead();
+    bool remove_dead();
 
-    mutable osal::Mutex mutex_;          // clients_, presence_sent_
+    mutable osal::Mutex mutex_;          // clients_, presence_sent_, presence_dirty_
     osal::Mutex queue_mutex_;            // pending_, wake_
     osal::ConditionVariable queue_cv_;
     bool wake_{false};
+    bool presence_dirty_{false};
     std::vector<Client> clients_;
     std::atomic<size_t> client_count_{0};
     std::vector<Frame> pending_;
@@ -225,6 +226,17 @@ private:
 
     // Periodic work (tick)
     uint64_t last_telemetry_ms_{0};
+
+    // Cached static store portion of build_cluster_json() keyed by store version
+    osal::Mutex cluster_cache_mutex_;
+    uint64_t cached_store_version_{0};
+    bool has_cached_nodes_{false};
+    struct CachedNodeEntry {
+        std::string prefix;
+        std::string pods_json;
+        bool is_local{false};
+    };
+    std::vector<CachedNodeEntry> cached_nodes_;
 
     osal::Mutex pool_mutex_;
     std::vector<std::unique_ptr<Upstream>> pool_;

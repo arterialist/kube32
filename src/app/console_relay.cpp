@@ -6,6 +6,7 @@
 #include <cstring>
 #include <utility>
 #if defined(ESP_PLATFORM)
+#include <esp_rom_crc.h>
 #include <lwip/sockets.h>
 #else
 #include <sys/select.h>
@@ -49,13 +50,26 @@ ConsoleFrameHeader ConsoleFrameHeader::parse(std::string_view line) {
 }
 
 uint32_t ConsoleRelay::crc32(const void* data, size_t len) {
+#if defined(ESP_PLATFORM)
+    // esp_rom_crc32_le(0, buf, len) computes standard IEEE 802.3 / zlib CRC-32
+    // (internally inverts seed and result: ~crc_step(~0, buf, len)).
+    return esp_rom_crc32_le(0, static_cast<const uint8_t*>(data), static_cast<uint32_t>(len));
+#else
+    static constexpr uint32_t kNibble[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+    };
     const auto* p = static_cast<const uint8_t*>(data);
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
         c ^= p[i];
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+        c = (c >> 4) ^ kNibble[c & 0x0Fu];
+        c = (c >> 4) ^ kNibble[c & 0x0Fu];
     }
     return ~c;
+#endif
 }
 
 ConsoleRelay::ConsoleRelay(ConsoleRelayOptions opts, FrameWriter write)
@@ -70,7 +84,16 @@ ConsoleRelay::~ConsoleRelay() {
         stop_ = true;
     }
     cv_.notify_all();
+    wake_select();
     if (thread_.is_joinable()) thread_.join();
+    wake_sock_.close();
+}
+
+void ConsoleRelay::wake_select() {
+    if (wake_port_ == 0 || !wake_sock_.is_valid()) return;
+    if (wake_pending_.exchange(true, std::memory_order_acq_rel)) return;
+    const char b = 1;
+    wake_sock_.sendto(&b, 1, "127.0.0.1", wake_port_);
 }
 
 void ConsoleRelay::reset() { push({Kind::Reset, 0, 0, {}}); }
@@ -94,6 +117,16 @@ void ConsoleRelay::push(Command c) {
         inbox_.push_back(std::move(c));
         if (!started_) {
             started_ = true;
+            // Create loopback UDP wakeup socket before launching relay thread
+            // so select() can block cleanly when streams are idle.
+            if (wake_sock_.create(osal::SocketType::Udp)) {
+                if (wake_sock_.bind("127.0.0.1", 0)) {
+                    wake_sock_.set_nonblocking(true);
+                    wake_port_ = wake_sock_.local_port();
+                } else {
+                    wake_sock_.close();
+                }
+            }
             osal::Thread::Config cfg;
             cfg.name = "k32_relay";
             cfg.stack_size = opts_.stack_size;
@@ -105,11 +138,14 @@ void ConsoleRelay::push(Command c) {
             if (!thread_.start(&ConsoleRelay::entry, this, cfg)) {
                 started_ = false;
                 inbox_.clear();
+                wake_sock_.close();
+                wake_port_ = 0;
                 return;
             }
         }
     }
     cv_.notify_one();
+    wake_select();
 }
 
 void ConsoleRelay::entry(void* self) { static_cast<ConsoleRelay*>(self)->run(); }
@@ -128,20 +164,48 @@ void ConsoleRelay::run() {
         commands.clear();
         if (streams_.empty()) continue;
 
-        // A short timeout: new commands wait at most this long
         fd_set rd;
         FD_ZERO(&rd);
         int maxfd = -1;
         bool pending = false;
+        const int wake_fd = wake_sock_.native_handle();
+        const bool has_wake = (wake_fd >= 0 && wake_port_ != 0
+#if !defined(ESP_PLATFORM)
+                               && wake_fd < FD_SETSIZE
+#endif
+        );
+        if (has_wake) {
+            FD_SET(wake_fd, &rd);
+            maxfd = wake_fd;
+        }
+        const uint64_t now_before = osal::Thread::get_time_ms();
+        uint64_t next_idle_ms = 1000;
         for (const auto& s : streams_) {
             const int fd = s.socket.native_handle();
             FD_SET(fd, &rd);
             if (fd > maxfd) maxfd = fd;
             pending = pending || s.socket.tls_pending();
+            const uint64_t age = now_before >= s.last_ms ? (now_before - s.last_ms) : 0;
+            const uint64_t rem = age >= opts_.idle_timeout_ms ? 1 : (opts_.idle_timeout_ms - age);
+            if (rem < next_idle_ms) next_idle_ms = rem;
         }
         timeval tv{};
-        tv.tv_usec = pending ? 0 : 5 * 1000;
+        if (pending) {
+            tv.tv_sec = 0;
+            tv.tv_usec = 0;
+        } else if (has_wake) {
+            // Wake instantly on push()/destructor via wake_sock_, or at most 1s for idle-timeout checks.
+            tv.tv_sec = static_cast<long>(next_idle_ms / 1000);
+            tv.tv_usec = static_cast<long>((next_idle_ms % 1000) * 1000);
+        } else {
+            tv.tv_usec = 5 * 1000;
+        }
         int ready = ::select(maxfd + 1, &rd, nullptr, nullptr, &tv);
+        if (has_wake && ready > 0 && FD_ISSET(wake_fd, &rd)) {
+            wake_pending_.store(false, std::memory_order_seq_cst);
+            char drain[16];
+            while (wake_sock_.recvfrom(drain, sizeof(drain), nullptr, nullptr) > 0) {}
+        }
         const uint64_t now = osal::Thread::get_time_ms();
         for (size_t i = 0; i < streams_.size();) {
             Stream& s = streams_[i];

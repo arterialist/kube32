@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -91,6 +92,7 @@ std::string find_image_version(size_t size, mem::FunctionRef<bool(size_t, void*,
 class FileFirmwareSlots : public FirmwareSlots {
 public:
     FileFirmwareSlots(std::string directory, FirmwareInfo builtin, size_t slot_size = 0x340000);
+    ~FileFirmwareSlots() override;
 
     FirmwareInfo running() override;
     std::string passive_slot() const override;
@@ -136,6 +138,7 @@ private:
     bool info_ready_{false};
     // The write in progress
     bool writing_{false};
+    std::FILE* write_file_{nullptr};
     size_t wrote_{0};
     bool staged_ok_{false};
     std::function<void()> on_reboot_;

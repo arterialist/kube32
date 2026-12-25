@@ -515,8 +515,10 @@ Slot* slot_of(Slot* (&slots)[kRmtChannels], unsigned i, const std::string* pod_i
 // The pod's slot; the caller checks the slot's state under its mutex
 template <typename Slot>
 Slot* find(Slot* (&slots)[kRmtChannels], const std::string& pod_id) {
+    std::lock_guard<std::mutex> lock(s_registry);
     for (unsigned i = 0; i < kRmtChannels; ++i) {
-        if (Slot* slot = slot_of(slots, i, &pod_id)) return slot;
+        Slot* slot = slots[i];
+        if (slot && !slot->reserved.empty() && slot->reserved == pod_id) return slot;
     }
     return nullptr;
 }

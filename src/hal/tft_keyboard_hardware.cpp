@@ -155,7 +155,7 @@ void display_fill_rect(int x, int y, int w, int h, uint16_t color) {
     if (!s_display_ok || !clip(x, y, w, h)) return;
     LcdLock lock;
     uint16_t c = swap16(color);
-    int band = LINEBUF_ROWS;
+    const int band = (h < LINEBUF_ROWS) ? h : LINEBUF_ROWS;
     for (int i = 0; i < w * band; ++i) s_linebuf[i] = c;
     for (int row = 0; row < h; row += band) {
         int rows = (h - row < band) ? (h - row) : band;
@@ -206,10 +206,20 @@ void display_draw_string_n(int x, int y, const char* str, size_t len, uint16_t c
         if (w <= 0) break;
         for (int row = 0; row < 8; ++row) {
             uint16_t* line = s_linebuf + row * w;
-            for (int col = 0; col < w; ++col) {
-                int ci = col / 6;
-                int cc = col % 6;
-                line[col] = font_pixel(static_cast<unsigned char>(str[pos + ci]), cc, row) ? fg16 : bg16;
+            int col = 0;
+            for (size_t ci = 0; ci < n && col < w; ++ci) {
+                const unsigned char ch = static_cast<unsigned char>(str[pos + ci]);
+                const uint8_t* glyph = (ch >= 32 && ch <= 126) ? kFont5x7[ch - 32] : kFont5x7[0];
+                const int cc_max = (w - col < 6) ? (w - col) : 6;
+                if (row < 7) {
+                    const uint8_t bit = static_cast<uint8_t>(1u << row);
+                    for (int cc = 0; cc < cc_max; ++cc) {
+                        line[col + cc] = (cc < 5 && (glyph[cc] & bit)) ? fg16 : bg16;
+                    }
+                } else {
+                    for (int cc = 0; cc < cc_max; ++cc) line[col + cc] = bg16;
+                }
+                col += cc_max;
             }
         }
         int rows = 8;

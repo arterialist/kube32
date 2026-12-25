@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <new>
@@ -87,7 +88,31 @@ public:
         const size_t take = (len < limit_ + 1 - sent_) ? len : limit_ + 1 - sent_;
         char size_line[20];
         const int n = std::snprintf(size_line, sizeof(size_line), "%zx\r\n", take);
-        ok_ = sock_.send_all(size_line, static_cast<size_t>(n)) && sock_.send_all(data, take) && sock_.send_all("\r\n", 2);
+        if (n <= 0) {
+            ok_ = false;
+            return true;
+        }
+        const size_t head_len = static_cast<size_t>(n);
+        // Coalesce chunk framing + payload into a single send_all on TCP_NODELAY
+        // sockets to avoid 3 tiny TCP segments / TLS records per chunk.
+        constexpr size_t kCoalesceMax = 1024;
+        if (take <= kCoalesceMax) {
+            char frame[20 + kCoalesceMax + 2];
+            std::memcpy(frame, size_line, head_len);
+            std::memcpy(frame + head_len, data, take);
+            frame[head_len + take] = '\r';
+            frame[head_len + take + 1] = '\n';
+            ok_ = sock_.send_all(frame, head_len + take + 2);
+        } else {
+            if (buf_.size() < head_len + take + 2) {
+                buf_.resize(head_len + take + 2);
+            }
+            std::memcpy(buf_.data(), size_line, head_len);
+            std::memcpy(buf_.data() + head_len, data, take);
+            buf_[head_len + take] = '\r';
+            buf_[head_len + take + 1] = '\n';
+            ok_ = sock_.send_all(buf_.data(), head_len + take + 2);
+        }
         sent_ += take;
         return true;
     }
@@ -106,6 +131,7 @@ private:
     bool began_{false};
     bool ended_{false};
     bool ok_{false};
+    std::string buf_;
 };
 
 // Runs on a TLS session

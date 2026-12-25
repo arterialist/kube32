@@ -325,20 +325,38 @@ public:
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (shutting_down_.load(std::memory_order_relaxed)) return HAL_ERR_NODEV;
+        const int32_t start_rel_x = x0 - x;
+        const size_t first_ci = static_cast<size_t>(start_rel_x / 6);
+        const int first_col = start_rel_x % 6;
         for (int32_t py = 0; py < bh; ++py) {
             const int32_t row = (y0 - y) + py;
             uint16_t* dst = chunk_ + py * bw;
-            for (int32_t px = 0; px < bw; ++px) {
-                const int32_t rel_x = (x0 - x) + px;
-                const size_t ci = static_cast<size_t>(rel_x / 6);
-                const int col = rel_x % 6;
-                bool on = false;
-                if (ci < len && col < 5 && row < 7) {
+            if (row >= 7) {
+                for (int32_t px = 0; px < bw; ++px) dst[px] = b;
+                continue;
+            }
+            const uint8_t bit = static_cast<uint8_t>(1u << row);
+            size_t ci = first_ci;
+            int col = first_col;
+            int32_t px = 0;
+            while (px < bw) {
+                const uint8_t* glyph = nullptr;
+                if (ci < len) {
                     const unsigned char ch = static_cast<unsigned char>(text[ci]);
-                    const uint8_t* glyph = (ch >= 32 && ch <= 126) ? FONT_5X7[ch - 32] : FONT_5X7[0];
-                    on = (glyph[col] & (1 << row)) != 0;
+                    glyph = (ch >= 32 && ch <= 126) ? FONT_5X7[ch - 32] : FONT_5X7[0];
                 }
-                dst[px] = on ? f : b;
+                const int step = std::min<int>(6 - col, static_cast<int>(bw - px));
+                if (glyph) {
+                    for (int k = 0; k < step; ++k) {
+                        const int c = col + k;
+                        dst[px + k] = (c < 5 && (glyph[c] & bit)) ? f : b;
+                    }
+                } else {
+                    for (int k = 0; k < step; ++k) dst[px + k] = b;
+                }
+                px += step;
+                col = 0;
+                ++ci;
             }
         }
         draw_chunk_locked(x0, y0, x1, y1);
@@ -358,10 +376,10 @@ public:
         const int32_t sx_off = x0 - x;
         const uint8_t* src_bytes = reinterpret_cast<const uint8_t*>(pixels);
 
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutting_down_.load(std::memory_order_relaxed)) return HAL_ERR_NODEV;
         for (int32_t row = y0; row < y1;) {
             const int32_t n = std::min<int32_t>(y1 - row, kChunkRows);
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (shutting_down_.load(std::memory_order_relaxed)) return HAL_ERR_NODEV;
             int32_t out = 0;
             for (int32_t r = 0; r < n; ++r) {
                 const int32_t sy = (row + r) - y;
@@ -583,9 +601,11 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         if (shutting_down_.load(std::memory_order_relaxed)) return HAL_ERR_NODEV;
         const int32_t width = x1 - x0;
+        const int32_t fill_rows = std::min<int32_t>(kChunkRows, y1 - y0);
+        const int32_t fill_pixels = width * fill_rows;
+        for (int32_t i = 0; i < fill_pixels; ++i) chunk_[i] = swapped;
         for (int32_t row = y0; row < y1;) {
             const int32_t n = std::min<int32_t>(kChunkRows, y1 - row);
-            for (int32_t i = 0; i < width * n; ++i) chunk_[i] = swapped;
             draw_chunk_locked(x0, row, x1, row + n);
             row += n;
         }

@@ -118,13 +118,17 @@ void Sha256::update(const void* data, size_t len) {
 
 Sha256::Digest Sha256::finish() {
     const uint64_t bits = bytes_ * 8;
-    const uint8_t pad = 0x80;
-    update(&pad, 1);
-    const uint8_t zero = 0;
-    while (used_ != 56) update(&zero, 1);
-    uint8_t len[8];
-    for (int i = 0; i < 8; ++i) len[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
-    update(len, 8);
+    block_[used_++] = 0x80;
+    if (used_ > 56) {
+        std::memset(block_ + used_, 0, sizeof(block_) - used_);
+        compress(block_);
+        used_ = 0;
+    }
+    std::memset(block_ + used_, 0, 56 - used_);
+    for (int i = 0; i < 8; ++i) {
+        block_[56 + i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+    }
+    compress(block_);
     Digest d{};
     for (int i = 0; i < 8; ++i) {
         d[4 * i] = static_cast<uint8_t>(state_[i] >> 24);

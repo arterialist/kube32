@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <strings.h>
+#include <unordered_map>
 
 namespace kube32::app {
 
@@ -70,7 +72,8 @@ void SseHub::add(osal::Socket sock, Subscription sub) {
         c.sock = std::move(sock);
         c.sub = std::move(sub);
         clients_.push_back(std::move(c));
-        client_count_.store(clients_.size());
+        client_count_.store(clients_.size(), std::memory_order_release);
+        presence_dirty_ = true;
     }
     osal::LockGuard queue(queue_mutex_);
     wake_ = true;
@@ -78,7 +81,7 @@ void SseHub::add(osal::Socket sock, Subscription sub) {
 }
 
 void SseHub::broadcast(uint32_t topic_hash, std::string_view event, std::string_view data) {
-    if (client_count_.load() == 0) return;
+    if (client_count_.load(std::memory_order_acquire) == 0) return;
     Frame f;
     f.topic_hash = topic_hash;
     f.text.reserve(event.size() + data.size() + 16);
@@ -93,21 +96,32 @@ void SseHub::broadcast(uint32_t topic_hash, std::string_view event, std::string_
 }
 
 void SseHub::retain_streams(const std::vector<uint32_t>& stream_ids) {
-    osal::LockGuard guard(mutex_);
-    for (size_t i = 0; i < clients_.size();) {
-        if (std::find(stream_ids.begin(), stream_ids.end(), clients_[i].sub.stream_id) == stream_ids.end()) {
-            clients_[i].sock.close();
-            clients_.erase(clients_.begin() + static_cast<long>(i));
-        } else {
-            ++i;
+    bool changed = false;
+    {
+        osal::LockGuard guard(mutex_);
+        for (size_t i = 0; i < clients_.size();) {
+            if (std::find(stream_ids.begin(), stream_ids.end(), clients_[i].sub.stream_id) == stream_ids.end()) {
+                clients_[i].sock.close();
+                clients_.erase(clients_.begin() + static_cast<long>(i));
+                changed = true;
+            } else {
+                ++i;
+            }
+        }
+        if (changed) {
+            client_count_.store(clients_.size(), std::memory_order_release);
+            presence_dirty_ = true;
         }
     }
-    client_count_.store(clients_.size());
+    if (changed) {
+        osal::LockGuard queue(queue_mutex_);
+        wake_ = true;
+        queue_cv_.notify_one();
+    }
 }
 
 size_t SseHub::count() const {
-    osal::LockGuard guard(mutex_);
-    return clients_.size();
+    return client_count_.load(std::memory_order_acquire);
 }
 
 size_t SseHub::count_streams(const std::vector<uint32_t>& stream_ids) const {
@@ -164,16 +178,21 @@ bool SseHub::flush(Client& c, uint64_t now_ms) {
     return false;
 }
 
-void SseHub::remove_dead() {
+bool SseHub::remove_dead() {
+    bool removed = false;
     for (size_t i = 0; i < clients_.size();) {
         if (clients_[i].dead) {
             clients_[i].sock.close();
             clients_.erase(clients_.begin() + static_cast<long>(i));
+            removed = true;
         } else {
             ++i;
         }
     }
-    client_count_.store(clients_.size());
+    if (removed) {
+        client_count_.store(clients_.size(), std::memory_order_release);
+    }
+    return removed;
 }
 
 void SseHub::send_to(uint32_t topic_hash, const std::string& frame) {
@@ -205,11 +224,12 @@ void SseHub::send_presence() {
 
 void SseHub::run() {
     uint64_t last_ping = 0;
+    std::vector<Frame> batch;
     while (running_.load()) {
         bool backlog = false;
         size_t taken = 0;
         try {
-            std::vector<Frame> batch;
+            batch.clear();
             {
                 osal::LockGuard guard(queue_mutex_);
                 batch.swap(pending_);
@@ -228,9 +248,16 @@ void SseHub::run() {
                 static const std::string ping = ": ping\n\n";
                 send_to(0, ping);
             }
-            send_presence();
+            if (presence_dirty_) {
+                presence_dirty_ = false;
+                send_presence();
+            }
             for (auto& c : clients_) backlog |= flush(c, now);
-            remove_dead();
+            if (remove_dead()) {
+                send_presence();
+                for (auto& c : clients_) backlog |= flush(c, now);
+                if (remove_dead()) presence_dirty_ = true;
+            }
         } catch (const std::exception&) {
             // out of memory: what this pass took is lost, the next one starts soon
             events_dropped_.fetch_add(taken, std::memory_order_relaxed);
@@ -699,13 +726,102 @@ void IngressController::release_upstream(Upstream* u, bool reusable) {
     u->in_use = false;
 }
 
-// Finds "\r\n\r\n" in a buffer; returns offset of body or npos
-static size_t find_head_end(const char* buf, size_t len) {
-    for (size_t i = 3; i < len; ++i) {
+// Finds "\r\n\r\n" in a buffer starting from `from`; returns offset of body or npos
+static size_t find_head_end(const char* buf, size_t len, size_t from = 0) {
+    size_t start = from > 3 ? from : 3;
+    for (size_t i = start; i < len; ++i) {
         if (buf[i - 3] == '\r' && buf[i - 2] == '\n' && buf[i - 1] == '\r' && buf[i] == '\n') return i + 1;
     }
     return std::string::npos;
 }
+
+// Streaming chunked transfer framing scanner for zero-copy passthrough.
+// Tracks exact chunk boundaries (size line + optional extension + payload +
+// CRLF + optional trailers + final CRLF) without buffering payload bytes.
+struct ChunkPassthrough {
+    enum class State { SizeLine, SizeLF, Data, DataCR, DataLF, TrailerLineStart, TrailerLine, TrailerLineLF, FinalLF, Done, Bad };
+    State state{State::SizeLine};
+    size_t chunk_size{0};
+    bool has_digit{false};
+    bool in_ext{false};
+    size_t remaining{0};
+
+    size_t scan(const char* data, size_t len) {
+        size_t i = 0;
+        while (i < len && state != State::Done && state != State::Bad) {
+            switch (state) {
+                case State::SizeLine: {
+                    const char c = data[i++];
+                    if (c == '\r') {
+                        if (!has_digit) { state = State::Bad; break; }
+                        state = State::SizeLF;
+                    } else if (c == ';') {
+                        in_ext = true;
+                    } else if (!in_ext) {
+                        if (c == ' ' || c == '\t') {
+                            if (has_digit) in_ext = true;
+                        } else {
+                            unsigned d = 0;
+                            if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+                            else if (c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
+                            else if (c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
+                            else { state = State::Bad; break; }
+                            if (chunk_size > (SIZE_MAX >> 4)) { state = State::Bad; break; }
+                            chunk_size = (chunk_size << 4) | d;
+                            has_digit = true;
+                        }
+                    }
+                    break;
+                }
+                case State::SizeLF:
+                    if (data[i++] != '\n') { state = State::Bad; break; }
+                    if (chunk_size == 0) {
+                        state = State::TrailerLineStart;
+                    } else {
+                        remaining = chunk_size;
+                        state = State::Data;
+                    }
+                    chunk_size = 0;
+                    has_digit = false;
+                    in_ext = false;
+                    break;
+                case State::Data: {
+                    const size_t skip = std::min(remaining, len - i);
+                    i += skip;
+                    remaining -= skip;
+                    if (remaining == 0) state = State::DataCR;
+                    break;
+                }
+                case State::DataCR:
+                    if (data[i++] != '\r') { state = State::Bad; break; }
+                    state = State::DataLF;
+                    break;
+                case State::DataLF:
+                    if (data[i++] != '\n') { state = State::Bad; break; }
+                    state = State::SizeLine;
+                    break;
+                case State::TrailerLineStart:
+                    if (data[i++] == '\r') state = State::FinalLF;
+                    else state = State::TrailerLine;
+                    break;
+                case State::TrailerLine:
+                    if (data[i++] == '\r') state = State::TrailerLineLF;
+                    break;
+                case State::TrailerLineLF:
+                    if (data[i++] != '\n') { state = State::Bad; break; }
+                    state = State::TrailerLineStart;
+                    break;
+                case State::FinalLF:
+                    if (data[i++] != '\n') { state = State::Bad; break; }
+                    state = State::Done;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return i;
+    }
+};
 
 bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressEndpoint& ep) {
     const api::HttpRequest& req = conn.request();
@@ -748,18 +864,34 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
             return conn.send_simple(414, "application/json", "{\"error\":\"uri_too_long\"}");
         }
         size_t off = static_cast<size_t>(n);
-        auto add_header = [&](const char* name, const std::string& value) {
+        auto add_header = [&](const char* name, std::string_view value) {
             if (value.empty()) return;
-            int m = snprintf(buf + off, cap - off, "%s: %s\r\n", name, value.c_str());
-            if (m > 0 && off + static_cast<size_t>(m) < cap) off += static_cast<size_t>(m);
+            const size_t nlen = std::strlen(name);
+            if (off + nlen + 2 + value.size() + 2 < cap) {
+                std::memcpy(buf + off, name, nlen);
+                off += nlen;
+                buf[off++] = ':';
+                buf[off++] = ' ';
+                std::memcpy(buf + off, value.data(), value.size());
+                off += value.size();
+                buf[off++] = '\r';
+                buf[off++] = '\n';
+            }
         };
         add_header("Cookie", req.cookie);
         add_header("Content-Type", req.content_type);
         add_header("X-Request-Id", req.request_id);
-        add_header("Accept-Encoding", req.accepts_gzip ? std::string("gzip") : std::string());
+        if (req.accepts_gzip) add_header("Accept-Encoding", "gzip");
         if (off + 2 < cap) { buf[off++] = '\r'; buf[off++] = '\n'; }
 
-        bool sent = up->sock.send_all(buf, off) && (req.body.empty() || up->sock.send_all(req.body.data(), req.body.size()));
+        // Coalesce small request bodies into `buf` to send head+body in one TCP segment.
+        bool body_coalesced = false;
+        if (!req.body.empty() && req.body.size() <= 1024 && off + req.body.size() <= cap) {
+            std::memcpy(buf + off, req.body.data(), req.body.size());
+            off += req.body.size();
+            body_coalesced = true;
+        }
+        bool sent = up->sock.send_all(buf, off) && (body_coalesced || req.body.empty() || up->sock.send_all(req.body.data(), req.body.size()));
         if (!sent) {
             release_upstream(up, false);
             if (!fresh && attempt == 0) continue; // stale keep-alive socket: reconnect once
@@ -773,8 +905,9 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
         while (have < cap - 1) {
             ssize_t r = up->sock.recv(buf + have, cap - 1 - have);
             if (r <= 0) break;
+            const size_t scan_from = have >= 3 ? have - 3 : 0;
             have += static_cast<size_t>(r);
-            head_end = find_head_end(buf, have);
+            head_end = find_head_end(buf, have, scan_from);
             if (head_end != std::string::npos) break;
         }
         if (head_end == std::string::npos) {
@@ -810,7 +943,11 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
                 continue; // rewritten below
             }
             if (key.size() == 17 && strncasecmp(key.data(), "Transfer-Encoding", 17) == 0 && val.find("chunked") != std::string_view::npos) chunked = true;
-            if (key.size() == 14 && strncasecmp(key.data(), "Content-Length", 14) == 0) content_length = std::strtol(std::string(val).c_str(), nullptr, 10);
+            if (key.size() == 14 && strncasecmp(key.data(), "Content-Length", 14) == 0) {
+                long v = 0;
+                const auto res = std::from_chars(val.data(), val.data() + val.size(), v);
+                content_length = (res.ec == std::errc{}) ? v : 0;
+            }
             rebuilt.append(line.data(), line.size()).append("\r\n");
         }
         rebuilt.append(conn.keep_alive() ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
@@ -825,49 +962,30 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
         const char* body_ptr = buf + head_end;
         bool ok = true;
         if (chunked) {
-            // Pass bytes through while tracking chunk framing to know where the body ends
-            size_t need_chunk_hdr = 1;      // state: 1 = reading size line, 0 = reading data
-            size_t remaining = 0;           // bytes left in current chunk including trailing CRLF
-            bool done = false;
-            std::string pending(body_ptr, body_have);
-            while (!done && ok) {
-                size_t pos = 0;
-                while (pos < pending.size() && !done) {
-                    if (need_chunk_hdr) {
-                        size_t eol = pending.find("\r\n", pos);
-                        if (eol == std::string::npos) break;
-                        size_t size = std::strtoul(pending.c_str() + pos, nullptr, 16);
-                        pos = eol + 2;
-                        if (size == 0) {
-                            // trailer: expect final CRLF
-                            size_t t = pending.find("\r\n", pos);
-                            if (t == std::string::npos) { remaining = 2; need_chunk_hdr = 0; done = false; break; }
-                            pos = t + 2;
-                            done = true;
-                            break;
-                        }
-                        remaining = size + 2;
-                        need_chunk_hdr = 0;
-                    } else {
-                        size_t take = std::min(remaining, pending.size() - pos);
-                        pos += take;
-                        remaining -= take;
-                        if (remaining == 0) need_chunk_hdr = 1;
+            // Zero-copy streaming passthrough: track chunk framing directly over
+            // each recv buffer without allocating or memmoving a pending string.
+            ChunkPassthrough scanner;
+            const char* ptr = body_ptr;
+            size_t avail = body_have;
+            while (ok && scanner.state != ChunkPassthrough::State::Done && scanner.state != ChunkPassthrough::State::Bad) {
+                if (avail > 0) {
+                    const size_t used = scanner.scan(ptr, avail);
+                    if (scanner.state == ChunkPassthrough::State::Bad) {
+                        ok = false;
+                        break;
                     }
-                }
-                if (pos > 0) {
-                    ok = conn.send_raw(pending.data(), pos);
-                    pending.erase(0, pos);
-                }
-                if (done) {
-                    if (!pending.empty()) ok = ok && conn.send_raw(pending.data(), pending.size());
-                    break;
+                    if (used > 0) {
+                        ok = conn.send_raw(ptr, used);
+                    }
+                    if (scanner.state == ChunkPassthrough::State::Done) break;
                 }
                 if (!ok) break;
                 ssize_t r = up->sock.recv(buf, cap);
                 if (r <= 0) { ok = false; break; }
-                pending.append(buf, static_cast<size_t>(r));
+                ptr = buf;
+                avail = static_cast<size_t>(r);
             }
+            if (scanner.state != ChunkPassthrough::State::Done) ok = false;
         } else if (content_length >= 0) {
             size_t remaining = static_cast<size_t>(content_length);
             size_t take = std::min(remaining, body_have);
@@ -901,130 +1019,194 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
 // ---------------------------------------------------------------------------
 // Cluster telemetry
 // ---------------------------------------------------------------------------
+namespace {
+inline void append_u64(std::string& out, uint64_t v) {
+    char num[24];
+    const auto res = std::to_chars(num, num + sizeof(num), v);
+    out.append(num, static_cast<size_t>(res.ptr - num));
+}
+inline void append_i64(std::string& out, int64_t v) {
+    char num[24];
+    const auto res = std::to_chars(num, num + sizeof(num), v);
+    out.append(num, static_cast<size_t>(res.ptr - num));
+}
+} // namespace
+
 std::string IngressController::build_cluster_json() {
     std::string out;
-    out.reserve(1024);
-    out += "{\"nodes\":[";
-    bool first = true;
+    out.reserve(2048);
+    out.append("{\"nodes\":[");
     if (opts_.store) {
-        std::vector<std::string> nodes;
-        opts_.store->list("/registry/nodes/", nodes);
-        // Pods are listed and parsed once, not once per node
-        std::vector<models::KubePod> all_pods;
+        const uint64_t cur_ver = opts_.store->current_version();
+        std::vector<CachedNodeEntry> nodes_snapshot;
+        bool need_rebuild = false;
         {
-            std::vector<std::string> pod_jsons;
-            opts_.store->list("/registry/pods/", pod_jsons);
-            all_pods.reserve(pod_jsons.size());
-            for (const auto& pj : pod_jsons) all_pods.push_back(models::parse_pod_manifest(pj));
+            osal::LockGuard guard(cluster_cache_mutex_);
+            if (has_cached_nodes_ && cached_store_version_ == cur_ver) {
+                nodes_snapshot = cached_nodes_;
+            } else {
+                need_rebuild = true;
+            }
         }
-        for (const auto& nj : nodes) {
-            models::JsonValue doc;
-            std::string err;
-            if (!models::parse_json(nj, doc, err)) continue;
-            const models::JsonValue* meta = doc.get("metadata");
-            std::string name = meta ? meta->get_string("name", "") : "";
-            const models::JsonValue* status = doc.get("status");
-            bool ready = false;
-            std::string cap_psram;
-            if (status) {
-                const models::JsonValue* conds = status->get("conditions");
-                if (conds && conds->is_array()) {
-                    for (const auto& c : conds->items()) {
-                        if (c.get_string("type", "") == "Ready") ready = (c.get_string("status", "") == "True");
-                    }
+        if (need_rebuild) {
+            std::vector<std::string> nodes;
+            opts_.store->list("/registry/nodes/", nodes);
+            // Index pods by node_name in O(pods) instead of scanning all pods per node.
+            std::unordered_map<std::string, std::string> pods_by_node;
+            {
+                std::vector<std::string> pod_jsons;
+                opts_.store->list("/registry/pods/", pod_jsons);
+                pods_by_node.reserve(nodes.size() + 4);
+                for (const auto& pj : pod_jsons) {
+                    const models::KubePod p = models::parse_pod_manifest(pj);
+                    std::string& pj_out = pods_by_node[p.node_name];
+                    if (!pj_out.empty()) pj_out.push_back(',');
+                    pj_out.append("{\"name\":\"").append(p.name)
+                          .append("\",\"phase\":\"").append(p.status)
+                          .append("\",\"restarts\":");
+                    append_i64(pj_out, p.restart_count);
+                    pj_out.push_back('}');
                 }
-                const models::JsonValue* capv = status->get("capacity");
-                if (capv) cap_psram = capv->get_string("esp32.io/psram", capv->get_string("esp.io/psram", ""));
             }
-            // What is free now, from the kubelet's heartbeat: free internal
-            // RAM, free PSRAM, and what pods can still be given
-            const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
-            auto annotation = [&](const char* key) { return ann && ann->is_object() ? ann->get_string(key, "") : std::string(); };
-            const std::string free_heap = annotation("kube32.io/heap-free");
-            const std::string free_psram = annotation("kube32.io/psram-free");
-            const std::string free_pods = annotation("kube32.io/memory-free");
-            bool is_cp = false;
-            if (meta) {
-                const models::JsonValue* labels = meta->get("labels");
-                if (labels && labels->get("node-role.kubernetes.io/control-plane")) is_cp = true;
+            nodes_snapshot.reserve(nodes.size());
+            for (const auto& nj : nodes) {
+                models::JsonValue doc;
+                std::string err;
+                if (!models::parse_json(nj, doc, err)) continue;
+                const models::JsonValue* meta = doc.get("metadata");
+                std::string name = meta ? meta->get_string("name", "") : "";
+                const models::JsonValue* status = doc.get("status");
+                bool ready = false;
+                std::string cap_psram;
+                if (status) {
+                    const models::JsonValue* conds = status->get("conditions");
+                    if (conds && conds->is_array()) {
+                        for (const auto& c : conds->items()) {
+                            if (c.get_string("type", "") == "Ready") ready = (c.get_string("status", "") == "True");
+                        }
+                    }
+                    const models::JsonValue* capv = status->get("capacity");
+                    if (capv) cap_psram = capv->get_string("esp32.io/psram", capv->get_string("esp.io/psram", ""));
+                }
+                const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
+                auto annotation = [&](const char* key) { return ann && ann->is_object() ? ann->get_string(key, "") : std::string(); };
+                const std::string free_heap = annotation("kube32.io/heap-free");
+                const std::string free_psram = annotation("kube32.io/psram-free");
+                const std::string free_pods = annotation("kube32.io/memory-free");
+                bool is_cp = false;
+                if (meta) {
+                    const models::JsonValue* labels = meta->get("labels");
+                    if (labels && labels->get("node-role.kubernetes.io/control-plane")) is_cp = true;
+                }
+                CachedNodeEntry entry;
+                entry.is_local = (name == opts_.local_node_name);
+                entry.prefix.reserve(256);
+                entry.prefix.append("{\"name\":\"").append(name)
+                            .append("\",\"role\":\"").append(is_cp ? "control-plane" : "worker")
+                            .append("\",\"ready\":").append(ready ? "true" : "false");
+                if (!free_heap.empty()) {
+                    entry.prefix.append(",\"free_heap\":");
+                    append_u64(entry.prefix, models::parse_quantity(free_heap));
+                }
+                if (!free_psram.empty()) {
+                    entry.prefix.append(",\"free_psram\":");
+                    append_u64(entry.prefix, models::parse_quantity(free_psram));
+                }
+                entry.prefix.append(",\"total_psram\":");
+                append_u64(entry.prefix, models::parse_quantity(cap_psram));
+                if (!free_pods.empty()) {
+                    entry.prefix.append(",\"free_pod_memory\":");
+                    append_u64(entry.prefix, models::parse_quantity(free_pods));
+                }
+                auto pit = pods_by_node.find(name);
+                if (pit != pods_by_node.end()) {
+                    entry.pods_json = std::move(pit->second);
+                }
+                nodes_snapshot.push_back(std::move(entry));
             }
-            if (!first) out += ",";
+            osal::LockGuard guard(cluster_cache_mutex_);
+            cached_store_version_ = cur_ver;
+            cached_nodes_ = nodes_snapshot;
+            has_cached_nodes_ = true;
+        }
+        bool first = true;
+        for (const auto& entry : nodes_snapshot) {
+            if (!first) out.push_back(',');
             first = false;
-            out += "{\"name\":\"" + name + "\",\"role\":\"" + (is_cp ? "control-plane" : "worker") + "\",\"ready\":" + (ready ? "true" : "false");
-            if (!free_heap.empty()) out += ",\"free_heap\":" + std::to_string(models::parse_quantity(free_heap));
-            if (!free_psram.empty()) out += ",\"free_psram\":" + std::to_string(models::parse_quantity(free_psram));
-            out += ",\"total_psram\":" + std::to_string(models::parse_quantity(cap_psram));
-            if (!free_pods.empty()) out += ",\"free_pod_memory\":" + std::to_string(models::parse_quantity(free_pods));
-            if (name == opts_.local_node_name) {
+            out.append(entry.prefix);
+            if (entry.is_local) {
                 const size_t min_free = osal::System::get_min_free_heap_bytes();   // 0: not tracked (host)
-                if (min_free > 0) out += ",\"min_free_heap\":" + std::to_string(min_free);
-                out += ",\"uptime_ms\":" + std::to_string(osal::System::get_uptime_ms());
-                out += ",\"free_heap_live\":" + std::to_string(osal::System::get_free_heap_bytes());
+                if (min_free > 0) {
+                    out.append(",\"min_free_heap\":");
+                    append_u64(out, min_free);
+                }
+                out.append(",\"uptime_ms\":");
+                append_u64(out, osal::System::get_uptime_ms());
+                out.append(",\"free_heap_live\":");
+                append_u64(out, osal::System::get_free_heap_bytes());
             }
-            // Pods on this node
-            out += ",\"pods\":[";
-            bool pf = true;
-            for (const auto& p : all_pods) {
-                if (p.node_name != name) continue;
-                if (!pf) out += ",";
-                pf = false;
-                out += "{\"name\":\"" + p.name + "\",\"phase\":\"" + p.status + "\",\"restarts\":" + std::to_string(p.restart_count) + "}";
-            }
-            out += "]}";
+            out.append(",\"pods\":[").append(entry.pods_json).append("]}");
         }
     }
-    out += "],\"ingress\":{";
+    out.append("],\"ingress\":{");
     if (server_) {
         auto& m = server_->metrics();
         uint32_t p50 = 0, p99 = 0;
         m.percentiles(p50, p99);
         uint64_t reqs = m.requests.load();
-        out += "\"requests\":" + std::to_string(reqs);
-        out += ",\"errors\":" + std::to_string(m.errors.load());
-        out += ",\"active\":" + std::to_string(m.active.load());
-        out += ",\"p50_us\":" + std::to_string(p50) + ",\"p99_us\":" + std::to_string(p99);
-        out += ",\"avg_us\":" + std::to_string(reqs ? m.total_us.load() / reqs : 0);
-        out += ",\"workers\":" + std::to_string(server_->options().workers);
-        out += ",\"uptime_ms\":" + std::to_string(osal::System::get_uptime_ms());
-        out += ",";
+        out.append("\"requests\":"); append_u64(out, reqs);
+        out.append(",\"errors\":"); append_u64(out, m.errors.load());
+        out.append(",\"active\":"); append_u64(out, m.active.load());
+        out.append(",\"p50_us\":"); append_u64(out, p50);
+        out.append(",\"p99_us\":"); append_u64(out, p99);
+        out.append(",\"avg_us\":"); append_u64(out, reqs ? m.total_us.load() / reqs : 0);
+        out.append(",\"workers\":"); append_u64(out, server_->options().workers);
+        out.append(",\"uptime_ms\":"); append_u64(out, osal::System::get_uptime_ms());
+        out.push_back(',');
     }
-    out += "\"active_sse\":" + std::to_string(hub_->count());
-    out += ",\"sse_events\":" + std::to_string(hub_->events_sent());
-    out += ",\"sse_received\":" + std::to_string(hub_->events_received());
-    out += ",\"sse_dropped\":" + std::to_string(hub_->events_dropped());
-    out += ",\"proxied\":" + std::to_string(stats_.proxied.load());
-    out += ",\"proxy_errors\":" + std::to_string(stats_.proxy_errors.load());
-    out += ",\"local_calls\":" + std::to_string(stats_.local_calls.load());
-    out += ",\"static_hits\":" + std::to_string(stats_.static_hits.load());
-    out += ",\"not_found\":" + std::to_string(stats_.not_found.load());
-    out += "},\"link\":{";
+    out.append("\"active_sse\":"); append_u64(out, hub_->count());
+    out.append(",\"sse_events\":"); append_u64(out, hub_->events_sent());
+    out.append(",\"sse_received\":"); append_u64(out, hub_->events_received());
+    out.append(",\"sse_dropped\":"); append_u64(out, hub_->events_dropped());
+    out.append(",\"proxied\":"); append_u64(out, stats_.proxied.load());
+    out.append(",\"proxy_errors\":"); append_u64(out, stats_.proxy_errors.load());
+    out.append(",\"local_calls\":"); append_u64(out, stats_.local_calls.load());
+    out.append(",\"static_hits\":"); append_u64(out, stats_.static_hits.load());
+    out.append(",\"not_found\":"); append_u64(out, stats_.not_found.load());
+    out.append("},\"link\":{");
     auto& cs = ipc::ChannelManager::instance().stats();
-    out += "\"espnow_frames_rx\":" + std::to_string(cs.frames_received.load());
-    out += ",\"espnow_frames_tx\":" + std::to_string(cs.frames_sent.load());
-    out += ",\"delivered\":" + std::to_string(cs.frames_delivered.load());
-    out += ",\"dispatch_dropped\":" + std::to_string(cs.dispatch_dropped.load());
-    out += ",\"crc_errors\":" + std::to_string(cs.crc_errors.load());
-    out += ",\"send_errors\":" + std::to_string(cs.send_errors.load());
-    out += ",\"reassembled\":" + std::to_string(cs.reassembled_msgs.load());
-    out += ",\"hello_rx\":" + std::to_string(cs.hello_rx.load());
-    out += ",\"published\":" + std::to_string(cs.msgs_published.load());
-    out += ",\"publish_errors\":" + std::to_string(cs.publish_errors.load());
-    out += ",\"fanout_skipped\":" + std::to_string(cs.fanout_skipped.load());
-    out += ",\"rx_messages\":" + std::to_string(cs.rx_messages.load());
-    out += ",\"rx_incomplete\":" + std::to_string(cs.rx_incomplete.load());
-    out += ",\"rx_nomem\":" + std::to_string(cs.rx_nomem.load());
-    out += ",\"rx_queue_full\":" + std::to_string(cs.rx_queue_full.load());
-    out += ",\"peers\":[";
+    out.append("\"espnow_frames_rx\":"); append_u64(out, cs.frames_received.load());
+    out.append(",\"espnow_frames_tx\":"); append_u64(out, cs.frames_sent.load());
+    out.append(",\"delivered\":"); append_u64(out, cs.frames_delivered.load());
+    out.append(",\"dispatch_dropped\":"); append_u64(out, cs.dispatch_dropped.load());
+    out.append(",\"crc_errors\":"); append_u64(out, cs.crc_errors.load());
+    out.append(",\"send_errors\":"); append_u64(out, cs.send_errors.load());
+    out.append(",\"reassembled\":"); append_u64(out, cs.reassembled_msgs.load());
+    out.append(",\"hello_rx\":"); append_u64(out, cs.hello_rx.load());
+    out.append(",\"published\":"); append_u64(out, cs.msgs_published.load());
+    out.append(",\"publish_errors\":"); append_u64(out, cs.publish_errors.load());
+    out.append(",\"fanout_skipped\":"); append_u64(out, cs.fanout_skipped.load());
+    out.append(",\"rx_messages\":"); append_u64(out, cs.rx_messages.load());
+    out.append(",\"rx_incomplete\":"); append_u64(out, cs.rx_incomplete.load());
+    out.append(",\"rx_nomem\":"); append_u64(out, cs.rx_nomem.load());
+    out.append(",\"rx_queue_full\":"); append_u64(out, cs.rx_queue_full.load());
+    out.append(",\"peers\":[");
     bool pf = true;
     for (const auto& p : ipc::ChannelManager::instance().peers()) {
-        if (!pf) out += ",";
+        if (!pf) out.push_back(',');
         pf = false;
         char mac[24];
         snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", p.mac_address[0], p.mac_address[1], p.mac_address[2],
                  p.mac_address[3], p.mac_address[4], p.mac_address[5]);
-        out += "{\"node\":\"" + p.node_name + "\",\"id\":" + std::to_string(p.node_id) + ",\"mac\":\"" + mac + "\",\"last_seen_ms\":" + std::to_string(p.last_seen_ms) + ",\"hellos\":" + std::to_string(p.hello_count) + "}";
+        out.append("{\"node\":\"").append(p.node_name)
+           .append("\",\"id\":"); append_u64(out, p.node_id);
+        out.append(",\"mac\":\"").append(mac)
+           .append("\",\"last_seen_ms\":"); append_u64(out, p.last_seen_ms);
+        out.append(",\"hellos\":"); append_u64(out, p.hello_count);
+        out.push_back('}');
     }
-    out += "]},\"now\":" + std::to_string(osal::System::get_uptime_ms()) + "}";
+    out.append("]},\"now\":"); append_u64(out, osal::System::get_uptime_ms());
+    out.push_back('}');
     return out;
 }
 

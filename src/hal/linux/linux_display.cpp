@@ -80,8 +80,21 @@ bool FrameCanvas::clip(int& x, int& y, int& w, int& h) const {
 void FrameCanvas::rect(int x, int y, int w, int h, uint16_t color) {
     if (!clip(x, y, w, h)) return;
     const uint32_t pixel = native(color);
-    for (int row = y; row < y + h; ++row) {
-        for (int col = x; col < x + w; ++col) put(col, row, pixel);
+    if (layout_.bits == 16) {
+        const uint16_t v = static_cast<uint16_t>(pixel);
+        for (int row = y; row < y + h; ++row) {
+            uint8_t* dst = pixels_ + static_cast<size_t>(row) * stride_ + static_cast<size_t>(x) * 2;
+            for (int col = 0; col < w; ++col) {
+                std::memcpy(dst + static_cast<size_t>(col) * 2, &v, 2);
+            }
+        }
+    } else {
+        for (int row = y; row < y + h; ++row) {
+            uint8_t* dst = pixels_ + static_cast<size_t>(row) * stride_ + static_cast<size_t>(x) * 4;
+            for (int col = 0; col < w; ++col) {
+                std::memcpy(dst + static_cast<size_t>(col) * 4, &pixel, 4);
+            }
+        }
     }
 }
 

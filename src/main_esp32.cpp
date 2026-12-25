@@ -3050,19 +3050,25 @@ void cluster_task(void* pv) {
             if (ident.is_control_plane && store && iter % 10 == 0) try {
                 // Workers register their InternalIP; seed them as UDP peers so the
                 // channel fabric works across access points, not only over ESP-NOW.
-                std::vector<std::string> nodes;
-                store->list("/registry/nodes/", nodes);
-                for (const auto& nj : nodes) {
-                    kube32::models::JsonValue doc;
-                    std::string err;
-                    if (!kube32::models::parse_json(nj, doc, err)) continue;
-                    const auto* meta = doc.get("metadata");
-                    if (meta && meta->get_string("name", "") == ident.name) continue;
-                    const auto* status = doc.get("status");
-                    const auto* addrs = status ? status->get("addresses") : nullptr;
-                    if (!addrs || !addrs->is_array()) continue;
-                    for (const auto& a : addrs->items()) {
-                        if (a.get_string("type", "") == "InternalIP") kube32::ipc::ChannelManager::instance().add_seed_peer(a.get_string("address", ""), 7400);
+                // Skip full node list + JSON parse when the store has not changed.
+                static uint64_t last_seeded_version = 0;
+                const uint64_t cur_version = store->current_version();
+                if (cur_version != last_seeded_version) {
+                    last_seeded_version = cur_version;
+                    std::vector<std::string> nodes;
+                    store->list("/registry/nodes/", nodes);
+                    for (const auto& nj : nodes) {
+                        kube32::models::JsonValue doc;
+                        std::string err;
+                        if (!kube32::models::parse_json(nj, doc, err)) continue;
+                        const auto* meta = doc.get("metadata");
+                        if (meta && meta->get_string("name", "") == ident.name) continue;
+                        const auto* status = doc.get("status");
+                        const auto* addrs = status ? status->get("addresses") : nullptr;
+                        if (!addrs || !addrs->is_array()) continue;
+                        for (const auto& a : addrs->items()) {
+                            if (a.get_string("type", "") == "InternalIP") kube32::ipc::ChannelManager::instance().add_seed_peer(a.get_string("address", ""), 7400);
+                        }
                     }
                 }
             } catch (const std::exception& e) {

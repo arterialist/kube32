@@ -497,12 +497,13 @@ bool NodeNetworkPolicies::pod_current(std::string_view pod, uint32_t labels_hash
 }
 
 void NodeNetworkPolicies::set_pod(std::string_view pod, uint32_t labels_hash, LabelMap labels, uint32_t pass) {
+    auto shared_labels = std::make_shared<const LabelMap>(std::move(labels));
     osal::LockGuard guard(mutex_);
     auto it = pods_.find(pod);
     if (it == pods_.end()) it = pods_.emplace(std::string(pod), Pod{}).first;
     it->second.hash = labels_hash;
     it->second.pass = pass;
-    it->second.labels = std::move(labels);
+    it->second.labels = std::move(shared_labels);
 }
 
 // Called every pod sync: nothing is taken from the heap while every pod and
@@ -551,7 +552,7 @@ void NodeNetworkPolicies::set_policies(const std::string& ns, NamespacePolicies 
     policies_[ns] = std::move(shared);
 }
 
-bool NodeNetworkPolicies::lookup(std::string_view pod, LabelMap& labels, std::shared_ptr<const NamespacePolicies>& policies) const {
+bool NodeNetworkPolicies::lookup(std::string_view pod, std::shared_ptr<const LabelMap>& labels, std::shared_ptr<const NamespacePolicies>& policies) const {
     std::string_view ns = pod.substr(0, pod.find('/'));
     osal::LockGuard guard(mutex_);
     auto p = pods_.find(pod);
@@ -559,6 +560,14 @@ bool NodeNetworkPolicies::lookup(std::string_view pod, LabelMap& labels, std::sh
     if (p == pods_.end() || n == policies_.end()) return false;
     labels = p->second.labels;
     policies = n->second;
+    return true;
+}
+
+bool NodeNetworkPolicies::lookup(std::string_view pod, LabelMap& labels, std::shared_ptr<const NamespacePolicies>& policies) const {
+    std::shared_ptr<const LabelMap> shared_labels;
+    if (!lookup(pod, shared_labels, policies)) return false;
+    if (shared_labels) labels = *shared_labels;
+    else labels.clear();
     return true;
 }
 

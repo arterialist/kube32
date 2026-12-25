@@ -105,9 +105,53 @@ int32_t MosaicoModules::downsample_yuv422_to_ycbcr_i8(
             }
 
             const uint32_t cnt = ny * nx;
-            const int32_t y_i8  = static_cast<int32_t>((sum_y + cnt) / (cnt << 1)) - 128;
-            const int32_t cb_i8 = static_cast<int32_t>((sum_cb + (cnt >> 1)) / cnt) - 128;
-            const int32_t cr_i8 = static_cast<int32_t>((sum_cr + (cnt >> 1)) / cnt) - 128;
+            // cnt is in {1, 2, 3, 4, 6, 8} (ny in {1,2}, nx in {1..4}).
+            // Exact reciprocal/shift math matches integer division bit-for-bit
+            // for all valid sums (sum_y <= 2*cnt*255 <= 4080, sum_cb/cr <= cnt*255 <= 2040).
+            uint32_t y_avg, cb_avg, cr_avg;
+            switch (cnt) {
+                case 1U:
+                    y_avg  = (sum_y + 1U) >> 1;
+                    cb_avg = sum_cb;
+                    cr_avg = sum_cr;
+                    break;
+                case 2U:
+                    y_avg  = (sum_y + 2U) >> 2;
+                    cb_avg = (sum_cb + 1U) >> 1;
+                    cr_avg = (sum_cr + 1U) >> 1;
+                    break;
+                case 3U:
+                    // floor(x / 6) = (x * 10923) >> 16 for 0 <= x <= 2000;
+                    // floor(x / 3) = (x * 21846) >> 16 for 0 <= x <= 2000.
+                    y_avg  = ((sum_y + 3U) * 10923U) >> 16;
+                    cb_avg = ((sum_cb + 1U) * 21846U) >> 16;
+                    cr_avg = ((sum_cr + 1U) * 21846U) >> 16;
+                    break;
+                case 4U:
+                    y_avg  = (sum_y + 4U) >> 3;
+                    cb_avg = (sum_cb + 2U) >> 2;
+                    cr_avg = (sum_cr + 2U) >> 2;
+                    break;
+                case 6U:
+                    // floor(x / 12) = (x * 5462) >> 16; floor(x / 6) = (x * 10923) >> 16.
+                    y_avg  = ((sum_y + 6U) * 5462U) >> 16;
+                    cb_avg = ((sum_cb + 3U) * 10923U) >> 16;
+                    cr_avg = ((sum_cr + 3U) * 10923U) >> 16;
+                    break;
+                case 8U:
+                    y_avg  = (sum_y + 8U) >> 4;
+                    cb_avg = (sum_cb + 4U) >> 3;
+                    cr_avg = (sum_cr + 4U) >> 3;
+                    break;
+                default:
+                    y_avg  = (sum_y + cnt) / (cnt << 1);
+                    cb_avg = (sum_cb + (cnt >> 1)) / cnt;
+                    cr_avg = (sum_cr + (cnt >> 1)) / cnt;
+                    break;
+            }
+            const int32_t y_i8  = static_cast<int32_t>(y_avg) - 128;
+            const int32_t cb_i8 = static_cast<int32_t>(cb_avg) - 128;
+            const int32_t cr_i8 = static_cast<int32_t>(cr_avg) - 128;
 
             uint32_t ox = sx;
             uint32_t oy = sy;
@@ -183,6 +227,15 @@ BaseType_t s_interact_core{0};
 mosaico_camera_handle_t s_camera{nullptr};
 bool s_camera_streaming{false};
 int64_t s_last_capture_us{0};
+// Reusable hardware handles & preview buffer held only while the camera stream
+// is active; released in stop_camera_stream_locked() and shutdown() so idle
+// PSRAM is never pinned.
+jpeg_encoder_handle_t s_jpeg_encoder{nullptr};
+uint8_t* s_jpeg_buf{nullptr};
+size_t s_jpeg_buf_cap{0};
+ppa_client_handle_t s_ppa_client{nullptr};
+uint16_t* s_preview_buf{nullptr};
+size_t s_preview_buf_bytes{0};
 MosaicoCameraInfo s_cam_info{};
 MosaicoSlotStatus s_slots[MOSAICO_MODULE_MGR_SLOT_COUNT]{};
 
@@ -298,7 +351,29 @@ void invalidate_dma_row(const uint8_t* row_ptr, size_t row_bytes) {
 }
 
 // Caller MUST hold s_camera_mutex.
+void release_camera_aux_locked() {
+    if (s_jpeg_encoder) {
+        (void)jpeg_del_encoder_engine(s_jpeg_encoder);
+        s_jpeg_encoder = nullptr;
+    }
+    if (s_jpeg_buf) {
+        free(s_jpeg_buf);
+        s_jpeg_buf = nullptr;
+        s_jpeg_buf_cap = 0;
+    }
+    if (s_ppa_client) {
+        (void)ppa_unregister_client(s_ppa_client);
+        s_ppa_client = nullptr;
+    }
+    if (s_preview_buf) {
+        heap_caps_free(s_preview_buf);
+        s_preview_buf = nullptr;
+        s_preview_buf_bytes = 0;
+    }
+}
+
 void stop_camera_stream_locked() {
+    release_camera_aux_locked();
     if (s_camera && s_camera_streaming) {
         (void)mosaico_camera_stop_stream(s_camera);
         (void)mosaico_camera_close(s_camera);
@@ -522,6 +597,7 @@ void MosaicoModules::shutdown() {
     // to avoid wedging DVP DMA across soft resets.
     {
         std::lock_guard<std::mutex> lock(s_camera_mutex);
+        release_camera_aux_locked();
         if (s_camera) {
             (void)mosaico_camera_stop_stream(s_camera);
             (void)mosaico_camera_close(s_camera);
@@ -720,24 +796,35 @@ int32_t MosaicoModules::camera_capture_jpeg(std::vector<uint8_t>& out_jpeg, Mosa
                         static_cast<const uint8_t*>(frame.data) + frame.size);
         rc = HAL_OK;
     } else if (frame.pixel_format == V4L2_PIX_FMT_UYVY) {
-        // Hardware JPEG encode into a temporary PSRAM output buffer (capped to
-        // keep peak PSRAM usage modest alongside Wi-Fi + Wasm pods).
+        // Hardware JPEG encode reusing the encoder handle & PSRAM output buffer
+        // while the camera stream is active (released on stream close/shutdown).
         const size_t wanted = std::min<size_t>(std::max<size_t>(frame.size / 3U, 128U * 1024U), 512U * 1024U);
-        const jpeg_encode_memory_alloc_cfg_t mem_cfg = {
-            .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER,
-        };
-        size_t jpeg_cap = 0;
-        uint8_t* jpeg_buf = static_cast<uint8_t*>(jpeg_alloc_encoder_mem(wanted, &mem_cfg, &jpeg_cap));
-        jpeg_encoder_handle_t encoder = nullptr;
-        if (!jpeg_buf) {
+        if (!s_jpeg_buf || s_jpeg_buf_cap < wanted) {
+            if (s_jpeg_buf) {
+                free(s_jpeg_buf);
+                s_jpeg_buf = nullptr;
+                s_jpeg_buf_cap = 0;
+            }
+            const jpeg_encode_memory_alloc_cfg_t mem_cfg = {
+                .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER,
+            };
+            s_jpeg_buf = static_cast<uint8_t*>(jpeg_alloc_encoder_mem(wanted, &mem_cfg, &s_jpeg_buf_cap));
+        }
+        if (!s_jpeg_buf) {
             ESP_LOGE(TAG, "JPEG encoder buffer alloc (%u B) failed", (unsigned)wanted);
             rc = HAL_ERR_NOMEM;
         } else {
-            const jpeg_encode_engine_cfg_t eng_cfg = {
-                .timeout_ms = kJpegTimeoutMs,
-            };
-            esp_err_t jret = jpeg_new_encoder_engine(&eng_cfg, &encoder);
-            if (jret == ESP_OK && encoder != nullptr) {
+            if (!s_jpeg_encoder) {
+                const jpeg_encode_engine_cfg_t eng_cfg = {
+                    .timeout_ms = kJpegTimeoutMs,
+                };
+                esp_err_t jret = jpeg_new_encoder_engine(&eng_cfg, &s_jpeg_encoder);
+                if (jret != ESP_OK) {
+                    ESP_LOGW(TAG, "create JPEG encoder engine failed: %s", esp_err_to_name(jret));
+                    s_jpeg_encoder = nullptr;
+                }
+            }
+            if (s_jpeg_encoder) {
                 const jpeg_encode_cfg_t jcfg = {
                     .height = frame.height,
                     .width = frame.width,
@@ -746,23 +833,20 @@ int32_t MosaicoModules::camera_capture_jpeg(std::vector<uint8_t>& out_jpeg, Mosa
                     .image_quality = quality,
                 };
                 uint32_t encoded_size = 0;
-                jret = jpeg_encoder_process(encoder, &jcfg, static_cast<const uint8_t*>(frame.data),
-                                            static_cast<uint32_t>(frame.size), jpeg_buf,
-                                            static_cast<uint32_t>(jpeg_cap), &encoded_size);
+                esp_err_t jret = jpeg_encoder_process(s_jpeg_encoder, &jcfg, static_cast<const uint8_t*>(frame.data),
+                                                      static_cast<uint32_t>(frame.size), s_jpeg_buf,
+                                                      static_cast<uint32_t>(s_jpeg_buf_cap), &encoded_size);
                 if (jret == ESP_OK && encoded_size > 0) {
-                    out_jpeg.assign(jpeg_buf, jpeg_buf + encoded_size);
+                    out_jpeg.assign(s_jpeg_buf, s_jpeg_buf + encoded_size);
                     rc = HAL_OK;
                 } else {
                     ESP_LOGW(TAG, "hardware JPEG encode failed: %s (size=%u)",
                              esp_err_to_name(jret), (unsigned)encoded_size);
                     rc = HAL_ERR_IO;
                 }
-                (void)jpeg_del_encoder_engine(encoder);
             } else {
-                ESP_LOGW(TAG, "create JPEG encoder engine failed: %s", esp_err_to_name(jret));
                 rc = HAL_ERR_IO;
             }
-            free(jpeg_buf);
         }
     } else {
         ESP_LOGW(TAG, "unsupported camera pixel format 0x%08x", (unsigned)frame.pixel_format);
@@ -848,8 +932,17 @@ int32_t MosaicoModules::camera_preview_to_display(Board& board) {
     const uint32_t out_w = static_cast<uint32_t>(dinfo.width);
     const uint32_t out_h = static_cast<uint32_t>(dinfo.height);
     const size_t rgb565_bytes = align_up(static_cast<size_t>(out_w) * out_h * sizeof(uint16_t), kPreviewAlign);
-    uint16_t* rgb565 = static_cast<uint16_t*>(
-        heap_caps_aligned_calloc(kPreviewAlign, 1, rgb565_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+    if (!s_preview_buf || s_preview_buf_bytes < rgb565_bytes) {
+        if (s_preview_buf) {
+            heap_caps_free(s_preview_buf);
+            s_preview_buf = nullptr;
+            s_preview_buf_bytes = 0;
+        }
+        s_preview_buf = static_cast<uint16_t*>(
+            heap_caps_aligned_alloc(kPreviewAlign, rgb565_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+        if (s_preview_buf) s_preview_buf_bytes = rgb565_bytes;
+    }
+    uint16_t* rgb565 = s_preview_buf;
 
     int32_t rc = HAL_ERR_IO;
     if (!rgb565) {
@@ -858,15 +951,18 @@ int32_t MosaicoModules::camera_preview_to_display(Board& board) {
         const uint32_t crop = align_down_even(std::min<uint32_t>(kPreviewCropMax, std::min(frame.width, frame.height)));
         const uint32_t bpl = frame.bytes_per_line ? frame.bytes_per_line : frame.width * 2U;
 
-        ppa_client_handle_t ppa = nullptr;
-        const ppa_client_config_t ppa_cfg = {
-            .oper_type = PPA_OPERATION_SRM,
-            .max_pending_trans_num = 1,
-        };
-        if (crop >= 64 && (bpl % 2U) == 0 && ppa_register_client(&ppa_cfg, &ppa) == ESP_OK && ppa != nullptr) {
+        if (!s_ppa_client) {
+            const ppa_client_config_t ppa_cfg = {
+                .oper_type = PPA_OPERATION_SRM,
+                .max_pending_trans_num = 1,
+            };
+            if (ppa_register_client(&ppa_cfg, &s_ppa_client) != ESP_OK) {
+                s_ppa_client = nullptr;
+            }
+        }
+        if (crop >= 64 && (bpl % 2U) == 0 && s_ppa_client != nullptr) {
             (void)esp_cache_msync(const_cast<void*>(frame.data), frame.size,
                                   ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
-            (void)esp_cache_msync(rgb565, rgb565_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 
             const ppa_srm_oper_config_t op = {
                 .in = {
@@ -894,7 +990,7 @@ int32_t MosaicoModules::camera_preview_to_display(Board& board) {
                 .mirror_y = true,
                 .mode = PPA_TRANS_MODE_BLOCKING,
             };
-            esp_err_t pret = ppa_do_scale_rotate_mirror(ppa, &op);
+            esp_err_t pret = ppa_do_scale_rotate_mirror(s_ppa_client, &op);
             if (pret == ESP_OK) {
                 (void)esp_cache_msync(rgb565, rgb565_bytes,
                                       ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
@@ -902,7 +998,6 @@ int32_t MosaicoModules::camera_preview_to_display(Board& board) {
             } else {
                 ESP_LOGW(TAG, "PPA UYVY->RGB565 failed: %s", esp_err_to_name(pret));
             }
-            (void)ppa_unregister_client(ppa);
         }
     } else {
         rc = HAL_ERR_INVAL;
@@ -913,9 +1008,6 @@ int32_t MosaicoModules::camera_preview_to_display(Board& board) {
 
     if (rc == HAL_OK && rgb565) {
         rc = board.display_blit(0, 0, static_cast<int32_t>(out_w), static_cast<int32_t>(out_h), rgb565);
-    }
-    if (rgb565) {
-        heap_caps_free(rgb565);
     }
     return rc;
 }

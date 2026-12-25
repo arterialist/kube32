@@ -148,13 +148,15 @@ public:
     // False when the pod is unknown or its namespace's policies are not
     // loaded yet.
     bool lookup(std::string_view pod, LabelMap& labels, std::shared_ptr<const NamespacePolicies>& policies) const;
+    // Zero-copy overload: returns shared_ptr to the pod's labels without deep-copying strings.
+    bool lookup(std::string_view pod, std::shared_ptr<const LabelMap>& labels, std::shared_ptr<const NamespacePolicies>& policies) const;
     size_t policy_count() const;
 
 private:
     struct Pod {
         uint32_t hash{0};
         uint32_t pass{0};
-        LabelMap labels;
+        std::shared_ptr<const LabelMap> labels;
     };
     mutable osal::Mutex mutex_;
     std::map<std::string, Pod, std::less<>> pods_;

@@ -3,7 +3,20 @@
 #include <cstdint>
 #include <cstddef>
 
+#if defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#else
+#include <mutex>
+#include <condition_variable>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+#endif
+
 namespace kube32::osal {
+
+class ConditionVariable;
 
 class Mutex {
 public:
@@ -23,8 +36,17 @@ public:
     void* native_handle();
 
 private:
-    struct Impl;
-    Impl* impl_{nullptr};
+    friend class ConditionVariable;
+#if defined(ESP_PLATFORM)
+    SemaphoreHandle_t sem_{nullptr};
+#elif defined(__linux__)
+    pthread_mutex_t mtx_;
+#else
+    std::mutex mtx_;
+    std::condition_variable timed_cv_;
+    bool locked_{false};
+    uint32_t timed_waiters_{0};
+#endif
 };
 
 class RecursiveMutex {
@@ -44,8 +66,11 @@ public:
     void* native_handle();
 
 private:
-    struct Impl;
-    Impl* impl_{nullptr};
+#if defined(ESP_PLATFORM)
+    SemaphoreHandle_t sem_{nullptr};
+#else
+    std::recursive_timed_mutex mtx_;
+#endif
 };
 
 // RAII LockGuard Template

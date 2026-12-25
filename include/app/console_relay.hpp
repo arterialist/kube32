@@ -25,6 +25,7 @@
 #include "osal/mutex.hpp"
 #include "osal/thread.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -101,6 +102,7 @@ private:
 
     static void entry(void* self);
     void push(Command c);
+    void wake_select();
     void run();
     void handle(Command& c);
     void start_stream(uint32_t id, uint16_t port, const std::string& request);
@@ -118,6 +120,9 @@ private:
     std::deque<Command> inbox_;   // guarded by mu_
     bool stop_{false};            // guarded by mu_
     bool started_{false};         // guarded by mu_
+    osal::Socket wake_sock_;
+    uint16_t wake_port_{0};
+    std::atomic<bool> wake_pending_{false};
     osal::Thread thread_;
     std::vector<Stream> streams_;  // relay thread only
     std::string frame_;            // relay thread only

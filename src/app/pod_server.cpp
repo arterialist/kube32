@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace kube32::app {
 
@@ -50,7 +51,7 @@ bool HttpAppSink::flush_buffer() {
     if (buf_len_ == 0) return true;
     if (!flush_head()) return false;
     uint64_t t0 = osal::Thread::get_time_us();
-    bool ok = conn_.write_chunk(buf_, buf_len_);
+    bool ok = conn_.write_chunk(buf_.get(), buf_len_);
     socket_us_ += static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
     flushes_++;
     buf_len_ = 0;
@@ -73,9 +74,29 @@ bool HttpAppSink::write(const uint8_t* data, size_t len) {
         return ok;
     }
     while (len > 0) {
+        if (buf_len_ == 0 && len >= kChunk) {
+            // Write large aligned chunks directly without staging copy.
+            if (!flush_head()) return false;
+            uint64_t t0 = osal::Thread::get_time_us();
+            bool ok = conn_.write_chunk(data, len);
+            socket_us_ += static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
+            flushes_++;
+            return ok;
+        }
+        if (!buf_) {
+            buf_.reset(new (std::nothrow) uint8_t[kChunk]);
+            if (!buf_) {
+                if (!flush_head()) return false;
+                uint64_t t0 = osal::Thread::get_time_us();
+                bool ok = conn_.write_chunk(data, len);
+                socket_us_ += static_cast<uint32_t>(osal::Thread::get_time_us() - t0);
+                flushes_++;
+                return ok;
+            }
+        }
         size_t room = kChunk - buf_len_;
         size_t take = len < room ? len : room;
-        std::memcpy(buf_ + buf_len_, data, take);
+        std::memcpy(buf_.get() + buf_len_, data, take);
         buf_len_ += take;
         data += take;
         len -= take;

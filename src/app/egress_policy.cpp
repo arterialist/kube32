@@ -37,7 +37,7 @@ public:
     }
 
     bool scope(std::string_view pod, EgressScope& out, std::string&) override {
-        const std::string ns(pod.substr(0, pod.find('/')));
+        const std::string_view ns = pod.substr(0, pod.find('/'));
         out.policies = policies_of(ns);
         out.selecting.clear();
         if (out.policies->empty() || none_egress(*out.policies)) return true;
@@ -77,15 +77,18 @@ public:
     }
 
 private:
-    std::shared_ptr<const net::NamespacePolicies> policies_of(const std::string& ns) {
+    std::shared_ptr<const net::NamespacePolicies> policies_of(std::string_view ns) {
         {
             osal::LockGuard guard(mutex_);
             if (policies_dirty_->exchange(false)) policies_.clear();
             auto it = policies_.find(ns);
             if (it != policies_.end()) return it->second;
         }
+        std::string prefix;
+        prefix.reserve(26 + ns.size());
+        prefix.append("/registry/networkpolicies/").append(ns.data(), ns.size()).push_back('/');
         std::vector<std::string> jsons;
-        store_.list("/registry/networkpolicies/" + ns + "/", jsons);
+        store_.list(prefix, jsons);
         net::NamespacePolicies compiled;
         for (const auto& j : jsons) {
             models::JsonValue doc;
@@ -95,7 +98,7 @@ private:
         auto shared = std::make_shared<const net::NamespacePolicies>(std::move(compiled));
         osal::LockGuard guard(mutex_);
         if (policies_.size() > 16) policies_.clear();
-        policies_[ns] = shared;
+        policies_.emplace(std::string(ns), shared);
         return shared;
     }
 
@@ -108,8 +111,8 @@ private:
     std::shared_ptr<std::atomic<bool>> pods_dirty_;
     std::vector<uint32_t> watches_;
     osal::Mutex mutex_;
-    std::map<std::string, std::shared_ptr<const net::NamespacePolicies>> policies_;
-    std::map<std::string, Cached> pods_;
+    std::map<std::string, std::shared_ptr<const net::NamespacePolicies>, std::less<>> policies_;
+    std::map<std::string, Cached, std::less<>> pods_;
 };
 
 // ---------------------------------------------------------------------------
@@ -121,13 +124,15 @@ public:
         : policies_(std::move(policies)), get_(std::move(get)), ttl_ms_(ttl) {}
 
     bool scope(std::string_view pod, EgressScope& out, std::string& why) override {
-        net::LabelMap labels;
+        std::shared_ptr<const net::LabelMap> labels;
         out.selecting.clear();
         if (!policies_->lookup(pod, labels, out.policies)) {
             why = "the network policies of namespace " + std::string(pod.substr(0, pod.find('/'))) + " are not loaded yet";
             return false;
         }
-        out.selecting = net::select_egress_policies(*out.policies, labels);
+        if (out.policies->empty() || none_egress(*out.policies)) return true;
+        static const net::LabelMap kEmpty;
+        out.selecting = net::select_egress_policies(*out.policies, labels ? *labels : kEmpty);
         return true;
     }
 

@@ -39,13 +39,19 @@ std::string find_image_version(size_t size, mem::FunctionRef<bool(size_t, void*,
     while (offset < size) {
         const size_t len = std::min(kWindow, size - offset);
         if (!read(offset, buf, len)) return std::string();
-        for (size_t i = 0; i + kTagLen < len; ++i) {
-            if (buf[i] != 'k' || std::memcmp(buf + i, kVersionTag, kTagLen) != 0 || buf[i + kTagLen] != ':') continue;
-            size_t j = i + kTagLen + 1;
-            std::string version;
-            while (j < len && version_char(buf[j]) && version.size() < 31) version.push_back(buf[j++]);
-            if (j < len && buf[j] == '\0' && !version.empty()) return version;
-            if (j == len && offset + len < size) break;   // cut by the window: read again from here
+        size_t pos = 0;
+        while (pos + kTagLen < len) {
+            const void* hit = std::memchr(buf + pos, 'k', len - kTagLen - pos);
+            if (!hit) break;
+            const size_t i = static_cast<size_t>(static_cast<const char*>(hit) - buf);
+            if (std::memcmp(buf + i, kVersionTag, kTagLen) == 0 && buf[i + kTagLen] == ':') {
+                size_t j = i + kTagLen + 1;
+                std::string version;
+                while (j < len && version_char(buf[j]) && version.size() < 31) version.push_back(buf[j++]);
+                if (j < len && buf[j] == '\0' && !version.empty()) return version;
+                if (j == len && offset + len < size) break;   // cut by the window: read again from here
+            }
+            pos = i + 1;
         }
         if (offset + len >= size) break;
         offset += len > kOverlap ? len - kOverlap : len;
@@ -97,7 +103,7 @@ public:
                 const esp_partition_pos_t pos = {running_->address, running_->size};
                 if (esp_image_get_metadata(&pos, &meta) != ESP_OK || meta.image_len == 0) return;
                 osal::Sha256 sha;
-                char buf[1024];
+                char buf[4096];
                 for (size_t off = 0; off < meta.image_len; off += sizeof(buf)) {
                     const size_t len = std::min<size_t>(sizeof(buf), meta.image_len - off);
                     if (esp_partition_read(running_, off, buf, len) != ESP_OK) return;
@@ -118,7 +124,7 @@ public:
         bool ok = true;
         node_storage_call([&] {
             osal::Sha256 sha;
-            char buf[1024];
+            char buf[4096];
             for (size_t off = 0; off < size && ok; off += sizeof(buf)) {
                 const size_t len = std::min(sizeof(buf), size - off);
                 ok = esp_partition_read(passive_, off, buf, len) == ESP_OK;
@@ -309,17 +315,21 @@ bool read_file_range(const std::string& p, size_t offset, void* dst, size_t len)
 bool image_verifies(const std::string& p) {
     const size_t size = file_size(p);
     if (size < 64) return false;
-    uint8_t first = 0;
-    if (!read_file_range(p, 0, &first, 1) || first != FileFirmwareSlots::kImageMagic) return false;
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
     osal::Sha256 sha;
     char buf[4096];
+    bool ok = true;
     for (size_t off = 0; off < size - 32; off += sizeof(buf)) {
         const size_t len = std::min(sizeof(buf), size - 32 - off);
-        if (!read_file_range(p, off, buf, len)) return false;
+        if (std::fread(buf, 1, len, f) != len) { ok = false; break; }
+        if (off == 0 && static_cast<uint8_t>(buf[0]) != FileFirmwareSlots::kImageMagic) { ok = false; break; }
         sha.update(buf, len);
     }
     uint8_t tail[32];
-    if (!read_file_range(p, size - 32, tail, sizeof(tail))) return false;
+    if (ok && std::fread(tail, 1, sizeof(tail), f) != sizeof(tail)) ok = false;
+    std::fclose(f);
+    if (!ok) return false;
     const osal::Sha256::Digest d = sha.finish();
     return std::memcmp(d.data(), tail, sizeof(tail)) == 0;
 }
@@ -343,6 +353,10 @@ FileFirmwareSlots::FileFirmwareSlots(std::string directory, FirmwareInfo builtin
     running_slot_ = ota_.boot;
     pending_ = ota_.state == "pending";
     written_ = file_exists(slot_path(running_slot_));
+}
+
+FileFirmwareSlots::~FileFirmwareSlots() {
+    abort();
 }
 
 std::string FileFirmwareSlots::path(const std::string& name) const { return dir_ + "/" + name; }
@@ -377,16 +391,23 @@ FirmwareInfo FileFirmwareSlots::running() {
         if (written_) {
             const std::string p = slot_path(running_slot_);
             const size_t size = file_size(p);
-            std::string hex;
-            osal::Sha256 sha;
-            char buf[4096];
-            for (size_t off = 0; off < size; off += sizeof(buf)) {
-                const size_t len = std::min(sizeof(buf), size - off);
-                if (!read_file_range(p, off, buf, len)) break;
-                sha.update(buf, len);
+            std::FILE* f = std::fopen(p.c_str(), "rb");
+            if (f) {
+                osal::Sha256 sha;
+                char buf[4096];
+                for (size_t off = 0; off < size; off += sizeof(buf)) {
+                    const size_t len = std::min(sizeof(buf), size - off);
+                    if (std::fread(buf, 1, len, f) != len) break;
+                    sha.update(buf, len);
+                }
+                info_.sha256 = osal::Sha256::hex(sha.finish());
+                info_.version = find_image_version(size, [&](size_t off, void* dst, size_t len) {
+                    return std::fseek(f, static_cast<long>(off), SEEK_SET) == 0 && std::fread(dst, 1, len, f) == len;
+                });
+                std::fclose(f);
+            } else {
+                info_.sha256 = osal::Sha256::hex(osal::Sha256{}.finish());
             }
-            info_.sha256 = osal::Sha256::hex(sha.finish());
-            info_.version = find_image_version(size, [&](size_t off, void* dst, size_t len) { return read_file_range(p, off, dst, len); });
         } else {
             info_ = builtin_;
         }
@@ -404,12 +425,12 @@ bool FileFirmwareSlots::begin(std::string& why) {
         why = "the running firmware has not confirmed itself yet";
         return false;
     }
-    std::FILE* f = std::fopen(slot_path(1 - running_slot_).c_str(), "wb");
-    if (!f) {
+    abort();
+    write_file_ = std::fopen(slot_path(1 - running_slot_).c_str(), "wb");
+    if (!write_file_) {
         why = "cannot open " + slot_path(1 - running_slot_);
         return false;
     }
-    std::fclose(f);
     writing_ = true;
     staged_ok_ = false;
     wrote_ = 0;
@@ -417,16 +438,14 @@ bool FileFirmwareSlots::begin(std::string& why) {
 }
 
 bool FileFirmwareSlots::write(const void* data, size_t len, std::string& why) {
-    if (!writing_) { why = "no image is being written"; return false; }
+    if (!writing_ || !write_file_) { why = "no image is being written"; return false; }
     if (wrote_ + len > slot_size_) { why = "the image is larger than the slot"; abort(); return false; }
     if (wrote_ == 0 && len > 0 && static_cast<const uint8_t*>(data)[0] != kImageMagic) {
         why = "not an ESP32 firmware image";
         abort();
         return false;
     }
-    std::FILE* f = std::fopen(slot_path(1 - running_slot_).c_str(), "ab");
-    const bool ok = f && std::fwrite(data, 1, len, f) == len;
-    if (f) std::fclose(f);
+    const bool ok = std::fwrite(data, 1, len, write_file_) == len;
     if (!ok) { why = "write failed"; abort(); return false; }
     wrote_ += len;
     return true;
@@ -435,6 +454,10 @@ bool FileFirmwareSlots::write(const void* data, size_t len, std::string& why) {
 bool FileFirmwareSlots::finish(std::string& why) {
     if (!writing_) { why = "no image is being written"; return false; }
     writing_ = false;
+    if (write_file_) {
+        std::fclose(write_file_);
+        write_file_ = nullptr;
+    }
     if (!image_verifies(slot_path(1 - running_slot_))) {
         why = "the image does not verify (segments or appended SHA-256)";
         return false;
@@ -443,7 +466,13 @@ bool FileFirmwareSlots::finish(std::string& why) {
     return true;
 }
 
-void FileFirmwareSlots::abort() { writing_ = false; }
+void FileFirmwareSlots::abort() {
+    writing_ = false;
+    if (write_file_) {
+        std::fclose(write_file_);
+        write_file_ = nullptr;
+    }
+}
 
 bool FileFirmwareSlots::read(size_t offset, void* dst, size_t len) {
     const std::string p = slot_path(1 - running_slot_);
