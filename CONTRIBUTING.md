@@ -7,8 +7,8 @@ Install the required toolchains for the components you work on:
 | Component | Required tools |
 | :--- | :--- |
 | Host simulator and C++ tests | CMake 3.16 or newer, C++17 compiler, Python 3 |
-| ESP32-S3 firmware | PlatformIO Core 6.1, `espressif32 @ 6.13.0`, ESP-IDF 5.5.3 |
-| ESP32-C3 / P4 / S31 firmware | ESP-IDF 6.1 (`esp32c3`, `esp32p4`) or ESP-IDF master `7b9cc1ac` (`esp32s31`), `esptool >= 5.6` for ESP32-S31 |
+| ESP32-S3 firmware | PlatformIO Core 6.1, `espressif32 @ 6.13.0`, ESP-IDF 5.5.3 (`esp32s3`, `atoms3r-cam`) |
+| Multi-chip ESP-IDF firmware | ESP-IDF 6.1.1 (`espressif/idf:v6.1.1`: `esp32`, `esp32s2`, `esp32s3`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`) or ESP-IDF master `7b9cc1ac` (`esp32s31` ESP-Mosaico), `esptool >= 5.6` for ESP32-S31 |
 | WebAssembly apps | `clang` with `wasm32` target support, `rust-lld` |
 | Rust SDK | Rust via `rustup` with target `wasm32-unknown-unknown` |
 | `kube32` command (`python/`) | Python 3.9 or newer; `uv` to build and install the package |
@@ -36,32 +36,36 @@ Simulator flags in `src/main_host.cpp` include `--role standalone|control-plane|
 
 ### Firmware
 
-Build the ESP32-S3 firmware image:
+Build the ESP32-S3 firmware image (or the experimental `atoms3r-cam` variant):
 
 ```bash
 pio run -e esp32s3
+pio run -e atoms3r-cam
 ```
 
-The pre-build script `tools/pio_embed.py` generates `generated/embedded_blobs.cpp` under each environment’s build directory. [Select modules](docs/firmware-updates.md#choose-the-modules-on-a-board) with `KUBE32_EMBED_IMAGES` to test boards with different firmware. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/esp32s3/`. `partitions.csv` uses two 3.25 MiB (`0x340000`) A/B OTA slots (`ota_0`, `ota_1`) on 8 MB ESP32-S3 flash; `partitions-coreboard.csv` uses two 5 MiB slots on 16 MB ESP32-S31 flash, and `partitions-kit.csv` (ESP-Mosaico) preserves the factory first 2 MiB with two 5 MiB slots starting at `0x210000`.
+The pre-build script `tools/pio_embed.py` generates `generated/embedded_blobs.cpp` under each environment’s build directory. [Select modules](docs/firmware-updates.md#choose-the-modules-on-a-board) with `KUBE32_EMBED_IMAGES` to test boards with different firmware. Build artifacts `bootloader.bin`, `partitions.bin`, and `firmware.bin` are written to `.pio/build/<env>/`. `partitions.csv` uses two 3.25 MiB (`0x340000`) A/B OTA slots (`ota_0`, `ota_1`) on 8 MB flash (`esp32s3`, `esp32`, `esp32c5`, `esp32c6`, `esp32c61`); `partitions-esp32c3.csv` uses a single 3.69 MiB app slot on 4 MB flash (`esp32c3`, `esp32s2`, `esp32h2`); `partitions-coreboard.csv` uses two 5 MiB slots on 16 MB flash (`esp32s31` CoreBoard, `esp32p4`); and `partitions-kit.csv` (ESP-Mosaico) preserves the factory first 2 MiB with two 5 MiB slots starting at `0x210000`.
 
-A plain ESP-IDF build works too, from an environment set up by ESP-IDF's `export.sh`. The build directory holds its own `sdkconfig`, so one checkout can build several targets:
+A plain ESP-IDF build works for every target, from an environment set up by ESP-IDF's `export.sh` or inside `espressif/idf:v6.1.1`. The build directory holds its own `sdkconfig`, so one checkout can build several targets:
 
 ```bash
-idf.py -B build-esp32s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-esp32s3/sdkconfig build
-# ESP-Mosaico (flash with tools/kit_flash.py --write; scripts/flash.sh refuses partitions-kit.csv):
+# Verified ESP32-S3 or any emulated/experimental chip (esp32, esp32s2, esp32c3, esp32c5, esp32c6, esp32c61, esp32h2, esp32p4):
+idf.py -B build-esp32c6 -DIDF_TARGET=esp32c6 -DSDKCONFIG=build-esp32c6/sdkconfig build
+# ESP-Mosaico (ESP-IDF master 7b9cc1ac; flash with tools/kit_flash.py --write; scripts/flash.sh refuses partitions-kit.csv):
 idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkconfig build
 ```
 
-`tools/embed_assets.py` generates the embedded tables at configure time. ESP-IDF fails the build when the image does not fit the smallest app slot of `partitions.csv`, as `tools/pio_slot_check.py` does under PlatformIO. To build the simulator from a shell where `IDF_PATH` is set, pass `-DKUBE32_BUILD_FIRMWARE=OFF` to CMake.
+`tools/embed_assets.py` generates the embedded tables at configure time. ESP-IDF fails the build when the image does not fit the smallest app slot of the active partition table, as `tools/pio_slot_check.py` does under PlatformIO. To build the simulator from a shell where `IDF_PATH` is set, pass `-DKUBE32_BUILD_FIRMWARE=OFF` to CMake.
 
 ### Two-board cluster in Espressif QEMU
 
-Run the committed sources in [Espressif QEMU](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/tools/qemu.html) with Docker. The container uses no host ports, board, kubeconfig, or network connection.
+Run the committed sources in [Espressif QEMU](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/tools/qemu.html) with Docker (`espressif/idf:v6.1.1`). The container uses no host ports, board, kubeconfig, or network connection.
 
 ```bash
-git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1 \
+git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1.1 \
   bash -ec 'tar -xf - && bash tools/ci/test_qemu.sh'
 ```
+
+Upstream Espressif QEMU release `esp-develop-9.2.2-20261109` supports **9 Espressif machines** across `qemu-system-xtensa` (`esp32`, `esp32s3`) and `qemu-system-riscv32` (`esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32h4`, `esp32p4`) with flash (`if=mtd`), UART, `open_eth`, eFuse, timers, GPIO, and crypto peripherals (note: `espressif/idf:v6.1.1` bundles an older QEMU for `esp32`/`esp32s3`/`esp32c3`, so CI and `tools/ci/test_emulated_chips.sh` fetch `esp-develop-9.2.2-20261109` for the newer RISC-V machines such as `esp32c61`).
 
 For local edits, run `bash tools/ci/test_qemu.sh` in a disposable checkout inside the same image. It builds both ESP-IDF apps with `sdkconfig.defaults.qemu` and merges each with its bootloader, partition table and OTA data. Run `python3 tools/ci/qemu_smoke.py` to exercise the same builds again. Each run drops and restores the C3 link twice. Use `--partitions 4` for a longer run. It uses private copies of the flash images.
 
@@ -81,7 +85,7 @@ Both CPUs run FreeRTOS. The test uses QEMU's OpenCores Ethernet interfaces and u
 
 ### Wi-Fi and firmware updates in esp-emu
 
-Install [Espressif esp-emu](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-guides/tools/esp-emu.html) on Linux or macOS. CI uses [v1.2.0](https://github.com/espressif/esp-emulator/releases/tag/v1.2.0) with a pinned archive checksum. Put the binary on `PATH` or set `ESP_EMU_PATH`. Install PlatformIO 6.1.18 and esptool 5.4.0 in a Python environment. Run this in a disposable checkout because the test rebuilds the default S3 output twice with distinct version strings.
+Install [Espressif esp-emu](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-guides/tools/esp-emu.html) on Linux (`x86_64`/`arm64`) or macOS (`arm64`). CI uses [v1.6.0](https://github.com/espressif/esp-emulator/releases/tag/v1.6.0) with a pinned archive checksum, supporting **8 Espressif chips** (`esp32`, `esp32s3`, `esp32s31`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32h2`, `esp32p4`) with real mask ROM, ESP-IDF bootloader, NVS, full A/B OTA, user-mode networking (`--net user`), Wi-Fi, native EMAC (on `esp32p4` and `esp32`), OpenETH, PSRAM, and peripheral models. Put the binary on `PATH` or set `ESP_EMU_PATH`. Install PlatformIO 6.1.18 and esptool 5.4.0 in a Python environment. Run this in a disposable checkout because the test rebuilds the default S3 output twice with distinct version strings.
 
 ```bash
 bash tools/ci/test_esp_emu.sh
@@ -95,7 +99,17 @@ The test deploys `examples/board-temperature.json`. It checks that the original 
 
 With an echo Pod running, the test uploads an image through the firmware API in 32 KiB ranges. It checks that pause and a PodDisruptionBudget each prevent activation, then confirms a new boot in the second slot. It stages the first image again, resets during verification and checks bootloader rollback, the failed rollout and the original Pod UID.
 
-The two emulators cover different hardware paths. QEMU runs the mixed cluster over OpenCores Ethernet. On QEMU 9.2.2 (20260417) the S3 image verifier rejected a newly written slot even when the backing file matched the upload byte for byte. The OTA test uses esp-emu with the standard firmware and all ESP-IDF image checks enabled. Physical power loss, RF behavior, flash wear and electrical I/O still need board tests.
+### Multi-chip emulation
+
+Run the multi-chip boot and smoke harness across emulated Espressif targets using `esp-emu` v1.6.0 (`esp32`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32h2`, `esp32p4` with native EMAC) and Espressif QEMU `esp-develop-9.2.2-20261109` (`esp32c61` over OpenETH, plus QEMU fallback):
+
+```bash
+bash tools/ci/test_emulated_chips.sh
+```
+
+The harness verifies each chip boots cleanly without panics, logs `[EXPERIMENTAL: emulated, unverified on physical hardware]`, reports `maturity=emulated` on `K32_CMD:STATUS` and `"maturity": "emulated"` on `GET /version`, registers its Node with `kube32.io/maturity: emulated`, and executes Wasm workloads. (`esp32s2` has no offline Espressif emulator and is compile-verified in `espressif/idf:v6.1.1` as `experimental`.)
+
+The two emulators cover different hardware paths. QEMU runs the mixed cluster over OpenCores Ethernet (and adds `esp32c61`). The OTA and Wi-Fi/EMAC suites use `esp-emu` v1.6.0 with standard firmware and all ESP-IDF image checks enabled. Physical power loss, RF behavior, flash wear and electrical I/O still need board tests.
 
 ### Example apps and Rust SDK
 
@@ -213,7 +227,7 @@ Diagnostic commands:
 - `K32_CMD:SD` prints microSD card state.
 - `K32_CMD:KEY:<text>` injects keystrokes on the Cardputer.
 
-See [docs/flashing-troubleshooting.md](docs/flashing-troubleshooting.md) for the full command list (use `tools/kit_flash.py` on ESP-Mosaico instead of `scripts/flash.sh`). When your change affects board behavior, include the target board profile (`generic`, `cardputer`, `atoms3-lite`, `s31-coreboard`, `esp-mosaico`, `cardputer-zero`, or `macos`) and console or `kubectl` output in the pull request description.
+See [docs/flashing-troubleshooting.md](docs/flashing-troubleshooting.md) for the full command list (use `tools/kit_flash.py` on ESP-Mosaico instead of `scripts/flash.sh`). When your change affects board behavior, include the target chip and board profile (verified: `generic`, `cardputer`, `atoms3-lite`, `s31-coreboard`, `esp-mosaico`, `cardputer-zero`, `macos`; or experimental profiles listed by `K32_CMD:BOARDS` / `docs/hardware-spec.md`) and console or `kubectl` output in the pull request description.
 
 ## Code style
 

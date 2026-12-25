@@ -1,6 +1,6 @@
 # Kube32
 
-Kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers, written in C++17. One firmware image per chip runs on every board, and the same sources build `kube32-sim`, a host simulator for macOS and Linux (including Linux SBCs with real hardware such as the Cardputer Zero, and macOS CoreAudio speaker output). A board with PSRAM runs the control plane, including the API server, scheduler, controllers, journaled object store, and Ingress controller. Every board runs a kubelet that executes pods as WebAssembly modules in the wasm3 interpreter, with access to storage and hardware peripherals granted per pod.
+Kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers (with opt-in `emulated` and `experimental` support across the broader ESP32 family and Linux single-board computers), written in C++17. One firmware image per chip runs on every board, and the same sources build `kube32-sim`, a host simulator for macOS and Linux (including Linux SBCs with real hardware such as the verified Cardputer Zero and experimental Raspberry Pi, Orange Pi, and Luckfox Pico presets, plus macOS CoreAudio speaker output). A board with PSRAM runs the control plane, including the API server, scheduler, controllers, journaled object store, and Ingress controller. Every board runs a kubelet that executes pods as WebAssembly modules in the wasm3 interpreter, with access to storage and hardware peripherals granted per pod.
 
 ```mermaid
 flowchart LR

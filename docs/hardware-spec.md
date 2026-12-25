@@ -1,27 +1,111 @@
 # Hardware
 
-Kube32 runs on ESP32-S3 microcontrollers with 8 MB of flash, and on the ESP32-S31 ([ESP32-S31-Function-CoreBoard-1](#esp32-s31-function-coreboard-1) and [ESP-Mosaico](#esp-mosaico)). One firmware image per chip boots both cluster roles:
+Kube32's primary hardware-verified targets are **ESP32-S3** (8 MB flash) and **ESP32-S31** ([ESP32-S31-Function-CoreBoard-1](#esp32-s31-function-coreboard-1) and [ESP-Mosaico](#esp-mosaico)), alongside the Linux **M5Stack Cardputer Zero** (`--board cardputer-zero`). The firmware also supports the broader Espressif chip family and additional board profiles at clearly labeled **`emulated`** (emulator-tested, unverified on physical silicon) and **`experimental`** (compile- and unit-tested only) maturity tiers.
 
-| Role | Reference board | PSRAM | Console |
+One firmware image per chip boots both cluster roles:
+
+| Role | Verified reference board | PSRAM | Console |
 | --- | --- | --- | --- |
 | Control plane | Generic ESP32-S3 devkit | 2 MB, quad SPI | Native USB-Serial/JTAG, and UART0 on GPIO 43/44 |
 | Worker | M5Stack Cardputer | None | Native USB-Serial/JTAG only. GPIO 43 drives the speaker |
+| Control plane or worker | ESP32-S31 CoreBoard-1 / ESP-Mosaico | 16 MB, octal SPI | CoreBoard: USB-Serial/JTAG + CP2102N UART0; ESP-Mosaico: TinyUSB CDC-ACM (USB OTG) + UART0 |
 
 A board with PSRAM defaults to the control plane. A board without PSRAM defaults to a worker. Override the role in NVS with `K32_CMD:ROLE:control-plane|worker|auto`.
 
+## Hardware maturity and chip support matrix
+
+Every chip target and board profile carries a `HardwareMaturity` level (`include/hal/chip_caps.hpp`, `src/hal/board.cpp`, `src/hal/linux/linux_board.cpp`). Effective node maturity is `max(chip_maturity, board_maturity)` (`verified` < `emulated` < `experimental`), so an experimental board profile running on a verified chip (such as `atoms3r-cam` or `feather-s3-tft` on `esp32s3`) reports `experimental`.
+
+Maturity is surfaced in four places at runtime:
+
+- **Node label**: `kube32.io/maturity` (`verified` | `emulated` | `experimental`) — usable in `kubectl get nodes -L kube32.io/maturity`, nodeSelectors, and `kube32 firmware rollout -l`.
+- **Version endpoint**: `GET /version` includes `"maturity": "verified" | "emulated" | "experimental"`.
+- **Serial console**: `K32_CMD:STATUS` prints `maturity=<tier>`, and `K32_CMD:BOARDS` lists every board profile compiled into the running chip's image.
+- **Boot banner warning**: any node whose effective maturity is not `verified` logs an explicit warning at boot:
+  - On boards: `[BOOT] <CHIP> (<board>) [EXPERIMENTAL: <emulated|experimental>, unverified on physical hardware]`
+  - On Linux SBC presets: `[BOOT] <board> [EXPERIMENTAL: experimental, unverified on physical hardware]`
+
+### Verified (Hardware-Tested)
+
+| Target | Arch | SRAM / PSRAM | Default flash & partitions | Network backend | Bootloader offset | Min `esptool` | Emulation coverage |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `esp32s3` | `xtensa` (LX7 ×2, 240 MHz) | 512 KB SRAM + optional quad/octal PSRAM | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi (+ OpenETH in QEMU) | `0x0` | `>=4.0` | `esp-emu`, `qemu` |
+| `esp32s31` | `riscv32` (×2, 320 MHz) | In-package octal PSRAM (16 MB) | 16 MB (`partitions-kit.csv` or `partitions-coreboard.csv`, 2× 5 MiB OTA) | Wi-Fi 6 | `0x2000` | `>=5.6` | `esp-emu` |
+
+### Experimental — Emulated (`emulated`)
+
+Compiled, booted, and smoke-tested in official Espressif emulators (`esp-emu` v1.6.0 and/or Espressif QEMU `esp-develop-9.2.2-20261109`), **not yet verified on physical silicon**. Flashing via `kube32 flash` requires `--experimental`.
+
+| Target | Arch | SRAM / PSRAM | Default flash & partitions | Network backend | Bootloader offset | Min `esptool` | Emulation coverage | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `esp32` | `xtensa` (LX6 ×2) | 520 KB SRAM + optional PSRAM (WROVER) | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi or native RMII EMAC (`CONFIG_ETH_USE_ESP32_EMAC`) (+ OpenETH in QEMU) | `0x1000` | `>=4.0` | `esp-emu`, `qemu` | No internal temp sensor; no USB-Serial/JTAG; GPIO 34–39 input-only |
+| `esp32c3` | `riscv32` (×1, 160 MHz) | 400 KB SRAM (no PSRAM) | 4 MB (`partitions-esp32c3.csv`, single `ota_0`, no OTA/blobs) | 2.4 GHz Wi-Fi (+ OpenETH in QEMU) | `0x0` | `>=4.0` | `esp-emu`, `qemu` | 56 KiB pod pool; 2 RMT TX / 2 RX |
+| `esp32c5` | `riscv32` (×1) | 384 KB SRAM + optional PSRAM | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | Dual-band Wi-Fi 6 (+ OpenETH in QEMU) | `0x2000` | `>=4.8` | `esp-emu`, `qemu` | 2 RMT TX / 2 RX |
+| `esp32c6` | `riscv32` (×1 + LP) | 512 KB SRAM (no PSRAM) | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi 6 (+ OpenETH in QEMU) | `0x0` | `>=4.7` | `esp-emu`, `qemu` | 2 RMT TX / 2 RX |
+| `esp32c61` | `riscv32` (×1) | 320 KB SRAM + optional PSRAM | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi 6 (+ OpenETH in QEMU) | `0x0` | `>=4.8` | `qemu` (OpenETH only) | No RMT peripheral (`!SOC_RMT_SUPPORTED`) |
+| `esp32h2` | `riscv32` (×1) | 320 KB SRAM (no PSRAM) | 4 MB, 48 MHz (`partitions-esp32c3.csv`, single `ota_0`) | Serial console gateway (`NullNetworkManager`; no Wi-Fi/EMAC on silicon) / OpenETH in emulator | `0x0` | `>=4.7` | `esp-emu`, `qemu` | 2 RMT TX / 2 RX; no Wi-Fi radio on silicon |
+| `esp32p4` | `riscv32` (×2, 360 MHz) | 768 KB SRAM + 32 MB hex PSRAM (200 MHz) | 16 MB (`partitions-coreboard.csv`, 2× 5 MiB OTA) | Native RMII EMAC (`CONFIG_ETH_USE_ESP32_EMAC`, IP101GRI default) / OpenETH in QEMU (no Wi-Fi radio) | `0x2000` | `>=4.8` | `esp-emu`, `qemu` | `generic` reserves RMII EMAC pins for IP101GRI out of the box |
+
+### Experimental — Compile-Verified (`experimental`)
+
+Compile- and unit-tested only (no offline Espressif emulator exists for `esp32s2`). Flashing via `kube32 flash` requires `--experimental`.
+
+| Target | Arch | SRAM / PSRAM | Default flash & partitions | Network backend | Bootloader offset | Min `esptool` | Emulation coverage | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `esp32s2` | `xtensa` (LX7 ×1) | 320 KB SRAM + optional PSRAM | 4 MB (`partitions-esp32c3.csv`, single `ota_0`) | 2.4 GHz Wi-Fi | `0x1000` | `>=4.0` | None (compile-only) | No USB-Serial/JTAG (has USB OTG); no I2S PDM RX; GPIO 46 input-only |
+
+### Unsupported / Deferred
+
+| Target / Board | Status | Technical reason |
+| --- | --- | --- |
+| `esp32c2` (ESP8684) | Unsupported | 272 KB SRAM (~256 KB usable) cannot hold Wi-Fi + mbedTLS + Wasm3 worker pool; lacks RMT, I2S, and USB-Serial/JTAG; no offline emulator exists. |
+| `esp32h4` | Deferred | Preview-only ESP-IDF target with no Wi-Fi or Ethernet MAC on silicon. |
+| LilyGO `t-display-s3` | Deferred | Uses an 8-bit i8080 parallel LCD bus and GPIO 15 power-latch that require physical hardware verification. |
+| M5Stack `atoms3` / `atoms3r` | Deferred | Require an LP5562 I2C LED backlight controller and GC9107 panel init sequence not yet verified on physical hardware. |
+| M5Stack `m5stack-core2` | Deferred | Requires an AXP192 I2C PMIC driver to sequence power rails before display/peripherals turn on; high risk of unpowered or misconfigured rails without physical testing. |
+| M5Stack `cardputer-adv` | Deferred | Requires a TCA8418 I2C keyboard driver (`0x34`) and ES8311 BCLK-as-MCLK wiring verification on hardware. |
+
 ## Board profiles and labels
 
-Select the peripheral profile with `K32_CMD:BOARD:cardputer|atoms3-lite|s31-coreboard|esp-mosaico|generic|auto` (`display` aliases `cardputer`, and `kit` aliases `esp-mosaico`). `K32_CMD:BOARD:auto` (or `K32_CMD:BOARD:`) erases the NVS key so ESP32-S31 boards fall back to eFuse auto-detection (`esp-mosaico`), whereas `K32_CMD:BOARD:generic` stores `generic` in NVS and overrides auto-detection. The ESP32-S31 image includes `s31-coreboard` and `esp-mosaico` alongside the ESP32-S3 profiles:
+Run `K32_CMD:BOARDS` on any board's console to print the profiles compiled into its firmware, and select one with `K32_CMD:BOARD:<profile>` (`display` aliases `cardputer`, `kit` aliases `esp-mosaico`). `K32_CMD:BOARD:auto` (or `K32_CMD:BOARD:`) erases the NVS key so ESP32-S31 boards fall back to eFuse auto-detection (`esp-mosaico`) and `atoms3r-cam` builds default to `atoms3r-cam`, whereas `K32_CMD:BOARD:generic` stores `generic` in NVS and overrides auto-detection.
 
-| Profile | Labels | Allocatable peripherals | Default bus pins |
-| --- | --- | --- | --- |
-| `generic` | `kube32.io/board: generic` | 33 GPIO, 10 ADC, 2 I2C, 2 UART, chip temperature | I2C0 on GPIO 8/9, UART1 on GPIO 17/18 |
-| `cardputer` | `kube32.io/board: cardputer` | 11 GPIO, 3 ADC, 1 I2C, 1 UART, chip temperature | I2C0 or UART1 on Grove port GPIO 2/1 |
-| `atoms3-lite` | `kube32.io/board: atoms3-lite` | 9 GPIO, 6 ADC, 1 I2C, 1 UART, 3 RMT TX, RGB LED, chip temperature | I2C0 or UART1 on Grove port GPIO 2/1; RMT TX on GPIO 4 (IR LED) |
-| `s31-coreboard` | `kube32.io/board: s31-coreboard` | 22 GPIO and 1 input-only pin (GPIO 61), 8 ADC, 2 I2C, 2 UART, 3 RMT TX, speaker, microphone, RGB LED, chip temperature | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
-| `esp-mosaico` | `kube32.io/board: esp-mosaico`, `kube32.io/board-revision: v1.0\|v1.2` | Fixed I2C0, 0 UART, 4 RMT TX (2 with Interaction Module), GPIO 7 input-only, display, 5-point touch, speaker, mic, IMU, motor, plus Camera/Interaction modules | Fixed BSP I2C0 on GPIO 56/3 (`v1.2`) or GPIO 0/1 (`v1.0`) at 400 kHz |
+### Verified board profiles
 
-Control plane nodes also carry the `node-role.kubernetes.io/control-plane` label, and worker nodes carry `node-role.kubernetes.io/worker`. Every node carries `kubernetes.io/arch` (`xtensa` on the ESP32-S3, `riscv32` on the RISC-V chips) and `kubernetes.io/os` (`freertos` on a board), the same values as its `status.nodeInfo.architecture` and `operatingSystem` ([Node labels and system info](api-reference.md#node-labels-and-system-info)).
+| Profile | Chip | Labels | Allocatable peripherals | Default bus pins |
+| --- | --- | --- | --- | --- |
+| `generic` | `esp32s3` | `kube32.io/board: generic`, `kube32.io/maturity: verified` | 33 GPIO, 10 ADC, 2 I2C, 2 UART, 4 RMT TX / 4 RX, chip temperature | I2C0 on GPIO 8/9, UART1 on GPIO 17/18 |
+| `cardputer` | `esp32s3` | `kube32.io/board: cardputer`, `kube32.io/maturity: verified` | 11 GPIO, 3 ADC, 1 I2C, 1 UART, 4 RMT TX / 4 RX, display, keyboard, speaker, mic, microSD, chip temp | I2C0 or UART1 on Grove port GPIO 2/1; RMT TX on GPIO 44 (IR LED) |
+| `atoms3-lite` | `esp32s3` | `kube32.io/board: atoms3-lite`, `kube32.io/maturity: verified` | 9 GPIO, 6 ADC, 1 I2C, 1 UART, 3 RMT TX / 4 RX, RGB LED, chip temperature | I2C0 or UART1 on Grove port GPIO 2/1; RMT TX on GPIO 4 (IR LED) |
+| `s31-coreboard` | `esp32s31` | `kube32.io/board: s31-coreboard`, `kube32.io/maturity: verified` | 22 GPIO + 1 input-only (GPIO 61), 8 ADC, 2 I2C, 2 UART, 3 RMT TX / 4 RX, speaker, mic, RGB LED, chip temp | I2C0 on GPIO 2/3, UART1 on GPIO 38/39 |
+| `esp-mosaico` | `esp32s31` | `kube32.io/board: esp-mosaico`, `kube32.io/board-revision: v1.0\|v1.2`, `kube32.io/maturity: verified` | Fixed I2C0, 0 UART, 4 RMT TX (2 with Interact), GPIO 7 input-only, display, 5-point touch, speaker, mic, IMU, motor, Camera/Interaction modules | Fixed BSP I2C0 on GPIO 56/3 (`v1.2`) or GPIO 0/1 (`v1.0`) at 400 kHz |
+
+### Experimental & emulated board profiles
+
+All profiles below live in `src/hal/board.cpp` and carry `kube32.io/maturity: experimental` (or `emulated` for bare `generic` images on emulated chips). Pinouts follow official vendor schematics/BSPs and are compile- and unit-tested, but unverified on physical hardware:
+
+| Profile | Chip | Maturity | On-board devices / network | Key pins & default buses |
+| --- | --- | --- | --- | --- |
+| `atoms3r-cam` | `esp32s3` | `experimental` | `hardware.kube32.io/qr-scanner` (`k32_qr_scan`), GC0308 camera + `quirc` QR decoder (variant `esp32s3-atoms3r-cam`, 8 MB Octal PSRAM) | Reachable GPIO 1, 2, 5–8, 38, 39, 41; Grove I2C0/UART1 GPIO 2/1; see [ATOMS3R-CAM](#atoms3r-cam) below |
+| `esp32s3-devkitc` | `esp32s3` | `experimental` | `hardware.kube32.io/led` (WS2812 GPIO 38; 3 RMT TX left) | Inherits S3 defaults: I2C0 GPIO 8/9, UART1 GPIO 17/18 |
+| `xiao-esp32s3` | `esp32s3` | `experimental` | Minimal header profile (active-low LED reserved on GPIO 21) | Reachable GPIO 1–9; I2C0 GPIO 5/6; UART1 pins via pod annotation |
+| `feather-s3-tft` | `esp32s3` | `experimental` | `tft-display` (ST7789 240×135 SPI), `led` (NeoPixel GPIO 33; 3 RMT TX left) | LCD MOSI 35/MISO 37/SCLK 36/CS 42/DC 40/RST 41/BL 45/PWR 7; NeoPixel PWR 2; buttons D1/D2 input-only GPIO 1/14; STEMMA QT I2C0 3/4; UART1 39/38 |
+| `esp32-s3-box-3` | `esp32s3` | `experimental` | `tft-display` (ST7789 320×240 SPI), `speaker`, `microphone` (ES8311) | LCD MOSI 6/SCLK 7/CS 5/DC 4/RST 48/BL 47; ES8311 I2C0 8/18 (`0x18` reserved), I2S MCLK 2/BCLK 17/WS 45/DOUT 15/DIN 16/PA 46; touch INT 3 reserved; UART1 via annotation |
+| `esp32-devkitc` | `esp32` | `experimental` | Minimal classic ESP32 devkit | I2C0 GPIO 21/22, UART1 GPIO 25/26 |
+| `wt32-eth01` | `esp32` | `experimental` | Native RMII Ethernet (LAN8720A, PHY addr 1) | MDC 23, MDIO 18, PHY PWR 16, RMII EXT_IN CLK 0 (RMII pins 0, 16, 18, 19, 21–23, 25–27 reserved); I2C0 GPIO 32/33; UART1 via annotation |
+| `olimex-esp32-poe` | `esp32` | `experimental` | Native RMII Ethernet (LAN8720A, PHY addr 0) | MDC 23, MDIO 18, PHY PWR 12, RMII CLK OUT 17 (RMII pins 12, 17–19, 21–23, 25–27 reserved); I2C0 GPIO 13/16; UART1 via annotation |
+| `m5stickc-plus2` | `esp32` | `experimental` | `tft-display` (ST7789V2 240×135 SPI), IR TX | LCD MOSI 15/SCLK 13/CS 5/DC 14/RST 12/BL 27; power-hold GPIO 4 (held HIGH at boot) & buzzer GPIO 2 reserved; I2C0 21/22; UART1 32/33; RMT TX GPIO 19 |
+| `esp32s2-devkitm` | `esp32s2` | `experimental` | `hardware.kube32.io/led` (WS2812 GPIO 18; 3 RMT TX left) | Inherits S2 defaults: I2C0 GPIO 8/9, UART1 GPIO 17/18 |
+| `feather-s2` | `esp32s2` | `experimental` | `hardware.kube32.io/led` (NeoPixel GPIO 33; 3 RMT TX left) | NeoPixel PWR GPIO 21 & I2C PWR GPIO 7 held HIGH and reserved; STEMMA QT I2C0 GPIO 3/4; UART1 GPIO 39/38 |
+| `esp32c3-devkitm` | `esp32c3` | `experimental` | `hardware.kube32.io/led` (WS2812 GPIO 2; 1 RMT TX left) | Inherits C3 defaults: I2C0 GPIO 4/5, UART1 GPIO 6/7 |
+| `xiao-esp32c3` | `esp32c3` | `experimental` | Minimal XIAO C3 header profile | Reachable GPIO 2–10; I2C0 GPIO 6/7; UART1 via annotation |
+| `esp32c5-devkitc` | `esp32c5` | `experimental` | `hardware.kube32.io/led` (WS2812 GPIO 27; 1 RMT TX left) | Inherits C5 defaults: I2C0 GPIO 4/5, UART1 GPIO 8/9 |
+| `esp32c6-devkitc` | `esp32c6` | `experimental` | `hardware.kube32.io/led` (WS2812 GPIO 8; 1 RMT TX left) | Inherits C6 defaults: I2C0 GPIO 6/7, UART1 GPIO 10/11 |
+| `xiao-esp32c6` | `esp32c6` | `experimental` | Minimal XIAO C6 header profile (LED reserved on GPIO 15) | Reachable GPIO 0–2, 18–23; I2C0 GPIO 22/23; UART1 via annotation |
+| `waveshare-c6-lcd-1.47` | `esp32c6` | `experimental` | `tft-display` (ST7789 172×320 SPI), `led` (WS2812 GPIO 8; 1 RMT TX left), microSD slot | LCD MOSI 6/MISO 5/SCLK 7/CS 14/DC 15/RST 21/BL 22; shared SPI2 microSD CS 4; I2C0 2/3; UART1 10/11 |
+| `esp32c61-devkitc` | `esp32c61` | `experimental` | Minimal C61 devkit (no RMT on chip) | I2C0 GPIO 4/5, UART1 GPIO 2/3 |
+| `esp32p4-function-ev` | `esp32p4` | `experimental` | Native RMII Ethernet (IP101GRI, PHY addr 1), `speaker`, `microphone` (ES8311) | RMII MDC 31/MDIO 52/RST 51/REF_CLK 50/TX_EN 49/TXD0 34/TXD1 35/CRS_DV 28/RXD0 29/RXD1 30; ES8311 I2C0 7/8 (`0x18` reserved), I2S MCLK 13/BCLK 12/WS 10/DOUT 9/DIN 11/PA 53; UART1 via annotation |
+
+Control plane nodes also carry the `node-role.kubernetes.io/control-plane` label, and worker nodes carry `node-role.kubernetes.io/worker`. Every node carries `kubernetes.io/arch` (`xtensa` on ESP32/ESP32-S2/ESP32-S3, `riscv32` on RISC-V chips), `kubernetes.io/os` (`freertos` on a board), `kube32.io/chip` (`esp32s3`, `esp32c6`, etc.), and `kube32.io/maturity` ([Node labels and system info](api-reference.md#node-labels-and-system-info)).
 
 ## Cardputer pins
 
@@ -47,6 +131,27 @@ The M5Stack AtomS3 Lite is an ESP32-S3 with 8 MB of flash and no PSRAM, so it jo
 ```sh
 # on the Atom's console
 K32_CMD:BOARD:atoms3-lite
+```
+
+## ATOMS3R-CAM
+
+The M5Stack ATOMS3R-CAM (`atoms3r-cam`, maturity `experimental`) is an ESP32-S3-PICO-1-N8R8 board with 8 MB QIO flash, 8 MB Octal PSRAM, and a GC0308 camera. Because it requires Octal PSRAM and the GC0308 camera + `quirc` QR decoder (`CONFIG_KUBE32_BOARD_ATOMS3R_CAM=y`), it ships as a separate build variant (`env:atoms3r-cam` in `platformio.ini`, `sdkconfig.defaults.atoms3r-cam`, release variant `esp32s3-atoms3r-cam`, browser manifest `manifest-esp32s3-atoms3r-cam.json`) and defaults to the `atoms3r-cam` board profile at boot.
+
+| Function | GPIO |
+| --- | --- |
+| Grove port (HY2.0-4P) | yellow 2, white 1 |
+| Header | 5, 6, 7, 8, 38, 39 |
+| Button, low when pressed | 41 |
+| GC0308 camera power enable (active low) / IR fill LED | 18 / 47 |
+| GC0308 DVP bus (XCLK, PCLK, VSYNC, HREF, SIOD, SIOC) | 21, 40, 10, 14, 12, 9 |
+| GC0308 D0..D7 | 3, 42, 46, 48, 4, 17, 11, 13 |
+
+At boot, `AtomS3RCamQr` captures 320×240 grayscale frames into Octal PSRAM and runs a `quirc` decode task (`k32_qr_decode`, 32 KiB PSRAM stack) with 1.5 s duplicate suppression. Nodes advertise `hardware.kube32.io/qr-scanner` (`QR_SCANNER` capability), which grants pods `k32_qr_scan(out, out_cap, timeout_ms)`. On the serial console, `K32_CMD:QR` pops the next decoded payload (`K32_QR len=... data=...`) and `K32_CMD:CAMSNAP` streams a base64-encoded JPEG snapshot (`K32_CAMSNAP_BEGIN len=...` ... `K32_CAMSNAP_END`).
+
+```sh
+# Build from source or flash the experimental variant
+pio run -e atoms3r-cam
+kube32 flash --chip esp32s3 --variant atoms3r-cam --experimental
 ```
 
 ## ESP32-S31-Function-CoreBoard-1
@@ -167,9 +272,13 @@ On 16 MB ESP32-S31 boards:
 
 ## Other targets
 
-The firmware also builds with ESP-IDF 6.1 for the ESP32-C3 (`sdkconfig.defaults.esp32c3`, 4 MB flash, one app slot, no firmware rollouts) and the ESP32-P4 (`sdkconfig.defaults.esp32p4`), with `idf.py -DIDF_TARGET=<target>` as in [CONTRIBUTING.md](https://github.com/arterialist/kube32/blob/main/CONTRIBUTING.md#firmware). Neither image has run on a board yet. An ESP32-C3 image built with `sdkconfig.defaults.qemu` boots in Espressif's QEMU (`-nic user,model=open_eth`), joins a control plane over the emulated Ethernet and runs pods. [Reproduce the firmware test with Docker](https://github.com/arterialist/kube32/blob/main/CONTRIBUTING.md#two-board-cluster-in-espressif-qemu). The ESP32-P4 has no radio, so a P4 node has no network in this firmware yet.
+All 9 ESP-IDF 6.1.1 targets (`esp32`, `esp32s2`, `esp32s3`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`) build with `idf.py -DIDF_TARGET=<target>` as described in [CONTRIBUTING.md](https://github.com/arterialist/kube32/blob/main/CONTRIBUTING.md#firmware). None of the `emulated` or `experimental` targets have been tested on physical silicon yet:
 
-The ESP32-S3 control plane runs in the same test. Its QEMU build loads `sdkconfig.defaults.qemu.esp32s3` to use software SHA and AES during TLS. The test verifies the certificate exported over UART and exercises namespace permissions over HTTPS after a reboot. It leaves the accelerator settings in the physical board profile unchanged.
+- **Emulated chips (`esp32`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`)** boot and pass smoke tests in official Espressif emulators (`esp-emu` v1.6.0 and/or Espressif QEMU `esp-develop-9.2.2-20261109`). See [Multi-chip emulation](https://github.com/arterialist/kube32/blob/main/CONTRIBUTING.md#multi-chip-emulation).
+- **ESP32-P4** (`sdkconfig.defaults.esp32p4`) has no Wi-Fi radio; its `generic` and `esp32p4-function-ev` profiles use the native RMII EMAC backend (`CONFIG_ETH_USE_ESP32_EMAC`, IP101GRI defaults) on physical hardware and in `esp-emu`, or OpenETH in QEMU.
+- **ESP32-H2** has no Wi-Fi or Ethernet MAC on silicon; it boots headless over the serial console gateway (`NullNetworkManager`) or over OpenETH in emulation.
+- **ESP32-S2** has no offline Espressif emulator and is compile-verified (`experimental`) only.
+- **Two-board QEMU cluster**: the ESP32-S3 control plane (`sdkconfig.defaults.qemu.esp32s3`, software SHA/AES during TLS) and ESP32-C3 worker (`sdkconfig.defaults.qemu`, `-nic user,model=open_eth`) run a full integration test suite in Espressif QEMU. Physical builds retain hardware crypto acceleration. [Reproduce the firmware test with Docker](https://github.com/arterialist/kube32/blob/main/CONTRIBUTING.md#two-board-cluster-in-espressif-qemu).
 
 ### ESP32-S31
 
@@ -192,11 +301,21 @@ idf.py -B build-coreboard -DIDF_TARGET=esp32s31 -DSDKCONFIG_DEFAULTS="sdkconfig.
 scripts/flash.sh --build build-coreboard <serial port>
 ```
 
-Flashing the ESP32-S31 takes esptool 5.6 or later, which ESP-IDF at that commit installs; PlatformIO's esptool 5.4 cannot flash it. `tools/kit_flash.py` is dry-run by default (pass `--write` to flash) and never touches the retained first 2 MiB of factory flash except the partition table at `0x8000`. `scripts/flash.sh --build` flashes `partitions-coreboard.csv` builds using `flash_args` from the build directory. The browser installer writes ESP32-S3 releases only.
+Flashing the ESP32-S31 takes esptool 5.6 or later, which ESP-IDF at that commit installs; PlatformIO's esptool 5.4 cannot flash it. `tools/kit_flash.py` is dry-run by default (pass `--write` to flash) and never touches the retained first 2 MiB of factory flash except the partition table at `0x8000`. `scripts/flash.sh --build` flashes `partitions-coreboard.csv` builds using `flash_args` from the build directory. The browser installer's default verified manifest (`manifest.json`) targets ESP32-S3; ESP32-S31 images are built from source (or flashed with `kube32 flash --chip esp32s31 --variant coreboard` when packaged).
 
 ## Linux boards
 
-On a Linux single-board computer, `kube32-sim` runs a node that gives pods the board's own devices through the same pod API as a Cardputer. `--board` names a preset (`cardputer-zero`), and [flags](cli-reference.md#linux-boards) describe any other board. A device that does not open gets one log line, and the Node does not advertise it.
+On a Linux single-board computer, `kube32-sim` runs a node that gives pods the board's own devices through the same pod API as a Cardputer. `--board` names a preset (`src/hal/linux/linux_board.cpp`), and [flags](cli-reference.md#linux-boards) describe any other board or override individual preset paths (`none` disables a device). A device that does not open gets one log line, and the Node does not advertise it.
+
+| Preset (`--board`) | Maturity | Configured paths | Notes |
+| --- | --- | --- | --- |
+| `cardputer-zero` | `verified` | `/dev/fb_lcd`, `/dev/input/cardputer-zero-internal` (`cardputer-zero` keymap), backlight, `/dev/i2c-1`, `thermal_zone0`, ALSA audio, IR RX/TX, `APPLaunch.service` | Tested on physical M5Stack Cardputer Zero (Raspberry Pi CM0) |
+| `raspberry-pi` | `experimental` | I2C0 `/dev/i2c-1`, `thermal_zone0` | Raspberry Pi 3 / 4 / 5 / Zero 2 W; add `--fb`, `--keyboard-dev`, or `--audio-card` if attached |
+| `orange-pi` | `experimental` | I2C0 `/dev/i2c-0`, I2C1 `/dev/i2c-1`, `thermal_zone0` | Allwinner / Rockchip Debian/Armbian SBCs |
+| `luckfox-pico` | `experimental` | I2C0 `/dev/i2c-3`, `thermal_zone0` | Luckfox Pico RV1103 / RV1106 Linux SBC |
+| `linux-generic` | `experimental` | I2C0 `/dev/i2c-1`, `thermal_zone0` | Generic headless Linux SBC |
+
+Experimental presets label the node `kube32.io/maturity: experimental`, report `"maturity": "experimental"` in `GET /version`, and log `[BOOT] <board> [EXPERIMENTAL: experimental, unverified on physical hardware]` at startup.
 
 | Pods use | The node reaches |
 | --- | --- |

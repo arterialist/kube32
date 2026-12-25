@@ -2,35 +2,58 @@
 
 ## Flashing
 
-The [browser installer](flash.md) installs a release without a build or any tools.
+The [browser installer](flash.md) installs a release without a build or any tools (offering verified `ESP32-S3` by default plus opt-in experimental/emulated targets and variants).
 
 `kube32 flash` writes the firmware of a release to one board:
 
-```
-kube32 flash [--port <serial port>] [--version X.Y.Z]
+```sh
+kube32 flash [--chip <target>] [--variant <name>] [--experimental] [--port <serial port>] [--version X.Y.Z]
+kube32 flash --list-chips
 ```
 
-- Downloads the firmware parts of the installed `kube32`'s GitHub release, or of `--version`: the bootloader, partition table, `otadata` and application listed in `kube32-firmware-esp32s3-<version>-flash.json`. It checks each file against its `.sha256` file and the SHA-256 in the list, and keeps them in the cache directory ([Install](install.md#releases-and-versions)).
-- Uses `--port`, else `KUBE32_SERIAL_PORT`, else the one connected port with USB vendor ID `0x303a` (native USB-Serial/JTAG) or `0x1a86` (CH340). With several boards connected, pass `--port`.
-- Writes each part at its offset with esptool at 921600 baud, and again at 460800 baud when that fails. `--baud` sets one rate. Writes paced blocks on CH340 bridges and resets the board as `scripts/flash.sh` does (below), reading the same `KUBE32_FLASH_BEFORE` and `KUBE32_FLASH_AFTER`.
+- `--list-chips` prints every supported Espressif chip (`esp32s3`, `esp32s31`, `esp32`, `esp32s2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`) and build variant (`atoms3r-cam`, `coreboard`), along with its bootloader offset, default flash size, emulation backend, minimum `esptool` version, and maturity tier (`verified`, `emulated`, `experimental`).
+- `--chip <target>` defaults to `esp32s3` (verified). Targets or variants marked `emulated` or `experimental` are unverified on physical hardware and require explicit `--experimental` opt-in, for example `kube32 flash --chip esp32c6 --experimental` or `kube32 flash --chip esp32s3 --variant atoms3r-cam --experimental`.
+- Downloads the firmware parts of the installed `kube32`'s GitHub release, or of `--version`: the bootloader, partition table, `otadata` (when present) and application listed in `kube32-firmware-<id>-<version>-flash.json` (`<id>` is `<chip>` or `<chip>-<variant>`). Checks each file against its `.sha256` file and the SHA-256 in the list, verifies the installed `esptool` version meets the chip's requirement, and keeps downloads in the cache directory ([Install](install.md#releases-and-versions)).
+- Uses `--port`, else `KUBE32_SERIAL_PORT`, else the one connected port matching a known ESP32 USB vendor ID: `0x303a` (Espressif native USB-Serial/JTAG or USB OTG CDC-ACM), `0x1a86` (WCH CH340/CH341/CH9102), `0x10c4` (Silicon Labs CP210x), or `0x0403` (FTDI FT232/FT2232). With several boards connected, pass `--port`.
+- Writes each part at its offset with esptool at 921600 baud, and again at 460800 baud when that fails. `--baud` sets one rate. Writes 256-byte paced blocks (`-u`) on CH340 bridges; CP210x and FTDI bridges flash at full speed with `--after hard-reset`, while ESP32-S3 native USB resets via `--after watchdog-reset`. Reads `KUBE32_FLASH_BEFORE` and `KUBE32_FLASH_AFTER`.
 - The parts leave NVS alone, so the board keeps its stored settings: Wi-Fi, node name and cluster. `--erase-settings` writes the release's merged image from `0x0` instead, which erases them.
-- `--file <image>` writes a local merged image from `0x0` instead of a release, which also erases the stored settings.
+- `--file <image>` writes a local merged image from `0x0` instead of a release (verifying the `0xe9` bootloader magic at the chip's bootloader offset and partition table magic at `0x8000`), which also erases the stored settings.
 - Prints the console commands that set the board up, and offers to open `kube32 console`.
+
+### Per-chip bootloader offsets and `esptool` requirements
+
+| Chip(s) | Bootloader offset | Partition table | Default flash size / freq | Min `esptool` | Maturity |
+| --- | --- | --- | --- | --- | --- |
+| `esp32s3` | `0x0` | `0x8000` | 8 MB / 80 MHz | `>=4.0` | `verified` (`atoms3r-cam` variant: `experimental`) |
+| `esp32s31` | `0x2000` | `0x8000` | 16 MB / 80 MHz | `>=5.6` | `verified` |
+| `esp32` | `0x1000` | `0x8000` | 8 MB / 80 MHz | `>=4.0` | `emulated` |
+| `esp32c3` | `0x0` | `0x8000` | 4 MB / 80 MHz | `>=4.0` | `emulated` |
+| `esp32c5` | `0x2000` | `0x8000` | 8 MB / 80 MHz | `>=4.8` | `emulated` |
+| `esp32c6` | `0x0` | `0x8000` | 8 MB / 80 MHz | `>=4.7` | `emulated` |
+| `esp32c61` | `0x0` | `0x8000` | 8 MB / 80 MHz | `>=4.8` | `emulated` |
+| `esp32h2` | `0x0` | `0x8000` | 4 MB / 48 MHz | `>=4.7` | `emulated` |
+| `esp32p4` | `0x2000` | `0x8000` | 16 MB / 80 MHz | `>=4.8` | `emulated` |
+| `esp32s2` | `0x1000` | `0x8000` | 4 MB / 80 MHz | `>=4.0` | `experimental` |
 
 ### Flashing a build from source
 
 Build once, then flash one board at a time:
 
-```
+```sh
+# Standard ESP32-S3 build (verified)
 pio run -e esp32s3
 bash scripts/flash.sh <serial port> 921600
+
+# M5Stack ATOMS3R-CAM variant (experimental: 8 MB Octal PSRAM + GC0308 QR scanner)
+pio run -e atoms3r-cam
+bash scripts/flash.sh --env atoms3r-cam <serial port> 921600
 ```
 
-`scripts/flash.sh <serial port> [baud]` defaults to `460800` baud and reads `KUBE32_SERIAL_PORT` when you omit the port argument. The script locates `pio` on `PATH`, then in `$PLATFORMIO_CORE_DIR/penv/bin` or `~/.platformio/penv/bin`. It runs `esptool` from PlatformIO's virtualenv or from a system `python3` with `esptool` installed. `scripts/flash.sh --build <directory> <serial port>` flashes an `idf.py` build instead (such as `esp32c3`, `esp32p4`, or an `sdkconfig.coreboard` `esp32s31` build), taking the chip and offsets from `flash_args`; the ESP32-S31 needs esptool 5.6 or later ([ESP32-S31](hardware-spec.md#esp32-s31)). `scripts/flash.sh` refuses `partitions-kit.csv` builds (the default for `sdkconfig.defaults.esp32s31` / ESP-Mosaico): use `tools/kit_flash.py` below.
+`scripts/flash.sh [--chip <target>] [--env <pio env>] [--flash-mode <dio|qio>] [--dry-run] <serial port> [baud]` defaults to `esp32s3` and `460800` baud and reads `KUBE32_SERIAL_PORT` when you omit the port argument. The script locates `pio` on `PATH`, then in `$PLATFORMIO_CORE_DIR/penv/bin` or `~/.platformio/penv/bin`. It runs `esptool` from `$KUBE32_PYTHON`, PlatformIO's virtualenv, or system `python3`, selecting the first environment whose `esptool` satisfies the chip's minimum version. `scripts/flash.sh --build <directory> <serial port>` flashes an `idf.py` build instead (any of the 10 targets, including an `sdkconfig.coreboard` `esp32s31` build), auto-detecting the chip from `project_description.json` and taking offsets and flash mode from `flash_args`. `scripts/flash.sh` refuses `partitions-kit.csv` builds (the default for `sdkconfig.defaults.esp32s31` / ESP-Mosaico): use `tools/kit_flash.py` below.
 
-- Writes `bootloader.bin` at `0x0`, `partitions.bin` at `0x8000`, an erased `otadata` at `0x11000`, and `firmware.bin` into the `ota_0` app slot at `0x20000` from `.pio/build/esp32s3/` in `dio` mode with an 8 MB flash size, using the offsets from `partitions.csv`. The board boots the flashed image. This leaves NVS and the object store journal untouched. Runs `pio run` if the binaries are missing.
-- Writes 256-byte blocks with a 1.5 ms pause on CH340 USB-UART bridges, vendor ID `0x1a86`. Uses `esptool` defaults on native USB-Serial/JTAG ports.
-- Resets native USB boards through the RTC watchdog with `--after watchdog-reset`, and resets CH340 boards with `--after hard-reset`.
+- Writes `bootloader.bin` at the chip's ROM offset (`0x0`, `0x1000`, or `0x2000`), `partitions.bin` at `0x8000`, an erased `otadata` (when present in the partition table), and `firmware.bin` into the first app slot (`0x20000`). The board boots the flashed image while leaving NVS and the object store journal untouched. Runs `pio run -e <env>` if binaries are missing.
+- Writes 256-byte blocks (`-u`) with a 1.5 ms pause on CH340 USB-UART bridges (`0x1a86`). CP210x (`0x10c4`), FTDI (`0x0403`), and native USB-Serial/JTAG (`0x303a`) ports use `esptool` full-speed defaults.
+- Resets ESP32-S3 native USB boards through the RTC watchdog with `--after watchdog-reset`, and resets external USB-UART bridges (CH340, CP210x, FTDI) and other chips with `--after hard-reset`.
 - Reads `KUBE32_FLASH_BEFORE` for `--before`, defaulting to `default-reset`, and `KUBE32_FLASH_AFTER` for `--after`.
 
 To enter ROM download mode from the serial console when USB auto-reset fails, send `K32_CMD:BOOTLOADER`, then flash with `KUBE32_FLASH_BEFORE=no-reset`.
@@ -99,7 +122,8 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | `K32_CMD:AP:off` | Disable the `Kube32-Cluster` access point on the control plane. `on` erases the setting. |
 | `K32_CMD:APPASS:<password>` | Set the `Kube32-Cluster` access point password (8 to 63 printable characters) on the control plane and on each worker that joins the access point. An empty value erases the password, and the control plane generates a replacement on its next boot. |
 | `K32_CMD:APPASS` | Print the stored access point password as `K32_APPASS <password>`. |
-| `K32_CMD:BOARD:<profile>` | Set the board profile: `cardputer` (`display`), `atoms3-lite`, `s31-coreboard`, `esp-mosaico` (`kit`), or `generic` (stores `"generic"` in NVS and overrides eFuse auto-detection). `auto` or an empty value (`K32_CMD:BOARD:`) erases the setting and restores auto-detection. |
+| `K32_CMD:BOARDS` | Print `K32_BOARDS <profiles...>` listing every board profile valid for the running chip target (for example `generic cardputer atoms3-lite atoms3r-cam esp32s3-devkitc xiao-esp32s3 feather-s3-tft esp32-s3-box-3` on `esp32s3`). |
+| `K32_CMD:BOARD:<profile>` | Set the board profile (run `K32_CMD:BOARDS` to list valid names for the running chip; `display` aliases `cardputer`, `kit` aliases `esp-mosaico`, `generic` stores `"generic"` in NVS and overrides auto-detection). Unknown names return `K32_ERR unknown board for <target>; valid: ...`. `auto` or an empty value (`K32_CMD:BOARD:`) erases the setting and restores auto-detection (`esp-mosaico` on ESP32-S31 eFuse, `atoms3r-cam` on ATOMS3R-CAM builds). |
 | `K32_CMD:ROLE:control-plane` / `worker` | Override the PSRAM-based role. `auto` erases it. |
 | `K32_CMD:NAME:<name>` | Set the node name to a DNS-1123 label, up to 63 characters of `a-z`, `0-9`, and `-`. `auto` erases it and falls back to `esp32-<mac>`. |
 | `K32_CMD:TOKEN:<token>` | Set the API server or kubelet bearer token. Prefer `kube32 console --admin-token-file` on the control board and [`kube32 worker enroll`](cluster-access.md#enroll-a-worker) on workers. `off` clears the local credential. Revoke the server record separately. |
@@ -113,7 +137,7 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 
 | Command | Output |
 | --- | --- |
-| `K32_CMD:STATUS` | `K32_STATUS node=... board=... chip=... arch=... role=... mac=... free_heap=... min_free_heap=... largest_block=... pod_pool_free=... free_psram=... total_psram=... uptime_ms=... pods=... storage=... auth=... tls=... worker_auth=... api_ca_pem_sha256=... api_tls=...`. `worker_auth=scoped` means the board has a per-Node credential. The digest covers the stored public PEM bytes. |
+| `K32_CMD:STATUS` | `K32_STATUS node=... role=... mac=... free_heap=... min_free_heap=... largest_block=... pod_pool_free=... free_psram=... uptime_ms=... pods=... storage=... auth=... tls=... board=... chip=... arch=... maturity=... total_psram=... worker_auth=... api_ca_pem_sha256=... api_tls=...`. `maturity` is `verified`, `emulated`, or `experimental`. `worker_auth=scoped` means the board has a per-Node credential. The digest covers the stored public PEM bytes. |
 | `K32_CMD:STORE` | `K32_STORE journal=... keys=... live_bytes=... capacity_bytes=... sectors=.../... pending=... records=... bytes=... moved=... via_ram=... unchanged=... errors=... refused_full=... refused_no_space=... refused_io=... refused_oom=... last_error=... revision=...` on the control plane, or `K32_STORE journal=none`. `refused_*` count journal appends refused by cause and `last_error` names the last cause (`none`, `full`, `too-large`, `no-space`, `io`, `out-of-memory`, `unreadable`). |
 | `K32_CMD:CERT` | The API server's self-signed TLS certificate in PEM format as `K32_CERT <line>` lines followed by `K32_OK cert`. |
 | `K32_CMD:APICA:<length>` | Worker only. Send the header with a newline and immediately send exactly 1–4095 PEM bytes. Saves API trust and reboots. Use [`kube32 console --api-ca`](cluster-access.md#worker-https) to handle framing. `APICA:off` clears trust after the token has been removed. |
@@ -148,6 +172,8 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | `K32_CMD:MODULES` | Print left/right ESP-Mosaico slot EEPROM and attached module status. |
 | `K32_CMD:INTERACT` | Read Interaction Module buttons, PIR, LDR, LED count, and button mode. |
 | `K32_CMD:CAMERA` | Print Camera Module presence, sensor name, resolution, and V4L2 FOURCC. |
+| `K32_CMD:QR` | (`atoms3r-cam`) Wait up to 1000 ms for a decoded QR code from the GC0308 + `quirc` scanner and print `K32_QR len=<n> data=<payload>` or `K32_QR status=<code>` (`K32_ERR qr=-19` on boards without a QR scanner). |
+| `K32_CMD:CAMSNAP` | (`atoms3r-cam`) Encode the latest 320×240 grayscale frame as JPEG (quality 75) and stream it as base64 between `K32_CAMSNAP_BEGIN len=<bytes>` and `K32_CAMSNAP_END` (`K32_ERR camsnap=<code>` on error). |
 
 ### HTTP over the console
 

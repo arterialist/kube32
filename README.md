@@ -4,7 +4,7 @@
 [![CI](https://github.com/arterialist/kube32/actions/workflows/ci.yml/badge.svg)](https://github.com/arterialist/kube32/actions/workflows/ci.yml)
 [![Docs](https://github.com/arterialist/kube32/actions/workflows/docs.yaml/badge.svg)](https://github.com/arterialist/kube32/actions/workflows/docs.yaml)
 
-kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers.
+kube32 is a Kubernetes-compatible control plane and WebAssembly pod runtime for ESP32-S3 and ESP32-S31 microcontrollers, with experimental and emulator-tested support across the broader ESP32 family and Linux single-board computers.
 
 `kubectl` and k9s manage a cluster of boards over Wi-Fi or USB serial. Pods are WebAssembly modules executed by the [wasm3](https://github.com/wasm3/wasm3) interpreter. Each chip target uses the same firmware for both roles. A board with PSRAM acts as the control plane and runs a local kubelet, while boards without PSRAM join as workers. The same sources build `kube32-sim`, a host simulator for macOS and Linux.
 
@@ -45,6 +45,8 @@ This README follows `main`. For the examples and instructions that match a publi
 
 ## Hardware
 
+**Verified on physical hardware:**
+
 | Role | Requirements | Reference board |
 | --- | --- | --- |
 | Control plane | ESP32-S3, 8 MB flash, 2 MB or more quad SPI PSRAM | Generic ESP32-S3 devkit with 2 MB PSRAM |
@@ -52,7 +54,14 @@ This README follows `main`. For the examples and instructions that match a publi
 | Control plane or worker | ESP32-S31, 16 MB flash, octal PSRAM | Espressif ESP32-S31-Function-CoreBoard-1 (`s31-coreboard`), ESP-Mosaico (`esp-mosaico`, 480x480 AMOLED, touch, audio, Camera/Interaction modules) |
 | Host / Linux SBC | macOS or Linux (`x86_64` / `arm64`) | `kube32-sim`, M5Stack Cardputer Zero (`--board cardputer-zero`), or macOS CoreAudio (`--board macos`) |
 
-See [docs/hardware-spec.md](docs/hardware-spec.md) for pin assignments and memory budgets. Without boards, run an [ESP32-S3 control plane and ESP32-C3 worker in Espressif QEMU](CONTRIBUTING.md#two-board-cluster-in-espressif-qemu) or [test Wi-Fi and OTA rollback in esp-emu](CONTRIBUTING.md#wi-fi-and-firmware-updates-in-esp-emu).
+**Experimental / Emulated (unverified on physical hardware):**
+
+- **Emulated ESP32 chips (`emulated`)**: `esp32` (Wi-Fi + native RMII EMAC), `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2` (serial/OpenETH), and `esp32p4` (native RMII EMAC) — compiled, booted, and smoke-tested in `esp-emu` v1.6.0 and/or Espressif QEMU.
+- **Compile-verified (`experimental`)**: `esp32s2`, experimental board profiles across the family (including `atoms3r-cam`, `feather-s3-tft`, `esp32-s3-box-3`, `wt32-eth01`, `olimex-esp32-poe`, `m5stickc-plus2`, `waveshare-c6-lcd-1.47`, `esp32p4-function-ev`, and XIAO/DevKit profiles), and Linux SBC presets (`raspberry-pi`, `orange-pi`, `luckfox-pico`, `linux-generic`).
+
+Every unverified target labels itself `kube32.io/maturity: emulated|experimental`, logs a boot warning, and requires opt-in (`kube32 flash --chip <target> --experimental` or the [experimental browser installer](https://arterialist.github.io/kube32/flash/#experimental-emulated-chips); run `kube32 flash --list-chips` for all targets).
+
+See [docs/hardware-spec.md](docs/hardware-spec.md) for the full maturity matrix, pin assignments, and memory budgets. Without boards, run the [ESP32-S3 + ESP32-C3 cluster in Espressif QEMU](CONTRIBUTING.md#two-board-cluster-in-espressif-qemu), [Wi-Fi and OTA rollback in esp-emu](CONTRIBUTING.md#wi-fi-and-firmware-updates-in-esp-emu), or the [multi-chip emulation suite](CONTRIBUTING.md#multi-chip-emulation).
 
 ## Performance
 
@@ -149,7 +158,7 @@ See [docs/quickstart.md](docs/quickstart.md) for full setup instructions and TLS
 
 ### From source
 
-Build the simulator with CMake and the firmware with PlatformIO (ESP32-S3) or ESP-IDF (ESP32-S31 / C3 / P4):
+Build the simulator with CMake and the firmware with PlatformIO (ESP32-S3 / `atoms3r-cam`) or ESP-IDF (ESP32-S31 and all other ESP32 family targets):
 
 ```sh
 cmake -S . -B build && cmake --build build -j8

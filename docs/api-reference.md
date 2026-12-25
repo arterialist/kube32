@@ -25,7 +25,7 @@ Discovery endpoints accept `GET` and `HEAD`. A fresh client can discover the ent
 
 | Path | Answer |
 | --- | --- |
-| `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler and platform: `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `linux/riscv64`, `freertos/xtensa`, or `freertos/riscv32`. `goVersion` is empty. `kube32Version` is the kube32 release, such as `0.4.0` |
+| `/version` | `gitVersion` `v1.33.0-kube32`, git commit, tree state, UTC build time, compiler, platform (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `linux/riscv64`, `freertos/xtensa`, or `freertos/riscv32`), `kube32Version` (release version, such as `0.4.0`), and `maturity` (`verified`, `emulated`, or `experimental` — effective chip and board maturity). `goVersion` is empty |
 | `/livez` | Liveness ping |
 | `/readyz`, `/healthz` | [Readiness checks](operations.md#probes), 200 or 503. Use `?verbose` or a named check such as `/readyz/storage`. |
 | `/metrics` | [Prometheus metrics](operations.md#scraping-prometheus-metrics). Requires the administrator when authentication is enabled |
@@ -298,11 +298,12 @@ Every kubelet sets these labels on its Node when it registers, and again over a 
 | Label | Value |
 | --- | --- |
 | `kubernetes.io/hostname` | The node's name |
-| `kubernetes.io/arch` | The CPU architecture the node's build runs on: `xtensa` (ESP32-S3), `riscv32` (ESP32-S31, ESP32-C3, ESP32-P4), `arm64`, `amd64`, or `riscv64` (`kube32-sim`) |
+| `kubernetes.io/arch` | The CPU architecture the node's build runs on: `xtensa` (ESP32, ESP32-S2, ESP32-S3), `riscv32` (ESP32-S31, ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61, ESP32-H2, ESP32-P4), `arm64`, `amd64`, or `riscv64` (`kube32-sim`) |
 | `kubernetes.io/os` | `freertos` on a board, `linux` or `darwin` for `kube32-sim` by its host |
 | `node-role.kubernetes.io/control-plane`, `node-role.kubernetes.io/worker` | The node's role, empty value |
-| `kube32.io/chip` | ESP-IDF target of the running firmware, for example `esp32s3` or `esp32c3` |
+| `kube32.io/chip` | ESP-IDF target of the running firmware, for example `esp32s3`, `esp32s31`, `esp32c6`, or `esp32p4` |
 | `kube32.io/board` | The board profile ([Board profiles and labels](hardware-spec.md#board-profiles-and-labels)) |
+| `kube32.io/maturity` | Effective hardware maturity (`max(chip, board)`): `verified`, `emulated`, or `experimental` ([Hardware maturity](hardware-spec.md#hardware-maturity-and-chip-support-matrix)) |
 | `kube32.io/simulator` | `"true"` on `kube32-sim` nodes (except Linux board mode) |
 | `i2c.kube32.io/0x<addr>` | `bus-<n>` or `bus-<n>.mux-<hh>.<channel>` for discovered I2C parts |
 | `hardware.kube32.io/camera`, `interact`, `mosaico.kube32.io/slot-left`, `slot-right` | Set on ESP-Mosaico boards when expansion modules or slot EEPROMs are present |

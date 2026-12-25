@@ -4,28 +4,35 @@ Each kube32 release `X.Y.Z` publishes prebuilt firmware, simulators, SDKs and a 
 
 ## Assets
 
+Firmware assets use `<id>` = `<chip>` (for default chip builds such as `esp32s3`, `esp32`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`, `esp32s2`) or `<chip>-<variant>` (for board variants such as `esp32s3-atoms3r-cam` or `esp32s31-coreboard`):
+
 | Asset | Contents |
 | --- | --- |
-| `kube32-firmware-esp32s3-X.Y.Z.bin` | For a first install: one image written at `0x0` with the bootloader, partition table, empty `otadata`, and the firmware in the first app slot. It fills the gaps with `0xff` and erases NVS (`0x9000` to `0x10fff`) with them. |
-| `kube32-firmware-esp32s3-X.Y.Z-bootloader.bin`, `-partitions.bin`, `-otadata.bin`, `-app.bin` | The same parts one by one, for updates over USB that keep NVS: bootloader at `0x0`, partition table at `0x8000`, empty `otadata` at `0x11000` (the board starts the first app slot), app at `0x20000` |
-| `kube32-firmware-esp32s3-X.Y.Z-flash.json` | The parts with their offsets, sizes and SHA-256, and the flash mode, frequency and size (`dio`, `80m`, `8MB`) |
-| `manifest.json` | ESP Web Tools manifest for the merged image, used by the [browser installer](flash.md) |
+| `kube32-firmware-<id>-X.Y.Z.bin` | For a first install: one merged image written at `0x0` with the bootloader (at the chip's ROM offset), partition table (`0x8000`), empty `otadata` (when present), and the firmware in the first app slot. Fills gaps with `0xff` and erases NVS (`0x9000` to `0x10fff`). |
+| `kube32-firmware-<id>-X.Y.Z-bootloader.bin`, `-partitions.bin`, `-otadata.bin`, `-app.bin` | The same parts one by one, for updates over USB that keep NVS: bootloader at the chip's ROM offset (`0x0`, `0x1000`, or `0x2000`), partition table at `0x8000`, empty `otadata` at `0x11000` (omitted if the partition table has no `otadata`), and app at `0x20000`. |
+| `kube32-firmware-<id>-X.Y.Z-flash.json` | Per-target parts with offsets, sizes, and SHA-256 digests, plus `chip`, `chip_family`, `variant`, `maturity` (`verified`, `emulated`, `experimental`), `experimental` flag, `emulation`, `bootloader_offset`, and flash settings (`flash_mode`, `flash_freq`, `flash_size`). |
+| `chips.json` | Metadata index of every packaged chip and variant in the release (`version`, `manifests` pointers to `verified`/`experimental`/`variants`, and per-target `chips[]` entries with maturity, boot offset, flash settings, SHA-256, and asset filenames). |
+| `manifest.json` | ESP Web Tools manifest for **verified** default chip builds (`ESP32-S3`), used by the primary [browser installer](flash.md) button. |
+| `manifest-experimental.json` | ESP Web Tools manifest for **emulated** and **experimental** default chip builds (`ESP32`, `ESP32-S2`, `ESP32-C3`, `ESP32-C5`, `ESP32-C6`, `ESP32-C61`, `ESP32-H2`, `ESP32-P4`), used by the opt-in experimental [browser installer](flash.md#experimental-emulated-chips) section. |
+| `manifest-<id>.json` | Dedicated ESP Web Tools manifest for board variants that require distinct hardware settings (for example `manifest-esp32s3-atoms3r-cam.json`). |
 | `kube32-sim-X.Y.Z-<platform>.tar.gz` | `kube32-sim` for `macos-arm64`, `macos-x86_64` (macOS 13 or later), `linux-x86_64` and `linux-arm64` (statically linked) |
 | `kube32-c-sdk-X.Y.Z.tar.gz` | `include/runtime/k32_app_abi.h`, a Makefile and an example request pod |
 
-Each image and archive has a `.sha256` file next to it, in the format `sha256sum -c` reads. The firmware reports `X.Y.Z` as its version in `GET /version` (`kube32Version`), `K32_CMD:FIRMWARE` and the node's `osImage`.
+Each image, archive, `-flash.json`, and `chips.json` has a `.sha256` file next to it, in the format `sha256sum -c` reads. The firmware reports `X.Y.Z` as its version in `GET /version` (`kube32Version`, alongside `"maturity"`), `K32_CMD:FIRMWARE` and the node's `osImage`.
 
-The app image is also what [firmware rollouts](firmware-updates.md) install over the network (`kube32 firmware push`). With `esptool`, a first install writes the merged image, and an update writes the parts:
+The `-app.bin` image is also what [firmware rollouts](firmware-updates.md) install over the network (`kube32 firmware push`) on dual-slot chips. With `esptool`, a first install writes the merged image at `0x0`, and an update writes the parts at the offsets listed in `-flash.json` (for example `0x0` bootloader on `esp32s3`, `0x1000` on `esp32`/`esp32s2`, `0x2000` on `esp32s31`/`esp32c5`/`esp32p4`):
 
 ```sh
-# First install: erases the stored settings
+# First install (ESP32-S3 verified): erases the stored settings
 esptool --chip esp32s3 --port <serial-port> --baud 921600 write-flash 0x0 kube32-firmware-esp32s3-X.Y.Z.bin
 
-# Update: keeps NVS
+# Update (ESP32-S3 verified): keeps NVS
 esptool --chip esp32s3 --port <serial-port> --baud 921600 write-flash \
     0x0 kube32-firmware-esp32s3-X.Y.Z-bootloader.bin 0x8000 kube32-firmware-esp32s3-X.Y.Z-partitions.bin \
     0x11000 kube32-firmware-esp32s3-X.Y.Z-otadata.bin 0x20000 kube32-firmware-esp32s3-X.Y.Z-app.bin
 ```
+
+Prefer `kube32 flash [--chip <target>] [--variant <name>] [--experimental]` so per-chip bootloader offsets, `esptool` version checks, and SHA-256 verification are handled automatically.
 
 ## Container image
 
@@ -73,13 +80,13 @@ The tag starts `.github/workflows/release.yml`:
 | Job | Work |
 | --- | --- |
 | Version and release notes | Takes `X.Y.Z` from the tag and the notes from the `CHANGELOG.md` section, and fails when the section is missing |
-| Firmware | `pio run -e esp32s3` with `KUBE32_VERSION=X.Y.Z`, then `scripts/release/package-firmware.py`: merged image, parts, `flash.json`, manifest, checksums (ESP32-S3 releases; ESP32-S31 images are built from source / CI) |
+| Firmware | Builds the verified `esp32s3` release (`pio run -e esp32s3`) plus multi-chip experimental/emulated targets and variants (`atoms3r-cam`, `esp32`, `esp32s2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`) with `KUBE32_VERSION=X.Y.Z`, then runs `scripts/release/package-firmware.py` (and `--assemble`) to emit per-target merged images, parts, `-flash.json`, `chips.json`, `manifest.json`, `manifest-experimental.json`, `manifest-<variant>.json`, and `.sha256` checksums |
 | Simulator | `kube32-sim` for each platform: macOS builds against a static OpenSSL (`scripts/release/build-openssl-macos.sh`), Linux builds are the Dockerfile's static musl build on native runners. Each binary starts and serves the API as `X.Y.Z` (`scripts/release/smoke-sim.sh`) |
 | C SDK | `scripts/release/package-c-sdk.sh`, then builds the example from the archive |
 | Container image | Puts the Linux binaries into the image for both platforms, checks it, and pushes `X.Y.Z` and `latest` |
 | Rust crate | Sets the crate version to `X.Y.Z` and runs `cargo publish` |
 | Python package | `.github/workflows/publish-python.yml` builds the wheel/sdist of `kube32` and publishes to PyPI via OIDC trusted publishing when the GitHub release is published |
-| GitHub Release | Checks every checksum, creates release `vX.Y.Z` with the assets, and starts the docs workflow, which copies the merged image and manifest to the site for the browser installer |
+| GitHub Release | Checks every checksum, creates release `vX.Y.Z` with the assets, and starts the docs workflow, which copies `manifest.json`, `manifest-experimental.json`, any variant manifests, `chips.json`, and their referenced merged images to the site for the browser installer |
 
 Nothing is published until the firmware, simulator and C SDK jobs succeed. A tag with a suffix, such as `v0.5.0-rc.1`, makes a prerelease: no `latest` image tag, and the browser installer keeps the previous release.
 
@@ -87,7 +94,7 @@ Run the workflow by hand from the Actions tab to rehearse a release. With **dry-
 
 ### Verify publication
 
-Check the GitHub Release, the versioned container image, the Rust crate and the [Python package](https://pypi.org/project/kube32/). Compare the version in the [browser installer manifest](https://arterialist.github.io/kube32/firmware/latest/manifest.json) with the latest stable release.
+Check the GitHub Release, the versioned container image, the Rust crate and the [Python package](https://pypi.org/project/kube32/). Compare the version in the [verified browser installer manifest](https://arterialist.github.io/kube32/firmware/latest/manifest.json), the [experimental manifest](https://arterialist.github.io/kube32/firmware/latest/manifest-experimental.json), and [`chips.json`](https://arterialist.github.io/kube32/firmware/latest/chips.json) with the latest stable release.
 
 If the release workflow created the GitHub Release but no Python workflow started, first check that the version is absent from PyPI and no publish job is running. Dispatch the Python workflow on the published stable tag with `gh workflow run publish-python.yml --ref vX.Y.Z`. The workflow checks the release and the wheel version before publishing.
 

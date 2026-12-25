@@ -30,6 +30,7 @@ The firewall reads `resources.requests`, or `resources.limits` when `requests` i
 | `hardware.kube32.io/sd: "1"` | `SD`, `SD_CARD` | `k32_fs_*` in the pod's volume claim ([storage](storage.md)) |
 | `hardware.kube32.io/chip-temp: "1"` | `CHIP_TEMP` | `esp32_chip_temp_read` |
 | `hardware.kube32.io/camera: "1"` | `CAMERA` | `k32_camera_info`, `k32_camera_capture_jpeg`, `k32_camera_capture_tensor`, `k32_camera_preview` (preview also needs `DISPLAY`) |
+| `hardware.kube32.io/qr-scanner: "1"` | `QR_SCANNER` | `k32_qr_scan` (GC0308 camera + `quirc` QR decoder on `atoms3r-cam`) |
 | `hardware.kube32.io/interact: "1"` | `INTERACT` | `k32_interact_read`, `k32_interact_led_set`, `k32_interact_ir_send_nec` |
 | `hardware.kube32.io/imu: "1"` | `IMU` | On-board IMU capability (on `esp-mosaico`, pods talk to BMI270 over I2C0 `0x69`) |
 | `hardware.kube32.io/motor: "1"` | `MOTOR` | On-board vibration motor capability (HAL/console `K32_CMD:MOTOR`; no dedicated Wasm import yet) |
@@ -44,7 +45,7 @@ Pods share each device that a `hardware.kube32.io/*` resource grants, and a pod 
 | --- | --- |
 | `hardware.kube32.io/ipc` | Every node |
 | `hardware.kube32.io/chip-temp` | Every node: the chip's internal sensor, a stand-in in the simulator. A node on a [Linux board](hardware-spec.md#linux-boards) reads its SoC's thermal zone and advertises the grant only when the zone can be read |
-| `hardware.kube32.io/tft-display`, `keyboard`, `speaker`, `microphone`, `touch`, `led`, `camera`, `interact`, `imu`, `motor` | Boards with the devices on board (`cardputer`: display, keyboard, speaker, microphone; `s31-coreboard`: speaker, microphone, RGB LED; `atoms3-lite`: RGB LED; `esp-mosaico`: display, touch, speaker, microphone, IMU, motor, plus attached Camera and Interaction modules; Linux boards: framebuffer, keyboard, sound card; macOS `--board macos`/`--mac-audio`: CoreAudio speaker) |
+| `hardware.kube32.io/tft-display`, `keyboard`, `speaker`, `microphone`, `touch`, `led`, `camera`, `qr-scanner`, `interact`, `imu`, `motor` | Boards with the devices on board (`cardputer`: display, keyboard, speaker, microphone; `s31-coreboard`: speaker, microphone, RGB LED; `atoms3-lite`: RGB LED; `atoms3r-cam`: QR scanner; `esp-mosaico`: display, touch, speaker, microphone, IMU, motor, plus attached Camera and Interaction modules; experimental board profiles such as `feather-s3-tft`, `esp32-s3-box-3`, `m5stickc-plus2`, `waveshare-c6-lcd-1.47`, `esp32p4-function-ev`, and WS2812 devkits; Linux boards: framebuffer, keyboard, sound card; macOS `--board macos`/`--mac-audio`: CoreAudio speaker) |
 | `hardware.kube32.io/sd` | Nodes with a mounted microSD card ([storage](storage.md)) |
 
 A resource that a node no longer has (a card taken out, a board profile changed between boots) is set to `null` in the next status write and leaves the Node. The scheduler does not filter on these resources; the firewall checks the grants at admission. A [hardware-following pod](migration.md#hardware-following-pods) is the exception: the scheduler binds it to a node with the devices of its current step, and on each node the firewall grants it the devices it lists that the node has.
@@ -121,6 +122,16 @@ On an `esp-mosaico` node, attached Camera and Interaction expansion modules are 
 | `k32_camera_preview` | `i()` | `int32_t k32_camera_preview(void)` | Blits a live UYVY frame onto the 480x480 AMOLED via PPA (270° rotate + mirror Y). Requires both `CAMERA` and `DISPLAY`. |
 
 The node HTTP server and API server node proxy also expose `GET /api/v1/nodes/<node>/proxy/modules`, `GET /api/v1/nodes/<node>/proxy/camera/snapshot[?quality=10..95]` (`image/jpeg` with `X-Camera-Width` and `X-Camera-Height` headers), and `POST /api/v1/nodes/<node>/proxy/camera/preview`.
+
+### QR scanner (`atoms3r-cam`)
+
+On an experimental `atoms3r-cam` node (`CONFIG_KUBE32_BOARD_ATOMS3R_CAM=y`), the GC0308 camera captures 320x240 grayscale frames in Octal PSRAM and a background `quirc` decode task pushes decoded ASCII/UTF-8 payloads into a 4-entry queue (with 1.5 s duplicate suppression). Pods with `hardware.kube32.io/qr-scanner: "1"` or the `QR_SCANNER` capability read payloads with `k32_qr_scan`:
+
+| Import | Wasm signature | C declaration | Behavior |
+| --- | --- | --- | --- |
+| `k32_qr_scan` | `i(iii)` | `int32_t k32_qr_scan(char* out, uint32_t out_cap, uint32_t timeout_ms)` | Pops the next decoded QR payload into `out[0..out_cap)`. Returns payload byte length, `K32_ERR_AGAIN` on timeout, `K32_ERR_TOOBIG` if payload exceeds `out_cap`, `K32_ERR_PERM` without `hardware.kube32.io/qr-scanner`, or `K32_ERR_NODEV` on nodes without a QR scanner. |
+
+Test the scanner on the serial console with `K32_CMD:QR` (1000 ms wait) and `K32_CMD:CAMSNAP` (base64 JPEG snapshot of the latest grayscale frame).
 
 ### Speaker and microphone
 
@@ -243,7 +254,7 @@ kubectl --context kube32 get nodes -L i2c.kube32.io/0x28
 
 ## Infrared (RMT)
 
-The ESP32-S3 RMT peripheral sends and captures pulse trains, the signal of infrared remote controls. A pod claims one transmit channel (`esp32.io/rmt-tx: "1"`), one receive channel (`esp32.io/rmt-rx: "1"`), or one of each. The chip has four channels of each direction (the ESP32-S31 too); a node advertises at most four of each and only as many as it has pins for, so a profile without a claimable pin for a direction advertises none of it. A board that keeps a TX channel for its own device advertises one fewer: the `atoms3-lite` and `s31-coreboard` profiles keep one for their [RGB LED](#rgb-led). A Linux board offers one channel of each direction on its own infrared devices ([below](#infrared-on-a-linux-board)).
+The RMT peripheral sends and captures pulse trains, the signal of infrared remote controls. A pod claims one transmit channel (`esp32.io/rmt-tx: "1"`), one receive channel (`esp32.io/rmt-rx: "1"`), or one of each. Channel capacity comes from the chip's ESP-IDF `SOC_RMT_*` limits (`include/hal/chip_caps.hpp`), capped at 4 per direction: 4 TX / 4 RX on ESP32-S3, ESP32-S31, classic ESP32, and ESP32-S2 (with 64-symbol blocks on ESP32/S2 and 48-symbol blocks on S3/S31/C3/C5/C6/H2 via `SOC_RMT_MEM_WORDS_PER_CHANNEL`), 2 TX / 2 RX on ESP32-C3, ESP32-C5, ESP32-C6, and ESP32-H2, and 0 on ESP32-C61 (`!SOC_RMT_SUPPORTED`). A node advertises only as many channels as it has claimable pins for, less any TX channels reserved by the board profile for on-board LEDs or IR (`BoardProfile::rmt_tx_board_channels`: one on `atoms3-lite`, `s31-coreboard`, `feather-s3-tft`, `feather-s2`, `waveshare-c6-lcd-1.47`, and WS2812 devkits; two on `esp-mosaico` with Interaction Module). A Linux board offers one channel of each direction on its own infrared devices ([below](#infrared-on-a-linux-board)).
 
 ### Pins and settings
 
@@ -465,5 +476,5 @@ kubectl --context kube32 logs i2cscan
 
 ## Limitations
 
-* The reserved pin mask does not block strapping pins 3, 45, and 46 or octal PSRAM pins 33 to 37 on the `generic` profile.
-* Claiming an ADC1 channel does not claim its underlying GPIO pin, so another pod can claim the same pad as a GPIO.
+* The reserved pin mask does not block strapping pins 3, 45, and 46 or octal PSRAM pins 33 to 37 on the `generic` ESP32-S3 profile.
+* Claiming an ADC1 channel reserves its underlying GPIO pad against conflicting claims by other pods, but grants no digital GPIO permissions; a pod that needs both ADC and digital GPIO on the same pad must explicitly request both resources.

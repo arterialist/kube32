@@ -6,7 +6,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | --- | --- |
 | `kube32` | Flash boards, open their serial console, run the simulator, create, build, check, deploy, embed, and push Wasm pods and node storage files, roll out firmware, checkpoint and move pods, and serve the cluster's Devices to AI agents over MCP ([Install](install.md)) |
 | `kube32-sim` | Run control-plane and worker nodes as host processes |
-| `scripts/flash.sh` | Build and flash firmware to an ESP32-S3 board from a checkout, or flash a non-kit `idf.py` build (`tools/kit_flash.py` safely flashes ESP-Mosaico `partitions-kit.csv` builds) |
+| `scripts/flash.sh` | Build and flash firmware to an ESP32 board from a checkout (`--chip`, `--env`, `--flash-mode`, `--dry-run`), or flash a non-kit `idf.py` build with `--build` (`tools/kit_flash.py` safely flashes ESP-Mosaico `partitions-kit.csv` builds) |
 | `tools/tessera_loadtest.py` | Run concurrent HTTP load tests against a Tessera ingress |
 | `tools/embed_assets.py`, `tools/pio_embed.py` | Generate embedded Wasm image and web asset tables |
 
@@ -29,7 +29,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | `--node-name <name>` | `esp32-master` | Control-plane, standalone, or worker (`--role worker`) node name. |
 | `--kubelet-name <name>` | `esp32-node-01` | Kubelet node name in `standalone` mode. |
 | `--workers <a,b,...>` | `esp32-node-02`, none on a [Linux board](#linux-boards) or with macOS CoreAudio active | In-process worker node names in `standalone` mode; pass `""` for a single control-plane node with no in-process workers (for a separate worker process or a physical board). |
-| `--board <board>` | `generic` | `kube32.io/board` label for this process's kubelet. On Linux, `cardputer-zero` uses that board's devices ([below](#linux-boards)); on macOS, `macos` enables real CoreAudio speaker output (`--mac-audio`) unless `--no-mac-audio` is passed. |
+| `--board <board>` | `generic` | `kube32.io/board` label for this process's kubelet. On Linux, `cardputer-zero` [verified] and `raspberry-pi`, `orange-pi`, `luckfox-pico`, `linux-generic` [experimental] use those presets' devices ([below](#linux-boards)); on macOS, `macos` enables real CoreAudio speaker output (`--mac-audio`) unless `--no-mac-audio` is passed. |
 | `--worker-board <board>` | `cardputer` | `kube32.io/board` label for in-process workers. |
 | `--node-ip <ip\|auto>` | `auto` for a worker whose API server is not on this host, else `127.0.0.1` | Address the nodes report, which is the pod IP other nodes dial; pass a LAN address so physical boards can reach pods on the simulator. `auto` is the local address that the system uses to reach the API server, kept current when the network changes ([below](#following-the-network)). |
 | `--psram <size>` | `1284Ki`; workers reserve none | PSRAM pool to model (for example `8Mi`). Passing `0` explicitly models a board without PSRAM (see below). |
@@ -38,7 +38,7 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 | `--pod-cores <n>` | `2` (`1` with `--psram 0`) | [Pod workers](architecture/wasm-runtime.md#pod-workers) (`1` or `2`) that tick pods and deliver their events in parallel, as on a board with PSRAM. `1` runs one tick loop and one event thread, as a board without PSRAM. |
 | `--system-reserved <size>` | `16Ki` (`24Ki` with `--psram 0`) | Memory the modelled heap keeps back for the system, the equivalent of a board's `K32_CMD:SYSRESERVE`. Pods are never given it: allocatable `memory` and `esp32.io/psram` leave it out, and the Node reports it in the `kube32.io/system-reserved` annotation. It takes effect with `--heap-budget` or `--psram 0`. A control plane board keeps `192Ki`. |
 | `--sim-i2c <parts>` | none | Simulated I2C parts on bus 0 of this process's node, for example `pahub,bme688@2,miniscale@3,rfid@4`. The format is `<part>[:0x<address>][@<PaHub channel>]`, and the parts are `pahub`, `bme688`, `miniscale` and `rfid`. Discovery finds them and drivers read them ([Devices](devices.md#compute-on-a-laptop)). |
-| `--sim-devices <list>` | none | On-board devices this process's nodes offer pods, from `tft-display`, `keyboard`, `touch`, `speaker`, `microphone`, `led`, `camera`, `interact`, `imu`, `motor` (plus capability aliases), comma-separated. The Node advertises their `hardware.kube32.io/*` grants and stand-ins serve the calls: the display and the speaker print what pods do, the LED prints its color and the keyboard has no keys. A cluster of such workers models boards with different hardware for [hardware-following pods](migration.md#hardware-following-pods). Not with a Linux board's own devices. |
+| `--sim-devices <list>` | none | On-board devices this process's nodes offer pods, from `tft-display`, `keyboard`, `touch`, `speaker`, `microphone`, `led`, `camera`, `interact`, `imu`, `motor`, `qr-scanner` (plus capability aliases), comma-separated. The Node advertises their `hardware.kube32.io/*` grants and stand-ins serve the calls: the display and the speaker print what pods do, the LED prints its color and the keyboard has no keys. A cluster of such workers models boards with different hardware for [hardware-following pods](migration.md#hardware-following-pods). Not with a Linux board's own devices. |
 | `--mac-audio` | off (auto with `--board macos`) | macOS only: open a real CoreAudio AudioQueue speaker (48 kHz mono 16-bit, 12-voice mixer) for `k32_tone` and `k32_audio_play` and advertise `hardware.kube32.io/speaker`. Suppresses default in-process workers in `standalone` mode unless `--workers` is given. |
 | `--no-mac-audio` | off | macOS only: keep CoreAudio speaker disabled even with `--board macos`. |
 | `--sim-mic <file>` | none | What `k32_mic_read` hears on this process's nodes: 16 kHz mono 16-bit PCM, raw or WAV. The file plays in real time from the first read and loops; as on the board, the microphone keeps the last 64 ms between reads and starts afresh after a read with no samples asked for or a second without reads. |
@@ -65,15 +65,18 @@ Use `kubectl` and k9s to manage the cluster. Use the tools below to run the host
 
 ### Linux boards
 
-On a Linux single-board computer, the process's nodes use the board's own screen, keyboard, I2C buses, SoC temperature, speaker, microphone and infrared LED and receiver ([Linux boards](hardware-spec.md#linux-boards)). `--board cardputer-zero` names the M5Stack Cardputer Zero's devices, and the device flags describe any other board or replace a preset's device. A value of `none` leaves a device out. Without a preset or a device flag, and on hosts other than Linux, the peripherals stay simulated. The devices go to a `worker` process's node, or to a `standalone` process's own kubelet. A standalone process on a Linux board starts no in-process workers unless `--workers` names some. A `control-plane` process leaves the devices alone.
+On a Linux single-board computer, the process's nodes use the board's own screen, keyboard, I2C buses, SoC temperature, speaker, microphone and infrared LED and receiver ([Linux boards](hardware-spec.md#linux-boards)). `--board` accepts five built-in Linux presets: `cardputer-zero` (**verified** on physical hardware), plus `raspberry-pi`, `orange-pi`, `luckfox-pico`, and `linux-generic` (**experimental**, unverified on physical hardware; labeled `kube32.io/maturity: experimental`). Device flags describe any other board or override individual preset paths; a value of `none` leaves a device out. Without a preset or a device flag, and on hosts other than Linux, the peripherals stay simulated. The devices go to a `worker` process's node, or to a `standalone` process's own kubelet. A standalone process on a Linux board starts no in-process workers unless `--workers` names some. A `control-plane` process leaves the devices alone.
 
 ```sh
-# the Cardputer Zero
+# the Cardputer Zero (verified)
 kube32-sim --role worker --join http://<control plane>:6443 --node-name zero --board cardputer-zero
-# a Raspberry Pi with an SPI panel and a USB keyboard, I2C on the header
-kube32-sim --role worker --join http://<control plane>:6443 --node-name pi --board pi-panel \
-  --fb /dev/fb1 --keyboard-dev /dev/input/by-id/<keyboard>-event-kbd \
-  --i2c-bus 0=/dev/i2c-1 --thermal /sys/class/thermal/thermal_zone0 --audio-card <card id>
+# Raspberry Pi preset (experimental: /dev/i2c-1 + thermal_zone0) with an optional SPI panel & USB keyboard
+kube32-sim --role worker --join http://<control plane>:6443 --node-name pi --board raspberry-pi \
+  --fb /dev/fb1 --keyboard-dev /dev/input/by-id/<keyboard>-event-kbd --audio-card <card id>
+# Orange Pi, Luckfox Pico, or generic headless Linux SBC presets (experimental)
+kube32-sim --role worker --join http://<control plane>:6443 --node-name opi --board orange-pi
+kube32-sim --role worker --join http://<control plane>:6443 --node-name pico --board luckfox-pico
+kube32-sim --role worker --join http://<control plane>:6443 --node-name sbc --board linux-generic
 # the Cardputer Zero beside its launcher: the I2C bus and the temperature only
 kube32-sim --role worker --join http://<control plane>:6443 --node-name zero --board cardputer-zero --fb none --keyboard-dev none
 ```
@@ -111,7 +114,7 @@ The simulator is a 64-bit host build where `wasm3` runtime structures are about 
 | Command | Description |
 | --- | --- |
 | `worker enroll <name>` | [Enroll a worker](cluster-access.md#enroll-a-worker) over USB with `--port <device>` or save its credential to a new file with `--output <path>`. Use `--rotate` to replace a credential and `--no-wait` to skip waiting for the USB worker to report Ready. Accepts `--context`, `--kubeconfig`, `--server` and `--kubectl`. |
-| `flash` | Write the firmware of a release to an ESP32-S3 board over USB: the bootloader, partition table, `otadata` and application of the installed `kube32`'s release, or of `--version X.Y.Z`, downloaded once, checked against their SHA-256, and written at their offsets with esptool at 921600 baud, then at 460800 when that fails. The board keeps its stored settings (NVS). Then prints the serial console commands that set the board up and offers to open the console. Flags: `--port <port>` (default `KUBE32_SERIAL_PORT`, or the one board connected: USB vendor ID `0x303a` for native USB, `0x1a86` for CH340), `--version X.Y.Z`, `--erase-settings` (the release's merged image from `0x0`, erasing stored settings), `--file <image>` (a merged image instead of a release), `--baud <rate>`, `--console`, `--no-console`. See [Flashing](flashing-troubleshooting.md#flashing). |
+| `flash` | Write the firmware of a release (or a local merged image) to an ESP32 board over USB: downloads the parts listed in `kube32-firmware-<id>-<version>-flash.json` (`<id>` is `<chip>` or `<chip>-<variant>`), verifies SHA-256 digests and minimum `esptool` version, and writes each part at its offset at 921600 baud (retrying at 460800). The board keeps its stored settings (NVS) unless `--erase-settings` or `--file` is used. Targets marked `emulated` or `experimental` require explicit `--experimental` opt-in. Flags: `--chip <target>` (default `esp32s3`; supports `esp32s3`, `esp32s31`, `esp32`, `esp32s2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`), `--variant <name>` (e.g. `atoms3r-cam`, `coreboard`), `--experimental`, `--list-chips` (print supported chips, variants, bootloader offsets, flash sizes, emulation backends, minimum `esptool`, and maturity tiers), `--port <port>` (default `KUBE32_SERIAL_PORT`, or the one board connected: `0x303a` native USB, `0x1a86` CH340, `0x10c4` CP210x, `0x0403` FTDI), `--version X.Y.Z`, `--erase-settings`, `--file <image>` (checks bootloader magic `0xe9` at the chip's offset and partition table at `0x8000`), `--baud <rate>`, `--console`, `--no-console`. See [Flashing](flashing-troubleshooting.md#flashing). |
 | `console` | Open a board's serial console at 115200 baud with `--port <port>`. Send lines such as `K32_CMD:STATUS`. Reopens after reboot. `Ctrl-C` quits. For [worker HTTPS](cluster-access.md#worker-https), `--export-ca <file>` saves the control board's public certificate to a new file and exits. `--api-ca <file>` installs that certificate on a worker and reboots it. `--admin-token-file <file>` provisions a TLS control board over USB. |
 | `gateway` | Serve a board's API server and ingress on local ports over its USB console. Flags: `--port <port>`, `--map <local>:<device>`. See [kube32 gateway](#kube32-gateway). |
 | `sim [<args>...]` | Run `kube32-sim` with the arguments `kube32` does not take: `kube32-sim` from `PATH`, else the release's `kube32-sim-<version>-<macos\|linux>-<arm64\|x86_64>.tar.gz`, downloaded once and checked against its `.sha256` file. `kube32 sim -- --help` prints the simulator's options. Flags: `--version X.Y.Z` (run that release, also when `kube32-sim` is on `PATH`), `--docker` (run `ghcr.io/arterialist/kube32-sim:<version>` with the API server, ingress and pod ports of the arguments published on `127.0.0.1`). Passes `Ctrl-C` and `SIGTERM` to the simulator and exits with its exit code. |
@@ -138,7 +141,9 @@ Firmware commands (see [Firmware updates](firmware-updates.md)) reach the API se
 | Command | Description |
 | --- | --- |
 | `firmware push <firmware.bin>` | Check the image (an ESP32 image whose last 32 bytes are its SHA-256) and upload it into the control plane's update slot in ranges, resuming where an interrupted upload stopped. Does nothing when the image is already staged. Flags: `--chunk <qty>`, default `16Ki` (the control plane holds a range in memory while writing it to flash), `--retries <n>`, default `5`. |
-| `firmware rollout` | Create the `FirmwareRollout` `firmware` for the staged image, replacing a finished one, and print progress until it completes or fails. Flags: `--sha256 <hex>` (refuses unless it matches the staged image), `--node-timeout <s>`, `--no-wait`, `--timeout <s>`, default `3600`, `--interval <s>`, default `5`. |
+| `firmware rollout` | Create the `FirmwareRollout` `firmware` for the staged image, replacing a finished one, and print progress until it completes or fails. Flags: `-l`/`--selector KEY=VALUE` (match Node labels; repeatable or comma-separated, defaults to all nodes), `--paused` (check selection and return before assigning any node), `--sha256 <hex>` (refuses unless it matches the staged image), `--node-timeout <s>` (default `900`), `--no-wait`, `--timeout <s>`, default `3600`, `--interval <s>`, default `5`. |
+| `firmware pause` | Hold assignment of the next board while any in-flight board finishes confirming or rolling back. |
+| `firmware resume` | Allow the rollout controller to assign the next board after `firmware pause` or `firmware rollout --paused`. |
 | `firmware status` | Print the staged image, the rollout, and a node table showing version, image, slot, confirmation state, target, and `FirmwareUpdate` condition. |
 | `firmware abort` | Delete the rollout. Nodes that have not switched keep their running firmware. |
 | `firmware discard` | Send `DELETE /apis/kube32.io/v1/firmware` to forget the staged image and free the passive slot for blobs (refused with `409 Conflict` if a rollout is active). |
@@ -171,15 +176,16 @@ Exit codes:
 Build if needed and flash one board over serial from a checkout, see [Flashing](flashing-troubleshooting.md):
 
 ```
-scripts/flash.sh <serial port> [baud]
-scripts/flash.sh --build <idf.py build directory> <serial port> [baud]
+scripts/flash.sh [--chip <target>] [--env <pio env>] [--flash-mode <dio|qio>] [--dry-run] <serial port> [baud]
+scripts/flash.sh --build <idf.py build directory> [--chip <target>] [--flash-mode <dio|qio>] [--dry-run] <serial port> [baud]
 ```
 
 - Uses `<serial port>` or `KUBE32_SERIAL_PORT`, and defaults to `460800` baud.
-- Locates `pio` on `PATH` or in `${PLATFORMIO_CORE_DIR:-~/.platformio}/penv/bin`. Runs `esptool` from the first of `$KUBE32_PYTHON`, PlatformIO's virtualenv and system `python3` whose esptool is new enough for the chip: 5.6 or later for the ESP32-S31.
-- Without `--build`, runs `pio run -e esp32s3` if `bootloader.bin`, `partitions.bin`, or `firmware.bin` is missing from `.pio/build/esp32s3/`, then writes the bootloader at `0x0`, the partition table at `0x8000`, an erased `otadata`, and the firmware into the first app slot, at the offsets in `partitions.csv`.
-- With `--build`, flashes the `idf.py` build in that directory for the target it was built for: the parts and offsets its `flash_args` lists, the same set (on the ESP32-S31, the bootloader at `0x2000`). It refuses `partitions-kit.csv` builds (ESP-Mosaico) and directs you to `tools/kit_flash.py`.
-- Writes 256-byte paced blocks on CH340 bridges, vendor ID `0x1a86`. Uses `KUBE32_FLASH_BEFORE`, default `default-reset`, and `KUBE32_FLASH_AFTER`, default `watchdog-reset` on an ESP32-S3's native USB and `hard-reset` otherwise.
+- Locates `pio` on `PATH` or in `${PLATFORMIO_CORE_DIR:-~/.platformio}/penv/bin`. Runs `esptool` from the first of `$KUBE32_PYTHON`, PlatformIO's virtualenv and system `python3` whose esptool is new enough for the chip (`>=4.0` for `esp32`/`esp32s2`/`esp32s3`/`esp32c3`, `>=4.7` for `esp32c6`/`esp32h2`, `>=4.8` for `esp32c5`/`esp32c61`/`esp32p4`, `>=5.6` for `esp32s31`).
+- Without `--build`, runs `pio run -e <env>` (default `<chip>`, or `--env atoms3r-cam`) if images are missing from `.pio/build/<env>/`, then writes the bootloader at the chip's ROM offset (`0x0`, `0x1000`, or `0x2000`), the partition table at `0x8000`, an erased `otadata` (when present), and the firmware into the first app slot.
+- With `--build`, auto-detects the chip from `project_description.json` and flashes the `idf.py` build's `flash_args` parts and offsets. Refuses `partitions-kit.csv` builds (ESP-Mosaico) and directs you to `tools/kit_flash.py`.
+- `--flash-mode dio|qio` overrides the SPI flash mode, and `--dry-run` prints the `esptool` command without flashing.
+- Writes 256-byte paced blocks (`-u`) on CH340 bridges (`0x1a86`). CP210x (`0x10c4`) and FTDI (`0x0403`) bridges flash at full speed with `--after hard-reset`. Uses `KUBE32_FLASH_BEFORE` (default `default-reset`) and `KUBE32_FLASH_AFTER` (default `watchdog-reset` on an ESP32-S3's native USB and `hard-reset` on external bridges or other chips).
 
 ## tools/kit_flash.py
 
@@ -195,7 +201,7 @@ kube32 gateway [--port <serial port>] [--map <local>:<device>]...
 
 In a checkout, `tools/kube32_serial_gateway.py` runs it from the source tree with `pyserial` installed.
 
-- Without `--port`, the gateway reads `KUBE32_SERIAL_PORT`, or scans native USB-Serial/JTAG devices (`0x303a`), CH340 bridges (`0x1a86`), and any `usbmodem`/`ttyACM`/`ttyUSB` ports, selecting the control plane (or falling back to the first answering worker if no control plane answers).
+- Without `--port`, the gateway reads `KUBE32_SERIAL_PORT`, or scans native USB-Serial/JTAG devices (`0x303a`), USB-UART bridges (CH340 `0x1a86`, CP210x `0x10c4`, FTDI `0x0403`), and any `usbmodem`/`ttyACM`/`ttyUSB` ports, selecting the control plane (or falling back to the first answering worker if no control plane answers).
 - Default port mappings are `6443:6443` for the API server and `8080:80` for the ingress, on `127.0.0.1`.
 - A worker forwards streams to the control plane over Wi-Fi.
 - The gateway opens the port without resetting the board.

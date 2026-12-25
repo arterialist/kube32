@@ -1,29 +1,45 @@
-/* Browser installer (flash.md): loads ESP Web Tools on pages with an
-   <esp-web-install-button> and shows the version its manifest offers, or a
-   note when the site has no firmware yet. Runs again after each instant
-   navigation. */
+/* Browser installer (flash.md): loads ESP Web Tools on pages with one or more
+   <esp-web-install-button> elements and shows the version each manifest offers,
+   or a note when that manifest is not published on the site yet. Runs again
+   after each instant navigation. */
 
 const ESP_WEB_TOOLS = "https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module";
 
-function setupInstaller() {
-  const button = document.querySelector("esp-web-install-button");
-  if (!button) {
+function setupButton(button) {
+  const manifestUrl = button.getAttribute("manifest");
+  if (!manifestUrl) {
     return;
   }
-  import(ESP_WEB_TOOLS);
-  fetch(button.getAttribute("manifest"), { cache: "no-cache" })
+  const target = button.getAttribute("data-firmware-target") || "";
+  const versionSel = target
+    ? `[data-firmware-version="${target}"]`
+    : '[data-firmware-version=""]';
+  const missingSel = target
+    ? `[data-firmware-missing="${target}"]`
+    : '[data-firmware-missing=""]';
+
+  fetch(manifestUrl, { cache: "no-cache" })
     .then(response => (response.ok ? response.json() : Promise.reject(response.status)))
     .then(manifest => {
-      document.querySelectorAll("[data-firmware-version]").forEach(el => {
+      document.querySelectorAll(versionSel).forEach(el => {
         el.textContent = manifest.version;
       });
     })
     .catch(() => {
       button.hidden = true;
-      document.querySelectorAll("[data-firmware-missing]").forEach(el => {
+      document.querySelectorAll(missingSel).forEach(el => {
         el.hidden = false;
       });
     });
+}
+
+function setupInstaller() {
+  const buttons = document.querySelectorAll("esp-web-install-button");
+  if (!buttons.length) {
+    return;
+  }
+  import(ESP_WEB_TOOLS);
+  buttons.forEach(setupButton);
 }
 
 if (typeof document$ !== "undefined") {

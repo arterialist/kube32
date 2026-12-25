@@ -31,7 +31,7 @@ uv tool upgrade kube32
 uv tool install kube32==<version>
 ```
 
-`uv tool uninstall kube32` removes it. The package needs Python 3.9 or newer, which uv downloads when the system has none. It installs `pyserial` and `esptool` as its dependencies, and also installs the command under the name `kube32-cli`. Note that `kube32 flash` targets ESP32-S3 releases; flashing ESP32-S31 boards from source requires `esptool >= 5.6` with `tools/kit_flash.py` (ESP-Mosaico) or `scripts/flash.sh --build` (CoreBoard).
+`uv tool uninstall kube32` removes it. The package needs Python 3.9 or newer, which uv downloads when the system has none. It installs `pyserial` and `esptool` as its dependencies, and also installs the command under the name `kube32-cli`. `kube32 flash` defaults to verified `esp32s3` releases and supports `--chip <target>`, `--variant <name>`, `--experimental` (required for `emulated`/`experimental` targets), and `--list-chips`. Flashing ESP32-S31 boards requires `esptool >= 5.6` (with `tools/kit_flash.py` for ESP-Mosaico or `scripts/flash.sh --build` for CoreBoard).
 
 ## What each command needs
 
@@ -56,7 +56,7 @@ Each release of kube32 has a version `X.Y.Z` and a Git tag `vX.Y.Z`, and its par
 | Part | Name |
 | --- | --- |
 | The `kube32` Python package | `kube32` `X.Y.Z` on PyPI |
-| Firmware for the ESP32-S3: its parts, written at their offsets (stored settings stay), or with `--erase-settings` the merged image from `0x0` | `kube32-firmware-esp32s3-X.Y.Z-flash.json` and the parts it lists, or `kube32-firmware-esp32s3-X.Y.Z.bin`, on the GitHub release |
+| Firmware for supported ESP32 targets (`<id>` = `<chip>` or `<chip>-<variant>`): parts written at their offsets (stored settings stay), or with `--erase-settings` the merged image from `0x0`, plus `chips.json` and web manifests | `kube32-firmware-<id>-X.Y.Z-flash.json` and the parts it lists, `kube32-firmware-<id>-X.Y.Z.bin`, `chips.json`, `manifest.json`, `manifest-experimental.json`, and `manifest-<id>.json` on the GitHub release |
 | `kube32-sim` for macOS and Linux, arm64 and x86_64 | `kube32-sim-X.Y.Z-<macos\|linux>-<arm64\|x86_64>.tar.gz` on the GitHub release |
 | `kube32-sim` container image | `ghcr.io/arterialist/kube32-sim:X.Y.Z` |
 | Rust SDK | `kube32-sdk` `X.Y.Z` on crates.io |
