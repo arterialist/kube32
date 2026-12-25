@@ -44,7 +44,7 @@ Compiled, booted, and smoke-tested in official Espressif emulators (`esp-emu` v1
 | `esp32c6` | `riscv32` (×1 + LP) | 512 KB SRAM (no PSRAM) | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi 6 (+ OpenETH in QEMU) | `0x0` | `>=4.7` | `esp-emu`, `qemu` | 2 RMT TX / 2 RX |
 | `esp32c61` | `riscv32` (×1) | 320 KB SRAM + optional PSRAM | 8 MB (`partitions.csv`, 2× 3.25 MiB OTA) | 2.4 GHz Wi-Fi 6 (+ OpenETH in QEMU) | `0x0` | `>=4.8` | `qemu` (OpenETH only) | No RMT peripheral (`!SOC_RMT_SUPPORTED`) |
 | `esp32h2` | `riscv32` (×1) | 320 KB SRAM (no PSRAM) | 4 MB, 48 MHz (`partitions-esp32c3.csv`, single `ota_0`) | Serial console gateway (`NullNetworkManager`; no Wi-Fi/EMAC on silicon) / OpenETH in emulator | `0x0` | `>=4.7` | `esp-emu`, `qemu` | 2 RMT TX / 2 RX; no Wi-Fi radio on silicon |
-| `esp32p4` | `riscv32` (×2, 360 MHz) | 768 KB SRAM + 32 MB hex PSRAM (200 MHz) | 16 MB (`partitions-coreboard.csv`, 2× 5 MiB OTA) | Native RMII EMAC (`CONFIG_ETH_USE_ESP32_EMAC`, IP101GRI default) / OpenETH in QEMU (no Wi-Fi radio) | `0x2000` | `>=4.8` | `esp-emu`, `qemu` | `generic` reserves RMII EMAC pins for IP101GRI out of the box |
+| `esp32p4` | `riscv32` (×2, 360 MHz) | 768 KB SRAM + 32 MB hex PSRAM (200 MHz) | 16 MB (`partitions-esp32p4.csv`, 2× 5 MiB OTA + 4 MiB `blobs`) | Native RMII EMAC (`CONFIG_ETH_USE_ESP32_EMAC`, IP101GRI default) / OpenETH in QEMU (no Wi-Fi radio) | `0x2000` | `>=4.8` | `esp-emu`, `qemu` | `generic` reserves RMII EMAC pins for IP101GRI out of the box |
 
 ### Experimental — Compile-Verified (`experimental`)
 

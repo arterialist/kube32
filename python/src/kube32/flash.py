@@ -124,7 +124,7 @@ CHIPS = {
         "maturity": "emulated",
         "emulation": "esp-emu, qemu",
         "min_esptool": "4.8",
-        "partitions": "partitions-coreboard.csv",
+        "partitions": "partitions-esp32p4.csv",
         "notes": "Verified in emulation only (EMAC/OpenETH, no Wi-Fi); unverified on physical hardware",
     },
     "esp32h2": {

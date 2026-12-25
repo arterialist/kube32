@@ -349,6 +349,7 @@ jobs:
           qemu_tgz=qemu-riscv32-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz
           curl --fail --location --retry 3 \
             "https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/$qemu_tgz" -o "/tmp/$qemu_tgz"
+          echo "afa59465495295b8aa4f804768983fa30b0bbf33d0f68a047f9caa436b9164c0  /tmp/$qemu_tgz" | sha256sum --check
           mkdir -p /tmp/qemu-riscv32
           tar -C /tmp/qemu-riscv32 -xJf "/tmp/$qemu_tgz"
           export QEMU_RISCV32="/tmp/qemu-riscv32/qemu/bin/qemu-system-riscv32"

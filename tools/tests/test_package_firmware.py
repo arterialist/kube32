@@ -171,7 +171,7 @@ class TestPackageFirmware(unittest.TestCase):
             ("esp32c3", None, "partitions-esp32c3.csv"),
             ("esp32c5", None, "partitions.csv"),
             ("esp32c6", None, "partitions.csv"),
-            ("esp32p4", None, "partitions-coreboard.csv"),
+            ("esp32p4", None, "partitions-esp32p4.csv"),
             ("esp32s2", None, "partitions-esp32c3.csv"),
             ("esp32s3", "atoms3r-cam", "partitions.csv"),
         ]
