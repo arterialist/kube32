@@ -388,26 +388,37 @@ def port(device, vid):
 
 class TestPorts(unittest.TestCase):
     PORTS = [port("/dev/ttyS0", None), port("/dev/ttyUSB0", 0x1A86), port("/dev/ttyACM1", 0x303A), port("/dev/ttyACM0", 0x303A),
-             port("/dev/ttyUSB1", 0x0403)]
+             port("/dev/ttyUSB2", 0x10C4), port("/dev/ttyUSB1", 0x0403)]
 
     def test_board_ports(self):
         self.assertEqual(ports.board_ports(self.PORTS),
-                         [("/dev/ttyACM0", "native USB"), ("/dev/ttyACM1", "native USB"), ("/dev/ttyUSB0", "CH340")])
+                         [("/dev/ttyACM0", "native USB"), ("/dev/ttyACM1", "native USB"),
+                          ("/dev/ttyUSB0", "CH340"), ("/dev/ttyUSB2", "CP210x"), ("/dev/ttyUSB1", "FTDI")])
         self.assertTrue(ports.is_bridge("/dev/ttyUSB0", self.PORTS))
+        self.assertFalse(ports.is_bridge("/dev/ttyUSB2", self.PORTS))
+        self.assertFalse(ports.is_bridge("/dev/ttyUSB1", self.PORTS))
         self.assertFalse(ports.is_bridge("/dev/ttyACM0", self.PORTS))
+        self.assertTrue(ports.is_uart_bridge("/dev/ttyUSB0", self.PORTS))
+        self.assertTrue(ports.is_uart_bridge("/dev/ttyUSB2", self.PORTS))
+        self.assertTrue(ports.is_uart_bridge("/dev/ttyUSB1", self.PORTS))
+        self.assertFalse(ports.is_uart_bridge("/dev/ttyACM0", self.PORTS))
+        self.assertTrue(ports.is_native_usb("/dev/ttyACM0", self.PORTS))
+        self.assertFalse(ports.is_native_usb("/dev/ttyUSB0", self.PORTS))
 
     def test_choose_port(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("KUBE32_SERIAL_PORT", None)
             self.assertEqual(ports.choose_port("/dev/given", self.PORTS), "/dev/given")
             self.assertEqual(ports.choose_port(None, [port("/dev/ttyUSB0", 0x1A86), port("/dev/ttyS0", None)]), "/dev/ttyUSB0")
+            self.assertEqual(ports.choose_port(None, [port("/dev/ttyUSB2", 0x10C4), port("/dev/ttyS0", None)]), "/dev/ttyUSB2")
+            self.assertEqual(ports.choose_port(None, [port("/dev/ttyUSB1", 0x0403), port("/dev/ttyS0", None)]), "/dev/ttyUSB1")
             with self.assertRaises(ports.PortError) as ctx:
                 ports.choose_port(None, self.PORTS)
-            self.assertEqual(str(ctx.exception), "3 boards are connected (/dev/ttyACM0 native USB, /dev/ttyACM1 native USB, "
-                                                 "/dev/ttyUSB0 CH340): pass --port")
+            self.assertEqual(str(ctx.exception), "5 boards are connected (/dev/ttyACM0 native USB, /dev/ttyACM1 native USB, "
+                                                 "/dev/ttyUSB0 CH340, /dev/ttyUSB2 CP210x, /dev/ttyUSB1 FTDI): pass --port")
             with self.assertRaises(ports.PortError) as ctx:
                 ports.choose_port(None, [port("/dev/ttyS0", None)])
-            self.assertIn("no ESP32-S3 board found (USB vendor ID 303a for native USB, 1a86 for a CH340 bridge)", str(ctx.exception))
+            self.assertIn("no ESP32 board found (USB vendor ID 303a native USB, 1a86 CH340, 10c4 CP210x, 0403 FTDI)", str(ctx.exception))
             os.environ["KUBE32_SERIAL_PORT"] = "/dev/from-env"
             self.assertEqual(ports.choose_port(None, self.PORTS), "/dev/from-env")
 
@@ -416,7 +427,8 @@ class TestPorts(unittest.TestCase):
         from kube32 import gateway
         found = self.PORTS + [port("/dev/cu.usbmodem9", 0x2341)]
         with mock.patch.object(gateway, "comports", return_value=found):
-            self.assertEqual(gateway.candidate_ports(), ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyUSB0", "/dev/ttyUSB1", "/dev/cu.usbmodem9"])
+            self.assertEqual(gateway.candidate_ports(),
+                             ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyUSB0", "/dev/ttyUSB2", "/dev/ttyUSB1", "/dev/cu.usbmodem9"])
 
 
 # ---------------------------------------------------------------------------
@@ -560,7 +572,7 @@ class TestFlash(TempDirCase):
         self.assertEqual((rc, err), (1, "error: no such file: %s\n" % os.path.join(self.tmp, "none.bin")))
         rc, _, err = run_cli("flash", "--file", self.image, env=self.flash_env())   # no board listed
         self.assertEqual(rc, 1)
-        self.assertIn("no ESP32-S3 board found", err)
+        self.assertIn("no ESP32 board found", err)
         self.assertFalse(os.path.exists(self.log))
 
     @unittest.skipUnless(DEV_BUILD, "this kube32 is a release")

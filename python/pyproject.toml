@@ -5,11 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "kube32"
 dynamic = ["version"]
-description = "Command-line tools for kube32: build and deploy WebAssembly pods, flash ESP32-S3 boards, run the kube32-sim simulator"
+description = "Command-line tools for kube32: build and deploy WebAssembly pods, flash ESP32 boards, run the kube32-sim simulator"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
-keywords = ["kubernetes", "esp32", "esp32-s3", "webassembly", "wasm3", "iot", "kubectl"]
+keywords = ["kubernetes", "esp32", "esp32-s3", "esp32-s31", "esp32-c3", "esp32-c6", "esp32-p4", "webassembly", "wasm3", "iot", "kubectl"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -23,7 +23,9 @@ classifiers = [
 ]
 dependencies = [
     "pyserial>=3.5",
-    "esptool>=4.7",
+    # esptool 5.x requires Python >= 3.10; 5.6+ adds ESP32-S31 support.
+    "esptool>=4.7; python_version < '3.10'",
+    "esptool>=5.6; python_version >= '3.10'",
 ]
 
 [project.urls]

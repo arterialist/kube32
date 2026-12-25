@@ -144,7 +144,7 @@ class VersionAction(argparse.Action):
 
 
 def build_parser(prog="kube32"):
-    p = argparse.ArgumentParser(prog=prog, description="Build, check and deploy kube32 WebAssembly pods, flash ESP32-S3 "
+    p = argparse.ArgumentParser(prog=prog, description="Build, check and deploy kube32 WebAssembly pods, flash ESP32 "
                                                        "boards, and run the kube32-sim simulator.",
                                 epilog=EXIT_CODES_HELP)
     p.add_argument("--version", action=VersionAction, help="show the version and exit")
@@ -301,7 +301,13 @@ def build_parser(prog="kube32"):
     kubectl_flags(cl)
     cl.set_defaults(func=cmd_checkpoints)
 
-    fl = sub.add_parser("flash", help="write the release firmware (or an image file) to an ESP32-S3 board over USB")
+    fl = sub.add_parser("flash", help="write the release firmware (or an image file) to an ESP32 board over USB")
+    fl.add_argument("--chip", default="esp32s3", help="target Espressif chip (default esp32s3; see --list-chips)")
+    fl.add_argument("--variant", help="optional board build variant (e.g. atoms3r-cam, coreboard)")
+    fl.add_argument("--experimental", action="store_true",
+                    help="allow flashing emulated or experimental chips/variants that are unverified on physical hardware")
+    fl.add_argument("--list-chips", action="store_true",
+                    help="list supported chips, bootloader offsets, flash sizes and maturity levels, then exit")
     fl.add_argument("--port", help="serial port (default: KUBE32_SERIAL_PORT, or the one board connected)")
     fl.add_argument("--version", help="flash this release, X.Y.Z (default: the release of this kube32)")
     fl.add_argument("--file", help="flash this merged image at offset 0x0 instead of a release (erases the board's stored settings)")
