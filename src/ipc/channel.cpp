@@ -195,8 +195,12 @@ bool RingBuffer::push(uint32_t sender_hash, const uint8_t* data, size_t len) {
     // Release fence guarantees payload is committed before updating head
     head_.store(current_head + 1, std::memory_order_release);
 
-    // Notify waiting receiver
-    cv_data_ready_.notify_one();
+    // Notify waiting receiver only when a consumer is actually waiting;
+    // taking cv_mutex_ guarantees no missed wakeup against pop()'s check.
+    if (waiters_.load(std::memory_order_seq_cst) > 0) {
+        osal::LockGuard cv_guard(cv_mutex_);
+        cv_data_ready_.notify_one();
+    }
     return true;
 }
 
@@ -223,10 +227,15 @@ int32_t RingBuffer::pop(uint8_t* out_buf, size_t max_len, uint32_t timeout_ms, u
     }
 
     // Blocking wait with timeout
-    osal::UniqueLock<osal::Mutex> lock(cv_mutex_);
-    bool ready = cv_data_ready_.wait_for(lock, timeout_ms, [this]() {
-        return !is_empty();
-    });
+    bool ready = false;
+    {
+        osal::UniqueLock<osal::Mutex> lock(cv_mutex_);
+        waiters_.fetch_add(1, std::memory_order_seq_cst);
+        ready = cv_data_ready_.wait_for(lock, timeout_ms, [this]() {
+            return !is_empty();
+        });
+        waiters_.fetch_sub(1, std::memory_order_release);
+    }
 
     if (!ready) {
         return IPC_ERR_TIMEDOUT;
@@ -569,6 +578,7 @@ int32_t ChannelManager::open_locked(const std::string& pod_id, const std::string
     ch.pod_id = pod_id;
     ch.channel_uri = channel_uri;
     ch.channel_hash = fnv1a_32(channel_uri);
+    ch.sender_hash = fnv1a_32(pod_id);
     ch.flags = flags;
 
     ChannelRoute existing_route;
@@ -588,9 +598,9 @@ int32_t ChannelManager::open_locked(const std::string& pod_id, const std::string
 }
 
 int32_t ChannelManager::send(const std::string& pod_id, int32_t handle, const uint8_t* data, size_t len) {
-    ChannelRoute route;
-    std::string channel_uri;
     uint32_t channel_hash = 0;
+    uint32_t sender_hash = 0;
+    std::string remote_uri;
     {
         osal::LockGuard guard(mutex_);
         auto it = handles_.find({pod_id, handle});
@@ -598,14 +608,20 @@ int32_t ChannelManager::send(const std::string& pod_id, int32_t handle, const ui
             return IPC_ERR_BADF;
         }
         channel_hash = it->second.channel_hash;
-        channel_uri = it->second.channel_uri;
+        sender_hash = it->second.sender_hash;
+        if (it->second.channel_uri.rfind("pod://", 0) == 0) {
+            remote_uri = it->second.channel_uri;
+        }
     }
 
-    if (!VirtualChannelRoutingTable::instance().lookup_route(channel_uri, route)) {
+    ChannelRoute route;
+    bool found = VirtualChannelRoutingTable::instance().lookup_route_by_hash(channel_hash, route);
+    if (!found && !remote_uri.empty()) {
+        found = VirtualChannelRoutingTable::instance().lookup_route(remote_uri, route);
+    }
+    if (!found) {
         return IPC_ERR_NOENT;
     }
-
-    uint32_t sender_hash = fnv1a_32(pod_id);
 
     // Fast path: Local delivery
     if (route.is_local && route.local_ring) {
@@ -618,7 +634,7 @@ int32_t ChannelManager::send(const std::string& pod_id, int32_t handle, const ui
     // Remote delivery: Frame packetization & transport dispatch
     if (!transport_) return IPC_ERR_IO;
     if (len > K32C_MAX_MESSAGE_BYTES) return IPC_ERR_INVAL;
-    uint32_t target_hash = fnv1a_32(route.target_pod);
+    const uint32_t target_hash = route.target_hash ? route.target_hash : fnv1a_32(route.target_pod);
     const int32_t rc = send_frames_to(route.remote_endpoint, channel_hash, sender_hash, target_hash, data, len, 0);
     return rc == IPC_OK ? static_cast<int32_t>(len) : rc;
 }
@@ -769,13 +785,16 @@ int32_t ChannelManager::publish(const std::string& pod_id, const std::string& to
     bool nomem = false;
     if (!deliver_local(channel_hash, sender_hash, data, len, &nomem)) err = nomem ? IPC_ERR_NOMEM : IPC_ERR_AGAIN;
 
-    // Peers that subscribe to the topic
+    // Peers that subscribe to the topic (stack-buffered for common <= 8 peers)
     struct Target {
         NodeEndpoint ep;
-        uint32_t rate;
-        uint32_t max_frame;
+        uint32_t rate{0};
+        uint32_t max_frame{static_cast<uint32_t>(K32C_MAX_FRAME_LEN)};
     };
-    std::vector<Target> targets;
+    constexpr size_t kInlineTargets = 8;
+    Target inline_targets[kInlineTargets];
+    size_t target_count = 0;
+    std::vector<Target> overflow_targets;
     {
         const uint64_t now = osal::System::get_uptime_ms();
         osal::LockGuard guard(peer_mutex_);
@@ -792,17 +811,137 @@ int32_t ChannelManager::publish(const std::string& pod_id, const std::string& to
                 continue;
             }
             const bool fresh = now - kv.second.subs_ms <= K32C_SUBS_FRESH_MS;
-            targets.push_back(Target{ep, fresh ? kv.second.rx_rate : 0,
-                                     fresh && kv.second.rx_max_frame ? kv.second.rx_max_frame : static_cast<uint32_t>(K32C_MAX_FRAME_LEN)});
+            Target t{ep, fresh ? kv.second.rx_rate : 0,
+                     fresh && kv.second.rx_max_frame ? kv.second.rx_max_frame : static_cast<uint32_t>(K32C_MAX_FRAME_LEN)};
+            if (target_count < kInlineTargets) inline_targets[target_count++] = std::move(t);
+            else overflow_targets.push_back(std::move(t));
         }
     }
-    for (const auto& t : targets) {
-        // A peer that announces the bytes a second it takes is sent no
-        // faster: the publisher waits (at most K32C_MAX_PACE_WAIT_MS)
+    const size_t total_targets = target_count + overflow_targets.size();
+    auto target_at = [&](size_t idx) -> const Target& {
+        return idx < target_count ? inline_targets[idx] : overflow_targets[idx - target_count];
+    };
+
+    if (total_targets == 1) {
+        const Target& t = target_at(0);
         if (t.rate > 0) pace_to(t.ep.node_id, len, t.rate);
         const int retries = (t.ep.is_espnow && len <= K32C_MAX_FRAME_LEN) ? 1 : 2;
         const int32_t rc = send_frames_to(t.ep, channel_hash, sender_hash, 0, data, len, 0, t.max_frame, retries);
         if (rc != IPC_OK && err == IPC_OK) err = rc;
+    } else if (total_targets > 1) {
+        // Group targets by effective chunk size so each fragment is built and
+        // CRC16'd once per chunk-size bucket instead of once per peer.
+        // Bucket 0: small (len <= 224) or large (1444); Bucket 1: mid (520).
+        const bool large = len > K32C_MAX_PAYLOAD_CHUNK;
+        for (int bucket = 0; bucket < (large ? 2 : 1); ++bucket) {
+            const bool mid = (bucket == 1);
+            size_t bucket_count = 0;
+            for (size_t ti = 0; ti < total_targets; ++ti) {
+                const bool t_mid = large && target_at(ti).max_frame < K32C_MAX_FRAME_LEN;
+                if (t_mid == mid) ++bucket_count;
+            }
+            if (bucket_count == 0) continue;
+            if (bucket_count == 1 || !transport_) {
+                for (size_t ti = 0; ti < total_targets; ++ti) {
+                    const Target& t = target_at(ti);
+                    const bool t_mid = large && t.max_frame < K32C_MAX_FRAME_LEN;
+                    if (t_mid != mid) continue;
+                    if (t.rate > 0) pace_to(t.ep.node_id, len, t.rate);
+                    const int retries = (t.ep.is_espnow && len <= K32C_MAX_FRAME_LEN) ? 1 : 2;
+                    const int32_t rc = send_frames_to(t.ep, channel_hash, sender_hash, 0, data, len, 0, t.max_frame, retries);
+                    if (rc != IPC_OK && err == IPC_OK) err = rc;
+                }
+                continue;
+            }
+            // Pace all peers in this bucket up front before taking send_mutex_.
+            for (size_t ti = 0; ti < total_targets; ++ti) {
+                const Target& t = target_at(ti);
+                const bool t_mid = large && t.max_frame < K32C_MAX_FRAME_LEN;
+                if (t_mid == mid && t.rate > 0) pace_to(t.ep.node_id, len, t.rate);
+            }
+            const size_t chunk = !large ? K32C_MAX_PAYLOAD_CHUNK : mid ? K32C_MID_CHUNK : K32C_LARGE_CHUNK;
+            size_t frag_count = (len + chunk - 1) / chunk;
+            if (frag_count == 0) frag_count = 1;
+
+            osal::LockGuard guard(send_mutex_);
+            uint8_t small_frame[K32C_MAX_PACKET_LEN];
+            std::unique_ptr<uint8_t[]> large_frame;
+            if (large) {
+                large_frame.reset(new (std::nothrow) uint8_t[K32C_MAX_FRAME_LEN]);
+                if (!large_frame) {
+                    if (err == IPC_OK) err = IPC_ERR_NOMEM;
+                    continue;
+                }
+            }
+            uint8_t* const frame = large ? large_frame.get() : small_frame;
+            const uint16_t seq = seq_generator_.fetch_add(1);
+            const uint32_t gap_us = fragment_gap_us_.load();
+            uint64_t failed_mask = 0; // tracks failed peers among first 64
+            std::vector<bool> failed_overflow;
+            if (total_targets > 64) failed_overflow.assign(total_targets - 64, false);
+            auto is_failed = [&](size_t ti) -> bool {
+                return ti < 64 ? ((failed_mask & (1ULL << ti)) != 0) : failed_overflow[ti - 64];
+            };
+            auto mark_failed = [&](size_t ti) {
+                if (ti < 64) failed_mask |= (1ULL << ti);
+                else failed_overflow[ti - 64] = true;
+            };
+
+            for (size_t i = 0; i < frag_count; ++i) {
+                const size_t offset = i * chunk;
+                const size_t chunk_len = std::min(chunk, len - offset);
+
+                K32CHeader hdr = {};
+                hdr.magic = K32C_MAGIC;
+                hdr.version = K32C_VERSION;
+                hdr.flags = 0;
+                if (large) hdr.flags |= mid ? K32C_FLAG_MID : K32C_FLAG_LARGE;
+                if (frag_count > 1) hdr.flags |= K32C_FLAG_FRAGMENT;
+                if (i == 0) hdr.flags |= K32C_FLAG_FIRST_FRAG;
+                if (i == frag_count - 1) hdr.flags |= K32C_FLAG_LAST_FRAG;
+                hdr.seq_num = seq;
+                hdr.channel_hash = channel_hash;
+                hdr.sender_hash = sender_hash;
+                hdr.target_hash = 0;
+                hdr.frag_index = static_cast<uint8_t>(i);
+                hdr.frag_count = static_cast<uint8_t>(frag_count);
+                hdr.payload_len = static_cast<uint16_t>(chunk_len);
+                std::memcpy(frame, &hdr, K32C_HEADER_LEN);
+                if (chunk_len > 0) std::memcpy(frame + K32C_HEADER_LEN, data + offset, chunk_len);
+                const size_t frame_bytes = K32C_HEADER_LEN + chunk_len;
+                const uint16_t crc = crc16_ccitt(frame, frame_bytes);
+                std::memcpy(frame + frame_bytes, &crc, 2);
+
+                if (i > 0 && gap_us > 0) {
+                    if (gap_us >= 1000) osal::Thread::sleep_ms((gap_us + 500) / 1000);
+                    else {
+                        const uint64_t until = osal::Thread::get_time_us() + gap_us;
+                        while (osal::Thread::get_time_us() < until) {
+                        }
+                    }
+                }
+
+                for (size_t ti = 0; ti < total_targets; ++ti) {
+                    const Target& t = target_at(ti);
+                    const bool t_mid = large && t.max_frame < K32C_MAX_FRAME_LEN;
+                    if (t_mid != mid || is_failed(ti)) continue;
+                    const int max_retries = (t.ep.is_espnow && len <= K32C_MAX_FRAME_LEN) ? 1 : 2;
+                    int32_t res = transport_->send_frame(t.ep, frame, frame_bytes + 2);
+                    for (int retry = 0; retry < max_retries && res != IPC_OK; ++retry) {
+                        stats_.frames_retried.fetch_add(1, std::memory_order_relaxed);
+                        osal::Thread::sleep_ms(2);
+                        res = transport_->send_frame(t.ep, frame, frame_bytes + 2);
+                    }
+                    if (res == IPC_OK) {
+                        stats_.frames_sent.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        stats_.send_errors.fetch_add(1, std::memory_order_relaxed);
+                        mark_failed(ti);
+                        if (err == IPC_OK) err = res;
+                    }
+                }
+            }
+        }
     }
     if (err != IPC_OK) {
         stats_.publish_errors.fetch_add(1, std::memory_order_relaxed);
@@ -958,12 +1097,24 @@ void ChannelManager::enqueue_raw_frame(const uint8_t* src_mac, const uint8_t* fr
 }
 
 void ChannelManager::dispatch_message(const MessagePtr& msg) {
-    std::vector<Subscription> matched;
+    constexpr size_t kInlineSubs = 8;
+    Subscription inline_matched[kInlineSubs];
+    size_t inline_count = 0;
+    std::vector<Subscription> overflow_matched;
     {
         osal::LockGuard guard(sub_mutex_);
-        for (const auto& sub : subs_) if (sub.topic_hash == msg->channel_hash) matched.push_back(sub);
+        for (const auto& sub : subs_) {
+            if (sub.topic_hash != msg->channel_hash) continue;
+            if (inline_count < kInlineSubs) inline_matched[inline_count++] = sub;
+            else overflow_matched.push_back(sub);
+        }
     }
-    for (const auto& sub : matched) {
+    for (size_t i = 0; i < inline_count; ++i) {
+        const auto& sub = inline_matched[i];
+        if (sub.msg_cb) sub.msg_cb(sub.topic, msg);
+        else if (sub.cb) sub.cb(sub.topic, msg->sender_hash, msg->data, msg->len);
+    }
+    for (const auto& sub : overflow_matched) {
         if (sub.msg_cb) sub.msg_cb(sub.topic, msg);
         else if (sub.cb) sub.cb(sub.topic, msg->sender_hash, msg->data, msg->len);
     }
@@ -971,6 +1122,7 @@ void ChannelManager::dispatch_message(const MessagePtr& msg) {
 
 void ChannelManager::prune_reassembly(uint64_t now_ms) {
     osal::LockGuard guard(reassembly_mutex_);
+    last_reassembly_prune_ms_ = now_ms;
     for (auto it = reassembly_table_.begin(); it != reassembly_table_.end();) {
         if (now_ms >= it->last_activity_ms && now_ms - it->last_activity_ms > K32C_REASSEMBLY_TIMEOUT) {
             if (it->msg) stats_.rx_incomplete.fetch_add(1, std::memory_order_relaxed);
@@ -1402,12 +1554,20 @@ void ChannelManager::on_fragment(const K32CHeader* hdr, const uint8_t* payload) 
     MessagePtr done;
     {
         osal::LockGuard guard(reassembly_mutex_);
-        for (auto it = reassembly_table_.begin(); it != reassembly_table_.end();) {
-            if (now_ms >= it->last_activity_ms && now_ms - it->last_activity_ms > K32C_REASSEMBLY_TIMEOUT) {
-                if (it->msg) stats_.rx_incomplete.fetch_add(1, std::memory_order_relaxed);
-                it = reassembly_table_.erase(it);
-            } else {
-                ++it;
+        // Throttle expiry scan to once per 250ms (or when slots are full so
+        // expired entries are reclaimed before evicting an active message).
+        if (!reassembly_table_.empty() &&
+            (reassembly_table_.size() >= max_reassembly_ ||
+             now_ms < last_reassembly_prune_ms_ ||
+             now_ms - last_reassembly_prune_ms_ >= 250u)) {
+            last_reassembly_prune_ms_ = now_ms;
+            for (auto it = reassembly_table_.begin(); it != reassembly_table_.end();) {
+                if (now_ms >= it->last_activity_ms && now_ms - it->last_activity_ms > K32C_REASSEMBLY_TIMEOUT) {
+                    if (it->msg) stats_.rx_incomplete.fetch_add(1, std::memory_order_relaxed);
+                    it = reassembly_table_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         ReassemblyEntry* entry = nullptr;
@@ -1485,6 +1645,7 @@ void VirtualChannelRoutingTable::register_local_channel(const std::string& targe
     uint32_t h = fnv1a_32(channel_name);
     ChannelRoute r;
     r.channel_hash = h;
+    r.target_hash = fnv1a_32(target_pod);
     r.channel_name = channel_name;
     r.target_pod = target_pod;
     r.is_local = true;
@@ -1530,6 +1691,7 @@ bool VirtualChannelRoutingTable::lookup_route(const std::string& channel_uri, Ch
         auto remote_it = pod_to_remote_node_.find(target_pod);
         if (remote_it != pod_to_remote_node_.end()) {
             out_route.channel_hash = h;
+            out_route.target_hash = fnv1a_32(target_pod);
             out_route.channel_name = channel_uri;
             out_route.target_pod = target_pod;
             out_route.is_local = false;

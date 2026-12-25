@@ -35,34 +35,48 @@ namespace kube32::runtime {
 static std::mutex s_pod_registry_mutex;
 static std::map<const void*, std::string> s_module_to_pod;
 static std::map<const void*, std::string> s_runtime_to_pod;
+static std::atomic<size_t> s_fallback_registry_count{0};
 
-static std::string get_pod_id(IM3Runtime runtime, IM3ImportContext _ctx) {
-    if (_ctx && _ctx->userdata) {
-        return static_cast<const char*>(_ctx->userdata);
-    }
-    std::lock_guard<std::mutex> lock(s_pod_registry_mutex);
-    auto it_r = s_runtime_to_pod.find(runtime);
-    if (it_r != s_runtime_to_pod.end()) {
-        return it_r->second;
-    }
-    void* ud = m3_GetUserData(runtime);
-    if (ud) {
-        return static_cast<const char*>(ud);
-    }
-    return "default-pod";
+static inline HostRuntimeContext* host_ctx_of(IM3Runtime runtime) {
+    return runtime ? static_cast<HostRuntimeContext*>(runtime->userdata) : nullptr;
 }
 
 static_assert(K32_RMT_MAX_DURATIONS == hal::kRmtMaxDurations && K32_RMT_MAX_FRAME_US == hal::kRmtMaxFrameUs &&
                   K32_RMT_RX_QUEUE_FRAMES == hal::kRmtRxQueueFrames && K32_RMT_RX_QUEUE_DURATIONS == hal::kRmtRxQueueDurations,
               "k32_app_abi.h and hal/pod_rmt.hpp disagree on the RMT limits");
 
-// The pod of a host call, by reference: the entry lives as long as the pod's
-// runtime, so a call on a hot path copies no string.
+// The pod of a host call, by reference: O(1) lock-free through M3Runtime::userdata,
+// falling back to s_runtime_to_pod only for externally created test runtimes.
 static const std::string& get_pod_ref(IM3Runtime runtime) {
+    if (HostRuntimeContext* hctx = host_ctx_of(runtime)) {
+        return hctx->pod_id;
+    }
     static const std::string kUnknown("default-pod");
+    if (s_fallback_registry_count.load(std::memory_order_acquire) == 0) {
+        return kUnknown;
+    }
     std::lock_guard<std::mutex> lock(s_pod_registry_mutex);
     auto it = s_runtime_to_pod.find(runtime);
     return it != s_runtime_to_pod.end() ? it->second : kUnknown;
+}
+
+static inline bool check_host_perm(IM3Runtime runtime, const std::string& pod_id,
+                                   hal::PeripheralType type, uint32_t pin_or_port, hal::AccessMode mode) {
+    auto& fw = hal::CapabilityFirewall::instance();
+    if (HostRuntimeContext* hctx = host_ctx_of(runtime)) {
+        return fw.check_permission_fast(hctx->pod_id, hctx->fw_handle, type, pin_or_port, mode);
+    }
+    return fw.check_permission(pod_id, type, pin_or_port, mode);
+}
+
+static inline hal::I2cAccess check_host_i2c(IM3Runtime runtime, const std::string& pod_id,
+                                            uint32_t bus, uint32_t addr, hal::AccessMode mode,
+                                            models::I2cLocation& out_device) {
+    auto& fw = hal::CapabilityFirewall::instance();
+    if (HostRuntimeContext* hctx = host_ctx_of(runtime)) {
+        return fw.check_i2c_fast(hctx->pod_id, hctx->fw_handle, bus, addr, mode, out_device);
+    }
+    return fw.check_i2c(pod_id, bus, addr, mode, out_device);
 }
 
 // -----------------------------------------------------------------------------
@@ -71,15 +85,17 @@ static const std::string& get_pod_ref(IM3Runtime runtime) {
 
 // esp32_gpio_set_mode: signature "i(ii)" -> returns int32_t, args: (pin, mode)
 static const void* raw_esp32_gpio_set_mode(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
+    (void)_mem;
     uint32_t pin  = static_cast<uint32_t>(_sp[1]);
     uint32_t mode = static_cast<uint32_t>(_sp[2]);
-    std::string pod_id = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     // An input mode needs the pin's read grant (an input pin, esp32.io/gpio-input-N), output its write grant
     const bool input = mode == static_cast<uint32_t>(hal::PinMode::Input) || mode == static_cast<uint32_t>(hal::PinMode::InputPullup) ||
                        mode == static_cast<uint32_t>(hal::PinMode::InputPulldown);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::GPIO, pin,
-                                                              input ? hal::AccessMode::Read : hal::AccessMode::Config)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::GPIO, pin,
+                         input ? hal::AccessMode::Read : hal::AccessMode::Config)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -106,11 +122,13 @@ static const void* raw_esp32_gpio_set_mode(IM3Runtime runtime, IM3ImportContext 
 
 // esp32_gpio_write: signature "i(ii)" -> returns int32_t, args: (pin, value)
 static const void* raw_esp32_gpio_write(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
+    (void)_mem;
     uint32_t pin = static_cast<uint32_t>(_sp[1]);
     uint32_t val = static_cast<uint32_t>(_sp[2]);
-    std::string pod_id = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::GPIO, pin, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::GPIO, pin, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -128,10 +146,12 @@ static const void* raw_esp32_gpio_write(IM3Runtime runtime, IM3ImportContext _ct
 
 // esp32_gpio_read: signature "i(i)" -> returns int32_t, args: (pin)
 static const void* raw_esp32_gpio_read(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
+    (void)_mem;
     uint32_t pin = static_cast<uint32_t>(_sp[1]);
-    std::string pod_id = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::GPIO, pin, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::GPIO, pin, hal::AccessMode::Read)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -149,10 +169,12 @@ static const void* raw_esp32_gpio_read(IM3Runtime runtime, IM3ImportContext _ctx
 
 // esp32_adc_read: signature "i(i)" -> returns int32_t, args: (channel)
 static const void* raw_esp32_adc_read(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
+    (void)_mem;
     uint32_t channel = static_cast<uint32_t>(_sp[1]);
-    std::string pod_id = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::ADC1, channel, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::ADC1, channel, hal::AccessMode::Read)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -174,8 +196,9 @@ static const void* raw_esp32_chip_temp_read(IM3Runtime runtime, IM3ImportContext
     (void)_ctx;
     uint32_t out_offset = static_cast<uint32_t>(_sp[1]);
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(get_pod_ref(runtime), hal::PeripheralType::ChipTemp, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::ChipTemp, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -195,14 +218,15 @@ static const void* raw_esp32_chip_temp_read(IM3Runtime runtime, IM3ImportContext
 // bus whole reaches every address; a device grant reaches its own address,
 // through its multiplexer channel.
 static const void* raw_esp32_i2c_write(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     uint32_t bus         = static_cast<uint32_t>(_sp[1]);
     uint32_t addr        = static_cast<uint32_t>(_sp[2]);
     uint32_t data_offset = static_cast<uint32_t>(_sp[3]);
     uint32_t len         = static_cast<uint32_t>(_sp[4]);
-    std::string pod_id   = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     models::I2cLocation device;
-    const hal::I2cAccess access = hal::CapabilityFirewall::instance().check_i2c(pod_id, bus, addr, hal::AccessMode::Write, device);
+    const hal::I2cAccess access = check_host_i2c(runtime, pod_id, bus, addr, hal::AccessMode::Write, device);
     if (access == hal::I2cAccess::Denied || access == hal::I2cAccess::Absent) {
         *reinterpret_cast<int32_t*>(_sp) = access == hal::I2cAccess::Denied ? hal::HAL_ERR_PERM : hal::HAL_ERR_NODEV;
         return m3Err_none;
@@ -223,14 +247,15 @@ static const void* raw_esp32_i2c_write(IM3Runtime runtime, IM3ImportContext _ctx
 
 // esp32_i2c_read: signature "i(iiii)" -> returns int32_t, args: (bus, addr, buf_offset, len)
 static const void* raw_esp32_i2c_read(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     uint32_t bus        = static_cast<uint32_t>(_sp[1]);
     uint32_t addr       = static_cast<uint32_t>(_sp[2]);
     uint32_t buf_offset = static_cast<uint32_t>(_sp[3]);
     uint32_t len        = static_cast<uint32_t>(_sp[4]);
-    std::string pod_id  = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     models::I2cLocation device;
-    const hal::I2cAccess access = hal::CapabilityFirewall::instance().check_i2c(pod_id, bus, addr, hal::AccessMode::Read, device);
+    const hal::I2cAccess access = check_host_i2c(runtime, pod_id, bus, addr, hal::AccessMode::Read, device);
     if (access == hal::I2cAccess::Denied || access == hal::I2cAccess::Absent) {
         *reinterpret_cast<int32_t*>(_sp) = access == hal::I2cAccess::Denied ? hal::HAL_ERR_PERM : hal::HAL_ERR_NODEV;
         return m3Err_none;
@@ -251,12 +276,13 @@ static const void* raw_esp32_i2c_read(IM3Runtime runtime, IM3ImportContext _ctx,
 
 // esp32_uart_write: signature "i(iii)" -> returns int32_t, args: (port, data_offset, len)
 static const void* raw_esp32_uart_write(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     uint32_t port        = static_cast<uint32_t>(_sp[1]);
     uint32_t data_offset = static_cast<uint32_t>(_sp[2]);
     uint32_t len         = static_cast<uint32_t>(_sp[3]);
-    std::string pod_id   = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::UART, port, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::UART, port, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -274,12 +300,13 @@ static const void* raw_esp32_uart_write(IM3Runtime runtime, IM3ImportContext _ct
 
 // esp32_uart_read: signature "i(iii)" -> returns int32_t, args: (port, buf_offset, max_len)
 static const void* raw_esp32_uart_read(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     uint32_t port       = static_cast<uint32_t>(_sp[1]);
     uint32_t buf_offset = static_cast<uint32_t>(_sp[2]);
     uint32_t max_len    = static_cast<uint32_t>(_sp[3]);
-    std::string pod_id  = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::UART, port, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::UART, port, hal::AccessMode::Read)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -306,7 +333,7 @@ static const void* raw_esp32_rmt_send(IM3Runtime runtime, IM3ImportContext _ctx,
     const std::string& pod_id = get_pod_ref(runtime);
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::RmtTx, 0, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::RmtTx, 0, hal::AccessMode::Write)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -337,7 +364,7 @@ static const void* raw_esp32_rmt_receive(IM3Runtime runtime, IM3ImportContext _c
     const std::string& pod_id = get_pod_ref(runtime);
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::RmtRx, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::RmtRx, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -394,12 +421,13 @@ static const void* raw_esp32_delay_ms(IM3Runtime runtime, IM3ImportContext _ctx,
 
 // kube32_channel_open: signature "i(ii)" -> returns int32_t handle, args: (name_offset, flags)
 static const void* raw_kube32_channel_open(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     uint32_t name_offset = static_cast<uint32_t>(_sp[1]);
     uint32_t flags       = static_cast<uint32_t>(_sp[2]);
-    std::string pod_id   = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     // 1. Gatekeeper Capability Firewall Check
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::IPC, 0, hal::AccessMode::ReadWrite)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::IPC, 0, hal::AccessMode::ReadWrite)) {
         *reinterpret_cast<int32_t*>(_sp) = hal::HAL_ERR_PERM; // -EPERM
         return m3Err_none;
     }
@@ -427,10 +455,11 @@ static const void* raw_kube32_channel_open(IM3Runtime runtime, IM3ImportContext 
 
 // kube32_channel_send: signature "i(iii)" -> returns int32_t bytes sent, args: (handle, data_offset, len)
 static const void* raw_kube32_channel_send(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     int32_t  handle      = static_cast<int32_t>(_sp[1]);
     uint32_t data_offset = static_cast<uint32_t>(_sp[2]);
     uint32_t len         = static_cast<uint32_t>(_sp[3]);
-    std::string pod_id   = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     size_t mem_size = m3_GetMemorySizeAt(_mem);
     if (static_cast<uint64_t>(data_offset) + len > mem_size) {
@@ -446,11 +475,12 @@ static const void* raw_kube32_channel_send(IM3Runtime runtime, IM3ImportContext 
 
 // kube32_channel_recv: signature "i(iiii)" -> returns int32_t bytes received, args: (handle, buf_offset, max_len, timeout_ms)
 static const void* raw_kube32_channel_recv(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
+    (void)_ctx;
     int32_t  handle      = static_cast<int32_t>(_sp[1]);
     uint32_t buf_offset  = static_cast<uint32_t>(_sp[2]);
     uint32_t max_len     = static_cast<uint32_t>(_sp[3]);
     uint32_t timeout_ms  = static_cast<uint32_t>(_sp[4]);
-    std::string pod_id   = get_pod_id(runtime, _ctx);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     size_t mem_size = m3_GetMemorySizeAt(_mem);
     if (static_cast<uint64_t>(buf_offset) + max_len > mem_size) {
@@ -473,11 +503,10 @@ static const void* raw_kube32_channel_recv(IM3Runtime runtime, IM3ImportContext 
 
 // kube32_channel_close: signature "i(i)" -> returns int32_t status, args: (handle)
 static const void* raw_kube32_channel_close(IM3Runtime runtime, IM3ImportContext _ctx, uint64_t* _sp, void* _mem) {
-    (void)runtime;
     (void)_ctx;
     (void)_mem;
-    int32_t handle     = static_cast<int32_t>(_sp[1]);
-    std::string pod_id = get_pod_id(runtime, _ctx);
+    int32_t handle = static_cast<int32_t>(_sp[1]);
+    const std::string& pod_id = get_pod_ref(runtime);
 
     int32_t res = ipc::ChannelManager::instance().close(pod_id, handle);
     *reinterpret_cast<int32_t*>(_sp) = res;
@@ -496,7 +525,7 @@ static const void* raw_k32_interact_read(IM3Runtime runtime, IM3ImportContext _c
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -542,7 +571,7 @@ static const void* raw_k32_interact_led_set(IM3Runtime runtime, IM3ImportContext
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Write)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -560,7 +589,7 @@ static const void* raw_k32_interact_ir_send_nec(IM3Runtime runtime, IM3ImportCon
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Interact, 0, hal::AccessMode::Write)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -581,7 +610,7 @@ static const void* raw_k32_camera_info(IM3Runtime runtime, IM3ImportContext _ctx
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -609,7 +638,7 @@ static const void* raw_k32_camera_capture_jpeg(IM3Runtime runtime, IM3ImportCont
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -654,7 +683,7 @@ static const void* raw_k32_camera_capture_tensor(IM3Runtime runtime, IM3ImportCo
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -687,8 +716,8 @@ static const void* raw_k32_camera_preview(IM3Runtime runtime, IM3ImportContext _
     int32_t& ret = *reinterpret_cast<int32_t*>(_sp);
     const std::string& pod_id = get_pod_ref(runtime);
 
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read) ||
-        !hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_host_perm(runtime, pod_id, hal::PeripheralType::Camera, 0, hal::AccessMode::Read) ||
+        !check_host_perm(runtime, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -706,16 +735,23 @@ static const void* raw_k32_camera_preview(IM3Runtime runtime, IM3ImportContext _
 // link_host_functions implementation
 // -----------------------------------------------------------------------------
 
+void unlink_host_functions(IM3Runtime runtime, IM3Module module) {
+    if (s_fallback_registry_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lock(s_pod_registry_mutex);
+    if (runtime) s_runtime_to_pod.erase(runtime);
+    if (module) s_module_to_pod.erase(module);
+    s_fallback_registry_count.store(s_runtime_to_pod.size() + s_module_to_pod.size(), std::memory_order_release);
+}
+
 bool link_host_functions(IM3Module module, const std::string& pod_id) {
     if (!module) return false;
 
-    {
+    IM3Runtime rt = m3_GetModuleRuntime(module);
+    if (!rt || !rt->userdata) {
         std::lock_guard<std::mutex> lock(s_pod_registry_mutex);
         s_module_to_pod[module] = pod_id;
-        IM3Runtime rt = m3_GetModuleRuntime(module);
-        if (rt) {
-            s_runtime_to_pod[rt] = pod_id;
-        }
+        if (rt) s_runtime_to_pod[rt] = pod_id;
+        s_fallback_registry_count.store(s_runtime_to_pod.size() + s_module_to_pod.size(), std::memory_order_release);
     }
 
     // Link raw functions under "env" module

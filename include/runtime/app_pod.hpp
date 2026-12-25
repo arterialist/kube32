@@ -384,6 +384,10 @@ private:
         std::shared_ptr<PodCpuBudget> budget;
         uint32_t delay_ms() const { return budget ? budget->delay_ms() : 0; }
         bool has_alloc{false};
+        // In-flight diagnostic updated atomically on the target without locking
+        // AppPodHost::mutex_ or a global map (read under mutex_ in in_flight()).
+        std::atomic<const char*> inflight_fn{nullptr};
+        std::atomic<uint64_t> inflight_since_ms{0};
     };
     struct Entry {
         std::shared_ptr<CallTarget> target;
@@ -441,6 +445,12 @@ private:
 #endif
     std::map<std::string, std::vector<std::string>> event_topics_;   // pod -> topics
     std::map<std::string, uint32_t> topic_subs_;                      // topic -> channel subscription
+    // Reverse index for O(subscribers) topic delivery (guarded by mutex_)
+    struct TopicSubscriber {
+        std::string pod_id;
+        std::shared_ptr<CallTarget> target;
+    };
+    std::map<std::string, std::vector<TopicSubscriber>, std::less<>> topic_subscribers_;
 
     // One allocation per message: the pod's id, the topic and the data in
     // one buffer; a channel message is not copied: the event holds it (every
@@ -522,8 +532,8 @@ private:
     // Hands one channel message to every pod subscribed to its topic: each
     // queued event holds the message (`owner`), data lies in it
     void deliver_topic(std::string_view topic, std::shared_ptr<const void> owner, const uint8_t* data, size_t len);
-    int32_t call_with_block(const CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic, const uint8_t* data, size_t len,
-                            AppResponseSink* sink, const AppRequest* req = nullptr);
+    int32_t call_with_block(CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic, const uint8_t* data, size_t len,
+                            AppResponseSink* sink, const AppRequest* req = nullptr, uint64_t* out_cpu_us = nullptr);
     // handle() and call_nested(): `wait_ms` 0 waits for a busy pod indefinitely
     int32_t dispatch(const std::string& pod_id, const AppRequest& req, AppResponseSink& sink, uint32_t wait_ms, bool nested);
 };

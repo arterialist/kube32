@@ -8,6 +8,7 @@
 #endif
 #include "runtime/host_functions.hpp"
 #include "runtime/app_pod.hpp"
+#include "runtime/k32_app_abi.h"
 #include "runtime/pod_fs.hpp"
 #include "runtime/pod_blobs.hpp"
 #include "runtime/pod_cpu.hpp"
@@ -468,6 +469,7 @@ ContainerLifecycleController::ContainerLifecycleController(const ContainerConfig
       cpu_budget_(config.cpu_limit_milli && config.cpu_limit_milli < 1000 ?
                   std::make_shared<PodCpuBudget>(config.cpu_limit_milli) : nullptr),
       memory_account_(kube32_pod_account_open()) {
+    host_ctx_.pod_id = config_.pod_id;
     status_.phase = ContainerPhase::Pending;
     status_.restart_count = 0;
     status_.memory_used_bytes = 0;
@@ -504,10 +506,18 @@ void ContainerLifecycleController::request_stop() {
 
 void ContainerLifecycleController::cleanup_runtime() {
     osal::LockGuard<osal::RecursiveMutex> global_guard(s_wasm3_global_mutex);
+    fn_alloc_ = nullptr;
+    fn_handle_ = nullptr;
+    fn_tick_ = nullptr;
+    fn_event_ = nullptr;
     if (m3_runtime_) {
+        IM3Runtime rt = reinterpret_cast<IM3Runtime>(m3_runtime_);
         set_stopping(m3_runtime_, false);
-        unlink_app_host_functions(reinterpret_cast<IM3Runtime>(m3_runtime_));
-        m3_FreeRuntime(reinterpret_cast<IM3Runtime>(m3_runtime_));
+        unlink_host_functions(rt, reinterpret_cast<IM3Module>(m3_module_));
+        unlink_app_host_functions(rt);
+        rt->userdata = nullptr;
+        host_ctx_.reset_transient();
+        m3_FreeRuntime(rt);
         m3_runtime_ = nullptr;
         m3_module_ = nullptr; // Freed by m3_FreeRuntime
     }
@@ -613,7 +623,8 @@ bool ContainerLifecycleController::deploy(const uint8_t* wasm_bytes, size_t len)
     // every function is compiled
     const uint32_t first_stack = config_.stack_from_module ? std::min<uint32_t>(config_.stack_size_bytes, kLoadStackBytes)
                                                            : config_.stack_size_bytes;
-    m3_runtime_ = m3_NewRuntime(reinterpret_cast<IM3Environment>(m3_env_), first_stack, nullptr);
+    host_ctx_.reset_transient();
+    m3_runtime_ = m3_NewRuntime(reinterpret_cast<IM3Environment>(m3_env_), first_stack, &host_ctx_);
     // wasm3 compiles functions lazily and only emits gas checks into code
     // compiled while a gas limit is set. A metered pod is armed now so every
     // function is metered. All pods check the independent stop flag.
@@ -706,6 +717,19 @@ bool ContainerLifecycleController::deploy(const uint8_t* wasm_bytes, size_t len)
     }
     wasm_stack_bytes_ = stack_bytes;
 
+    // Cache hot exported functions once at deploy time to avoid per-call linear export scans
+    {
+        IM3Runtime rt = reinterpret_cast<IM3Runtime>(m3_runtime_);
+        IM3Function f = nullptr;
+        if (m3_FindFunction(&f, rt, K32_EXPORT_ALLOC) == m3Err_none) fn_alloc_ = f;
+        f = nullptr;
+        if (m3_FindFunction(&f, rt, K32_EXPORT_HANDLE) == m3Err_none) fn_handle_ = f;
+        f = nullptr;
+        if (m3_FindFunction(&f, rt, K32_EXPORT_TICK) == m3Err_none) fn_tick_ = f;
+        f = nullptr;
+        if (m3_FindFunction(&f, rt, K32_EXPORT_EVENT) == m3Err_none) fn_event_ = f;
+    }
+
     size_t mem_size = m3_GetMemorySize(module, 0);
     status_.memory_used_bytes = static_cast<uint32_t>(mem_size);
     status_.bytecode_bytes = wasm_bytecode_.size();
@@ -739,8 +763,9 @@ void ContainerLifecycleController::worker_thread_main() {
         worker_cpu_thread_ = nullptr;
         worker_cpu_us_ = cpu;
         worker_cpu_measured_ = measured;
+        worker_done_.store(true);
+        worker_done_cv_.notify_all();
     }
-    worker_done_.store(true);
 }
 
 void ContainerLifecycleController::run_entry_point() {
@@ -911,10 +936,11 @@ bool ContainerLifecycleController::stop(uint32_t grace_period_ms) {
         // with a zero grace period allow a scheduling window to take the
         // trap. A paused worker can still be inside a native call.
         if (stop_gave_up_.load() && !worker_done_.load()) return true;
-        const auto start = osal::System::get_uptime_ms();
         const auto window = std::max<uint32_t>(grace_period_ms, 250);
-        while (!worker_done_.load() && osal::System::get_uptime_ms() - start < window)
-            osal::Thread::sleep_ms(10);
+        {
+            osal::UniqueLock<osal::Mutex> lock(mutex_);
+            worker_done_cv_.wait_for(lock, window, [this]() { return worker_done_.load(); });
+        }
         if (!worker_done_.load()) {
             std::printf("[RUNTIME] %s: guest did not stop within %u ms; its memory is released when the host call it is in returns\n",
                         config_.pod_id.c_str(), static_cast<unsigned>(window));
@@ -1018,7 +1044,7 @@ bool ContainerLifecycleController::is_running() const {
     return status_.phase == ContainerPhase::Running;
 }
 
-int32_t ContainerLifecycleController::call_function(const std::string& fn_name, const int32_t* args, size_t argc) {
+int32_t ContainerLifecycleController::call_function(std::string_view fn_name, const int32_t* args, size_t argc) {
 #if defined(ESP_PLATFORM)
     // The shared interpreter stack is taken before this pod's call lock, as
     // in a nested in-process call (pod A on the stack calling pod B): taking
@@ -1040,11 +1066,33 @@ int32_t ContainerLifecycleController::call_function(const std::string& fn_name, 
     {
         osal::LockGuard guard(mutex_);
         if (!m3_runtime_) return -1;
-        M3Result r = m3_FindFunction(&fn, reinterpret_cast<IM3Runtime>(m3_runtime_), fn_name.c_str());
-        if (r != m3Err_none || !fn) {
+        rt = reinterpret_cast<IM3Runtime>(m3_runtime_);
+        if (fn_name == K32_EXPORT_HANDLE) {
+            fn = reinterpret_cast<IM3Function>(fn_handle_);
+        } else if (fn_name == K32_EXPORT_ALLOC) {
+            fn = reinterpret_cast<IM3Function>(fn_alloc_);
+        } else if (fn_name == K32_EXPORT_TICK) {
+            fn = reinterpret_cast<IM3Function>(fn_tick_);
+        } else if (fn_name == K32_EXPORT_EVENT) {
+            fn = reinterpret_cast<IM3Function>(fn_event_);
+        } else {
+            char stack_name[128];
+            const char* c_name = nullptr;
+            std::string heap_name;
+            if (fn_name.size() < sizeof(stack_name)) {
+                std::memcpy(stack_name, fn_name.data(), fn_name.size());
+                stack_name[fn_name.size()] = '\0';
+                c_name = stack_name;
+            } else {
+                heap_name.assign(fn_name.data(), fn_name.size());
+                c_name = heap_name.c_str();
+            }
+            M3Result r = m3_FindFunction(&fn, rt, c_name);
+            if (r != m3Err_none) fn = nullptr;
+        }
+        if (!fn) {
             return -1;
         }
-        rt = reinterpret_cast<IM3Runtime>(m3_runtime_);
     }
 
     // Call based on args count (0 or 1..4 arguments supported)
@@ -1055,12 +1103,8 @@ int32_t ContainerLifecycleController::call_function(const std::string& fn_name, 
     uintptr_t call_sp = 0;
     rt->stackTrapAt = rt->stackTrapLimit = nullptr;
     run_on_interpreter_stack([&]() {
-        // What a native stack overflow trap reports: the stack the call runs on
         const uint8_t* here = static_cast<const uint8_t*>(__builtin_frame_address(0));
         call_sp = reinterpret_cast<uintptr_t>(here);
-        const uint8_t* base = static_cast<const uint8_t*>(m3_HostStackBase());
-        native_left = (base && base < here) ? static_cast<uint64_t>(here - base) : 0;
-        on_interpreter = kube32_interp_stack_base_for(here) != nullptr;
         begin_wasm_call(config_.pod_id);
         if (argc == 0) {
             call_r = m3_CallV(fn);
@@ -1073,11 +1117,18 @@ int32_t ContainerLifecycleController::call_function(const std::string& fn_name, 
         } else {
             call_r = m3_CallV(fn, args[0], args[1], args[2], args[3]);
         }
+        if (call_r != m3Err_none) {
+            // Defer stack-base probe to the trap path; still on the same stack here.
+            const uint8_t* base = static_cast<const uint8_t*>(m3_HostStackBase());
+            native_left = (base && base < here) ? static_cast<uint64_t>(here - base) : 0;
+            on_interpreter = kube32_interp_stack_base_for(here) != nullptr;
+        }
     });
 
     if (call_r != m3Err_none) {
         // Trap occurred during function call
-        std::printf("[RUNTIME] %s: trap in %s: %s\n", config_.pod_id.c_str(), fn_name.c_str(), call_r);
+        std::printf("[RUNTIME] %s: trap in %.*s: %s\n", config_.pod_id.c_str(),
+                    static_cast<int>(fn_name.size()), fn_name.data(), call_r);
         TrapContext ctx;
         ctx.stop_requested = stop_requested_.load();
         ctx.memory_grow_error = rt->lastMemoryGrowError;
@@ -1095,7 +1146,7 @@ int32_t ContainerLifecycleController::call_function(const std::string& fn_name, 
         if (gas_limit < static_cast<uint64_t>(INT64_MAX)) ctx.gas_budget = gas_limit;
 #endif
         TrapReport t = describe_trap(call_r, ctx);
-        PodLogStore::runtime().append(config_.pod_id, "[kube32] container trapped in " + fn_name + ": " + t.message + " (" + t.reason +
+        PodLogStore::runtime().append(config_.pod_id, "[kube32] container trapped in " + std::string(fn_name) + ": " + t.message + " (" + t.reason +
                                                           ", exit code " + std::to_string(t.exit_code) + ")");
         osal::LockGuard guard(mutex_);
         on_trap_caught_locked(t.message, t.exit_code, t.reason);
@@ -1130,6 +1181,11 @@ bool ContainerLifecycleController::has_export(const char* fn_name) const {
 // Caller holds mutex_.
 bool ContainerLifecycleController::find_export_locked(const char* fn_name) const {
     if (!m3_runtime_ || !fn_name) return false;
+    const std::string_view name(fn_name);
+    if (name == K32_EXPORT_HANDLE) return fn_handle_ != nullptr;
+    if (name == K32_EXPORT_ALLOC) return fn_alloc_ != nullptr;
+    if (name == K32_EXPORT_TICK) return fn_tick_ != nullptr;
+    if (name == K32_EXPORT_EVENT) return fn_event_ != nullptr;
     IM3Function fn = nullptr;
     M3Result r = m3_FindFunction(&fn, reinterpret_cast<IM3Runtime>(m3_runtime_), fn_name);
     return (r == m3Err_none && fn != nullptr);

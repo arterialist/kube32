@@ -1,14 +1,17 @@
 #pragma once
 
 #include "runtime/wasm_runtime.hpp"
+#include "runtime/host_functions.hpp"
 #include "runtime/pod_cpu.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "osal/thread.hpp"
 #include "osal/mutex.hpp"
+#include "osal/condition_variable.hpp"
 #include "osal/timer.hpp"
 #include "mem/function_ref.hpp"
 
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 #include <functional>
@@ -171,13 +174,13 @@ public:
 
     // Synchronous function invocation helper. Arguments are passed as an
     // array (a braced list or a vector): a call takes nothing from the heap.
-    int32_t call_function(const std::string& fn_name, std::initializer_list<int32_t> args = {}) {
+    int32_t call_function(std::string_view fn_name, std::initializer_list<int32_t> args = {}) {
         return call_function(fn_name, args.begin(), args.size());
     }
-    int32_t call_function(const std::string& fn_name, const std::vector<int32_t>& args) {
+    int32_t call_function(std::string_view fn_name, const std::vector<int32_t>& args) {
         return call_function(fn_name, args.data(), args.size());
     }
-    int32_t call_function(const std::string& fn_name, const int32_t* args, size_t argc);
+    int32_t call_function(std::string_view fn_name, const int32_t* args, size_t argc);
 
     // Introspection used by the application ABI host
     bool has_export(const char* fn_name) const;
@@ -223,6 +226,12 @@ private:
     void* m3_env_{nullptr};
     void* m3_runtime_{nullptr};
     void* m3_module_{nullptr};
+    // Cached hot exports populated at deploy() time (cleared on cleanup_runtime)
+    void* fn_alloc_{nullptr};
+    void* fn_handle_{nullptr};
+    void* fn_tick_{nullptr};
+    void* fn_event_{nullptr};
+    HostRuntimeContext host_ctx_;
     uint32_t wasm_stack_bytes_{0};          // the operand stack the module has (set by deploy)
     uint8_t image_sha_[32]{};
     bool image_sha_known_{false};
@@ -235,6 +244,7 @@ private:
     std::string thread_name_;
     std::unique_ptr<osal::Thread> worker_thread_;
     std::atomic<bool> worker_done_{false};     // worker_thread_main returned
+    osal::ConditionVariable worker_done_cv_;   // signaled under mutex_ when worker_done_ becomes true
     std::atomic<bool> stop_gave_up_{false};    // stop() returned while the worker was still running
     std::atomic<uint32_t> worker_stack_bytes_{0};   // the worker thread's stack while it exists
     int memory_account_{0};                    // kube32_pod_account_open

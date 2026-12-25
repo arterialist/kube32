@@ -8,11 +8,19 @@
 #include "models/peripherals.hpp"
 #include "osal/mutex.hpp"
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <map>
 #include <array>
 #include <bitset>
 #include <vector>
+
+namespace kube32::models {
+struct JsonValue;
+}
 
 namespace kube32::hal {
 
@@ -89,7 +97,7 @@ struct PodSecurityRecord {
     std::string pod_id;
     DeviceGrant grant;
     SecurityAction action{SecurityAction::LogAndDeny};
-    uint32_t violation_count{0};
+    std::atomic<uint32_t> violation_count{0};
     VolumeGrant volume;
     std::vector<BusAssignment> buses;   // I2C/UART controllers with their pins (drivers installed)
     std::vector<RmtAssignment> rmt;     // RMT channels with their pins and settings (channels created)
@@ -152,6 +160,7 @@ public:
     // admits it again later).
     bool register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, bool* out_busy = nullptr);
     bool register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, BusyResource& busy);
+    bool register_pod(const std::string& pod_id, const models::JsonValue& pod_manifest, std::string& out_error, BusyResource& busy);
 
     // Direct registration with pre-compiled grant
     bool grant_capabilities(const std::string& pod_id, const DeviceGrant& grant, std::string& out_error);
@@ -159,16 +168,24 @@ public:
     // Release all claimed peripherals upon pod termination
     void unregister_pod(const std::string& pod_id);
 
+    // Cached per-runtime handle for lock-free hot-path permission checks.
+    struct FastPodHandle {
+        std::shared_ptr<PodSecurityRecord> record;
+        uint64_t generation{0};
+    };
+
     // Gatekeeper Enforcement Check (O(1) fast path)
-    bool check_permission(const std::string& pod_id, PeripheralType type, uint32_t pin_or_port, AccessMode mode);
+    bool check_permission(std::string_view pod_id, PeripheralType type, uint32_t pin_or_port, AccessMode mode);
+    bool check_permission_fast(std::string_view pod_id, FastPodHandle& handle, PeripheralType type, uint32_t pin_or_port, AccessMode mode);
     // A transfer of the pod to `addr` on I2C bus `bus`: the whole bus, its
     // device grant (`out_device` set to the granted location), an address
     // the board keeps on a bus the pod claims whole, or denied and logged as
     // a violation
-    I2cAccess check_i2c(const std::string& pod_id, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device);
+    I2cAccess check_i2c(std::string_view pod_id, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device);
+    I2cAccess check_i2c_fast(std::string_view pod_id, FastPodHandle& handle, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device);
 
     // Context Pointer Lookup for Wasm3 Userdata Binding
-    const PodSecurityRecord* get_pod_security_record(const std::string& pod_id) const;
+    const PodSecurityRecord* get_pod_security_record(std::string_view pod_id) const;
 
     // Volume claim of a pod (persistentVolumeClaim, kube32.io/sd); empty otherwise.
     std::string sd_claim(const std::string& pod_id) const;
@@ -241,7 +258,7 @@ public:
 
     // Security violation audit hook
     // (`address`: the I2C address of a denied transfer, -1 for none)
-    void log_violation(const std::string& pod_id, PeripheralType type, uint32_t target, AccessMode mode, int32_t address = -1);
+    void log_violation(std::string_view pod_id, PeripheralType type, uint32_t target, AccessMode mode, int32_t address = -1);
 
 private:
     CapabilityFirewall();
@@ -270,8 +287,12 @@ private:
     // defaults, pins claimed for the pod.
     bool claim_rmt_pins(const std::string& pod_id, const DeviceGrant& grant, const std::map<std::string, std::string>& annotations,
                         std::vector<RmtAssignment>& out_rmt, std::vector<uint32_t>& out_claimed_pins, std::string& out_error);
-    bool register_pod_locked(const std::string& pod_id, const std::string& pod_manifest_json, std::vector<BusAssignment>& out_buses,
+    bool register_pod_locked(const std::string& pod_id, const models::JsonValue& doc, std::vector<BusAssignment>& out_buses,
                              std::vector<RmtAssignment>& out_rmt, std::string& out_error, BusyResource& out_busy);
+    void refresh_handle(std::string_view pod_id, FastPodHandle& handle) const;
+    void sync_i2c_reserved_bits_locked();
+    bool is_i2c_reserved_fast(uint32_t bus, uint32_t addr) const;
+    static bool is_permitted(const PodSecurityRecord& rec, PeripheralType type, uint32_t pin_or_port, AccessMode mode);
     // The device grant of a pod being admitted: the bus offered, not claimed
     // whole by anyone, the part not granted to another pod, the bus's pins
     // claimed for it when it is the first grant
@@ -295,7 +316,9 @@ private:
     uint32_t allocated_rmt_count_locked(RmtDir dir) const;
 
     mutable osal::Mutex mutex_;
-    std::map<std::string, PodSecurityRecord> pod_records_;
+    std::map<std::string, std::shared_ptr<PodSecurityRecord>, std::less<>> pod_records_;
+    std::atomic<uint64_t> generation_{1};
+    std::array<std::atomic<uint64_t>, 4> i2c_reserved_bits_{};
     uint64_t allocated_gpio_mask_{0};
     uint16_t allocated_adc1_mask_{0};
     uint8_t  allocated_i2c_mask_{0};

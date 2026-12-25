@@ -41,6 +41,62 @@ namespace kube32::kubelet {
 
 // Pods whose image resolves to nothing fail with ErrImagePull, as on Kubernetes.
 
+// Compute static migration blockers from an already-parsed Pod JSON object
+// (avoids re-parsing manifest_json inside deploy_and_start_pod).
+static std::vector<std::string> static_migration_blockers_from_doc(const models::JsonValue& doc) {
+    std::vector<std::string> out;
+    auto add = [&](std::string b) {
+        if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(std::move(b));
+    };
+    const models::JsonValue* meta = doc.get("metadata");
+    const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
+    const models::JsonValue* spec = doc.get("spec");
+    const models::JsonValue* containers = spec ? spec->get("containers") : nullptr;
+    if (models::has_owner(doc, "StatefulSet")) add("StatefulSet ordinal requires a confirmed stop before replacement");
+    const bool follows = models::follows_hardware(doc);
+    if (containers && containers->is_array()) {
+        for (const auto& c : containers->items()) {
+            const models::JsonValue* res = c.get("resources");
+            for (const char* part : {"requests", "limits"}) {
+                const models::JsonValue* m = res ? res->get(part) : nullptr;
+                if (!m || !m->is_object()) continue;
+                for (const auto& kv : m->members()) {
+                    const std::string& key = kv.first;
+                    if ((kv.second.is_string() && kv.second.string() == "0") || (follows && models::device_bit(key))) continue;
+                    const bool hw = key.rfind("hardware.kube32.io/", 0) == 0 && key != "hardware.kube32.io/ipc";
+                    if (hw || key.rfind("esp32.io/", 0) == 0 || key.rfind("esp.io/", 0) == 0) add("grant " + key);
+                }
+            }
+            const models::JsonValue* sc = c.get("securityContext");
+            const models::JsonValue* caps = sc ? sc->get("capabilities") : nullptr;
+            const models::JsonValue* added = caps ? caps->get("add") : nullptr;
+            if (added && added->is_array()) {
+                for (const auto& cap : added->items()) {
+                    if (!cap.is_string() || (follows && models::device_bit(cap.string()))) continue;
+                    const std::string& n = cap.string();
+                    if (n == "DISPLAY" || n == "TFT_DISPLAY" || n == "KEYBOARD" || n == "SPEAKER" || n == "AUDIO" || n == "SD" ||
+                        n == "SD_CARD" || n == "CHIP_TEMP") {
+                        add("grant capability " + n);
+                    }
+                }
+            }
+        }
+    }
+    if (ann && !ann->get_string(models::kAnnotationI2cDevice, "").empty()) add(std::string("grant ") + models::kAnnotationI2cDevice);
+    if (const models::JsonValue* vols = spec ? spec->get("volumes") : nullptr; vols && vols->is_array()) {
+        for (const auto& v : vols->items()) {
+            const models::JsonValue* sd = v.get("kube32.io/sd");
+            const models::JsonValue* pvc = v.get("persistentVolumeClaim");
+            if (!sd && !pvc) continue;
+            std::string claim = sd ? sd->get_string("claim", "") : pvc->get_string("claimName", "");
+            if (claim.empty()) claim = v.get_string("name", "");
+            add("volume claim " + claim + " on node storage");
+        }
+    }
+    if (ann && ann->get_string("kube32.io/migration", "") == "Never") add("annotation kube32.io/migration: Never");
+    return out;
+}
+
 static std::string kib(size_t bytes) {
     return std::to_string((bytes + 1023) / 1024) + " KiB";
 }
@@ -233,6 +289,14 @@ void Kubelet::heartbeat_entry(void* arg) {
     if (self) self->run_heartbeat_loop();
 }
 
+void Kubelet::wake_heartbeat() {
+    {
+        osal::LockGuard guard(wake_mutex_);
+        heartbeat_due_.store(true);
+    }
+    heartbeat_cv_.notify_one();
+}
+
 void Kubelet::run_heartbeat_loop() {
     while (running_.load()) {
         try {
@@ -247,14 +311,31 @@ void Kubelet::run_heartbeat_loop() {
             std::printf("[KUBELET] heartbeat failed: %s\n", e.what());
         }
         osal::System::feed_watchdog();
-        osal::Thread::sleep_ms(250);
+        uint32_t wait_ms = 250;
+        if (registered_.load() && !heartbeat_due_.load()) {
+            const uint64_t now = osal::System::get_uptime_ms();
+            const uint64_t elapsed = now >= last_heartbeat_ms_ ? now - last_heartbeat_ms_ : 0;
+            const uint64_t rem = elapsed < config_.heartbeat_interval_ms ? config_.heartbeat_interval_ms - elapsed : 0;
+            wait_ms = static_cast<uint32_t>(std::min<uint64_t>(rem, 250));
+        }
+        if (wait_ms > 0) {
+            osal::UniqueLock<osal::Mutex> lock(wake_mutex_);
+            heartbeat_cv_.wait_for(lock, wait_ms, [this]() {
+                return !running_.load() || heartbeat_due_.load();
+            });
+        }
     }
 }
 
 void Kubelet::stop() {
     if (!running_.load()) return;
 
-    running_.store(false);
+    {
+        osal::LockGuard guard(wake_mutex_);
+        running_.store(false);
+    }
+    sync_cv_.notify_all();
+    heartbeat_cv_.notify_all();
     if (worker_thread_) {
         worker_thread_->join();
         worker_thread_.reset();
@@ -315,11 +396,31 @@ void Kubelet::run_loop() {
             if (firmware_) firmware_->tick(osal::System::get_uptime_ms(), registered_.load());
         } catch (const std::exception& e) {
             std::printf("[KUBELET] %s failed: %s (free heap %zu)\n", step, e.what(), osal::System::get_free_heap_bytes());
-            osal::Thread::sleep_ms(500);
+            osal::UniqueLock<osal::Mutex> lock(wake_mutex_);
+            sync_cv_.wait_for(lock, 500, [this]() { return !running_.load(); });
         }
 
         osal::System::feed_watchdog();
-        osal::Thread::sleep_ms(100);
+        uint32_t wait_ms = 100;
+        if (registered_.load() && !sync_due_.load()) {
+            const uint64_t now = osal::System::get_uptime_ms();
+            auto until = [&](uint64_t last, uint32_t period) -> uint64_t {
+                const uint64_t elapsed = now >= last ? now - last : 0;
+                return elapsed < period ? period - elapsed : 0;
+            };
+            uint64_t next_due = until(last_sync_ms_, config_.sync_frequency_ms);
+            next_due = std::min(next_due, until(last_status_report_ms_, config_.pod_status_frequency_ms));
+            if (next_probe_ms_ < UINT64_MAX) next_due = std::min<uint64_t>(next_due, next_probe_ms_ > now ? next_probe_ms_ - now : 0);
+            if (need_retry_ms_ > 0) next_due = std::min<uint64_t>(next_due, need_retry_ms_ > now ? need_retry_ms_ - now : 0);
+            // Cap wait to 250ms so firmware ticks and watchdog feeds stay prompt.
+            wait_ms = static_cast<uint32_t>(std::min<uint64_t>(next_due, 250));
+        }
+        if (wait_ms > 0) {
+            osal::UniqueLock<osal::Mutex> lock(wake_mutex_);
+            sync_cv_.wait_for(lock, wait_ms, [this]() {
+                return !running_.load() || sync_due_.load();
+            });
+        }
     }
 }
 
@@ -369,7 +470,7 @@ void Kubelet::reconcile_node_registration() {
         // heartbeat thread. Only that thread renews leases after this.
         if (report_heartbeat() == NodeHeartbeat::Missing) return;
         registered_.store(true);
-        sync_due_.store(true);
+        request_sync();
         // The firmware annotations again: a Node that outlived this kubelet
         // may carry ones this boot no longer has
         if (firmware_) firmware_->mark_annotations_dirty();
@@ -845,7 +946,7 @@ void Kubelet::sync_assigned_pods() {
     });
     // Pods left for the next pass start on the next loop turn, not after
     // sync_frequency_ms: one at a time, without the wait in between
-    if (deferred_start) sync_due_.store(true);
+    if (deferred_start) request_sync();
     if (!listed) {
         return;
     }
@@ -907,7 +1008,7 @@ void Kubelet::sync_assigned_pods() {
     // A completed pass is what the node's Ready condition reports on; the
     // first one is announced right away instead of at the next heartbeat.
     const uint64_t done = osal::System::get_uptime_ms();
-    if (last_sync_ok_ms_.exchange(done > 0 ? done : 1) == 0) heartbeat_due_.store(true);
+    if (last_sync_ok_ms_.exchange(done > 0 ? done : 1) == 0) wake_heartbeat();
 }
 
 bool Kubelet::admit_pod(const models::KubePod& pod) {
@@ -924,6 +1025,7 @@ bool Kubelet::admit_pod(const models::KubePod& pod) {
     if (!full && (!pod.cpu_request_milli || used + pod.cpu_request_milli <= uint64_t(cores) * 1000)) return true;
     const std::string reason = full ? "OutOfpods" : "OutOfcpu";
     LocalPodRecord rec;
+    rec.generation = pod_generation_++;
     rec.name = pod.name;
     rec.namespace_name = pod.namespace_name;
     rec.uid = pod.uid;
@@ -1082,6 +1184,7 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     std::string pod_key = pod.namespace_name + "/" + pod.name;
 
     LocalPodRecord rec;
+    rec.generation = pod_generation_++;
     rec.name = pod.name;
     rec.namespace_name = pod.namespace_name;
     rec.restart_policy = pod.restart_policy;
@@ -1211,12 +1314,21 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
         }
     }
 
+    // Parse manifest JSON once and reuse the DOM for capability firewall
+    // registration (and static migration blocker inspection if needed).
+    models::JsonValue manifest_doc;
+    std::string manifest_parse_err;
+    const bool manifest_parsed = !manifest_json.empty() && models::parse_json(manifest_json, manifest_doc, manifest_parse_err) && manifest_doc.is_object();
+
     // Register capabilities with firewall. A start that failed half way (out
     // of memory) may have left the pod's claims behind: they are its own.
     hal::CapabilityFirewall::instance().unregister_pod(pod_key);
     std::string firewall_err;
     hal::BusyResource busy;
-    if (!hal::CapabilityFirewall::instance().register_pod(pod_key, manifest_json, firewall_err, busy)) {
+    const bool fw_ok = manifest_parsed
+        ? hal::CapabilityFirewall::instance().register_pod(pod_key, manifest_doc, firewall_err, busy)
+        : hal::CapabilityFirewall::instance().register_pod(pod_key, manifest_json, firewall_err, busy);
+    if (!fw_ok) {
         if (busy != hal::BusyResource::None) {
             if (previous) {
                 rec.restart_count = previous->restart_count;
@@ -1485,7 +1597,8 @@ bool Kubelet::deploy_and_start_pod(const models::KubePod& pod_in, const std::str
     spec.asset_bundle = asset_bundle;
     spec.asset_directory = asset_directory;
     spec.container_name = rec.container_name;
-    spec.migration_blockers = runtime::static_migration_blockers(manifest_json);
+    spec.migration_blockers = manifest_parsed ? static_migration_blockers_from_doc(manifest_doc)
+                                              : runtime::static_migration_blockers(manifest_json);
     if (auto it = pod.annotations.find(models::kAnnotationNeeds); it != pod.annotations.end()) models::parse_devices(it->second, spec.recorded_need);
     // kube32.io/restore-from: the container starts from that Checkpoint's
     // snapshot (docs/migration.md), streamed from the control plane straight
@@ -1628,12 +1741,12 @@ static void append_image_status(std::string& patch, const LocalPodRecord& rec) {
 
 // Initial start, probe results, checkpoint transitions and partition
 // recovery must all report the same view of this container.
-void Kubelet::publish_running(LocalPodRecord& rec) {
+void Kubelet::build_running_patch(const LocalPodRecord& rec, std::string& patch, bool& send_start_time) const {
     const bool started = !rec.probes || rec.probes->started();
     const bool ready = !rec.frozen && (!rec.probes || rec.probes->ready());
     const std::string since = rec.started_at.empty() ? models::now_rfc3339() : rec.started_at;
-    const bool send_start_time = !rec.start_time_set && !since.empty();
-    std::string patch;
+    send_start_time = !rec.start_time_set && !since.empty();
+    patch.clear();
     patch.reserve(640);
     patch += "{\"status\":{\"phase\":\"Running\",\"podIP\":\"" + rec.pod_ip + "\",\"hostIP\":\"" + config_.node_ip + "\",";
     if (send_start_time) patch += "\"startTime\":\"" + since + "\",";
@@ -1657,11 +1770,17 @@ void Kubelet::publish_running(LocalPodRecord& rec) {
     patch += "\"state\":{\"running\":{" + (since.empty() ? std::string() : "\"startedAt\":\"" + since + "\"") + "}}";
     patch += last_state_json(rec);
     patch += "}]}}";
+}
+
+void Kubelet::publish_running(LocalPodRecord& rec) {
+    std::string patch;
+    bool send_start_time = false;
+    build_running_patch(rec, patch, send_start_time);
     rec.running_status_synced = patch_status(rec.namespace_name, rec.name, rec.uid, std::move(patch));
     if (rec.running_status_synced && send_start_time) rec.start_time_set = true;
 }
 
-void Kubelet::check_running(const std::string& key, LocalPodRecord& rec, bool probes_only) {
+void Kubelet::check_running(const std::string& key, LocalPodRecord& rec, bool probes_only, std::vector<PendingPodIo>* pending) {
     auto& host = runtime::AppPodHost::instance();
     const bool frozen = host.is_frozen(key);
     bool changed = rec.frozen != frozen;
@@ -1680,11 +1799,39 @@ void Kubelet::check_running(const std::string& key, LocalPodRecord& rec, bool pr
         while (auto request = rec.probes->start_due(now)) host.queue_probe(key, request);
         next_probe_ms_ = std::min(next_probe_ms_, rec.probes->next_check(now));
         if (changed) rec.running_status_synced = false;
-        if (update.warning) record_pod_event(rec, "Unhealthy", update.message(), true);
+        if (update.warning) {
+            if (pending) {
+                PendingPodIo io;
+                io.pod_key = key;
+                io.ns = rec.namespace_name;
+                io.name = rec.name;
+                io.uid = rec.uid;
+                io.generation = rec.generation;
+                io.has_event = true;
+                io.event_reason = "Unhealthy";
+                io.event_message = update.message();
+                io.event_warning = true;
+                pending->push_back(std::move(io));
+            } else {
+                record_pod_event(rec, "Unhealthy", update.message(), true);
+            }
+        }
     }
     if (changed || (!probes_only && !rec.running_status_synced)) {
         rec.running_status_synced = false;
-        publish_running(rec);
+        if (pending) {
+            PendingPodIo io;
+            io.pod_key = key;
+            io.ns = rec.namespace_name;
+            io.name = rec.name;
+            io.uid = rec.uid;
+            io.generation = rec.generation;
+            io.is_running_patch = true;
+            build_running_patch(rec, io.patch, io.send_start_time);
+            pending->push_back(std::move(io));
+        } else {
+            publish_running(rec);
+        }
     }
 }
 
@@ -1837,52 +1984,142 @@ void Kubelet::handle_container_exit(const std::string& pod_key, LocalPodRecord& 
                                      rec.namespace_name + "(" + rec.uid + ")", true);
 }
 
+void Kubelet::flush_pending_pod_io(std::vector<PendingPodIo>& pending) {
+    for (auto& io : pending) {
+        if (io.has_event) {
+            LocalPodRecord stub;
+            stub.namespace_name = io.ns;
+            stub.name = io.name;
+            stub.uid = io.uid;
+            record_pod_event(stub, io.event_reason, io.event_message, io.event_warning);
+        }
+        if (io.is_running_patch) {
+            const bool ok = patch_status(io.ns, io.name, io.uid, std::move(io.patch));
+            if (ok) {
+                osal::LockGuard guard(state_mutex_);
+                auto it = active_pods_.find(io.pod_key);
+                if (it != active_pods_.end() && it->second.generation == io.generation &&
+                    it->second.execution_phase == PodExecutionPhase::Running) {
+                    it->second.running_status_synced = true;
+                    if (io.send_start_time) it->second.start_time_set = true;
+                }
+            }
+        }
+        if (io.is_exit_patch) {
+            const bool ok = api_client_->patch_pod_status(io.ns, io.name, io.patch);
+            if (ok) {
+                osal::LockGuard guard(state_mutex_);
+                auto it = active_pods_.find(io.pod_key);
+                if (it != active_pods_.end() && it->second.generation == io.generation && it->second.exit_patch == io.patch) {
+                    std::string().swap(it->second.exit_patch);
+                }
+            }
+        }
+        if (io.has_logs) {
+            if (api_client_->push_pod_logs(io.ns, io.name, io.log_body)) {
+                osal::LockGuard guard(state_mutex_);
+                auto it = active_pods_.find(io.pod_key);
+                if (it != active_pods_.end() && it->second.generation == io.generation &&
+                    io.log_last_seq > it->second.shipped_log_seq) {
+                    it->second.shipped_log_seq = io.log_last_seq;
+                }
+            }
+        }
+    }
+}
+
 void Kubelet::monitor_and_report_pod_statuses(bool probes_only) {
     if (!probes_only) {
         last_status_report_ms_ = osal::System::get_uptime_ms();
         runtime_.reap_stopped();
     }
     next_probe_ms_ = UINT64_MAX;
-    osal::LockGuard guard(state_mutex_);
-    for (auto& kv : active_pods_) {
-        const std::string& pod_key = kv.first;
-        LocalPodRecord& rec = kv.second;
+    std::vector<PendingPodIo> pending;
+    {
+        osal::LockGuard guard(state_mutex_);
+        for (auto& kv : active_pods_) {
+            const std::string& pod_key = kv.first;
+            LocalPodRecord& rec = kv.second;
 
-        if (probes_only && (!rec.probes || rec.execution_phase != PodExecutionPhase::Running)) continue;
+            if (probes_only && (!rec.probes || rec.execution_phase != PodExecutionPhase::Running)) continue;
 
-        // Only a running container can end; pods waiting out a back-off or in a
-        // final phase no longer have one.
-        if (rec.execution_phase == PodExecutionPhase::Running) {
-            runtime::ContainerStatus cs = runtime_.get_status(pod_key);
-            if (cs.phase == runtime::ContainerPhase::Failed) {
-                // Trap or forced stop: 128 + signal and reason Error, or OOMKilled (runtime::describe_trap)
-                handle_container_exit(pod_key, rec, cs.exit_code != 0 ? cs.exit_code : 137,
-                                      cs.termination_reason.empty() ? "Error" : cs.termination_reason,
-                                      cs.exit_message.empty() ? cs.termination_reason : cs.exit_message);
-            } else if (cs.phase == runtime::ContainerPhase::Terminated && cs.exit_message != "Pod not found") {
-                // The entry point returned; its return value is the exit code
-                handle_container_exit(pod_key, rec, cs.exit_code,
-                                      cs.exit_code == 0 ? "Completed" : (cs.termination_reason.empty() ? "Error" : cs.termination_reason),
-                                      cs.exit_message);
-            } else if (cs.phase == runtime::ContainerPhase::Running) {
-                check_running(pod_key, rec, probes_only);
+            // Only a running container can end; pods waiting out a back-off or in a
+            // final phase no longer have one.
+            if (rec.execution_phase == PodExecutionPhase::Running) {
+                runtime::ContainerStatus cs = runtime_.get_status(pod_key);
+                if (cs.phase == runtime::ContainerPhase::Failed) {
+                    // Trap or forced stop: 128 + signal and reason Error, or OOMKilled (runtime::describe_trap)
+                    handle_container_exit(pod_key, rec, cs.exit_code != 0 ? cs.exit_code : 137,
+                                          cs.termination_reason.empty() ? "Error" : cs.termination_reason,
+                                          cs.exit_message.empty() ? cs.termination_reason : cs.exit_message);
+                } else if (cs.phase == runtime::ContainerPhase::Terminated && cs.exit_message != "Pod not found") {
+                    // The entry point returned; its return value is the exit code
+                    handle_container_exit(pod_key, rec, cs.exit_code,
+                                          cs.exit_code == 0 ? "Completed" : (cs.termination_reason.empty() ? "Error" : cs.termination_reason),
+                                          cs.exit_message);
+                } else if (cs.phase == runtime::ContainerPhase::Running) {
+                    check_running(pod_key, rec, probes_only, &pending);
+                }
+            } else if (!rec.exit_patch.empty()) {
+                PendingPodIo io;
+                io.pod_key = pod_key;
+                io.ns = rec.namespace_name;
+                io.name = rec.name;
+                io.uid = rec.uid;
+                io.generation = rec.generation;
+                io.is_exit_patch = true;
+                io.patch = rec.exit_patch;
+                pending.push_back(std::move(io));
             }
-        } else if (!rec.exit_patch.empty()) {
-            retry_exit(rec);
+            if (!probes_only || rec.execution_phase != PodExecutionPhase::Running) {
+                std::string log_body;
+                uint64_t last_seq = 0;
+                if (build_pod_logs_batch(pod_key, rec, log_body, last_seq)) {
+                    PendingPodIo io;
+                    io.pod_key = pod_key;
+                    io.ns = rec.namespace_name;
+                    io.name = rec.name;
+                    io.uid = rec.uid;
+                    io.generation = rec.generation;
+                    io.has_logs = true;
+                    io.log_body = std::move(log_body);
+                    io.log_last_seq = last_seq;
+                    pending.push_back(std::move(io));
+                }
+            }
         }
-        if (!probes_only || rec.execution_phase != PodExecutionPhase::Running) ship_pod_logs_locked(pod_key, rec);
     }
+    flush_pending_pod_io(pending);
 }
 
 void Kubelet::ship_pod_logs() {
-    osal::LockGuard guard(state_mutex_);
-    for (auto& kv : active_pods_) ship_pod_logs_locked(kv.first, kv.second);
+    std::vector<PendingPodIo> pending;
+    {
+        osal::LockGuard guard(state_mutex_);
+        for (const auto& kv : active_pods_) {
+            std::string log_body;
+            uint64_t last_seq = 0;
+            if (build_pod_logs_batch(kv.first, kv.second, log_body, last_seq)) {
+                PendingPodIo io;
+                io.pod_key = kv.first;
+                io.ns = kv.second.namespace_name;
+                io.name = kv.second.name;
+                io.uid = kv.second.uid;
+                io.generation = kv.second.generation;
+                io.has_logs = true;
+                io.log_body = std::move(log_body);
+                io.log_last_seq = last_seq;
+                pending.push_back(std::move(io));
+            }
+        }
+    }
+    flush_pending_pod_io(pending);
 }
 
-void Kubelet::ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& rec) {
+bool Kubelet::build_pod_logs_batch(const std::string& pod_key, const LocalPodRecord& rec, std::string& body, uint64_t& last_seq) const {
     std::vector<runtime::PodLogRecord> recs;
-    if (!runtime::PodLogStore::runtime().read_after(pod_key, rec.shipped_log_seq, recs, 64) || recs.empty()) return;
-    std::string body;
+    if (!runtime::PodLogStore::runtime().read_after(pod_key, rec.shipped_log_seq, recs, 64) || recs.empty()) return false;
+    body.clear();
     body.reserve(recs.size() * 64);
     for (const auto& r : recs) {
         // "r": the container instance (restart count) that wrote the line,
@@ -1896,8 +2133,16 @@ void Kubelet::ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& r
                 ",\"t\":" + std::to_string(r.unix_ms) + ",\"u\":" + std::to_string(r.uptime_ms) +
                 ",\"r\":" + std::to_string(instance) + ",\"m\":\"" + json_escape(r.text) + "\"}\n";
     }
+    last_seq = recs.back().seq;
+    return true;
+}
+
+void Kubelet::ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& rec) {
+    std::string body;
+    uint64_t last_seq = 0;
+    if (!build_pod_logs_batch(pod_key, rec, body, last_seq)) return;
     if (api_client_->push_pod_logs(rec.namespace_name, rec.name, body)) {
-        rec.shipped_log_seq = recs.back().seq;
+        rec.shipped_log_seq = last_seq;
     }
 }
 

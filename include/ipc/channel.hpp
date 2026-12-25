@@ -160,6 +160,7 @@ private:
 
     alignas(64) std::atomic<uint32_t> head_{0}; // Written by Producer
     alignas(64) std::atomic<uint32_t> tail_{0}; // Written by Consumer
+    std::atomic<uint32_t> waiters_{0};
 
     osal::Mutex producer_mutex_;
     osal::Mutex cv_mutex_;
@@ -190,6 +191,7 @@ public:
 // =============================================================================
 struct ChannelRoute {
     uint32_t channel_hash{0};
+    uint32_t target_hash{0};
     std::string channel_name;
     std::string target_pod;
     bool is_local{false};
@@ -226,6 +228,7 @@ struct ChannelHandle {
     std::string pod_id;
     std::string channel_uri;
     uint32_t channel_hash{0};
+    uint32_t sender_hash{0};
     uint32_t flags{0};
     std::shared_ptr<RingBuffer> in_ring; // Allocated for listening/recv
 };
@@ -447,6 +450,7 @@ private:
     };
     osal::Mutex reassembly_mutex_;
     std::vector<ReassemblyEntry> reassembly_table_;
+    uint64_t last_reassembly_prune_ms_{0};
     // Reassemblies at once: 2 without PSRAM, 8 with it
     size_t max_reassembly_{8};
 

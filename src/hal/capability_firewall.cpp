@@ -40,6 +40,26 @@ void CapabilityFirewall::reset() {
     admissions_ = 0;
     for (uint8_t& n : i2c_sharers_) n = 0;
     for (uint8_t& n : i2c_shared_scans_) n = 0;
+    sync_i2c_reserved_bits_locked();
+    generation_.fetch_add(1, std::memory_order_release);
+}
+
+void CapabilityFirewall::sync_i2c_reserved_bits_locked() {
+    for (uint32_t bus = 0; bus < 2; ++bus) {
+        uint64_t lo = 0, hi = 0;
+        for (uint32_t addr = 0; addr < 64; ++addr) {
+            if (profile_.i2c_reserved[bus].test(addr)) lo |= (1ULL << addr);
+            if (profile_.i2c_reserved[bus].test(addr + 64)) hi |= (1ULL << addr);
+        }
+        i2c_reserved_bits_[bus * 2].store(lo, std::memory_order_relaxed);
+        i2c_reserved_bits_[bus * 2 + 1].store(hi, std::memory_order_relaxed);
+    }
+}
+
+bool CapabilityFirewall::is_i2c_reserved_fast(uint32_t bus, uint32_t addr) const {
+    if (bus >= 2 || addr >= 128) return false;
+    const uint64_t word = i2c_reserved_bits_[bus * 2 + (addr >> 6)].load(std::memory_order_relaxed);
+    return (word & (1ULL << (addr & 63))) != 0;
 }
 
 void CapabilityFirewall::set_board_profile(const BoardProfile& profile) {
@@ -50,6 +70,8 @@ void CapabilityFirewall::set_board_profile(const BoardProfile& profile) {
     profile_.rmt_tx_pin_mask &= KUBE32_CHIP_GPIO_MASK;
     profile_.i2c_fixed_mask &= profile_.i2c_bus_mask;
     profile_.rmt_fixed_mask &= rmt_dir_bit(RmtDir::Tx) | rmt_dir_bit(RmtDir::Rx);
+    sync_i2c_reserved_bits_locked();
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 BoardProfile CapabilityFirewall::board_profile() const {
@@ -71,16 +93,16 @@ bool CapabilityFirewall::pod_devices(const std::string& pod_id, uint32_t& listed
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
     if (it == pod_records_.end()) return false;
-    listed = it->second.listed_devices;
-    held = it->second.grant.capabilities_mask & models::kFollowedDevices;
-    follows = it->second.follows_hardware;
+    listed = it->second->listed_devices;
+    held = it->second->grant.capabilities_mask & models::kFollowedDevices;
+    follows = it->second->follows_hardware;
     return true;
 }
 
 bool CapabilityFirewall::capability_held(uint32_t capabilities) const {
     osal::LockGuard guard(mutex_);
     for (const auto& kv : pod_records_) {
-        if ((kv.second.grant.capabilities_mask & capabilities) != 0) return true;
+        if ((kv.second->grant.capabilities_mask & capabilities) != 0) return true;
     }
     return false;
 }
@@ -186,7 +208,7 @@ uint32_t CapabilityFirewall::allocated_rmt_count_locked(RmtDir dir) const {
     const uint32_t cap = dir == RmtDir::Tx ? KUBE32_CAP_RMT_TX : KUBE32_CAP_RMT_RX;
     uint32_t n = 0;
     for (const auto& kv : pod_records_) {
-        if (kv.second.grant.has_capability(cap)) n++;
+        if (kv.second->grant.has_capability(cap)) n++;
     }
     return n;
 }
@@ -317,20 +339,34 @@ bool CapabilityFirewall::register_pod(const std::string& pod_id, const std::stri
 }
 
 bool CapabilityFirewall::register_pod(const std::string& pod_id, const std::string& pod_manifest_json, std::string& out_error, BusyResource& busy) {
+    busy = BusyResource::None;
+    models::JsonValue doc;
+    if (!models::parse_json(pod_manifest_json, doc, out_error) || !doc.is_object()) {
+        out_error = "Failed to parse pod manifest: " + out_error;
+        return false;
+    }
+    return register_pod(pod_id, doc, out_error, busy);
+}
+
+bool CapabilityFirewall::register_pod(const std::string& pod_id, const models::JsonValue& pod_manifest, std::string& out_error, BusyResource& busy) {
     std::vector<BusAssignment> buses;
     std::vector<RmtAssignment> rmt;
     BusAssignment shared;
     bool has_shared = false;
     busy = BusyResource::None;
+    if (!pod_manifest.is_object()) {
+        out_error = "Failed to parse pod manifest: root must be object";
+        return false;
+    }
     begin_admission();
     bool ok;
     {
         osal::LockGuard guard(mutex_);
-        ok = register_pod_locked(pod_id, pod_manifest_json, buses, rmt, out_error, busy);
+        ok = register_pod_locked(pod_id, pod_manifest, buses, rmt, out_error, busy);
         auto it = ok ? pod_records_.find(pod_id) : pod_records_.end();
-        if (it != pod_records_.end() && it->second.has_i2c_device) {
+        if (it != pod_records_.end() && it->second->has_i2c_device) {
             // A shared bus runs on the board's default pins at the default speed
-            const uint8_t bus = it->second.i2c_device.bus;
+            const uint8_t bus = it->second->i2c_device.bus;
             shared.kind = BusKind::I2c;
             shared.index = bus;
             shared.pin_a = static_cast<uint8_t>(profile_.i2c_pins[bus].a);
@@ -414,7 +450,7 @@ bool CapabilityFirewall::i2c_address_reserved(uint8_t bus, uint8_t addr) const {
 bool CapabilityFirewall::i2c_device_granted(const models::I2cLocation& loc) const {
     osal::LockGuard guard(mutex_);
     for (const auto& kv : pod_records_) {
-        if (kv.second.has_i2c_device && kv.second.i2c_device == loc) return true;
+        if (kv.second->has_i2c_device && kv.second->i2c_device == loc) return true;
     }
     return false;
 }
@@ -466,7 +502,7 @@ bool CapabilityFirewall::claim_i2c_device(const std::string& pod_id, const std::
     }
     // One driver per part
     for (const auto& kv : pod_records_) {
-        if (kv.first == pod_id || !kv.second.has_i2c_device || kv.second.i2c_device != out_loc) continue;
+        if (kv.first == pod_id || !kv.second->has_i2c_device || kv.second->i2c_device != out_loc) continue;
         out_busy = BusyResource::Bus;
         out_error = "I2C" + n + " device " + models::i2c_location_text(out_loc) + " is granted to " + kv.first;
         return false;
@@ -507,16 +543,10 @@ bool CapabilityFirewall::install_drivers(const std::string& pod_id, const std::v
     return false;
 }
 
-bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const std::string& pod_manifest_json, std::vector<BusAssignment>& out_buses,
+bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const models::JsonValue& doc, std::vector<BusAssignment>& out_buses,
                                              std::vector<RmtAssignment>& out_rmt, std::string& out_error, BusyResource& out_busy) {
     if (pod_records_.find(pod_id) != pod_records_.end()) {
         out_error = "Pod already registered in capability firewall: " + pod_id;
-        return false;
-    }
-
-    models::JsonValue doc;
-    if (!models::parse_json(pod_manifest_json, doc, out_error) || !doc.is_object()) {
-        out_error = "Failed to parse pod manifest: " + out_error;
         return false;
     }
 
@@ -863,7 +893,7 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
         // Forced deletion releases the API object before the old Wasm task
         // has necessarily stopped. Keep its exclusive mount until teardown.
         for (const auto& entry : pod_records_) {
-            const auto& active = entry.second.volume;
+            const auto& active = entry.second->volume;
             if (active.uid != mount.uid || !(active.exclusive || mount.exclusive)) continue;
             cleanup_claimed();
             out_busy = BusyResource::Volume;
@@ -918,20 +948,21 @@ bool CapabilityFirewall::register_pod_locked(const std::string& pod_id, const st
     const bool follows = models::follows_hardware(doc);
     if (follows) grant.capabilities_mask &= ~(listed_devices & ~(profile_.onboard_devices | (profile_.chip_temp ? KUBE32_CAP_CHIP_TEMP : 0)));
 
-    PodSecurityRecord record;
-    record.pod_id = pod_id;
-    record.grant = grant;
-    record.listed_devices = listed_devices;
-    record.follows_hardware = follows;
-    record.action = SecurityAction::LogAndDeny;
-    record.violation_count = 0;
+    auto record = std::make_shared<PodSecurityRecord>();
+    record->pod_id = pod_id;
+    record->grant = grant;
+    record->listed_devices = listed_devices;
+    record->follows_hardware = follows;
+    record->action = SecurityAction::LogAndDeny;
+    record->violation_count.store(0, std::memory_order_relaxed);
     mount.claim = std::move(volume.claim);
-    record.volume = std::move(mount);
-    record.buses = buses;
-    record.rmt = rmt;
-    record.has_i2c_device = !i2c_device_annotation.empty();
-    record.i2c_device = i2c_device;
-    pod_records_[pod_id] = record;
+    record->volume = std::move(mount);
+    record->buses = buses;
+    record->rmt = rmt;
+    record->has_i2c_device = !i2c_device_annotation.empty();
+    record->i2c_device = i2c_device;
+    pod_records_[pod_id] = std::move(record);
+    generation_.fetch_add(1, std::memory_order_release);
     out_buses = std::move(buses);
     out_rmt = std::move(rmt);
 
@@ -945,21 +976,21 @@ bool CapabilityFirewall::valid_sd_claim(const std::string& claim) {
 bool CapabilityFirewall::volume_needs_card(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    return it != pod_records_.end() && it->second.volume.required == StorageMedium::SdCard;
+    return it != pod_records_.end() && it->second->volume.required == StorageMedium::SdCard;
 }
 
 std::string CapabilityFirewall::sd_claim(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    if (it == pod_records_.end() || !it->second.grant.has_capability(KUBE32_CAP_SD)) return std::string();
-    return it->second.volume.claim;
+    if (it == pod_records_.end() || !it->second->grant.has_capability(KUBE32_CAP_SD)) return std::string();
+    return it->second->volume.claim;
 }
 
 VolumeGrant CapabilityFirewall::volume_grant(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    if (it == pod_records_.end() || !it->second.grant.has_capability(KUBE32_CAP_SD)) return {};
-    return it->second.volume;
+    if (it == pod_records_.end() || !it->second->grant.has_capability(KUBE32_CAP_SD)) return {};
+    return it->second->volume;
 }
 
 bool CapabilityFirewall::grant_capabilities(const std::string& pod_id, const DeviceGrant& grant, std::string& out_error) {
@@ -1097,14 +1128,15 @@ bool CapabilityFirewall::grant_capabilities_locked(const std::string& pod_id, co
         return false;
     }
 
-    PodSecurityRecord record;
-    record.pod_id = pod_id;
-    record.grant = grant;
-    record.action = SecurityAction::LogAndDeny;
-    record.violation_count = 0;
-    record.buses = buses;
-    record.rmt = rmt;
-    pod_records_[pod_id] = record;
+    auto record = std::make_shared<PodSecurityRecord>();
+    record->pod_id = pod_id;
+    record->grant = grant;
+    record->action = SecurityAction::LogAndDeny;
+    record->violation_count.store(0, std::memory_order_relaxed);
+    record->buses = buses;
+    record->rmt = rmt;
+    pod_records_[pod_id] = std::move(record);
+    generation_.fetch_add(1, std::memory_order_release);
     out_buses = std::move(buses);
     out_rmt = std::move(rmt);
     return true;
@@ -1321,13 +1353,13 @@ uint8_t CapabilityFirewall::claimable_uart_mask() const {
 std::vector<BusAssignment> CapabilityFirewall::pod_buses(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    return it == pod_records_.end() ? std::vector<BusAssignment>() : it->second.buses;
+    return it == pod_records_.end() ? std::vector<BusAssignment>() : it->second->buses;
 }
 
 std::vector<RmtAssignment> CapabilityFirewall::pod_rmt(const std::string& pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
-    return it == pod_records_.end() ? std::vector<RmtAssignment>() : it->second.rmt;
+    return it == pod_records_.end() ? std::vector<RmtAssignment>() : it->second->rmt;
 }
 
 void CapabilityFirewall::unregister_pod(const std::string& pod_id) {
@@ -1336,12 +1368,15 @@ void CapabilityFirewall::unregister_pod(const std::string& pod_id) {
     rmt_release(pod_id);
     osal::LockGuard guard(mutex_);
     auto rec = pod_records_.find(pod_id);
-    if (rec != pod_records_.end() && rec->second.has_i2c_device) {
-        const uint8_t bus = rec->second.i2c_device.bus;
-        if (i2c_sharers_[bus] > 0) --i2c_sharers_[bus];
-        release_shared_i2c_locked(bus);
+    if (rec != pod_records_.end()) {
+        if (rec->second->has_i2c_device) {
+            const uint8_t bus = rec->second->i2c_device.bus;
+            if (i2c_sharers_[bus] > 0) --i2c_sharers_[bus];
+            release_shared_i2c_locked(bus);
+        }
+        pod_records_.erase(rec);
+        generation_.fetch_add(1, std::memory_order_release);
     }
-    pod_records_.erase(pod_id);
     for (size_t i = 0; i < gpio_owners_.size(); ++i) {
         if (gpio_owners_[i] == pod_id) {
             gpio_owners_[i].clear();
@@ -1368,115 +1403,143 @@ void CapabilityFirewall::unregister_pod(const std::string& pod_id) {
     }
 }
 
-bool CapabilityFirewall::check_permission(const std::string& pod_id, PeripheralType type, uint32_t pin_or_port, AccessMode mode) {
+bool CapabilityFirewall::is_permitted(const PodSecurityRecord& rec, PeripheralType type, uint32_t pin_or_port, AccessMode mode) {
+    const DeviceGrant& grant = rec.grant;
+    switch (type) {
+        case PeripheralType::GPIO:
+            return grant.is_gpio_permitted(pin_or_port, mode);
+        case PeripheralType::ADC1:
+            return grant.is_adc1_permitted(pin_or_port);
+        case PeripheralType::I2C:
+            return grant.is_i2c_permitted(pin_or_port);
+        case PeripheralType::UART:
+            return grant.is_uart_permitted(pin_or_port);
+        case PeripheralType::IPC:
+            return grant.is_ipc_permitted();
+        case PeripheralType::Display:
+            return grant.has_capability(KUBE32_CAP_DISPLAY);
+        case PeripheralType::Keyboard:
+            return grant.has_capability(KUBE32_CAP_KEYBOARD);
+        case PeripheralType::Speaker:
+            return grant.has_capability(KUBE32_CAP_SPEAKER);
+        case PeripheralType::Microphone:
+            return grant.has_capability(KUBE32_CAP_MICROPHONE);
+        case PeripheralType::Touch:
+            return grant.has_capability(KUBE32_CAP_TOUCH);
+        case PeripheralType::Led:
+            return grant.has_capability(KUBE32_CAP_LED);
+        case PeripheralType::Camera:
+            return grant.has_capability(KUBE32_CAP_CAMERA);
+        case PeripheralType::Interact:
+            return grant.has_capability(KUBE32_CAP_INTERACT);
+        case PeripheralType::Imu:
+            return grant.has_capability(KUBE32_CAP_IMU);
+        case PeripheralType::Motor:
+            return grant.has_capability(KUBE32_CAP_MOTOR);
+        case PeripheralType::QrScanner:
+            return grant.has_capability(KUBE32_CAP_QR_SCANNER);
+        case PeripheralType::SdCard:
+            return grant.has_capability(KUBE32_CAP_SD) && (!rec.volume.read_only || mode == AccessMode::Read);
+        case PeripheralType::ServiceCall:
+            return grant.has_capability(KUBE32_CAP_SERVICE_CALL);
+        case PeripheralType::RmtTx:
+            return grant.has_capability(KUBE32_CAP_RMT_TX);
+        case PeripheralType::RmtRx:
+            return grant.has_capability(KUBE32_CAP_RMT_RX);
+        case PeripheralType::ChipTemp:
+            return grant.has_capability(KUBE32_CAP_CHIP_TEMP);
+    }
+    return false;
+}
+
+void CapabilityFirewall::refresh_handle(std::string_view pod_id, FastPodHandle& handle) const {
     osal::LockGuard guard(mutex_);
+    handle.generation = generation_.load(std::memory_order_acquire);
     auto it = pod_records_.find(pod_id);
-    if (it == pod_records_.end()) {
+    handle.record = (it != pod_records_.end()) ? it->second : nullptr;
+}
+
+bool CapabilityFirewall::check_permission_fast(std::string_view pod_id, FastPodHandle& handle, PeripheralType type, uint32_t pin_or_port, AccessMode mode) {
+    if (handle.generation != generation_.load(std::memory_order_acquire)) {
+        refresh_handle(pod_id, handle);
+    }
+    if (!handle.record) {
         log_violation(pod_id, type, pin_or_port, mode);
         return false;
     }
-
-    const DeviceGrant& grant = it->second.grant;
-    bool permitted = false;
-
-    switch (type) {
-        case PeripheralType::GPIO:
-            permitted = grant.is_gpio_permitted(pin_or_port, mode);
-            break;
-        case PeripheralType::ADC1:
-            permitted = grant.is_adc1_permitted(pin_or_port);
-            break;
-        case PeripheralType::I2C:
-            permitted = grant.is_i2c_permitted(pin_or_port);
-            break;
-        case PeripheralType::UART:
-            permitted = grant.is_uart_permitted(pin_or_port);
-            break;
-        case PeripheralType::IPC:
-            permitted = grant.is_ipc_permitted();
-            break;
-        case PeripheralType::Display:
-            permitted = grant.has_capability(KUBE32_CAP_DISPLAY);
-            break;
-        case PeripheralType::Keyboard:
-            permitted = grant.has_capability(KUBE32_CAP_KEYBOARD);
-            break;
-        case PeripheralType::Speaker:
-            permitted = grant.has_capability(KUBE32_CAP_SPEAKER);
-            break;
-        case PeripheralType::Microphone:
-            permitted = grant.has_capability(KUBE32_CAP_MICROPHONE);
-            break;
-        case PeripheralType::Touch:
-            permitted = grant.has_capability(KUBE32_CAP_TOUCH);
-            break;
-        case PeripheralType::Led:
-            permitted = grant.has_capability(KUBE32_CAP_LED);
-            break;
-        case PeripheralType::Camera:
-            permitted = grant.has_capability(KUBE32_CAP_CAMERA);
-            break;
-        case PeripheralType::Interact:
-            permitted = grant.has_capability(KUBE32_CAP_INTERACT);
-            break;
-        case PeripheralType::Imu:
-            permitted = grant.has_capability(KUBE32_CAP_IMU);
-            break;
-        case PeripheralType::Motor:
-            permitted = grant.has_capability(KUBE32_CAP_MOTOR);
-            break;
-        case PeripheralType::QrScanner:
-            permitted = grant.has_capability(KUBE32_CAP_QR_SCANNER);
-            break;
-        case PeripheralType::SdCard:
-            permitted = grant.has_capability(KUBE32_CAP_SD) && (!it->second.volume.read_only || mode == AccessMode::Read);
-            break;
-        case PeripheralType::ServiceCall:
-            permitted = grant.has_capability(KUBE32_CAP_SERVICE_CALL);
-            break;
-        case PeripheralType::RmtTx:
-            permitted = grant.has_capability(KUBE32_CAP_RMT_TX);
-            break;
-        case PeripheralType::RmtRx:
-            permitted = grant.has_capability(KUBE32_CAP_RMT_RX);
-            break;
-        case PeripheralType::ChipTemp:
-            permitted = grant.has_capability(KUBE32_CAP_CHIP_TEMP);
-            break;
+    if (is_permitted(*handle.record, type, pin_or_port, mode)) {
+        return true;
     }
-
-    if (!permitted) {
-        it->second.violation_count++;
-        log_violation(pod_id, type, pin_or_port, mode);
-    }
-    return permitted;
+    handle.record->violation_count.fetch_add(1, std::memory_order_relaxed);
+    log_violation(pod_id, type, pin_or_port, mode);
+    return false;
 }
 
-I2cAccess CapabilityFirewall::check_i2c(const std::string& pod_id, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device) {
-    osal::LockGuard guard(mutex_);
-    auto it = pod_records_.find(pod_id);
-    // The board's own drivers' addresses are out of every pod's reach: a pod
-    // holding the bus whole finds no device there, as on a bus without them
-    const bool reserved = bus < 2 && addr < 128 && profile_.i2c_reserved[bus].test(addr);
-    if (it != pod_records_.end()) {
-        const PodSecurityRecord& r = it->second;
+I2cAccess CapabilityFirewall::check_i2c_fast(std::string_view pod_id, FastPodHandle& handle, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device) {
+    if (handle.generation != generation_.load(std::memory_order_acquire)) {
+        refresh_handle(pod_id, handle);
+    }
+    const bool reserved = is_i2c_reserved_fast(bus, addr);
+    if (handle.record) {
+        const PodSecurityRecord& r = *handle.record;
+        if (r.grant.is_i2c_permitted(bus)) return reserved ? I2cAccess::Absent : I2cAccess::Bus;
+        if (!reserved && r.has_i2c_device && r.i2c_device.bus == bus && r.i2c_device.address == addr) {
+            out_device = r.i2c_device;
+            return I2cAccess::Device;
+        }
+        handle.record->violation_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    log_violation(pod_id, PeripheralType::I2C, bus, mode, static_cast<int32_t>(addr));
+    return I2cAccess::Denied;
+}
+
+bool CapabilityFirewall::check_permission(std::string_view pod_id, PeripheralType type, uint32_t pin_or_port, AccessMode mode) {
+    std::shared_ptr<PodSecurityRecord> rec;
+    {
+        osal::LockGuard guard(mutex_);
+        auto it = pod_records_.find(pod_id);
+        if (it != pod_records_.end()) rec = it->second;
+    }
+    if (!rec) {
+        log_violation(pod_id, type, pin_or_port, mode);
+        return false;
+    }
+    if (is_permitted(*rec, type, pin_or_port, mode)) {
+        return true;
+    }
+    rec->violation_count.fetch_add(1, std::memory_order_relaxed);
+    log_violation(pod_id, type, pin_or_port, mode);
+    return false;
+}
+
+I2cAccess CapabilityFirewall::check_i2c(std::string_view pod_id, uint32_t bus, uint32_t addr, AccessMode mode, models::I2cLocation& out_device) {
+    std::shared_ptr<PodSecurityRecord> rec;
+    bool reserved = false;
+    {
+        osal::LockGuard guard(mutex_);
+        auto it = pod_records_.find(pod_id);
+        if (it != pod_records_.end()) rec = it->second;
+        reserved = bus < 2 && addr < 128 && profile_.i2c_reserved[bus].test(addr);
+    }
+    if (rec) {
+        const PodSecurityRecord& r = *rec;
         if (r.grant.is_i2c_permitted(bus)) return reserved ? I2cAccess::Absent : I2cAccess::Bus;
         // The granted address only: never the multiplexer, never a neighbour
         if (!reserved && r.has_i2c_device && r.i2c_device.bus == bus && r.i2c_device.address == addr) {
             out_device = r.i2c_device;
             return I2cAccess::Device;
         }
-        it->second.violation_count++;
+        rec->violation_count.fetch_add(1, std::memory_order_relaxed);
     }
     log_violation(pod_id, PeripheralType::I2C, bus, mode, static_cast<int32_t>(addr));
     return I2cAccess::Denied;
 }
 
-const PodSecurityRecord* CapabilityFirewall::get_pod_security_record(const std::string& pod_id) const {
+const PodSecurityRecord* CapabilityFirewall::get_pod_security_record(std::string_view pod_id) const {
     osal::LockGuard guard(mutex_);
     auto it = pod_records_.find(pod_id);
     if (it != pod_records_.end()) {
-        return &it->second;
+        return it->second.get();
     }
     return nullptr;
 }
@@ -1506,17 +1569,17 @@ uint8_t CapabilityFirewall::get_allocated_uart_mask() const {
     return allocated_uart_mask_;
 }
 
-void CapabilityFirewall::log_violation(const std::string& pod_id, PeripheralType type, uint32_t target, AccessMode mode, int32_t address) {
+void CapabilityFirewall::log_violation(std::string_view pod_id, PeripheralType type, uint32_t target, AccessMode mode, int32_t address) {
     // A denied hardware access is a real event worth seeing on the console;
     // bounded so a misbehaving pod cannot flood it.
-    static int logged = 0;
-    if (logged >= 16) return;
-    logged++;
-    static const char* const names[] = {"gpio", "adc", "i2c", "uart", "ipc", "display", "keyboard", "speaker", "sd", "service-call", "rmt-tx", "rmt-rx", "chip-temp", "microphone", "touch", "led", "camera", "interact", "imu", "motor"};   // PeripheralType order
+    static std::atomic<int> logged{0};
+    if (logged.load(std::memory_order_relaxed) >= 16) return;
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    static const char* const names[] = {"gpio", "adc", "i2c", "uart", "ipc", "display", "keyboard", "speaker", "sd", "service-call", "rmt-tx", "rmt-rx", "chip-temp", "microphone", "touch", "led", "camera", "interact", "imu", "motor", "qr-scanner"};   // PeripheralType order
     unsigned ti = static_cast<unsigned>(type);
     char addr[16] = {};
     if (address >= 0) std::snprintf(addr, sizeof(addr), " address 0x%02x", static_cast<unsigned>(address) & 0xff);
-    std::printf("[FIREWALL] denied %s: %s %u%s %s\n", pod_id.c_str(),
+    std::printf("[FIREWALL] denied %.*s: %s %u%s %s\n", static_cast<int>(pod_id.size()), pod_id.data(),
                 ti < sizeof(names) / sizeof(names[0]) ? names[ti] : "peripheral",
                 static_cast<unsigned>(target), addr, mode == AccessMode::Write ? "write" : "read");
 }

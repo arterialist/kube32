@@ -1,6 +1,8 @@
 #pragma once
 
+#include "hal/capability_firewall.hpp"
 #include "hal/hal_types.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -11,9 +13,31 @@ typedef struct M3Module*   IM3Module;
 
 namespace kube32::runtime {
 
+struct CallContext;
+
+// Per-container context attached to M3Runtime::userdata for O(1) lock-free
+// host-call dispatch (pod_id, active request CallContext, last HTTP status,
+// restored clock offset, and cached CapabilityFirewall record handle).
+struct HostRuntimeContext {
+    std::string pod_id;
+    CallContext* active_ctx{nullptr};
+    int32_t last_http_status{0};
+    std::atomic<int64_t> clock_offset_ms{0};
+    hal::CapabilityFirewall::FastPodHandle fw_handle;
+
+    void reset_transient() {
+        active_ctx = nullptr;
+        last_http_status = 0;
+        clock_offset_ms.store(0, std::memory_order_relaxed);
+        fw_handle = {};
+    }
+};
+
 // Registers all standard Kube32 ESP32 host function imports into a Wasm3 module
 // Module import namespace: "env"
 bool link_host_functions(IM3Module module, const std::string& pod_id);
+// Releases any fallback registry entries recorded for an external runtime/module.
+void unlink_host_functions(IM3Runtime runtime, IM3Module module = nullptr);
 
 // ABI-Stable C Host Function Declarations
 extern "C" {

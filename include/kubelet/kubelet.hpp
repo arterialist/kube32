@@ -8,6 +8,7 @@
 #include "net/network_policy.hpp"
 #include "osal/thread.hpp"
 #include "osal/mutex.hpp"
+#include "osal/condition_variable.hpp"
 #include "osal/sha256.hpp"
 
 #include <algorithm>
@@ -83,6 +84,7 @@ struct LocalPodRecord {
     uint64_t last_cpu_wall_us{0};
     bool frozen{false};                      // reported not Ready while frozen for a checkpoint
     bool running_status_synced{false};       // API server acknowledged phase=Running for this container
+    uint64_t generation{0};                  // bumped on pod replacement/restart to guard unlocked HTTP write-back
     std::shared_ptr<ContainerProbes> probes;
     std::string exit_patch;                  // retained until acknowledged or restarted
     std::string restored_from;               // the Checkpoint the container started from
@@ -179,7 +181,13 @@ public:
     void stop();
     // The next loop pass lists the node's pods at once, not after
     // sync_frequency_ms: the control plane bound or deleted one of them
-    void request_sync() { sync_due_.store(true); }
+    void request_sync() {
+        {
+            osal::LockGuard guard(wake_mutex_);
+            sync_due_.store(true);
+        }
+        sync_cv_.notify_one();
+    }
     bool is_running() const { return running_.load(); }
 
     // Core reconciler loops (invoked sequentially by the main task loop)
@@ -250,10 +258,34 @@ private:
     void handle_pod_failure(LocalPodRecord& rec, const runtime::ContainerStatus& cs);
     void handle_pod_failure(LocalPodRecord& rec, const std::string& exit_msg, int32_t exit_code = 137, const std::string& reason = "ContainerFailed");
     void record_pod_event(const LocalPodRecord& rec, const char* reason, const std::string& message, bool warning);
+    struct PendingPodIo {
+        std::string pod_key;
+        std::string ns;
+        std::string name;
+        std::string uid;
+        uint64_t generation{0};
+        // Status patch
+        bool is_running_patch{false};
+        bool send_start_time{false};
+        bool is_exit_patch{false};
+        std::string patch;
+        // Optional event
+        bool has_event{false};
+        const char* event_reason{nullptr};
+        std::string event_message;
+        bool event_warning{false};
+        // Optional log batch
+        bool has_logs{false};
+        std::string log_body;
+        uint64_t log_last_seq{0};
+    };
+    void build_running_patch(const LocalPodRecord& rec, std::string& out_patch, bool& out_send_start_time) const;
     void publish_running(LocalPodRecord& rec);
-    void check_running(const std::string& key, LocalPodRecord& rec, bool probes_only);
+    void check_running(const std::string& key, LocalPodRecord& rec, bool probes_only, std::vector<PendingPodIo>* pending = nullptr);
     void publish_exit(LocalPodRecord& rec, std::string patch);
     void retry_exit(LocalPodRecord& rec);
+    void flush_pending_pod_io(std::vector<PendingPodIo>& pending);
+    void wake_heartbeat();
     // The pod cannot start for lack of memory now: it stays Pending with the
     // reason in its container status and is admitted again after
     // memory_retry_ms. Status and Event go out when it starts waiting.
@@ -270,6 +302,7 @@ private:
     bool admit_pod(const models::KubePod& pod);
     void repack_pool(uint64_t now_ms);
     void ship_pod_logs_locked(const std::string& pod_key, LocalPodRecord& rec);
+    bool build_pod_logs_batch(const std::string& pod_key, const LocalPodRecord& rec, std::string& out_body, uint64_t& out_last_seq) const;
     // Lists the NetworkPolicies of the namespaces new to config_.network_policies,
     // and of all of them once the refresh interval passed
     void refresh_network_policies(uint64_t now_ms);
@@ -320,11 +353,15 @@ private:
     // config_.api_server_host and api_server_port change in set_api_server
     // while containers are created on the worker thread
     osal::Mutex api_server_mutex_;
+    osal::Mutex wake_mutex_;
+    osal::ConditionVariable sync_cv_;
+    osal::ConditionVariable heartbeat_cv_;
     std::atomic<bool> heartbeat_due_{false};       // send the next heartbeat without waiting
     std::atomic<bool> sync_due_{false};            // list the node's pods without waiting (request_sync)
 
     // Local state map: key = namespace/name (looked up by view)
     std::map<std::string, LocalPodRecord, std::less<>> active_pods_;
+    uint64_t pod_generation_{1};
     uint32_t sync_pass_{0};
     uint64_t last_policy_refresh_ms_{0};
 };

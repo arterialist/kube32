@@ -1,4 +1,5 @@
 #include "runtime/app_pod.hpp"
+#include "runtime/host_functions.hpp"
 #include "runtime/pod_memory_pool.h"
 #include "runtime/container_lifecycle.hpp"
 #include "runtime/pod_cpu.hpp"
@@ -37,28 +38,54 @@
 namespace kube32::runtime {
 
 // -----------------------------------------------------------------------------
-// Request encoding
+// Request encoding (two-pass size + direct-write avoids intermediate heap string)
 // -----------------------------------------------------------------------------
-std::string encode_app_request(const AppRequest& req) {
-    std::string out;
-    out.reserve(req.method.size() + req.path_and_query.size() + req.body.size() + 160);
-    out.append(req.method.data(), req.method.size());
-    out.push_back(' ');
-    out.append(req.path_and_query.data(), req.path_and_query.size());
-    out.push_back('\n');
-    auto add = [&](const char* name, std::string_view v) {
-        if (v.empty()) return;
-        out.append(name);
-        out.append(": ");
-        for (char c : v) out.push_back((c == '\n' || c == '\r') ? ' ' : c);
-        out.push_back('\n');
+static size_t encoded_app_request_size(const AppRequest& req) {
+    size_t n = req.method.size() + 1 + req.path_and_query.size() + 1;
+    auto add = [&](size_t name_len, std::string_view v) {
+        if (!v.empty()) n += name_len + 2 + v.size() + 1;
     };
-    add("Cookie", req.cookie);
-    add("Content-Type", req.content_type);
-    add("X-Request-Id", req.request_id);
-    add("X-Forwarded-For", req.forwarded_for);
-    out.push_back('\n');
-    out.append(req.body.data(), req.body.size());
+    add(6, req.cookie);          // "Cookie"
+    add(12, req.content_type);   // "Content-Type"
+    add(12, req.request_id);     // "X-Request-Id"
+    add(15, req.forwarded_for);  // "X-Forwarded-For"
+    n += 1 + req.body.size();
+    return n;
+}
+
+static size_t write_encoded_app_request(const AppRequest& req, uint8_t* dst) {
+    uint8_t* p = dst;
+    auto put_bytes = [&](const char* s, size_t len) {
+        if (len > 0) {
+            std::memcpy(p, s, len);
+            p += len;
+        }
+    };
+    put_bytes(req.method.data(), req.method.size());
+    *p++ = ' ';
+    put_bytes(req.path_and_query.data(), req.path_and_query.size());
+    *p++ = '\n';
+    auto add = [&](const char* name, size_t name_len, std::string_view v) {
+        if (v.empty()) return;
+        put_bytes(name, name_len);
+        *p++ = ':';
+        *p++ = ' ';
+        for (char c : v) *p++ = static_cast<uint8_t>((c == '\n' || c == '\r') ? ' ' : c);
+        *p++ = '\n';
+    };
+    add("Cookie", 6, req.cookie);
+    add("Content-Type", 12, req.content_type);
+    add("X-Request-Id", 12, req.request_id);
+    add("X-Forwarded-For", 15, req.forwarded_for);
+    *p++ = '\n';
+    put_bytes(req.body.data(), req.body.size());
+    return static_cast<size_t>(p - dst);
+}
+
+std::string encode_app_request(const AppRequest& req) {
+    const size_t n = encoded_app_request_size(req);
+    std::string out(n, '\0');
+    write_encoded_app_request(req, reinterpret_cast<uint8_t*>(out.data()));
     return out;
 }
 
@@ -93,28 +120,6 @@ static bool s_verbose_requests = false;
 // The pod worker this thread is (AppPodHost::start_workers), or -1
 static thread_local int t_worker = -1;
 
-// What each thread that calls pods is calling now (diagnostics); a nested
-// call (a service call) restores its caller's entry
-struct InFlight {
-    uintptr_t thread{0};
-    std::string what;
-    uint64_t since{0};
-};
-static std::mutex s_inflight_mutex;
-static std::vector<InFlight> s_inflight;
-
-static InFlight& inflight_locked() {
-    const uintptr_t id = osal::Thread::current_id();
-    for (auto& f : s_inflight) if (f.thread == id) return f;
-    if (s_inflight.size() >= 32) {
-        // Threads that ended leave idle entries behind
-        s_inflight.erase(std::remove_if(s_inflight.begin(), s_inflight.end(), [](const InFlight& f) { return f.what.empty(); }),
-                         s_inflight.end());
-    }
-    s_inflight.push_back(InFlight{id, std::string(), 0});
-    return s_inflight.back();
-}
-
 void set_app_request_logging(bool verbose) { s_verbose_requests = verbose; }
 
 // Every host-initiated entry (k32_init, k32_alloc, k32_handle, k32_tick,
@@ -133,6 +138,18 @@ static void arm_call_budget(ContainerLifecycleController* ctrl) {
 #endif
 }
 
+static std::mutex s_peak_mutex;
+static std::map<std::string, uint64_t> s_peak;
+
+static void clear_peak_cost(const std::string& pod_id) {
+#if d_m3HasGasMetering
+    std::lock_guard<std::mutex> lock(s_peak_mutex);
+    s_peak.erase(pod_id);
+#else
+    (void)pod_id;
+#endif
+}
+
 // Gas spent by the call that just returned; logs new per-pod peaks so the
 // budget can be sized from measurements (bounded output).
 static void note_call_cost(ContainerLifecycleController* ctrl, const char* fn) {
@@ -140,8 +157,6 @@ static void note_call_cost(ContainerLifecycleController* ctrl, const char* fn) {
     IM3Runtime rt = ctrl ? static_cast<IM3Runtime>(ctrl->m3_runtime_handle()) : nullptr;
     if (!rt || ctrl->config().gas_budget_per_call == 0) return;
     uint64_t used = m3_GetResourceUsage(rt, c_m3Limit_GasUnits);
-    static std::mutex s_peak_mutex;
-    static std::map<std::string, uint64_t> s_peak;
     static int s_logged = 0;
     std::lock_guard<std::mutex> lock(s_peak_mutex);
     uint64_t& peak = s_peak[ctrl->config().pod_id];
@@ -225,35 +240,69 @@ static std::mutex s_ctx_mutex;
 static std::map<const void*, CallContext*> s_ctx_by_runtime;
 static std::map<const void*, std::string> s_pod_by_runtime;
 static std::map<const void*, int32_t> s_http_status_by_runtime;   // k32_http_status
+static std::atomic<size_t> s_fallback_ctx_count{0};
+
+static inline HostRuntimeContext* app_host_ctx_of(IM3Runtime rt) {
+    return rt ? static_cast<HostRuntimeContext*>(rt->userdata) : nullptr;
+}
+
+static inline HostRuntimeContext* app_host_ctx_of(const void* rt) {
+    return rt ? static_cast<HostRuntimeContext*>(static_cast<const M3Runtime*>(rt)->userdata) : nullptr;
+}
 
 static void set_http_status(IM3Runtime rt, int32_t status) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        hctx->last_http_status = status;
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_ctx_mutex);
     s_http_status_by_runtime[rt] = status;
+    s_fallback_ctx_count.store(s_ctx_by_runtime.size() + s_pod_by_runtime.size() + s_http_status_by_runtime.size(), std::memory_order_release);
 }
 
 static CallContext* ctx_for(IM3Runtime rt) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        return hctx->active_ctx;
+    }
+    if (s_fallback_ctx_count.load(std::memory_order_acquire) == 0) return nullptr;
     std::lock_guard<std::mutex> lock(s_ctx_mutex);
     auto it = s_ctx_by_runtime.find(rt);
     return (it == s_ctx_by_runtime.end()) ? nullptr : it->second;
 }
 
-// The pod a host call comes from, by reference: the entry lives as long as
-// the pod's runtime, so a host call copies no string.
+// The pod a host call comes from, by reference: O(1) lock-free through
+// M3Runtime::userdata, with a fallback map for externally created test runtimes.
 static const std::string& pod_for(IM3Runtime rt, IM3ImportContext) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        return hctx->pod_id;
+    }
     static const std::string kUnknown("default-pod");
+    if (s_fallback_ctx_count.load(std::memory_order_acquire) == 0) return kUnknown;
     std::lock_guard<std::mutex> lock(s_ctx_mutex);
     auto it = s_pod_by_runtime.find(rt);
     return it != s_pod_by_runtime.end() ? it->second : kUnknown;
 }
 
-// Clocks of restored pods, by wasm3 runtime. Empty unless a pod was
-// restored here, and then a few entries: a pod that started here reads the
-// node's clock without taking the lock.
+static inline bool check_app_perm(IM3Runtime rt, const std::string& pod_id,
+                                  hal::PeripheralType type, uint32_t pin_or_port, hal::AccessMode mode) {
+    auto& fw = hal::CapabilityFirewall::instance();
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        return fw.check_permission_fast(hctx->pod_id, hctx->fw_handle, type, pin_or_port, mode);
+    }
+    return fw.check_permission(pod_id, type, pin_or_port, mode);
+}
+
+// Clocks of restored pods, by wasm3 runtime. Managed containers store the
+// offset directly in M3Runtime::userdata (lock-free); external test runtimes
+// fall back to s_clock_offsets.
 static std::mutex s_clock_mutex;
 static std::vector<std::pair<const void*, int64_t>> s_clock_offsets;
 static std::atomic<size_t> s_clock_count{0};
 
 int64_t pod_clock_offset_ms(const void* rt) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        return hctx->clock_offset_ms.load(std::memory_order_relaxed);
+    }
     if (s_clock_count.load(std::memory_order_acquire) == 0) return 0;
     std::lock_guard<std::mutex> lock(s_clock_mutex);
     for (const auto& c : s_clock_offsets) if (c.first == rt) return c.second;
@@ -261,6 +310,10 @@ int64_t pod_clock_offset_ms(const void* rt) {
 }
 
 void set_pod_clock_offset(const void* rt, int64_t offset) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        hctx->clock_offset_ms.store(offset, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_clock_mutex);
     auto it = std::find_if(s_clock_offsets.begin(), s_clock_offsets.end(), [rt](const std::pair<const void*, int64_t>& c) { return c.first == rt; });
     if (it != s_clock_offsets.end()) s_clock_offsets.erase(it);
@@ -370,7 +423,7 @@ static const void* publish_import(IM3Runtime rt, IM3ImportContext ictx, uint64_t
     uint32_t doff = static_cast<uint32_t>(sp[3]);
     uint32_t dlen = static_cast<uint32_t>(sp[4]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::IPC, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::IPC, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -504,7 +557,7 @@ static const void* raw_http_call(IM3Runtime rt, IM3ImportContext ictx, uint64_t*
     int32_t& ret = *reinterpret_cast<int32_t*>(sp);
     const std::string& pod_id = pod_for(rt, ictx);
     set_http_status(rt, 0);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::ServiceCall, 0, hal::AccessMode::ReadWrite)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::ServiceCall, 0, hal::AccessMode::ReadWrite)) {
         ret = K32_ERR_PERM;
         return m3Err_none;
     }
@@ -552,6 +605,14 @@ static const void* raw_http_call(IM3Runtime rt, IM3ImportContext ictx, uint64_t*
 // k32_http_status() -> the status of the answer to the pod's last
 // k32_http_call (also when its body did not fit), 0 when none arrived
 static const void* raw_http_status(IM3Runtime rt, IM3ImportContext, uint64_t* sp, void*) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(rt)) {
+        *reinterpret_cast<int32_t*>(sp) = hctx->last_http_status;
+        return m3Err_none;
+    }
+    if (s_fallback_ctx_count.load(std::memory_order_acquire) == 0) {
+        *reinterpret_cast<int32_t*>(sp) = 0;
+        return m3Err_none;
+    }
     std::lock_guard<std::mutex> lock(s_ctx_mutex);
     auto it = s_http_status_by_runtime.find(rt);
     *reinterpret_cast<int32_t*>(sp) = it != s_http_status_by_runtime.end() ? it->second : 0;
@@ -567,7 +628,7 @@ static const void* raw_display_text(IM3Runtime rt, IM3ImportContext ictx, uint64
     uint32_t fg = static_cast<uint32_t>(sp[5]);
     uint32_t bg = static_cast<uint32_t>(sp[6]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -582,7 +643,7 @@ static const void* raw_display_text(IM3Runtime rt, IM3ImportContext ictx, uint64
 
 static const void* raw_display_rect(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void*) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -595,7 +656,7 @@ static const void* raw_display_rect(IM3Runtime rt, IM3ImportContext ictx, uint64
 
 static const void* raw_display_bar(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void*) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -613,7 +674,7 @@ static const void* raw_display_blit(IM3Runtime rt, IM3ImportContext ictx, uint64
     const int32_t x = static_cast<int32_t>(sp[1]), y = static_cast<int32_t>(sp[2]), w = static_cast<int32_t>(sp[3]), h = static_cast<int32_t>(sp[4]);
     const uint32_t off = static_cast<uint32_t>(sp[5]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -631,13 +692,14 @@ static const void* raw_display_blit(IM3Runtime rt, IM3ImportContext ictx, uint64
 }
 
 // k32_display_blit_pal(x, y, w, h, idx, pal): w x h palette indices through 256 RGB565 entries,
-// converted kBlitPalRows rows at a time
+// converted in bands of up to kBlitPalRows rows while capping the stack buffer to 4 KiB
 constexpr int32_t kBlitPalRows = 8;
+constexpr int32_t kBlitPalMaxPixels = 2048;
 static const void* raw_display_blit_pal(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
     const int32_t x = static_cast<int32_t>(sp[1]), y = static_cast<int32_t>(sp[2]), w = static_cast<int32_t>(sp[3]), h = static_cast<int32_t>(sp[4]);
     const uint32_t idx = static_cast<uint32_t>(sp[5]), pal = static_cast<uint32_t>(sp[6]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -656,10 +718,11 @@ static const void* raw_display_blit_pal(IM3Runtime rt, IM3ImportContext ictx, ui
     const uint8_t* src = static_cast<const uint8_t*>(mem) + idx;
     uint16_t palette[256];
     std::memcpy(palette, static_cast<const uint8_t*>(mem) + pal, sizeof palette);
-    uint16_t band[kBlitMaxSide * kBlitPalRows];
+    uint16_t band[kBlitPalMaxPixels];
+    const int32_t rows_per_band = std::clamp<int32_t>(kBlitPalMaxPixels / w, 1, kBlitPalRows);
     int32_t rc = 0;
-    for (int32_t row = 0; row < h && rc == 0; row += kBlitPalRows) {
-        const int32_t rows = h - row < kBlitPalRows ? h - row : kBlitPalRows;
+    for (int32_t row = 0; row < h && rc == 0; row += rows_per_band) {
+        const int32_t rows = h - row < rows_per_band ? h - row : rows_per_band;
         const uint8_t* s = src + static_cast<size_t>(row) * w;
         for (int32_t i = 0; i < rows * w; i++) band[i] = palette[s[i]];
         rc = s_hooks.display_blit(x, y + row, w, rows, band);
@@ -670,7 +733,7 @@ static const void* raw_display_blit_pal(IM3Runtime rt, IM3ImportContext ictx, ui
 
 static const void* raw_key_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void*) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Keyboard, 0, hal::AccessMode::Read)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Keyboard, 0, hal::AccessMode::Read)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -681,7 +744,7 @@ static const void* raw_key_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t* 
 
 static const void* raw_tone(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void*) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Speaker, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Speaker, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -698,7 +761,7 @@ static const void* raw_tone(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, 
 // k32_audio_play(samples, count, sample_rate, volume_pct) -> count or K32_ERR_*
 static const void* raw_audio_play(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Speaker, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Speaker, 0, hal::AccessMode::Write)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -720,7 +783,7 @@ static const void* raw_display_info(IM3Runtime rt, IM3ImportContext ictx, uint64
     int32_t& ret = *reinterpret_cast<int32_t*>(sp);
     const uint32_t w_off = static_cast<uint32_t>(sp[1]), h_off = static_cast<uint32_t>(sp[2]), f_off = static_cast<uint32_t>(sp[3]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Read)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Display, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -747,7 +810,7 @@ static const void* raw_touch_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t
     const uint32_t off = static_cast<uint32_t>(sp[1]);
     uint32_t max = static_cast<uint32_t>(sp[2]);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Touch, 0, hal::AccessMode::Read)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Touch, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -767,7 +830,7 @@ static const void* raw_touch_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t
 static const void* raw_led_set(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void*) {
     int32_t& ret = *reinterpret_cast<int32_t*>(sp);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Led, 0, hal::AccessMode::Write)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Led, 0, hal::AccessMode::Write)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -781,7 +844,7 @@ static const void* raw_led_set(IM3Runtime rt, IM3ImportContext ictx, uint64_t* s
 static const void* raw_qr_scan(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
     int32_t& ret = *reinterpret_cast<int32_t*>(sp);
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::QrScanner, 0, hal::AccessMode::Read)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::QrScanner, 0, hal::AccessMode::Read)) {
         ret = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -817,7 +880,7 @@ static const void* raw_need(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, 
 // k32_mic_read(out, max_samples, timeout_ms) -> samples or K32_ERR_*
 static const void* raw_mic_read(IM3Runtime rt, IM3ImportContext ictx, uint64_t* sp, void* mem) {
     const std::string& pod_id = pod_for(rt, ictx);
-    if (!hal::CapabilityFirewall::instance().check_permission(pod_id, hal::PeripheralType::Microphone, 0, hal::AccessMode::Read)) {
+    if (!check_app_perm(rt, pod_id, hal::PeripheralType::Microphone, 0, hal::AccessMode::Read)) {
         *reinterpret_cast<int32_t*>(sp) = hal::HAL_ERR_PERM;
         return m3Err_none;
     }
@@ -923,18 +986,26 @@ static const void* raw_fs_remove(IM3Runtime rt, IM3ImportContext ictx, uint64_t*
 }
 
 void unlink_app_host_functions(IM3Runtime runtime) {
+    if (HostRuntimeContext* hctx = app_host_ctx_of(runtime)) {
+        hctx->reset_transient();
+        if (s_fallback_ctx_count.load(std::memory_order_acquire) == 0) return;
+    }
     if (s_clock_count.load(std::memory_order_acquire)) set_pod_clock_offset(runtime, 0);
+    if (s_fallback_ctx_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard<std::mutex> lock(s_ctx_mutex);
+    s_ctx_by_runtime.erase(runtime);
     s_pod_by_runtime.erase(runtime);
     s_http_status_by_runtime.erase(runtime);
+    s_fallback_ctx_count.store(s_ctx_by_runtime.size() + s_pod_by_runtime.size() + s_http_status_by_runtime.size(), std::memory_order_release);
 }
 
 void link_app_host_functions(IM3Module module, const std::string& pod_id) {
     if (!module) return;
     IM3Runtime rt = m3_GetModuleRuntime(module);
-    if (rt) {
+    if (rt && !rt->userdata) {
         std::lock_guard<std::mutex> lock(s_ctx_mutex);
         s_pod_by_runtime[rt] = pod_id;
+        s_fallback_ctx_count.store(s_ctx_by_runtime.size() + s_pod_by_runtime.size() + s_http_status_by_runtime.size(), std::memory_order_release);
     }
     m3_LinkRawFunction(module, "env", "k32_resp_begin",   "v(iii)",     &raw_resp_begin);
     m3_LinkRawFunction(module, "env", "k32_resp_header",  "v(iiii)",    &raw_resp_header);
@@ -1011,16 +1082,20 @@ void AppPodHost::set_event_topics(const std::string& pod_id, const std::vector<s
 }
 
 void AppPodHost::sync_topic_subscriptions_locked() {
+    topic_subscribers_.clear();
     std::vector<std::string> wanted;
     for (const auto& kv : event_topics_) {
         auto pod = pods_.find(kv.first);
         if (pod == pods_.end() || !pod->second.has_event) continue;
         for (const auto& t : kv.second) {
-            if (std::find(wanted.begin(), wanted.end(), t) == wanted.end()) wanted.push_back(t);
+            auto& subs = topic_subscribers_[t];
+            const bool dup = std::any_of(subs.begin(), subs.end(), [&](const TopicSubscriber& s) { return s.pod_id == kv.first; });
+            if (!dup) subs.push_back(TopicSubscriber{kv.first, pod->second.target});
+            if (subs.size() == 1) wanted.push_back(t);
         }
     }
     for (auto it = topic_subs_.begin(); it != topic_subs_.end();) {
-        if (std::find(wanted.begin(), wanted.end(), it->first) == wanted.end()) {
+        if (topic_subscribers_.find(it->first) == topic_subscribers_.end()) {
             ipc::ChannelManager::instance().unsubscribe(it->second);
             it = topic_subs_.erase(it);
         } else {
@@ -1046,36 +1121,41 @@ void AppPodHost::sync_topic_subscriptions_locked() {
 // interpreter: the message is queued for the event thread.
 void AppPodHost::deliver_topic(std::string_view topic, std::shared_ptr<const void> owner, const uint8_t* data, size_t len) {
     if (len > K32_MAX_MESSAGE_BYTES) return;
-    // Each message is built while the pods' table is locked, and queued
-    // without a lock on it
+    // Lookup subscribers via topic_subscribers_ reverse index (O(subscribers)
+    // instead of scanning every pod's event_topics_), keeping common small
+    // fanout stack-buffered before falling back to heap.
     const std::string_view body(reinterpret_cast<const char*>(data), len);
-    std::vector<PendingEvent> ready;
+    constexpr size_t kInlineReady = 4;
+    PendingEvent inline_ready[kInlineReady];
+    size_t inline_count = 0;
+    std::vector<PendingEvent> overflow_ready;
     {
         osal::LockGuard guard(mutex_);
-        for (const auto& kv : event_topics_) {
-            auto pod = pods_.find(kv.first);
-            if (pod == pods_.end() || !pod->second.has_event) continue;
-            for (const auto& t : kv.second) {
-                if (t == topic) {
-                    if (owner) ready.emplace_back(kv.first, topic, owner, body, pod->second.worker);
-                    else ready.emplace_back(kv.first, topic, body, pod->second.worker);
-                    ready.back().target = pod->second.target;
-                    break;
-                }
-            }
+        auto tit = topic_subscribers_.find(topic);
+        if (tit == topic_subscribers_.end()) return;
+        for (const auto& sub : tit->second) {
+            auto pod = pods_.find(sub.pod_id);
+            if (pod == pods_.end() || !pod->second.has_event || pod->second.target != sub.target) continue;
+            PendingEvent ev = owner ? PendingEvent(sub.pod_id, topic, owner, body, pod->second.worker)
+                                    : PendingEvent(sub.pod_id, topic, body, pod->second.worker);
+            ev.target = pod->second.target;
+            if (inline_count < kInlineReady) inline_ready[inline_count++] = std::move(ev);
+            else overflow_ready.push_back(std::move(ev));
         }
     }
-    if (ready.empty()) return;
+    if (inline_count == 0) return;
     const size_t cap = (osal::System::get_total_psram_bytes() > 0 ? kMaxQueuedEvents : kMaxQueuedEventsSmall) * std::max<size_t>(1, worker_n_.load());
     {
         osal::LockGuard guard(event_mutex_);
-        for (auto& ev : ready) {
+        auto enqueue = [&](PendingEvent& ev) {
             if (event_queue_.size() >= cap) {
                 event_queue_.pop_front();   // a slow handler loses the oldest message, not the newest
                 if (events_dropped_++ < 4) printf("[POD] event queue full, dropping the oldest message\n");
             }
             event_queue_.push_back(std::move(ev));
-        }
+        };
+        for (size_t i = 0; i < inline_count; ++i) enqueue(inline_ready[i]);
+        for (auto& ev : overflow_ready) enqueue(ev);
     }
     start_event_thread();   // normally running already; retried here if it could not start
     // The workers wait on the one condition, each for its own pods' events
@@ -1228,6 +1308,7 @@ void AppPodHost::unregister_pod(const std::string& pod_id) {
         migration_.erase(pod_id);
         sync_topic_subscriptions_locked();
     }
+    clear_peak_cost(pod_id);
     if (hold) {
         // A running call still uses the controller. Queued calls will
         // observe the unregistration once they acquire this same lock.
@@ -1283,14 +1364,34 @@ AppPodHost::Entry* AppPodHost::find_locked(const std::string& pod_id, const std:
 }
 
 std::string AppPodHost::in_flight(uint32_t& out_age_ms) const {
-    // The call that has run longest
-    std::lock_guard<std::mutex> lk(s_inflight_mutex);
-    const InFlight* oldest = nullptr;
-    for (const auto& f : s_inflight) {
-        if (!f.what.empty() && (!oldest || f.since < oldest->since)) oldest = &f;
+    // The call that has run longest across registered pods
+    osal::LockGuard guard(mutex_);
+    const std::string* oldest_pod = nullptr;
+    const char* oldest_fn = nullptr;
+    uint64_t oldest_since = 0;
+    for (const auto& kv : pods_) {
+        const auto& target = kv.second.target;
+        if (!target) continue;
+        const char* fn = target->inflight_fn.load(std::memory_order_acquire);
+        if (!fn) continue;
+        const uint64_t since = target->inflight_since_ms.load(std::memory_order_relaxed);
+        if (!oldest_pod || since < oldest_since) {
+            oldest_pod = &kv.first;
+            oldest_fn = fn;
+            oldest_since = since;
+        }
     }
-    out_age_ms = oldest ? static_cast<uint32_t>(osal::System::get_uptime_ms() - oldest->since) : 0;
-    return oldest ? oldest->what : std::string();
+    if (!oldest_pod) {
+        out_age_ms = 0;
+        return std::string();
+    }
+    out_age_ms = static_cast<uint32_t>(osal::System::get_uptime_ms() - oldest_since);
+    std::string out;
+    out.reserve(oldest_pod->size() + 1 + std::strlen(oldest_fn));
+    out.append(*oldest_pod);
+    out.push_back(' ');
+    out.append(oldest_fn);
+    return out;
 }
 
 AppPodStats AppPodHost::stats(const std::string& pod_id) const {
@@ -1332,24 +1433,47 @@ static void send_error(AppResponseSink& sink, int status, const char* body) {
 }
 
 // Copies a block into guest memory via k32_alloc and calls `fn(ptr,len)` or
-// `fn(topic_ptr, topic_len, ptr, len)` for events.
-int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic,
-                                    const uint8_t* data, size_t len, AppResponseSink* sink, const AppRequest* req) {
+// `fn(topic_ptr, topic_len, ptr, len)` for events. When `req != nullptr && data == nullptr`,
+// writes the encoded AppRequest directly into guest linear memory (zero intermediate heap copy).
+int32_t AppPodHost::call_with_block(CallTarget& target, const std::string& pod_id, const char* fn, std::string_view topic,
+                                    const uint8_t* data, size_t len, AppResponseSink* sink, const AppRequest* req, uint64_t* out_cpu_us) {
     ContainerLifecycleController* ctrl = target.ctrl;
     if (!target.has_alloc) return -1;
 
     // The call's CPU time goes to the pod; a pod it calls on this thread is
-    // charged its own
+    // charged its own. Callers that already update pods_ (dispatch) can fold
+    // the CPU accounting into their single final mutex_ lock via out_cpu_us.
     struct Charge {
         AppPodHost* host;
         const std::string& id;
         ContainerLifecycleController* ctrl;
+        uint64_t* out_cpu_us;
         PodCpuRegion cpu;
-        ~Charge() { host->add_cpu(id, ctrl, cpu.finish()); }
-    } charge{this, pod_id, ctrl, {}};
-    uint32_t total = static_cast<uint32_t>(len + topic.size());
-    set_busy(pod_id, fn);
-    struct Idle { AppPodHost* h; const std::string& id; ~Idle() { h->set_busy(id, nullptr); } } idle{this, pod_id};
+        ~Charge() {
+            const uint64_t us = cpu.finish();
+            if (out_cpu_us) {
+                *out_cpu_us = us;
+                if (us > 0 && ctrl->cpu_budget()) ctrl->cpu_budget()->charge(us, osal::Thread::get_time_us());
+            } else {
+                host->add_cpu(id, ctrl, us);
+            }
+        }
+    } charge{this, pod_id, ctrl, out_cpu_us, {}};
+    const uint32_t total = static_cast<uint32_t>(len + topic.size());
+    const uint64_t now_ms = osal::System::get_uptime_ms();
+    const char* prev_fn = target.inflight_fn.load(std::memory_order_relaxed);
+    const uint64_t prev_since = target.inflight_since_ms.load(std::memory_order_relaxed);
+    target.inflight_since_ms.store(now_ms, std::memory_order_relaxed);
+    target.inflight_fn.store(fn, std::memory_order_release);
+    struct Idle {
+        CallTarget& target;
+        const char* prev_fn;
+        uint64_t prev_since;
+        ~Idle() {
+            target.inflight_since_ms.store(prev_since, std::memory_order_relaxed);
+            target.inflight_fn.store(prev_fn, std::memory_order_release);
+        }
+    } idle{target, prev_fn, prev_since};
     arm_call_budget(ctrl);
     int32_t ptr = ctrl->call_function(K32_EXPORT_ALLOC, {static_cast<int32_t>(total + 1)});
     arm_call_budget(ctrl);   // the entry point itself gets a full budget too
@@ -1366,7 +1490,10 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
 
     uint8_t* dst = mem + static_cast<uint32_t>(ptr);
     if (!topic.empty()) std::memcpy(dst, topic.data(), topic.size());
-    if (len > 0) std::memcpy(dst + topic.size(), data, len);
+    if (len > 0) {
+        if (data) std::memcpy(dst + topic.size(), data, len);
+        else if (req) write_encoded_app_request(*req, dst + topic.size());
+    }
     dst[total] = 0;
 
     CallContext ctx;
@@ -1380,27 +1507,38 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
     }
     ctx.chain.append(pod_id);
     IM3Runtime rt = static_cast<IM3Runtime>(ctrl->m3_runtime_handle());
-    {
+    HostRuntimeContext* hctx = app_host_ctx_of(rt);
+    CallContext* prev_ctx = nullptr;
+    if (hctx) {
+        prev_ctx = hctx->active_ctx;
+        hctx->active_ctx = &ctx;
+    } else {
         std::lock_guard<std::mutex> lock(s_ctx_mutex);
+        auto it = s_ctx_by_runtime.find(rt);
+        if (it != s_ctx_by_runtime.end()) prev_ctx = it->second;
         s_ctx_by_runtime[rt] = &ctx;
+        s_fallback_ctx_count.store(s_ctx_by_runtime.size() + s_pod_by_runtime.size() + s_http_status_by_runtime.size(), std::memory_order_release);
     }
+    struct RestoreCtx {
+        IM3Runtime rt;
+        HostRuntimeContext* hctx;
+        CallContext* prev_ctx;
+        ~RestoreCtx() {
+            if (hctx) {
+                hctx->active_ctx = prev_ctx;
+            } else {
+                std::lock_guard<std::mutex> lock(s_ctx_mutex);
+                if (prev_ctx) s_ctx_by_runtime[rt] = prev_ctx;
+                else s_ctx_by_runtime.erase(rt);
+                s_fallback_ctx_count.store(s_ctx_by_runtime.size() + s_pod_by_runtime.size() + s_http_status_by_runtime.size(), std::memory_order_release);
+            }
+        }
+    } restore_ctx{rt, hctx, prev_ctx};
+
     uint64_t t_call = osal::Thread::get_time_us();
-    std::string outer_inflight;   // a nested call (service call) restores its caller's entry
-    uint64_t outer_since = 0;
-    {
-        std::lock_guard<std::mutex> lk(s_inflight_mutex);
-        InFlight& f = inflight_locked();
-        outer_inflight.swap(f.what);
-        outer_since = f.since;
-        f.what.assign(pod_id);
-        f.what.append(" ");
-        f.what.append(fn);
-        f.what.append(" ");
-        f.what.append(reinterpret_cast<const char*>(data), len > 48 ? 48 : len);
-        f.since = osal::System::get_uptime_ms();
-    }
     if (s_verbose_requests) {
-        printf("[APP] > %s %s%.*s\n", pod_id.c_str(), fn, (int)(len > 48 ? 48 : len), (const char*)data);
+        printf("[APP] > %s %s%.*s\n", pod_id.c_str(), fn, (int)(len > 48 ? 48 : len),
+               reinterpret_cast<const char*>(dst + topic.size()));
     }
 
     int32_t result;
@@ -1412,17 +1550,7 @@ int32_t AppPodHost::call_with_block(const CallTarget& target, const std::string&
     }
     note_call_cost(ctrl, fn);
 
-    {
-        std::lock_guard<std::mutex> lock(s_ctx_mutex);
-        s_ctx_by_runtime.erase(rt);
-    }
     uint32_t call_us = static_cast<uint32_t>(osal::Thread::get_time_us() - t_call);
-    {
-        std::lock_guard<std::mutex> lk(s_inflight_mutex);
-        InFlight& f = inflight_locked();
-        f.what.swap(outer_inflight);
-        f.since = outer_since;
-    }
     if (s_verbose_requests || call_us > 2000000u) {
         printf("[APP] < %s %s rc=%d %u us\n", pod_id.c_str(), fn, (int)result, (unsigned)call_us);
     }
@@ -1509,13 +1637,14 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
             return K32_ERR_NOMEM;
         }
     }
-    std::string block = encode_app_request(req);
-    if (block.size() > K32_MAX_REQUEST_BYTES) {
+    const size_t block_size = encoded_app_request_size(req);
+    if (block_size > K32_MAX_REQUEST_BYTES) {
         send_error(sink, 413, "{\"error\":\"too_large\",\"message\":\"request exceeds 16 KiB\"}");
         return 413;
     }
 
     uint64_t t0 = osal::Thread::get_time_us();
+    uint64_t cpu_us = 0;
     int32_t status;
     {
         // A nested call waits for a busy pod at most its timeout: two pods
@@ -1526,11 +1655,17 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
         // Entry may have been unregistered (or frozen) while we waited
         {
             osal::LockGuard guard(mutex_);
-            const auto* e = find_locked(pod_id, target);
+            Entry* e = find_locked(pod_id, target);
             if (!e) return nested ? K32_ERR_NOENT : -2;
             if (e->frozen) return send_frozen(sink);
+            e->busy_fn = K32_EXPORT_HANDLE;
+            e->busy_since_ms = osal::System::get_uptime_ms();
         }
         if (const auto wait = target->delay_ms()) {
+            {
+                osal::LockGuard guard(mutex_);
+                if (Entry* e = find_locked(pod_id, target)) e->busy_fn = nullptr;
+            }
             static const char body[] = "{\"error\":\"cpu_throttled\"}";
             sink.begin(429, "application/json");
             sink.header("Retry-After", std::to_string(1 + (wait - 1) / 1000));
@@ -1538,7 +1673,7 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
             sink.end();
             status = 429;
         } else {
-            status = call_with_block(*target, pod_id, K32_EXPORT_HANDLE, std::string_view(), reinterpret_cast<const uint8_t*>(block.data()), block.size(), &sink, &req);
+            status = call_with_block(*target, pod_id, K32_EXPORT_HANDLE, std::string_view(), nullptr, block_size, &sink, &req, &cpu_us);
         }
     }
     if (nested && status < 0) status = 500;   // the callee trapped or gave no response
@@ -1551,10 +1686,15 @@ int32_t AppPodHost::dispatch(const std::string& pod_id, const AppRequest& req, A
         osal::LockGuard guard(mutex_);
         Entry* e2 = find_locked(pod_id, target);
         if (e2) {
+            e2->busy_fn = nullptr;
             e2->stats.requests++;
             e2->stats.last_us = us;
             if (us > e2->stats.max_us) e2->stats.max_us = us;
             if (status < 0 || status >= 500) e2->stats.errors++;
+            if (cpu_us > 0) {
+                e2->stats.cpu_us += cpu_us;
+                if (t_worker >= 0) e2->worker_cpu_us += cpu_us;
+            }
         }
     }
     return status;
@@ -1580,13 +1720,26 @@ int32_t AppPodHost::tick(const std::string& pod_id, uint32_t uptime_ms) {
             e->busy_fn = K32_EXPORT_TICK;
             e->busy_since_ms = osal::System::get_uptime_ms();
         }
+        target->inflight_since_ms.store(osal::System::get_uptime_ms(), std::memory_order_relaxed);
+        target->inflight_fn.store(K32_EXPORT_TICK, std::memory_order_release);
         PodCpuRegion cpu;
         auto* ctrl = target->ctrl;
         arm_call_budget(ctrl);
         rc = ctrl->call_function(K32_EXPORT_TICK, {static_cast<int32_t>(static_cast<int64_t>(uptime_ms) + offset)});
         note_call_cost(ctrl, K32_EXPORT_TICK);
-        add_cpu(pod_id, ctrl, cpu.finish());
-        set_busy(pod_id, nullptr);
+        target->inflight_fn.store(nullptr, std::memory_order_release);
+        const uint64_t cpu_us = cpu.finish();
+        if (cpu_us > 0 && ctrl->cpu_budget()) ctrl->cpu_budget()->charge(cpu_us, osal::Thread::get_time_us());
+        {
+            osal::LockGuard guard(mutex_);
+            if (Entry* e = find_locked(pod_id, target)) {
+                e->busy_fn = nullptr;
+                if (cpu_us > 0) {
+                    e->stats.cpu_us += cpu_us;
+                    if (t_worker >= 0) e->worker_cpu_us += cpu_us;
+                }
+            }
+        }
     }
     return rc;
 }
@@ -1635,9 +1788,8 @@ void AppPodHost::run_probe(const std::string& id, const std::shared_ptr<CallTarg
     req.path_and_query = request->path;
     req.request_id = "kube-probe";
     BufferResponseSink sink(nullptr, 0);
-    const auto block = encode_app_request(req);
-    const int rc = call_with_block(*target, id, K32_EXPORT_HANDLE, {}, reinterpret_cast<const uint8_t*>(block.data()),
-                                   block.size(), &sink, &req);
+    const size_t block_size = encoded_app_request_size(req);
+    const int rc = call_with_block(*target, id, K32_EXPORT_HANDLE, {}, nullptr, block_size, &sink, &req);
     request->finish(osal::System::get_uptime_ms() >= request->deadline_ms ? ProbeRequest::kTimeout : (rc > 0 ? rc : -1));
 }
 
@@ -1677,11 +1829,22 @@ int32_t AppPodHost::deliver_event(const std::shared_ptr<CallTarget>& expected, c
             auto* e = find_locked(pod_id, target);
             if (!e) return -2;
             if (e->frozen) return hold(*e);
+            if (!expected && target->delay_ms()) return K32_ERR_BUSY;
+            e->busy_fn = K32_EXPORT_EVENT;
+            e->busy_since_ms = osal::System::get_uptime_ms();
         }
-        // Queued events were admitted when dequeued. A direct event has
-        // no queue of its own and can ask the caller to retry.
-        if (!expected && target->delay_ms()) return K32_ERR_BUSY;
-        rc = call_with_block(*target, pod_id, K32_EXPORT_EVENT, topic, data, len, nullptr);
+        uint64_t cpu_us = 0;
+        rc = call_with_block(*target, pod_id, K32_EXPORT_EVENT, topic, data, len, nullptr, nullptr, &cpu_us);
+        {
+            osal::LockGuard guard(mutex_);
+            if (Entry* e = find_locked(pod_id, target)) {
+                e->busy_fn = nullptr;
+                if (cpu_us > 0) {
+                    e->stats.cpu_us += cpu_us;
+                    if (t_worker >= 0) e->worker_cpu_us += cpu_us;
+                }
+            }
+        }
     }
     return rc;
 }
