@@ -133,45 +133,70 @@ static uint64_t ms_since(const std::string& rfc3339, uint64_t wall_ms) {
 // Fast extraction of Lease renew marker and duration without full DOM parse.
 static bool extract_lease_fields(std::string_view lease_json, std::string& marker, uint64_t& grace,
                                  uint64_t default_grace_ms) {
-    const auto spec_view = models::member_view(lease_json, "spec");
-    const auto lmeta_view = models::member_view(lease_json, "metadata");
-    if (spec_view.find('\\') == std::string_view::npos && lmeta_view.find('\\') == std::string_view::npos &&
-        !lease_json.empty() && lease_json.front() == '{') {
-        auto unquote = [](std::string_view v) -> std::string_view {
-            return (v.size() >= 2 && v.front() == '"' && v.back() == '"') ? v.substr(1, v.size() - 2) : std::string_view{};
-        };
-        const auto renew = !spec_view.empty() ? unquote(models::member_view(spec_view, "renewTime")) : std::string_view{};
-        if (!renew.empty()) {
-            marker.assign(renew);
-        } else if (!lmeta_view.empty()) {
-            const auto rv = unquote(models::member_view(lmeta_view, "resourceVersion"));
-            marker = "rv:" + std::string(rv);
-        } else {
-            marker.clear();
-        }
+    auto fallback_parse = [&]() {
+        models::JsonValue lease;
+        std::string err;
+        if (!models::parse_json(lease_json, lease, err) || !lease.is_object()) return false;
+        const models::JsonValue* spec = lease.get("spec");
+        const models::JsonValue* lmeta = lease.get("metadata");
+        marker = spec ? spec->get_string("renewTime", "") : "";
+        if (marker.empty() && lmeta) marker = "rv:" + lmeta->get_string("resourceVersion", "");
         grace = default_grace_ms;
-        if (!spec_view.empty()) {
-            const auto dur = models::member_view(spec_view, "leaseDurationSeconds");
-            if (!dur.empty() && dur.front() != '"' && dur.front() != '{' && dur.front() != '[') {
+        const int64_t duration_s = spec ? spec->get_int("leaseDurationSeconds", 0) : 0;
+        if (duration_s > 0) grace = static_cast<uint64_t>(duration_s) * 1000ULL;
+        return true;
+    };
+
+    const size_t first = lease_json.find_first_not_of(" \t\r\n");
+    const size_t last = lease_json.find_last_not_of(" \t\r\n");
+    if (first == std::string_view::npos || last == std::string_view::npos ||
+        lease_json[first] != '{' || lease_json[last] != '}') {
+        return false;
+    }
+    const std::string_view trimmed = lease_json.substr(first, last - first + 1);
+    const auto spec_view = models::member_view(trimmed, "spec");
+    const auto lmeta_view = models::member_view(trimmed, "metadata");
+    // Require a well-formed spec or metadata object to use the fast path;
+    // otherwise fall back to strict JSON parsing so malformed JSON is rejected.
+    const bool have_spec = !spec_view.empty() && spec_view.front() == '{' && spec_view.back() == '}';
+    const bool have_meta = !lmeta_view.empty() && lmeta_view.front() == '{' && lmeta_view.back() == '}';
+    if ((!have_spec && !have_meta) ||
+        spec_view.find('\\') != std::string_view::npos ||
+        lmeta_view.find('\\') != std::string_view::npos) {
+        return fallback_parse();
+    }
+
+    auto unquote = [](std::string_view v) -> std::string_view {
+        return (v.size() >= 2 && v.front() == '"' && v.back() == '"') ? v.substr(1, v.size() - 2) : std::string_view{};
+    };
+    const auto renew = have_spec ? unquote(models::member_view(spec_view, "renewTime")) : std::string_view{};
+    if (!renew.empty()) {
+        marker.assign(renew);
+    } else if (have_meta) {
+        const auto rv = unquote(models::member_view(lmeta_view, "resourceVersion"));
+        marker = "rv:" + std::string(rv);
+    } else {
+        marker.clear();
+    }
+    grace = default_grace_ms;
+    if (have_spec) {
+        const auto dur = models::member_view(spec_view, "leaseDurationSeconds");
+        if (!dur.empty()) {
+            if (dur.front() == '"' || dur.front() == '{' || dur.front() == '[') {
+                // Non-numeric JSON type: get_int() returns 0, default grace applies
+            } else if (dur == "null" || dur == "true" || dur == "false") {
+                // Non-numeric literal: get_int() returns 0, default grace applies
+            } else {
                 int64_t duration_s = 0;
                 const auto res = std::from_chars(dur.data(), dur.data() + dur.size(), duration_s);
-                if (res.ec == std::errc{} && res.ptr == dur.data() + dur.size() && duration_s > 0) {
-                    grace = static_cast<uint64_t>(duration_s) * 1000ULL;
+                if (res.ec != std::errc{} || res.ptr != dur.data() + dur.size()) {
+                    // Float (e.g. 40.0) or malformed number: defer to strict parser
+                    return fallback_parse();
                 }
+                if (duration_s > 0) grace = static_cast<uint64_t>(duration_s) * 1000ULL;
             }
         }
-        return true;
     }
-    models::JsonValue lease;
-    std::string err;
-    if (!models::parse_json(lease_json, lease, err) || !lease.is_object()) return false;
-    const models::JsonValue* spec = lease.get("spec");
-    const models::JsonValue* lmeta = lease.get("metadata");
-    marker = spec ? spec->get_string("renewTime", "") : "";
-    if (marker.empty() && lmeta) marker = "rv:" + lmeta->get_string("resourceVersion", "");
-    grace = default_grace_ms;
-    const int64_t duration_s = spec ? spec->get_int("leaseDurationSeconds", 0) : 0;
-    if (duration_s > 0) grace = static_cast<uint64_t>(duration_s) * 1000ULL;
     return true;
 }
 

@@ -48,7 +48,8 @@ bool EventRecorder::find_duplicate(const std::string& ns, const EventSpec& spec,
 
 // Drops the oldest events (lowest resourceVersion, the first in key order
 // among equals) until `max_` are left; one key is copied per event dropped
-void EventRecorder::enforce_bound() {
+bool EventRecorder::enforce_bound() {
+    bool pruned = false;
     std::string oldest;
     for (;;) {
         size_t n = 0;
@@ -63,8 +64,10 @@ void EventRecorder::enforce_bound() {
             return true;
         });
         if (n <= max_ || oldest.empty() || !store_.remove(oldest, oldest_rv).ok()) break;
+        pruned = true;
         if (n == max_ + 1) break;
     }
+    return pruned;
 }
 
 static std::string event_name_for(const std::string& involved_name) {
@@ -77,14 +80,16 @@ static std::string event_name_for(const std::string& involved_name) {
     return involved_name.substr(0, 253 - sizeof(buf)) + "." + buf;
 }
 
-std::string EventRecorder::record(const EventSpec& spec) {
+std::string EventRecorder::record(const EventSpec& spec, uint64_t* out_version) {
     std::string out;
-    store_event(spec.involved.namespace_name.empty() ? "default" : spec.involved.namespace_name, spec, out);
+    if (out_version) *out_version = 0;
+    store_event(spec.involved.namespace_name.empty() ? "default" : spec.involved.namespace_name, spec, out, out_version);
     return out;
 }
 
-storage::Status EventRecorder::store_event(const std::string& ns, const EventSpec& spec, std::string& stored) {
+storage::Status EventRecorder::store_event(const std::string& ns, const EventSpec& spec, std::string& stored, uint64_t* out_version) {
     stored.clear();
+    if (out_version) *out_version = 0;
     if (!models::valid_namespace_name(ns) || spec.involved.name.empty() ||
         spec.involved.name.find_first_of("/%?#") != std::string::npos)
         return storage::Status::InvalidArgument("invalid involvedObject name or namespace");
@@ -103,7 +108,10 @@ storage::Status EventRecorder::store_event(const std::string& ns, const EventSpe
             if (!now.empty()) doc.set("lastTimestamp", jstr(now));
             std::string merged = doc.to_string();
             auto s = store_.put_extended(dup_key, merged, true, false, version, &written);
-            if (s.ok()) stored = storage::inject_resource_version(merged, written);
+            if (s.ok()) {
+                stored = storage::inject_resource_version(merged, written);
+                if (out_version) *out_version = written;
+            }
             return s;
         }
     }
@@ -149,7 +157,8 @@ storage::Status EventRecorder::store_event(const std::string& ns, const EventSpe
     auto s = store_.put_extended(key, json, false, false, 0, &written);
     if (s.ok()) {
         stored = storage::inject_resource_version(json, written);
-        enforce_bound();
+        const bool pruned = enforce_bound();
+        if (out_version && !pruned) *out_version = written;
     }
     return s;
 }

@@ -312,7 +312,7 @@ bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer
 
         std::string_view status = "Pending";
         std::string_view ip = "<none>";
-        uint32_t ready_containers = 1;
+        uint32_t ready_containers = 0;
         uint32_t restart_count = 0;
         if (st && st->is_object()) {
             status = jstr_view(st, "phase", "Pending");
@@ -339,9 +339,9 @@ bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer
             } else {
                 ready_containers = (status == "Running") ? total_containers : 0;
             }
-            if (is_deleting && status != "Succeeded" && status != "Failed") status = "Terminating";
             ip = jstr_view(st, "podIP", "<none>");
         }
+        if (is_deleting && status != "Succeeded" && status != "Failed") status = "Terminating";
 
         char age[16], ready[22], restarts_buf[16];
         format_age(age_sec, age, sizeof(age));

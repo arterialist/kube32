@@ -733,13 +733,12 @@ public:
             }
 
             if (put_s.ok()) {
-                record_decision(event);
-                // Recording an Event advances store_.current_version() for ephemeral
-                // /registry/events/ only; update cache->store_version if the only
-                // change was that event, or let next call re-verify via store version.
-                if (cache && cache->valid) {
-                    const uint64_t after_ev = store_.current_version();
-                    if (after_ev == cache->store_version + 1) cache->store_version = after_ev;
+                const uint64_t ev_ver = record_decision(event);
+                // Only advance cache->store_version when record_decision() itself
+                // produced the exact next store revision (never on an unrelated
+                // concurrent external mutation).
+                if (cache && cache->valid && ev_ver != 0 && ev_ver == cache->store_version + 1) {
+                    cache->store_version = ev_ver;
                 }
                 return result;
             }
@@ -881,14 +880,16 @@ private:
         }
     }
 
-    void record_decision(const api::EventSpec& event) {
-        if (event.reason.empty()) return;
+    uint64_t record_decision(const api::EventSpec& event) {
+        if (event.reason.empty()) return 0;
+        uint64_t written = 0;
         try {
-            events_.record(event);
+            events_.record(event, &written);
         } catch (const std::bad_alloc&) {
             // A best-effort Event must not turn a successful write into a
             // failed create as observed by a client or workload controller.
         }
+        return written;
     }
 
     // Without an event this is a preview. Build the Event here, then let

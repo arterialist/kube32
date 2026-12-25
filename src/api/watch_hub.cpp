@@ -26,8 +26,24 @@ bool WatchHub::start() {
     running_.store(true);
     wake_pending_.store(false, std::memory_order_relaxed);
     if (wake_sock_.create(osal::SocketType::Udp) && wake_sock_.bind("127.0.0.1", 0)) {
-        wake_sock_.set_nonblocking(true);
-        wake_port_ = wake_sock_.local_port();
+        const int wfd = wake_sock_.native_handle();
+#if !defined(ESP_PLATFORM)
+        if (wfd >= 0 && wfd < FD_SETSIZE) {
+            wake_sock_.set_nonblocking(true);
+            wake_port_ = wake_sock_.local_port();
+        } else {
+            wake_sock_.close();
+            wake_port_ = 0;
+        }
+#else
+        if (wfd >= 0) {
+            wake_sock_.set_nonblocking(true);
+            wake_port_ = wake_sock_.local_port();
+        } else {
+            wake_sock_.close();
+            wake_port_ = 0;
+        }
+#endif
     } else {
         wake_sock_.close();
         wake_port_ = 0;
@@ -63,7 +79,9 @@ bool WatchHub::start() {
 
 void WatchHub::wake() noexcept {
     if (wake_port_ && !wake_pending_.exchange(true, std::memory_order_acq_rel)) {
-        wake_sock_.sendto("w", 1, "127.0.0.1", wake_port_);
+        if (wake_sock_.sendto("w", 1, "127.0.0.1", wake_port_) <= 0) {
+            wake_pending_.store(false, std::memory_order_release);
+        }
     }
 }
 

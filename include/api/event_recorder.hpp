@@ -43,7 +43,9 @@ public:
 
     // Stores the event (or merges into an identical recent one) and returns
     // the JSON that landed in the store. Events are ephemeral (never flashed).
-    std::string record(const EventSpec& spec);
+    // When `out_version` is non-null, it receives the revision written for
+    // the event (0 if nothing was written or an oldest event was also pruned).
+    std::string record(const EventSpec& spec, uint64_t* out_version = nullptr);
 
     // Admits a client-submitted core/v1 Event. Missing name/uid/timestamps are
     // filled in; dedup and the bound apply. False when the object is invalid.
@@ -58,10 +60,10 @@ public:
     static std::string to_events_v1(const std::string& core_json);
 
 private:
-    storage::Status store_event(const std::string& ns, const EventSpec& spec, std::string& stored);
+    storage::Status store_event(const std::string& ns, const EventSpec& spec, std::string& stored, uint64_t* out_version = nullptr);
     // Finds an existing event for the same object/reason/message/component.
     bool find_duplicate(const std::string& ns, const EventSpec& spec, std::string& out_key, std::string& out_json, uint64_t& version) const;
-    void enforce_bound();
+    bool enforce_bound();
 
     storage::Store& store_;
     size_t max_;
