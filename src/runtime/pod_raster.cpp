@@ -34,21 +34,24 @@ static inline uint32_t advance(uint32_t src, uint32_t n) {
 // A solid column: rows yl .. yh of frame column x from `texels` (128 bytes)
 static inline void solid(uint8_t* dst, uint32_t stride, int32_t y0, uint32_t rows, uint32_t x, int32_t yl, int32_t yh, int32_t iscale,
                          int32_t texturemid, int32_t centery, const uint8_t* texels, const uint8_t* map, const uint8_t* translation) {
-    if (yh < yl) return;
-    // the engine's fixed_t arithmetic wraps; unsigned keeps that defined
-    uint32_t frac = static_cast<uint32_t>(texturemid) + static_cast<uint32_t>(yl - centery) * static_cast<uint32_t>(iscale);
     const int32_t y1 = y0 + static_cast<int32_t>(rows);
-    for (int32_t y = yl; y <= yh; y++, frac += static_cast<uint32_t>(iscale)) {
-        if (y < y0 || y >= y1) continue;
-        uint8_t t;
-        if (translation) {
+    int32_t y_lo = yl < y0 ? y0 : yl;
+    int32_t y_hi = yh >= y1 ? y1 - 1 : yh;
+    if (y_hi < y_lo) return;
+    // the engine's fixed_t arithmetic wraps; unsigned keeps that defined
+    uint32_t frac = static_cast<uint32_t>(texturemid) + static_cast<uint32_t>(y_lo - centery) * static_cast<uint32_t>(iscale);
+    const uint32_t step = static_cast<uint32_t>(iscale);
+    uint8_t* out = dst + static_cast<uint32_t>(y_lo - y0) * stride + x;
+    if (translation) {
+        for (int32_t y = y_lo; y <= y_hi; y++, frac += step, out += stride) {
             const uint32_t i = frac >> 16;
             if (i >= kRasterTexelWindow) continue;   // outside the window the resolver checked
-            t = translation[texels[i]];
-        } else {
-            t = texels[(frac >> 16) & (kRasterTexelWindow - 1)];
+            *out = map[translation[texels[i]]];
         }
-        dst[static_cast<uint32_t>(y - y0) * stride + x] = map[t];
+    } else {
+        for (int32_t y = y_lo; y <= y_hi; y++, frac += step, out += stride) {
+            *out = map[texels[(frac >> 16) & (kRasterTexelWindow - 1)]];
+        }
     }
 }
 
@@ -85,34 +88,63 @@ int32_t raster_columns(uint8_t* dst, uint32_t dst_stride, int32_t y0, uint32_t r
             if (!entry) return K32_ERR_FAULT;
             column = sibling(src, ld32(entry) - 3);
         }
-        // the whole column is checked before a pixel is drawn
+        // the whole column is checked before a pixel is drawn; cache up to 16
+        // resolved posts on the stack so pass 2 draws directly without re-resolving
+        struct ResolvedPost {
+            const uint8_t* texels;
+            uint8_t topdelta;
+            uint8_t length;
+        };
+        constexpr uint32_t kPostCacheCap = 16;
+        ResolvedPost post_cache[kPostCacheCap];
         uint32_t posts = 0, at = column;
         for (;;) {
             const uint8_t* post = resolve(ctx, at, 1);
             if (!post) return K32_ERR_FAULT;
             if (*post == 0xff) break;
-            if (++posts > kRasterMaxPosts) return K32_ERR_INVAL;
+            if (posts >= kRasterMaxPosts) return K32_ERR_INVAL;
             const uint8_t* head = resolve(ctx, at, 2);
-            if (!head || !resolve(ctx, advance(at, 3), kRasterTexelWindow)) return K32_ERR_FAULT;
+            if (!head) return K32_ERR_FAULT;
+            const uint8_t* texels = resolve(ctx, advance(at, 3), kRasterTexelWindow);
+            if (!texels) return K32_ERR_FAULT;
+            if (posts < kPostCacheCap) {
+                post_cache[posts] = {texels, head[0], head[1]};
+            }
+            ++posts;
             at = advance(at, 4u + head[1]);
         }
         const int32_t ceilingclip = static_cast<int32_t>(a) - 2, floorclip = static_cast<int32_t>(b) - 2;
         const uint32_t sprtopscreen = (static_cast<uint32_t>(centery) << 16) - static_cast<uint32_t>(fixed_mul(texturemid, scale));
-        at = column;
-        for (uint32_t p = 0; p < posts; p++) {
-            const uint8_t* head = resolve(ctx, at, 2);
-            const uint32_t topdelta = head[0], length = head[1];
-            const uint32_t topscreen = sprtopscreen + static_cast<uint32_t>(scale) * topdelta;
-            const uint32_t bottomscreen = topscreen + static_cast<uint32_t>(scale) * length;
-            int32_t yl = static_cast<int32_t>(topscreen + 0xffffu) >> 16, yh = static_cast<int32_t>(bottomscreen - 1) >> 16;
-            if (yh >= floorclip) yh = floorclip - 1;
-            if (yl <= ceilingclip) yl = ceilingclip + 1;
-            if (yl <= yh) {
-                const uint8_t* texels = resolve(ctx, advance(at, 3), kRasterTexelWindow);
-                solid(dst, dst_stride, y0, rows, x, yl, yh, iscale, static_cast<int32_t>(static_cast<uint32_t>(texturemid) - (topdelta << 16)),
-                      centery, texels, map, translation);
+        if (posts <= kPostCacheCap) {
+            for (uint32_t p = 0; p < posts; p++) {
+                const uint32_t topdelta = post_cache[p].topdelta, length = post_cache[p].length;
+                const uint32_t topscreen = sprtopscreen + static_cast<uint32_t>(scale) * topdelta;
+                const uint32_t bottomscreen = topscreen + static_cast<uint32_t>(scale) * length;
+                int32_t yl = static_cast<int32_t>(topscreen + 0xffffu) >> 16, yh = static_cast<int32_t>(bottomscreen - 1) >> 16;
+                if (yh >= floorclip) yh = floorclip - 1;
+                if (yl <= ceilingclip) yl = ceilingclip + 1;
+                if (yl <= yh) {
+                    solid(dst, dst_stride, y0, rows, x, yl, yh, iscale, static_cast<int32_t>(static_cast<uint32_t>(texturemid) - (topdelta << 16)),
+                          centery, post_cache[p].texels, map, translation);
+                }
             }
-            at = advance(at, 4 + length);
+        } else {
+            at = column;
+            for (uint32_t p = 0; p < posts; p++) {
+                const uint8_t* head = resolve(ctx, at, 2);
+                const uint32_t topdelta = head[0], length = head[1];
+                const uint32_t topscreen = sprtopscreen + static_cast<uint32_t>(scale) * topdelta;
+                const uint32_t bottomscreen = topscreen + static_cast<uint32_t>(scale) * length;
+                int32_t yl = static_cast<int32_t>(topscreen + 0xffffu) >> 16, yh = static_cast<int32_t>(bottomscreen - 1) >> 16;
+                if (yh >= floorclip) yh = floorclip - 1;
+                if (yl <= ceilingclip) yl = ceilingclip + 1;
+                if (yl <= yh) {
+                    const uint8_t* texels = resolve(ctx, advance(at, 3), kRasterTexelWindow);
+                    solid(dst, dst_stride, y0, rows, x, yl, yh, iscale, static_cast<int32_t>(static_cast<uint32_t>(texturemid) - (topdelta << 16)),
+                          centery, texels, map, translation);
+                }
+                at = advance(at, 4 + length);
+            }
         }
     }
     return K32_OK;

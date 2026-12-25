@@ -12,6 +12,15 @@
 // but it might prove useful to be able to compile m3_exec alone w/ optimizations while the remaining
 // code is at debug O0
 
+// On ESP-IDF targets built with -Os (e.g. ESP32-S3 OTA layout), optimize the
+// interpreter op handlers for speed (-O2) while keeping the rest of m3_compile.c
+// small at -Os.
+#if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE_SIZE__)
+#  pragma GCC push_options
+#  pragma GCC optimize ("O2")
+#  define d_m3PopExecOptimize 1
+#endif
+
 
 // About the naming convention of these operations/macros (_rs, _sr_, _ss, _srs, etc.)
 //------------------------------------------------------------------------------------------------------
@@ -312,10 +321,12 @@ d_m3RetSig Call (d_m3OpSig, cstr_t i_operationName)
 d_m3RetSig Call (d_m3OpSig)
 #endif
 {
+#if d_m3HasYield
     m3ret_t possible_trap = m3_Yield();
     if (M3_UNLIKELY(possible_trap)) {
         return possible_trap;
     }
+#endif
 
     nextOpDirect();
 }
@@ -1145,10 +1156,12 @@ d_m3Op(ReturnCall)
     i32     returnSlots = immediate(i32);
     u32     numArgSlots = immediate(u32);
 
+#if d_m3HasYield
     m3ret_t possible_trap = m3_Yield();
     if (M3_UNLIKELY(possible_trap)) {
         newTrap(possible_trap);
     }
+#endif
 
     d_m3TailCallArgs(returnSlots, stackOffset, numArgSlots);
 
@@ -1173,13 +1186,17 @@ d_m3Op(ReturnCallRef)
             }
 
             if (M3_LIKELY(not r)) {
+#if d_m3HasYield
                 r = m3_Yield();
 
                 if (M3_LIKELY(not r)) {
+#endif
                     d_m3TailCallArgs(returnSlots, stackOffset, numArgSlots);
 
                     jumpOpDirect(function->compiled);
+#if d_m3HasYield
                 }
+#endif
             }
         } else {
             r = m3Err_trapIndirectCallTypeMismatch;
@@ -1213,13 +1230,17 @@ d_m3Op(ReturnCallIndirect)
                 }
 
                 if (M3_LIKELY(not r)) {
+#if d_m3HasYield
                     r = m3_Yield();
 
                     if (M3_LIKELY(not r)) {
+#endif
                         d_m3TailCallArgs(returnSlots, stackOffset, numArgSlots);
 
                         jumpOpDirect(function->compiled);
+#if d_m3HasYield
                     }
+#endif
                 }
             } else {
                 r = m3Err_trapIndirectCallTypeMismatch;
@@ -1927,8 +1948,19 @@ void EnterFrame (IM3Function i_function, m3stack_t _sp)
 #endif
     u8* stack = (u8*)((m3slot_t*)_sp + i_function->numRetAndArgSlots);
 
-    memset(stack, 0x0, i_function->numLocalBytes);
-    stack += i_function->numLocalBytes;
+    const u32 localBytes = i_function->numLocalBytes;
+    if (localBytes) {
+        if (M3_LIKELY(localBytes <= 32)) {
+            m3slot_t* dst = (m3slot_t*)stack;
+            u32       n   = localBytes / sizeof(m3slot_t);
+            for (u32 i = 0; i < n; ++i) {
+                dst[i] = 0;
+            }
+        } else {
+            memset(stack, 0x0, localBytes);
+        }
+        stack += localBytes;
+    }
 
     if (i_function->constants) {
         memcpy(stack, i_function->constants, i_function->numConstantBytes);
@@ -2005,12 +2037,13 @@ d_m3Op(Loop)
     // this reduces code size & stack usage
     d_m3ClearRegisters
 
-    m3ret_t   r;
+    m3ret_t    r;
 
-    IM3Memory memory = m3MemInfo(_mem);
+    IM3Memory  memory  = m3MemInfo(_mem);
+    IM3Runtime runtime = m3MemRuntime(_mem);
 
     do {
-        if (M3_UNLIKELY(m3_Interrupted(m3MemRuntime(_mem)))) newTrap(m3Err_trapInterrupted);
+        if (M3_UNLIKELY(m3_Interrupted(runtime))) newTrap(m3Err_trapInterrupted);
 #if d_m3EnableStrace >= 3
         d_m3TracePrint("iter {");
         trace_rt->callDepth++;
@@ -3499,6 +3532,31 @@ d_m3Op(BranchIf_s)
       if (operand1 OPER operand2)                             \
           nextOp ();                                          \
       else jumpOp (elsePC);                                   \
+  }                                                           \
+  d_m3Op(TYPE##_ContinueLoopIf_##NAME##_rs)                   \
+  {                                                           \
+      TYPE  operand = slot (TYPE);                            \
+      void* loopId  = immediate (void*);                      \
+      if (operand OPER ((TYPE) _r0))                          \
+          return loopId;                                      \
+      else nextOp ();                                         \
+  }                                                           \
+  d_m3Op(TYPE##_ContinueLoopIf_##NAME##_sr)                   \
+  {                                                           \
+      TYPE  operand = slot (TYPE);                            \
+      void* loopId  = immediate (void*);                      \
+      if (((TYPE) _r0) OPER operand)                          \
+          return loopId;                                      \
+      else nextOp ();                                         \
+  }                                                           \
+  d_m3Op(TYPE##_ContinueLoopIf_##NAME##_ss)                   \
+  {                                                           \
+      TYPE  operand2 = slot (TYPE);                           \
+      TYPE  operand1 = slot (TYPE);                           \
+      void* loopId   = immediate (void*);                     \
+      if (operand1 OPER operand2)                             \
+          return loopId;                                      \
+      else nextOp ();                                         \
   }
 
 d_m3FusedCmpBranch(i32, Equal, ==)
@@ -3552,6 +3610,27 @@ d_m3Op(i32_IfEqz_s)
         nextOp();
     } else {
         jumpOp(elsePC);
+    }
+}
+
+d_m3Op(i32_ContinueLoopIfEqz_r)
+{
+    void* loopId = immediate(void*);
+    if (((i32)_r0) == 0) {
+        return loopId;
+    } else {
+        nextOp();
+    }
+}
+
+d_m3Op(i32_ContinueLoopIfEqz_s)
+{
+    i32   operand = slot(i32);
+    void* loopId = immediate(void*);
+    if (operand == 0) {
+        return loopId;
+    } else {
+        nextOp();
     }
 }
 
@@ -4143,6 +4222,11 @@ d_m3RetSig profileJumpOp (d_m3OpSig, cstr_t i_operationName)
 
     nextOpDirect();
 }
+#endif
+
+#if defined(d_m3PopExecOptimize)
+#  pragma GCC pop_options
+#  undef d_m3PopExecOptimize
 #endif
 
 d_m3EndExternC

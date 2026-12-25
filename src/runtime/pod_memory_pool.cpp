@@ -56,16 +56,41 @@ struct ChargeTo {
 // Wi-Fi it has no large blocks) as a small heap of its own, placed from the
 // end down so the start stays free for a large memory as long as possible.
 // The small heap is gone again once its last allocation is freed.
+//
+// Each chunk keeps an 8-byte header (SubChunk): low bits of `size_flags` record
+// whether the physically preceding chunk is free (`kPrevFree`) and whether it
+// is a minimum 16-byte chunk (`kPrevSize16`), while size is always a multiple
+// of 8 (`size_flags & ~kFlagMask`). Every free chunk (>= 16B) stores an
+// intrusive doubly-linked free-list node of two 32-bit block offsets
+// (FreeLinks, 8B) right after the header; free chunks >= 24B also store a
+// 4-byte size footer at the end of the chunk (16B free chunks need no footer
+// because the following chunk carries `kPrevSize16`). This gives O(1)
+// bidirectional coalescing, O(1) available-byte tracking, and in-place realloc
+// with zero overhead on allocated chunks.
 namespace {
 struct SubChunk {
-    uint32_t size;   // whole chunk, header included, multiple of 8
-    uint32_t used;   // 0 when free, else the owner's account + 1
+    uint32_t size_flags; // whole chunk size (multiple of 8) | kPrevFree | kPrevSize16
+    uint32_t used;       // 0 when free, else the owner's account + 1
 };
+struct FreeLinks {
+    uint32_t prev_off;   // byte offset from s_block, or kNoChunk
+    uint32_t next_off;   // byte offset from s_block, or kNoChunk
+};
+constexpr uint32_t kPrevFree = 1u;
+constexpr uint32_t kPrevSize16 = 2u;
+constexpr uint32_t kFlagMask = kPrevFree | kPrevSize16;
+constexpr uint32_t kNoChunk = 0xFFFFFFFFu;
 constexpr size_t kSubAlign = 8;
 constexpr size_t kMinChunk = 4 * sizeof(SubChunk);
+static_assert(sizeof(SubChunk) == 8, "SubChunk header must stay 8 bytes");
+static_assert(sizeof(FreeLinks) == 8, "FreeLinks must fit inside a 16-byte free chunk");
+static_assert(kMinChunk >= sizeof(SubChunk) + sizeof(FreeLinks) + sizeof(uint32_t),
+              "kMinChunk must fit header, intrusive free links, and footer");
 std::mutex s_sub_mutex;
 bool s_sub_active = false;
 size_t s_sub_allocs = 0;
+size_t s_sub_free_bytes = 0;      // sum of (chunk_size - sizeof(SubChunk)) over free chunks
+uint32_t s_free_head = kNoChunk;  // intrusive doubly-linked list of free chunks (offset from s_block)
 uint8_t* s_sub_base = nullptr;    // start of the small heap (above a large memory)
 size_t s_whole_bytes = 0;         // the large memory's size while one is placed
 int s_whole_owner = 0;            // ... and the account it is charged to
@@ -73,20 +98,91 @@ int s_whole_owner = 0;            // ... and the account it is charged to
 size_t align8(size_t n) { return (n + kSubAlign - 1) & ~(kSubAlign - 1); }
 uint8_t* sub_end() { return static_cast<uint8_t*>(s_block) + (s_block_size & ~(kSubAlign - 1)); }
 SubChunk* sub_first() { return reinterpret_cast<SubChunk*>(s_sub_base); }
-SubChunk* sub_next(SubChunk* c) { return reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(c) + c->size); }
+uint32_t chunk_off(const SubChunk* c) {
+    return static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(c) - static_cast<const uint8_t*>(s_block));
+}
+SubChunk* chunk_at(uint32_t off) {
+    return reinterpret_cast<SubChunk*>(static_cast<uint8_t*>(s_block) + off);
+}
+uint32_t chunk_size(const SubChunk* c) { return c->size_flags & ~kFlagMask; }
+uint32_t chunk_prev_flags(const SubChunk* c) { return c->size_flags & kFlagMask; }
+void chunk_set_size(SubChunk* c, uint32_t sz, uint32_t prev_flags) { c->size_flags = sz | prev_flags; }
+void chunk_set_prev_flags(SubChunk* c, uint32_t prev_flags) {
+    c->size_flags = (c->size_flags & ~kFlagMask) | prev_flags;
+}
+SubChunk* sub_next(SubChunk* c) { return reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(c) + chunk_size(c)); }
+uint32_t* chunk_footer(SubChunk* c) {
+    return reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(c) + chunk_size(c) - sizeof(uint32_t));
+}
+SubChunk* chunk_prev_if_free(SubChunk* c) {
+    const uint32_t flags = chunk_prev_flags(c);
+    if (!(flags & kPrevFree) || reinterpret_cast<uint8_t*>(c) <= s_sub_base) return nullptr;
+    const uint32_t prev_sz = (flags & kPrevSize16) ? 16u : *(reinterpret_cast<const uint32_t*>(c) - 1);
+    return reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(c) - prev_sz);
+}
+FreeLinks* free_links(SubChunk* c) { return reinterpret_cast<FreeLinks*>(c + 1); }
+
 bool sub_in_range(const void* p) {
     const uint8_t* b = static_cast<const uint8_t*>(s_block);
     return s_block && p > b && p < b + s_block_size;
 }
 
-void sub_coalesce() {
-    for (SubChunk* c = sub_first(); reinterpret_cast<uint8_t*>(c) < sub_end(); c = sub_next(c)) {
-        while (!c->used) {
-            SubChunk* n = sub_next(c);
-            if (reinterpret_cast<uint8_t*>(n) >= sub_end() || n->used) break;
-            c->size += n->size;
+void free_list_insert(SubChunk* c) {
+    const uint32_t sz = chunk_size(c);
+    if (sz >= 24) *chunk_footer(c) = sz;
+    const uint32_t off = chunk_off(c);
+    FreeLinks* fl = free_links(c);
+    fl->prev_off = kNoChunk;
+    fl->next_off = s_free_head;
+    if (s_free_head != kNoChunk) free_links(chunk_at(s_free_head))->prev_off = off;
+    s_free_head = off;
+    s_sub_free_bytes += sz - sizeof(SubChunk);
+    SubChunk* n = sub_next(c);
+    if (reinterpret_cast<uint8_t*>(n) < sub_end()) {
+        chunk_set_prev_flags(n, sz == 16u ? (kPrevFree | kPrevSize16) : kPrevFree);
+    }
+}
+
+void free_list_remove(SubChunk* c) {
+    FreeLinks* fl = free_links(c);
+    if (fl->prev_off != kNoChunk) free_links(chunk_at(fl->prev_off))->next_off = fl->next_off;
+    else s_free_head = fl->next_off;
+    if (fl->next_off != kNoChunk) free_links(chunk_at(fl->next_off))->prev_off = fl->prev_off;
+    fl->prev_off = fl->next_off = kNoChunk;
+    s_sub_free_bytes -= chunk_size(c) - sizeof(SubChunk);
+    SubChunk* n = sub_next(c);
+    if (reinterpret_cast<uint8_t*>(n) < sub_end()) chunk_set_prev_flags(n, 0u);
+}
+
+// Coalesce a newly freed (and not yet in the free list) chunk with adjacent
+// free chunks in O(1), then insert the resulting free chunk into the free list.
+void sub_insert_and_coalesce(SubChunk* c) {
+    uint32_t sz = chunk_size(c);
+    uint32_t prev_flags = chunk_prev_flags(c);
+
+    // Coalesce with physically preceding free chunk
+    if (prev_flags & kPrevFree) {
+        SubChunk* prev = chunk_prev_if_free(c);
+        if (prev) {
+            free_list_remove(prev);
+            sz += chunk_size(prev);
+            prev_flags = chunk_prev_flags(prev);
+            c = prev;
+        } else {
+            prev_flags = 0u;
         }
     }
+
+    // Coalesce with physically following free chunk
+    SubChunk* next = reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(c) + sz);
+    if (reinterpret_cast<uint8_t*>(next) < sub_end() && !next->used) {
+        free_list_remove(next);
+        sz += chunk_size(next);
+    }
+
+    chunk_set_size(c, sz, prev_flags);
+    c->used = 0;
+    free_list_insert(c);
 }
 
 // Caller holds s_sub_mutex
@@ -96,62 +192,129 @@ void* sub_alloc_locked(size_t bytes) {
         s_sub_base = static_cast<uint8_t*>(s_block) + (s_in_use.load() ? align8(s_whole_bytes) : 0);
         if (sub_end() - s_sub_base < static_cast<ptrdiff_t>(kMinChunk)) return nullptr;
         SubChunk* c = sub_first();
-        c->size = static_cast<uint32_t>(sub_end() - s_sub_base);
+        chunk_set_size(c, static_cast<uint32_t>(sub_end() - s_sub_base), 0u);
         c->used = 0;
+        s_free_head = kNoChunk;
+        s_sub_free_bytes = 0;
+        free_list_insert(c);
         s_sub_active = true;
         s_sub_allocs = 0;
     }
     const size_t need = align8(bytes) + sizeof(SubChunk);
-    // The smallest free chunk that fits (the highest of equal ones),
+    // The smallest free chunk that fits (the highest address of equal ones),
     // allocated from its top: large holes stay whole for large allocations,
     // so a pod that replaces another fits where that one was, and the bottom
     // of the block stays free for a large linear memory
     SubChunk* fit = nullptr;
-    for (SubChunk* c = sub_first(); reinterpret_cast<uint8_t*>(c) < sub_end(); c = sub_next(c)) {
-        if (!c->used && c->size >= need && (!fit || c->size <= fit->size)) fit = c;
+    uint32_t fit_sz = 0;
+    for (uint32_t off = s_free_head; off != kNoChunk;) {
+        SubChunk* c = chunk_at(off);
+        const uint32_t next_off = free_links(c)->next_off;
+        const uint32_t sz = chunk_size(c);
+        if (sz >= need && (!fit || sz < fit_sz || (sz == fit_sz && c > fit))) {
+            fit = c;
+            fit_sz = sz;
+        }
+        off = next_off;
     }
     if (!fit) return nullptr;
     SubChunk* out = fit;
-    if (fit->size - need >= kMinChunk) {
-        fit->size = static_cast<uint32_t>(fit->size - need);
-        out = sub_next(fit);
-        out->size = static_cast<uint32_t>(need);
+    if (fit_sz - need >= kMinChunk) {
+        // Keep `fit` in the free list at its lower address, shrink its size
+        // (`rem >= kMinChunk == 32 >= 24`, so `fit` always carries a footer)
+        const uint32_t rem = static_cast<uint32_t>(fit_sz - need);
+        s_sub_free_bytes -= need;
+        chunk_set_size(fit, rem, chunk_prev_flags(fit));
+        *chunk_footer(fit) = rem;
+        out = reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(fit) + rem);
+        chunk_set_size(out, static_cast<uint32_t>(need), kPrevFree);
+        SubChunk* after = sub_next(out);
+        if (reinterpret_cast<uint8_t*>(after) < sub_end()) chunk_set_prev_flags(after, 0u);
+    } else {
+        free_list_remove(fit);
     }
     out->used = static_cast<uint32_t>(t_account) + 1;
-    charge(t_account, out->size);
+    charge(t_account, chunk_size(out));
     s_sub_allocs++;
     return out + 1;
 }
 
 void sub_free_locked(void* p) {
     SubChunk* c = static_cast<SubChunk*>(p) - 1;
-    uncharge(static_cast<int>(c->used) - 1, c->size);
+    uncharge(static_cast<int>(c->used) - 1, chunk_size(c));
     c->used = 0;
-    if (--s_sub_allocs == 0) s_sub_active = false;
-    else sub_coalesce();
+    if (--s_sub_allocs == 0) {
+        s_sub_active = false;
+        s_free_head = kNoChunk;
+        s_sub_free_bytes = 0;
+    } else {
+        sub_insert_and_coalesce(c);
+    }
 }
 
 // Caller holds s_sub_mutex. The chunk keeps `bytes` and its start; the rest
 // becomes a free chunk when it is at least a minimal one.
 bool sub_shrink_locked(void* p, size_t bytes) {
     SubChunk* c = static_cast<SubChunk*>(p) - 1;
-    const size_t need = align8(bytes) + sizeof(SubChunk);
-    if (c->size < need + kMinChunk) return false;
+    const uint32_t cur_sz = chunk_size(c);
+    const size_t need = align8(bytes ? bytes : 1) + sizeof(SubChunk);
+    if (cur_sz < need + kMinChunk) return false;
     SubChunk* tail = reinterpret_cast<SubChunk*>(reinterpret_cast<uint8_t*>(c) + need);
-    tail->size = static_cast<uint32_t>(c->size - need);
+    const uint32_t tail_sz = static_cast<uint32_t>(cur_sz - need);
+    chunk_set_size(tail, tail_sz, 0u);
     tail->used = 0;
-    uncharge(static_cast<int>(c->used) - 1, tail->size);
-    c->size = static_cast<uint32_t>(need);
-    sub_coalesce();
+    uncharge(static_cast<int>(c->used) - 1, tail_sz);
+    chunk_set_size(c, static_cast<uint32_t>(need), chunk_prev_flags(c));
+    sub_insert_and_coalesce(tail);
     return true;
+}
+
+// Caller holds s_sub_mutex. Try to satisfy a realloc of a sub-heap chunk in
+// place (either already big enough or by absorbing an adjacent trailing free
+// chunk). Returns 1 if satisfied in place (setting *out_old_have to previous
+// payload capacity when grown so the caller can zero only the new tail if
+// needed), or 0 if the caller must move the chunk (setting *out_old_have to
+// current payload capacity).
+int sub_try_realloc_in_place_locked(void* p, size_t bytes, size_t* out_old_have) {
+    SubChunk* c = static_cast<SubChunk*>(p) - 1;
+    const uint32_t cur_sz = chunk_size(c);
+    const size_t have = cur_sz - sizeof(SubChunk);
+    *out_old_have = have;
+    if (bytes <= have) return 1;
+
+    const size_t need = align8(bytes) + sizeof(SubChunk);
+    SubChunk* next = sub_next(c);
+    if (reinterpret_cast<uint8_t*>(next) >= sub_end() || next->used) return 0;
+    const uint32_t next_sz = chunk_size(next);
+    if (cur_sz + next_sz < need) return 0;
+
+    // Absorb `next` (whole or split)
+    free_list_remove(next);
+    const uint32_t combined = cur_sz + next_sz;
+    const int account = static_cast<int>(c->used) - 1;
+    if (combined - need >= kMinChunk) {
+        chunk_set_size(c, static_cast<uint32_t>(need), chunk_prev_flags(c));
+        SubChunk* rem = sub_next(c);
+        chunk_set_size(rem, static_cast<uint32_t>(combined - need), 0u);
+        rem->used = 0;
+        free_list_insert(rem);
+        charge(account, need - cur_sz);
+    } else {
+        chunk_set_size(c, combined, chunk_prev_flags(c));
+        charge(account, next_sz);
+    }
+    return 1;
 }
 } // namespace
 
 extern "C" {
 
 void* kube32_pool_sub_alloc(size_t bytes) {
-    std::lock_guard<std::mutex> lock(s_sub_mutex);
-    void* p = sub_alloc_locked(bytes);
+    void* p;
+    {
+        std::lock_guard<std::mutex> lock(s_sub_mutex);
+        p = sub_alloc_locked(bytes);
+    }
     if (p) std::memset(p, 0, bytes);
     return p;
 }
@@ -212,11 +375,7 @@ size_t kube32_pool_available(int* out_external) {
     if (!s_block) return 0;
     std::lock_guard<std::mutex> lock(s_sub_mutex);
     if (!s_sub_active) return s_in_use.load() ? s_block_size - align8(s_whole_bytes) : s_block_size;
-    size_t free_bytes = 0;
-    for (SubChunk* c = sub_first(); reinterpret_cast<uint8_t*>(c) < sub_end(); c = sub_next(c)) {
-        if (!c->used) free_bytes += c->size - sizeof(SubChunk);
-    }
-    return free_bytes;
+    return s_sub_free_bytes;
 }
 
 size_t kube32_pool_threshold(void) { return k_threshold; }
@@ -260,24 +419,28 @@ static bool block_takes(size_t bytes) {
 
 void* kube32_pool_alloc(size_t bytes) {
     if (!block_takes(bytes)) return nullptr;
-    std::lock_guard<std::mutex> lock(s_sub_mutex);
-    if (s_in_use.load()) return nullptr;
-    if (s_sub_active) {
-        // The small heap lives at the top: the memory fits below it when the
-        // bottom chunk is free and large enough
-        SubChunk* first = sub_first();
-        const size_t take = align8(bytes);
-        if (s_sub_base != s_block || first->used || first->size < take + kMinChunk) return nullptr;
-        const size_t rest = first->size - take;
-        s_sub_base = static_cast<uint8_t*>(s_block) + take;
-        SubChunk* moved = sub_first();
-        moved->size = static_cast<uint32_t>(rest);
-        moved->used = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_sub_mutex);
+        if (s_in_use.load()) return nullptr;
+        if (s_sub_active) {
+            // The small heap lives at the top: the memory fits below it when the
+            // bottom chunk is free and large enough
+            SubChunk* first = sub_first();
+            const size_t take = align8(bytes);
+            if (s_sub_base != s_block || first->used || chunk_size(first) < take + kMinChunk) return nullptr;
+            const uint32_t rest = static_cast<uint32_t>(chunk_size(first) - take);
+            free_list_remove(first);
+            s_sub_base = static_cast<uint8_t*>(s_block) + take;
+            SubChunk* moved = sub_first();
+            chunk_set_size(moved, rest, 0u);
+            moved->used = 0;
+            free_list_insert(moved);
+        }
+        s_in_use.store(true);
+        s_whole_bytes = bytes;
+        s_whole_owner = t_account;
+        charge(s_whole_owner, align8(bytes));
     }
-    s_in_use.store(true);
-    s_whole_bytes = bytes;
-    s_whole_owner = t_account;
-    charge(s_whole_owner, align8(bytes));
     std::memset(s_block, 0, bytes);
     return s_block;
 }
@@ -567,7 +730,7 @@ size_t kube32_pool_chunks(void (*each)(size_t offset, size_t size, int used, voi
     if (!s_sub_active) return 0;
     size_t n = 0;
     for (SubChunk* c = sub_first(); reinterpret_cast<uint8_t*>(c) < sub_end(); c = sub_next(c), ++n) {
-        each(static_cast<size_t>(reinterpret_cast<uint8_t*>(c) - static_cast<uint8_t*>(s_block)), c->size, c->used ? 1 : 0, ctx);
+        each(static_cast<size_t>(reinterpret_cast<uint8_t*>(c) - static_cast<uint8_t*>(s_block)), chunk_size(c), c->used ? 1 : 0, ctx);
     }
     return n;
 }
@@ -577,8 +740,11 @@ size_t kube32_pool_largest_free(void) {
     std::lock_guard<std::mutex> lock(s_sub_mutex);
     if (!s_sub_active) return s_in_use.load() ? s_block_size - align8(s_whole_bytes) : s_block_size;
     size_t largest = 0;
-    for (SubChunk* c = sub_first(); reinterpret_cast<uint8_t*>(c) < sub_end(); c = sub_next(c)) {
-        if (!c->used && c->size - sizeof(SubChunk) > largest) largest = c->size - sizeof(SubChunk);
+    for (uint32_t off = s_free_head; off != kNoChunk;) {
+        SubChunk* c = chunk_at(off);
+        const size_t avail = chunk_size(c) - sizeof(SubChunk);
+        if (avail > largest) largest = avail;
+        off = free_links(c)->next_off;
     }
     return largest;
 }
@@ -643,9 +809,10 @@ void kube32_rt_set_owner(void* ptr, int account) {
         std::lock_guard<std::mutex> lock(s_sub_mutex);
         if (in_sub_heap(ptr)) {
             SubChunk* c = static_cast<SubChunk*>(ptr) - 1;
-            uncharge(static_cast<int>(c->used) - 1, c->size);
+            const uint32_t sz = chunk_size(c);
+            uncharge(static_cast<int>(c->used) - 1, sz);
             c->used = static_cast<uint32_t>(account) + 1;
-            charge(account, c->size);
+            charge(account, sz);
             return;
         }
     }
@@ -660,17 +827,23 @@ void* kube32_rt_realloc(void* ptr, size_t bytes) {
     if (!ptr) return kube32_rt_calloc(bytes);
     // What replaces an allocation is its owner's
     ChargeTo owner(kube32_rt_owner(ptr));
-    if (in_sub_heap(ptr)) {
-        // Within the block's own heap: in place when the chunk is large
-        // enough, else moved
-        SubChunk* c = static_cast<SubChunk*>(ptr) - 1;
-        const size_t have = c->size - sizeof(SubChunk);
-        if (bytes <= have) return ptr;
-        void* moved = kube32_rt_calloc(bytes);
-        if (!moved) return nullptr;
-        std::memcpy(moved, ptr, have);
-        kube32_pool_sub_free(ptr);
-        return moved;
+    if (sub_in_range(ptr)) {
+        bool is_sub = false;
+        size_t have = 0;
+        {
+            std::lock_guard<std::mutex> lock(s_sub_mutex);
+            if (in_sub_heap(ptr)) {
+                is_sub = true;
+                if (sub_try_realloc_in_place_locked(ptr, bytes, &have)) return ptr;
+            }
+        }
+        if (is_sub) {
+            void* moved = kube32_rt_calloc(bytes);
+            if (!moved) return nullptr;
+            std::memcpy(moved, ptr, have);
+            kube32_pool_sub_free(ptr);
+            return moved;
+        }
     }
     GeneralHeader* h = header_of(ptr);
     const int account = h->account;
@@ -782,12 +955,17 @@ int kube32_pool_free(void* ptr) {
     if (s_sub_active && s_sub_base != s_block) {
         // The space the memory held joins the small heap's bottom chunk
         SubChunk* first = sub_first();
-        const size_t gained = static_cast<size_t>(s_sub_base - static_cast<uint8_t*>(s_block));
-        SubChunk* bottom = static_cast<SubChunk*>(s_block);
-        bottom->size = static_cast<uint32_t>(gained + (first->used ? 0 : first->size));
-        bottom->used = 0;
-        if (first->used) bottom->size = static_cast<uint32_t>(gained);
+        const uint32_t gained = static_cast<uint32_t>(s_sub_base - static_cast<uint8_t*>(s_block));
+        uint32_t bottom_sz = gained;
+        if (!first->used) {
+            bottom_sz += chunk_size(first);
+            free_list_remove(first);
+        }
         s_sub_base = static_cast<uint8_t*>(s_block);
+        SubChunk* bottom = static_cast<SubChunk*>(s_block);
+        chunk_set_size(bottom, bottom_sz, 0u);
+        bottom->used = 0;
+        free_list_insert(bottom);
     }
     uncharge(s_whole_owner, align8(s_whole_bytes));
     s_whole_bytes = 0;

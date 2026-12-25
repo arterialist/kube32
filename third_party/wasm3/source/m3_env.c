@@ -460,7 +460,9 @@ void Runtime_Release (IM3Runtime i_runtime)
 void m3_FreeRuntime (IM3Runtime i_runtime)
 {
     if (i_runtime) {
+#if d_m3EnableOpProfiling
         m3_PrintProfilerInfo();
+#endif
 
         Runtime_Release(i_runtime);
         m3_Free(i_runtime);
@@ -686,7 +688,10 @@ M3Result EvaluateExpression (IM3Module i_module, void* o_expressed, m3type_t i_t
     IM3Compilation o   = (IM3Compilation) runtime.environment->compileScratch;
     const bool sharedScratch = (o != NULL);
     if (sharedScratch) {
-        memset(o, 0, sizeof(M3Compilation));
+        memset(o, 0, offsetof(M3Compilation, constants));
+        memset(o->m3Slots, 0, sizeof(o->m3Slots));
+        memset(&o->slotMaxAllocatedIndexPlusOne, 0,
+               sizeof(M3Compilation) - offsetof(M3Compilation, slotMaxAllocatedIndexPlusOne));
     } else {
         o = m3_AllocStruct(M3Compilation);
     }

@@ -149,20 +149,6 @@ _       (ReadLebUnsigned(&maxSize, addrBits, io_bytes, i_end));
 }
 
 
-static
-M3Result ParseType_TableType (IM3Module io_module, bytes_t* io_bytes, cbytes_t i_end)
-{
-    M3Result result = m3Err_none;
-
-    M3TableInfo info;
-
-_   (ReadType_TableType(io_module, &info, io_bytes, i_end));
-_   (Module_AddTable(io_module, NULL, &info, false /* isImport */));
-
-    _catch: return result;
-}
-
-
 M3Result Parse_InitExprTyped (M3Module* io_module, bytes_t* io_bytes, cbytes_t i_end, m3type_t* o_type);
 
 M3Result ParseType_Table (IM3Module io_module, bytes_t i_bytes, cbytes_t i_end)
@@ -174,13 +160,20 @@ _   (ReadLEB_u32(&numTables, &i_bytes, i_end));                          m3log (
 
     _throwif("too many tables", (u64)numTables + io_module->numTables > d_m3MaxSaneTableCount);
 
+    if (numTables > 0) {
+        u32 total = io_module->numTables + numTables;
+        IM3Table* tables = m3_ReallocArray(IM3Table, io_module->tables, total, io_module->numTables);
+        _throwifnull(tables);
+        io_module->tables = tables;
+    }
+
     for (u32 i = 0; i < numTables; ++i) {
+        u32 tableIndex = io_module->numTables;
 #if d_m3HasTypedRefs
         // function-references: 0x40 0x00 introduces a table with an explicit
         // initializer. A reference type never starts with 0x40, so the two
         // forms are told apart by the first byte; the second is reserved.
         bool hasInitExpr = (i_bytes < i_end) and (*i_bytes == 0x40);
-        u32  tableIndex  = io_module->numTables;
 
         if (hasInitExpr) {
             u8 reserved;
@@ -188,12 +181,25 @@ _   (ReadLEB_u32(&numTables, &i_bytes, i_end));                          m3log (
 _           (Read_u8(&reserved, &i_bytes, i_end));
             _throwif(m3Err_wasmMalformed, reserved != 0x00);
         }
+#endif
+        M3TableInfo info;
+_       (ReadType_TableType(io_module, &info, &i_bytes, i_end));
 
-_       (ParseType_TableType(io_module, &i_bytes, i_end));
+        IM3Table table = m3_AllocStruct(M3Table);
+        _throwifnull(table);
+        table->owner     = io_module;
+        table->imported  = false;
+        table->type      = info.elemType;
+        table->size      = info.initSize;
+        table->initSize  = info.initSize;
+        table->maxSize   = info.maxSize;
+        table->hasMax    = info.hasMax;
+        table->isTable64 = info.isTable64;
+        io_module->tables[tableIndex] = table;
+        io_module->numTables          = tableIndex + 1;
 
+#if d_m3HasTypedRefs
         if (hasInitExpr) {
-            IM3Table table = io_module->tables[tableIndex];
-
             m3type_t initType;
 
             table->initExpr = i_bytes;
@@ -205,10 +211,8 @@ _           (Parse_InitExprTyped(io_module, &i_bytes, i_end, &initType));
         } else {
             // no initializer means null, which only a nullable type can hold
             _throwif("table of non-nullable type requires an initializer",
-                     not IsNullableRef(io_module->tables[tableIndex]->type));
+                     not IsNullableRef(table->type));
         }
-#else
-_       (ParseType_TableType(io_module, &i_bytes, i_end));
 #endif
     }
 
@@ -1312,10 +1316,28 @@ _   (ReadLEB_u32(&numMemories, &i_bytes, i_end));                               
     _throwif(m3Err_tooManyMemorySections, (u64)numMemories + io_module->numMemories > 1);
 #endif
 
+    if (numMemories > 0) {
+        u32 total = io_module->numMemories + numMemories;
+        IM3Memory* memories = m3_ReallocArray(IM3Memory, io_module->memories, total, io_module->numMemories);
+        _throwifnull(memories);
+        io_module->memories = memories;
+    }
+
     for (u32 i = 0; i < numMemories; ++i) {
         M3MemoryInfo info;
 _       (ParseType_Memory(&info, &i_bytes, i_end));
-_       (Module_AddMemory(io_module, NULL, &info, false /* isImport */));
+
+        IM3Memory memory = m3_AllocStruct(M3Memory);
+        _throwifnull(memory);
+        memory->owner      = io_module;
+        memory->imported   = false;
+        memory->initPages  = info.initPages;
+        memory->maxPages   = info.maxPages;
+        memory->pageSize   = info.pageSize;
+        memory->hasMax     = info.hasMax;
+        memory->isMemory64 = info.isMemory64;
+        memory->isShared   = info.isShared;
+        io_module->memories[io_module->numMemories++] = memory;
     }
 
     _throwif(m3Err_wasmMalformed, i_bytes != i_end);      // section size mismatch
@@ -1331,7 +1353,14 @@ M3Result ParseSection_Global (M3Module* io_module, bytes_t i_bytes, cbytes_t i_e
     u32 numGlobals;
 _   (ReadLEB_u32(&numGlobals, &i_bytes, i_end));                                    m3log (parse, "** Global [%d]", numGlobals);
 
-    _throwif("too many globals", numGlobals > d_m3MaxSaneGlobalsCount);
+    _throwif("too many globals", (u64)numGlobals + io_module->numGlobals > d_m3MaxSaneGlobalsCount);
+
+    if (numGlobals > 0) {
+        u32 total = io_module->numGlobals + numGlobals;
+        M3Global* globals = m3_ReallocArray(M3Global, io_module->globals, total, io_module->numGlobals);
+        _throwifnull(globals);
+        io_module->globals = globals;
+    }
 
     for (u32 i = 0; i < numGlobals; ++i) {
         m3type_t type = c_m3Type_none;
@@ -1341,8 +1370,10 @@ _       (ParseValueType(io_module, &type, &i_bytes, i_end));
 _       (ReadLEB_u7(&isMutable, &i_bytes, i_end));                                    m3log (parse, "    global: [%d] %s mutable: %d", i, c_waTypes [BaseTypeOf(type)],   (u32) isMutable);
         _throwif(m3Err_wasmMalformed, isMutable > 1);
 
-        IM3Global global;
-_       (Module_AddGlobal(io_module, &global, type, isMutable, false /* isImport */));
+        IM3Global global = &io_module->globals[io_module->numGlobals++];
+        global->type      = type;
+        global->imported  = false;
+        global->isMutable = isMutable;
 
         global->initExpr = i_bytes;
 _       (Parse_InitExpr(io_module, &i_bytes, i_end));

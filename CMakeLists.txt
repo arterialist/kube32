@@ -91,27 +91,29 @@ else()
     )
 
     # Wasm3 Embedded WebAssembly Runtime Engine
+    # Omit unused optional TUs (m3_api_libc, m3_api_tracer, m3_deterministic,
+    # m3_exec [empty], m3_snapshot, m3_xxh64); keep m3_info only in Debug builds
+    # where m3_compile.c calls dump_type_stack / log_opcode / log_emit.
     set(WASM3_SRCS
-        third_party/wasm3/source/m3_api_libc.c
-        third_party/wasm3/source/m3_api_tracer.c
         third_party/wasm3/source/m3_bind.c
         third_party/wasm3/source/m3_code.c
         third_party/wasm3/source/m3_compile.c
         third_party/wasm3/source/m3_core.c
-        third_party/wasm3/source/m3_deterministic.c
         third_party/wasm3/source/m3_env.c
-        third_party/wasm3/source/m3_exec.c
         third_party/wasm3/source/m3_function.c
-        third_party/wasm3/source/m3_info.c
         third_party/wasm3/source/m3_module.c
         third_party/wasm3/source/m3_parse.c
-        third_party/wasm3/source/m3_snapshot.c
         third_party/wasm3/source/m3_validate.c
-        third_party/wasm3/source/m3_xxh64.c
     )
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        list(APPEND WASM3_SRCS third_party/wasm3/source/m3_info.c)
+    endif()
     add_library(wasm3 STATIC ${WASM3_SRCS})
     target_include_directories(wasm3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/wasm3/source)
-    target_compile_definitions(wasm3 PUBLIC d_m3CodePageAlignSize=4096 d_m3MaxFunctionStackHeight=1024 d_m3HasExceptionHandling=0 d_m3HasTypedRefs=0 d_m3HasStackSwitching=0 d_m3HasSnapshots=0 d_m3RecordBacktraces=0 d_m3ParseNameSection=0 d_m3MaxDuplicateFunctionImpl=1)
+    target_compile_definitions(wasm3 PUBLIC d_m3CodePageAlignSize=4096 d_m3MaxFunctionStackHeight=1024 d_m3HasExceptionHandling=0 d_m3HasTypedRefs=0 d_m3HasStackSwitching=0 d_m3HasSnapshots=0 d_m3HasYield=0 d_m3RecordBacktraces=0 d_m3ParseNameSection=0 d_m3MaxDuplicateFunctionImpl=1)
+    if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set_source_files_properties(third_party/wasm3/source/m3_compile.c PROPERTIES COMPILE_OPTIONS "-O3")
+    endif()
 
     # The interpreter as the boards' Xtensa compiler builds it, without tail
     # calls (an operation keeps its native frame until its function returns)
@@ -121,7 +123,7 @@ else()
     # operations it runs (tools/bench_ops.cpp)
     add_library(wasm3_opframes STATIC ${WASM3_SRCS})
     target_include_directories(wasm3_opframes PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/wasm3/source)
-    target_compile_definitions(wasm3_opframes PUBLIC d_m3CodePageAlignSize=4096 d_m3MaxFunctionStackHeight=1024 d_m3HasExceptionHandling=0 d_m3HasTypedRefs=0 d_m3HasStackSwitching=0 d_m3HasSnapshots=0 d_m3RecordBacktraces=0 d_m3ParseNameSection=0 d_m3MaxDuplicateFunctionImpl=1
+    target_compile_definitions(wasm3_opframes PUBLIC d_m3CodePageAlignSize=4096 d_m3MaxFunctionStackHeight=1024 d_m3HasExceptionHandling=0 d_m3HasTypedRefs=0 d_m3HasStackSwitching=0 d_m3HasSnapshots=0 d_m3HasYield=0 d_m3RecordBacktraces=0 d_m3ParseNameSection=0 d_m3MaxDuplicateFunctionImpl=1
                                d_m3MaxConstantTableSize=64 d_m3HasMultiMemory=0 d_m3HasMemory64=0 d_m3HasAtomics=0 d_m3VerboseErrorMessages=0
                                M3_HAS_TAIL_CALL=0 d_m3CountOpFrames=1 d_m3PreloadNextOp=0)
 

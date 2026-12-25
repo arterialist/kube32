@@ -627,10 +627,11 @@ IM3Operation GetFoldOp (m3opcode_t i_opcode, u8 i_form)
 typedef struct M3FusedCmpOps {
     IM3Operation branchIf[4];
     IM3Operation ifOp[4];
+    IM3Operation continueLoopIf[4];
 } M3FusedCmpOps;
 
-#  define d_fuseCmp(TYPE, NAME)               { d_fuseCmpList (TYPE, NAME, BranchIf),            d_fuseCmpList (TYPE, NAME, If) }
-#  define d_fuseCommutativeCmp(TYPE, NAME)    { d_fuseCommutativeCmpList (TYPE, NAME, BranchIf), d_fuseCommutativeCmpList (TYPE, NAME, If) }
+#  define d_fuseCmp(TYPE, NAME)               { d_fuseCmpList (TYPE, NAME, BranchIf),            d_fuseCmpList (TYPE, NAME, If),            d_fuseCmpList (TYPE, NAME, ContinueLoopIf) }
+#  define d_fuseCommutativeCmp(TYPE, NAME)    { d_fuseCommutativeCmpList (TYPE, NAME, BranchIf), d_fuseCommutativeCmpList (TYPE, NAME, If), d_fuseCommutativeCmpList (TYPE, NAME, ContinueLoopIf) }
 
 // clang-format off
 static const M3FusedCmpOps c_fuse_i32_Equal              = d_fuseCommutativeCmp (i32, Equal);
@@ -647,8 +648,9 @@ static const M3FusedCmpOps c_fuse_u32_GreaterThanOrEqual = d_fuseCmp (u32, Great
 
 // i32.eqz is unary: [0]= operand in _r0, [1]= operand in a slot
 static const M3FusedCmpOps c_fuse_i32_Eqz = {
-    { op_i32_BranchIfEqz_r, op_i32_BranchIfEqz_s, NULL, NULL },
-    { op_i32_IfEqz_r,       op_i32_IfEqz_s,       NULL, NULL }
+    { op_i32_BranchIfEqz_r,       op_i32_BranchIfEqz_s,       NULL, NULL },
+    { op_i32_IfEqz_r,             op_i32_IfEqz_s,             NULL, NULL },
+    { op_i32_ContinueLoopIfEqz_r, op_i32_ContinueLoopIfEqz_s, NULL, NULL }
 };
 
 static
@@ -2195,16 +2197,24 @@ M3Result EmitPopTryFrames (IM3Compilation o, u32 i_numFrames)
 #endif // d_m3HasExceptionHandling
 
 #if d_m3FuseBranch
+typedef enum M3BranchFusionKind {
+    c_m3Fuse_branchIf = 0,
+    c_m3Fuse_if,
+    c_m3Fuse_continueLoopIf,
+} M3BranchFusionKind;
+
 // when the pending fold candidate is a compare whose result sits on top in _r0, return the fused
-// variant that absorbs an immediately following br_if (i_isIf false) or if (i_isIf true)
+// variant that absorbs an immediately following br_if, if, or loop-targeted br_if
 static
-IM3Operation GetBranchFusionOp (IM3Compilation o, bool i_isIf)
+IM3Operation GetBranchFusionOp (IM3Compilation o, M3BranchFusionKind i_kind)
 {
     if (o->foldPatchPC and o->foldForm < 4 and IsStackTopInRegister(o) and GetStackTopIndex(o) == (i16)o->foldStackIndex) {
         const M3FusedCmpOps* ops = GetFusedCmpOps(o->foldOpcode);
 
         if (ops) {
-            return i_isIf ? ops->ifOp[o->foldForm] : ops->branchIf[o->foldForm];
+            if (i_kind == c_m3Fuse_if) return ops->ifOp[o->foldForm];
+            if (i_kind == c_m3Fuse_continueLoopIf) return ops->continueLoopIf[o->foldForm];
+            return ops->branchIf[o->foldForm];
         }
     }
 
@@ -2282,6 +2292,30 @@ _               (RecordBackEdge(o, scope, false));
 
                 *jumpTo = GetPC(o);
             } else {
+#if d_m3FuseBranch
+                bool canFuseLoop = true;
+#  if d_m3HasStackSwitching
+                if (M3_UNLIKELY(o->module->runtime and o->module->runtime->isSuspendable)) {
+                    canFuseLoop = false;
+                }
+#  endif
+#  if d_m3HasSnapshots
+                if (M3_UNLIKELY(o->snapshotMap != NULL)) {
+                    canFuseLoop = false;
+                }
+#  endif
+                IM3Operation fuseOp = canFuseLoop ? GetBranchFusionOp(o, c_m3Fuse_continueLoopIf) : NULL;
+
+                if (fuseOp) {
+                    // absorb the loop back-edge into the compare that produced the condition
+                    *(IM3Operation*)o->foldPatchPC = fuseOp;
+                    InvalidateFold(o);
+
+_                   (Pop(o));
+                    EmitPointer(o, scope->pc);
+                    goto _catch;
+                }
+#endif
                 // move the condition to a register
 _               (CopyStackTopToRegister(o, false));
 _               (PopType(o, c_m3Type_i32));
@@ -2324,7 +2358,7 @@ _               (EmitSlotNumOfStackTopAndPop(o)); // condition
                 jumpTo = (pc_t*)ReservePointer(o);
             } else {
 #if d_m3FuseBranch
-                IM3Operation fuseOp = GetBranchFusionOp(o, false);
+                IM3Operation fuseOp = GetBranchFusionOp(o, c_m3Fuse_branchIf);
 
                 if (fuseOp) {
                     // absorb the branch into the compare that produced the condition
@@ -4407,7 +4441,7 @@ _   (PreserveNonTopRegisters(o));
 _   (PreserveArgsAndLocals(o));
 
 #if d_m3FuseBranch
-    IM3Operation fuseOp = GetBranchFusionOp(o, true);
+    IM3Operation fuseOp = GetBranchFusionOp(o, c_m3Fuse_if);
 
     if (fuseOp) {
         // absorb the if into the compare that produced the condition
@@ -6450,7 +6484,13 @@ M3Result CompileFunction (IM3Function io_function)
     IM3Compilation o = (IM3Compilation) io_function->module->environment->compileScratch;
     const bool sharedScratch = (o != NULL);
     if (sharedScratch) {
-        memset(o, 0, sizeof(M3Compilation));
+        // Only clear the small header fields and m3Slots; constants[], wasmStack[],
+        // and typeStack[] are always written before read (bounded by slotMaxConstIndex
+        // and stackIndex).
+        memset(o, 0, offsetof(M3Compilation, constants));
+        memset(o->m3Slots, 0, sizeof(o->m3Slots));
+        memset(&o->slotMaxAllocatedIndexPlusOne, 0,
+               sizeof(M3Compilation) - offsetof(M3Compilation, slotMaxAllocatedIndexPlusOne));
     } else {
         o = m3_AllocStruct(M3Compilation);
     }                                                               d_m3Assert (d_m3MaxFunctionSlots >= d_m3MaxFunctionStackHeight * (d_m3Use32BitSlots + 1))  // need twice as many slots in 32-bit mode

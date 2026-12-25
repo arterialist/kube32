@@ -37,11 +37,13 @@ void m3_Abort (const char* message)
     abort();
 }
 
+#if d_m3HasYield
 M3_WEAK
 M3Result m3_Yield ()
 {
     return m3Err_none;
 }
+#endif
 
 #if d_m3LogTimestamps
 
@@ -223,6 +225,7 @@ static void* ReallocOwned (void* i_ptr, size_t i_newSize, size_t i_oldSize)
         return moved;
     }
 
+    bool alreadyZeroed = false;
     void* newPtr = kube32_rt_realloc(i_ptr, i_newSize);
 
     if (M3_UNLIKELY(!newPtr)) {
@@ -231,11 +234,12 @@ static void* ReallocOwned (void* i_ptr, size_t i_newSize, size_t i_oldSize)
         if (newPtr) {
             memcpy(newPtr, i_ptr, i_oldSize < i_newSize ? i_oldSize : i_newSize);
             kube32_rt_free(i_ptr);
+            alreadyZeroed = true;
         }
     }
 
     if (M3_LIKELY(newPtr)) {
-        if (i_newSize > i_oldSize) {
+        if (!alreadyZeroed && i_newSize > i_oldSize) {
             memset((u8*)newPtr + i_oldSize, 0x0, i_newSize - i_oldSize);
         }
         return newPtr;

@@ -254,8 +254,29 @@ static void matmul_core(uint8_t* out, const int8_t* w, size_t row_stride, const 
     }
 }
 
-// Vectors in blocks copied to the stack; a vector longer than the block is
-// multiplied in place
+// Vectors in blocks copied to an aligned scratch buffer; a vector longer than
+// the block is multiplied in place. The stack fallback lives in a noinline
+// helper so the common scratch_alloc path never reserves 8 KiB on the stack.
+template <bool I4>
+static void matmul_with_buf(uint8_t* out, const int8_t* w, size_t row_stride, const uint8_t* w_scale, const int8_t* x, const uint8_t* x_scale,
+                            uint32_t rows, uint32_t cols, uint32_t n, size_t xs, int8_t* xb) {
+    uint32_t per = static_cast<uint32_t>(kXBlock / xs);
+    if (per > kVecMax) per = kVecMax;
+    for (uint32_t p0 = 0; p0 < n; p0 += per) {
+        const uint32_t nv = n - p0 < per ? n - p0 : per;
+        for (uint32_t v = 0; v < nv; v++) __builtin_memcpy(xb + v * xs, x + static_cast<size_t>(p0 + v) * cols, cols);
+        matmul_core<I4, true>(out + 4 * static_cast<size_t>(p0) * rows, w, row_stride, w_scale, xb, xs, x_scale + 4 * p0, rows, cols, nv);
+    }
+}
+
+template <bool I4>
+__attribute__((noinline)) static void matmul_stack_fallback(uint8_t* out, const int8_t* w, size_t row_stride, const uint8_t* w_scale,
+                                                            const int8_t* x, const uint8_t* x_scale, uint32_t rows, uint32_t cols,
+                                                            uint32_t n, size_t xs) {
+    alignas(16) int8_t xb_stack[kXBlock];
+    matmul_with_buf<I4>(out, w, row_stride, w_scale, x, x_scale, rows, cols, n, xs, xb_stack);
+}
+
 template <bool I4>
 static void matmul(uint8_t* out, const int8_t* w, size_t row_stride, const uint8_t* w_scale, const int8_t* x, const uint8_t* x_scale,
                    uint32_t rows, uint32_t cols, uint32_t n) {
@@ -266,17 +287,13 @@ static void matmul(uint8_t* out, const int8_t* w, size_t row_stride, const uint8
                                    x_scale + 4 * p, rows, cols, 1);
         return;
     }
-    alignas(16) int8_t xb_stack[kXBlock];
     int8_t* scratch = static_cast<int8_t*>(scratch_alloc(kXBlock));
-    int8_t* xb = scratch ? scratch : xb_stack;
-    uint32_t per = static_cast<uint32_t>(kXBlock / xs);
-    if (per > kVecMax) per = kVecMax;
-    for (uint32_t p0 = 0; p0 < n; p0 += per) {
-        const uint32_t nv = n - p0 < per ? n - p0 : per;
-        for (uint32_t v = 0; v < nv; v++) __builtin_memcpy(xb + v * xs, x + static_cast<size_t>(p0 + v) * cols, cols);
-        matmul_core<I4, true>(out + 4 * static_cast<size_t>(p0) * rows, w, row_stride, w_scale, xb, xs, x_scale + 4 * p0, rows, cols, nv);
+    if (scratch) {
+        matmul_with_buf<I4>(out, w, row_stride, w_scale, x, x_scale, rows, cols, n, xs, scratch);
+        scratch_free(scratch);
+    } else {
+        matmul_stack_fallback<I4>(out, w, row_stride, w_scale, x, x_scale, rows, cols, n, xs);
     }
-    if (scratch) scratch_free(scratch);
 }
 
 // n int8 vectors already on the stack, xs bytes apart at 16-byte aligned addresses

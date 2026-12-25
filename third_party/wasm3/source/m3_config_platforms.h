@@ -347,7 +347,9 @@ typedef int8_t         i8;
 #  ifndef d_m3Use32BitSlots
 #    define d_m3Use32BitSlots                    0
 #  endif
-#elif defined(__aarch64__)
+#endif
+
+#if M3_HAS_TAIL_CALL && (defined(__aarch64__) || defined(__x86_64__) || defined(__riscv))
 #  ifndef d_m3PreloadNextOp
 #    define d_m3PreloadNextOp                    1
 #  endif

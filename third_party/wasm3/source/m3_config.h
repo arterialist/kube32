@@ -152,6 +152,10 @@
 #  define d_m3LogNativeStack                   0       // track the memory usage of the C-stack
 #endif
 
+#ifndef d_m3HasYield
+#  define d_m3HasYield                         1       // invoke weak m3_Yield() on every Wasm call
+#endif
+
 // Kube32: counts the operation frames a call stands on the native stack
 // (m3_opFrames, m3_opFramesPeak) and the operations dispatched (m3_opCount).
 // Without tail calls every operation keeps its frame until its function

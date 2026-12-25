@@ -3,22 +3,15 @@
 # ==============================================================================
 
 set(WASM3_SRCS
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_api_libc.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_api_tracer.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_bind.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_code.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_compile.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_core.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_deterministic.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_env.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_exec.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_function.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_info.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_module.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_parse.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_snapshot.c
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_validate.c
-    ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_xxh64.c
 )
 
 # The embedded image and bundle tables are generated at configure time, and
@@ -73,7 +66,6 @@ set(KUBE32_APP_SRCS
     controller/checkpoint_controller.cpp
     controller/reconcile_trigger.cpp
     hal/capability_firewall.cpp
-    hal/mock_hal.cpp
     hal/sd_card.cpp
     hal/node_storage.cpp
     hal/pod_buses.cpp
@@ -277,6 +269,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     d_m3HasTypedRefs=0
     d_m3HasStackSwitching=0
     d_m3HasSnapshots=0
+    d_m3HasYield=0
+    d_m3HasWideArithmetic=0
     d_m3HasGasMetering=1
     d_m3MaxFunctionStackHeight=1024
     d_m3RecordBacktraces=0
@@ -298,9 +292,11 @@ set_source_files_properties(${KUBE32_SIZE_SRCS} PROPERTIES COMPILE_OPTIONS "-Os"
 set_source_files_properties(${WASM3_SRCS} PROPERTIES COMPILE_OPTIONS "-mno-strict-align")
 # The S3 uses -Os to fit the OTA layout. Keep instruction dispatch and
 # arithmetic kernels optimized for speed on the small boards too.
+# (m3_exec.h ops use `#pragma GCC optimize("O2")` directly under __OPTIMIZE_SIZE__
+# so interpreter dispatch compiles at -O2 while the 6.6k-line compiler in
+# m3_compile.c stays compact at -Os.)
 if(kube32_target STREQUAL "esp32s3")
-    set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/../third_party/wasm3/source/m3_exec.c
-                 runtime/pod_raster.cpp APPEND PROPERTY COMPILE_OPTIONS "-O2")
+    set_property(SOURCE runtime/pod_raster.cpp APPEND PROPERTY COMPILE_OPTIONS "-O2")
 endif()
 # The pods' linear algebra computes the bits kube32-sim computes: no fused
 # multiply-adds (the FPUs have fmadd)
@@ -371,4 +367,13 @@ set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kubelet/kubelet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/runtime/wasm_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/runtime/image_registry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/node_mosaico_api.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/egress_gateway.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hal/mosaico_modules.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hal/atoms3r_cam_qr.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hal/board_kit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hal/board.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hal/es8311_audio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/mdns_discovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/network_manager.cpp
     PROPERTIES COMPILE_OPTIONS "-Os")

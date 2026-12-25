@@ -1704,11 +1704,13 @@ static M3Result  ValidateFunctionWith  (ValCtx* v, IM3Function i_function)
     IM3FuncType funcType = i_function->funcType;
     IM3Module   module   = i_function->module;
 
-    memset(v, 0, sizeof(*v));
-    v->module   = module;
-    v->function = i_function;
-    v->wasm     = i_function->wasm;
-    v->wasmEnd  = i_function->wasmEnd;
+    v->module    = module;
+    v->function  = i_function;
+    v->wasm      = i_function->wasm;
+    v->wasmEnd   = i_function->wasmEnd;
+    v->opdTop    = 0;
+    v->ctrlTop   = 0;
+    v->numLocals = 0;
 
     // Skip code size LEB
     u32 size;

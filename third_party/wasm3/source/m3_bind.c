@@ -105,19 +105,75 @@ M3Result ValidateSignature (IM3Function i_function, ccstr_t i_linkingSignature)
 {
     M3Result result = m3Err_none;
 
-    IM3FuncType ftype = NULL;
-_   (SignatureToFuncType(&ftype, i_linkingSignature));
-
-    if (not AreFuncTypesEqual(ftype, i_function->funcType)) {
-        m3log(module, "expected: %s", SPrintFuncTypeSignature(ftype));
-        m3log(module, "   found: %s", SPrintFuncTypeSignature(i_function->funcType));
-
-        _throw(m3Err_functionSignatureMismatch);
+    if (not i_linkingSignature) {
+        return "null function signature";
     }
 
-    _catch:
+    IM3FuncType ft = i_function->funcType;
+    if (not ft) {
+        return m3Err_functionSignatureMismatch;
+    }
 
-    m3_Free(ftype);
+    size_t maxNumTypes = strlen(i_linkingSignature);
+    if (maxNumTypes < 2) {
+        return m3Err_malformedFunctionSignature;
+    }
+    maxNumTypes -= 2;
+    if (maxNumTypes > d_m3MaxSaneFunctionArgRetCount) {
+        return m3Err_tooManyArgsRets;
+    }
+
+    cstr_t sig = i_linkingSignature;
+    u32    numRets = 0;
+    u32    numArgs = 0;
+    bool   parsingRets = true;
+    bool   matched = true;
+
+    while (*sig) {
+        char typeChar = *sig++;
+
+        if (typeChar == '(') {
+            parsingRets = false;
+            continue;
+        } else if (typeChar == ' ') {
+            continue;
+        } else if (typeChar == ')') {
+            break;
+        }
+
+        u8 type = ConvertTypeCharToTypeId(typeChar);
+        if (type == c_m3Type_unknown) {
+            return "unknown argument type char";
+        }
+
+        if (type == c_m3Type_none) {
+            continue;
+        }
+
+        if (parsingRets) {
+            if (numRets >= maxNumTypes) {
+                return "malformed signature; return count overflow";
+            }
+            if (numRets >= ft->numRets or ft->types[numRets] != type) {
+                matched = false;
+            }
+            numRets++;
+        } else {
+            if (numRets + numArgs >= maxNumTypes) {
+                return "malformed signature; arg count overflow";
+            }
+            if (numArgs >= ft->numArgs or ft->types[ft->numRets + numArgs] != type) {
+                matched = false;
+            }
+            numArgs++;
+        }
+    }
+
+    if (not matched or numRets != ft->numRets or numArgs != ft->numArgs) {
+        m3log(module, "expected: %s", i_linkingSignature);
+        m3log(module, "   found: %s", SPrintFuncTypeSignature(ft));
+        result = m3Err_functionSignatureMismatch;
+    }
 
     return result;
 }
@@ -137,7 +193,10 @@ _try {
 
     result = m3Err_functionLookupFailed;
 
-    for (u32 i = 0; i < io_module->numFunctions; ++i) {
+    const u32 numImports = io_module->numFuncImports < io_module->numFunctions
+                             ? io_module->numFuncImports
+                             : io_module->numFunctions;
+    for (u32 i = 0; i < numImports; ++i) {
         const IM3Function f = &io_module->functions[i];
 
         if (f->import.moduleUtf8 and f->import.fieldUtf8) {

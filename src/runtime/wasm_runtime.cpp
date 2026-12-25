@@ -421,12 +421,57 @@ bool scan_body(const uint8_t* wasm, const uint8_t* end, BodyInfo& out, uint32_t 
 // with same_type(type, j); a function's callees start inside its frame.
 // Functions without a body (host functions) weigh nothing. 0 when a chain
 // loops back (recursion): it has no bound.
-template <class HasBody, class Weight, class SameType>
-uint32_t heaviest_call_chain(const std::vector<BodyInfo>& calls, HasBody has_body, Weight weight, SameType same_type) {
+//
+// Indirect call types are represented as virtual nodes [n .. n + num_types)
+// (plus one wildcard node at n + num_types for out-of-range types), turning
+// the indirect call fan-out from O(F^2 * I) into O(F + I) while preserving
+// exact recursion detection and heaviest-chain weights.
+template <class HasBody, class Weight, class FuncTypeIdx, class SameType>
+uint32_t heaviest_call_chain(const std::vector<BodyInfo>& calls, uint32_t num_types, HasBody has_body, Weight weight, FuncTypeIdx func_type_idx,
+                             SameType same_type) {
     const uint32_t n = static_cast<uint32_t>(calls.size());
-    std::vector<uint32_t> need(n, 0);
-    std::vector<uint8_t> state(n, 0);                            // 0 new, 1 on the path, 2 done
-    struct Frame { uint32_t fn; size_t next; };
+    // Group defined functions by their canonical type node id. Two declared
+    // types with identical signatures share the same canonical id.
+    std::vector<uint32_t> canon(num_types, 0);
+    uint32_t num_groups = 0;
+    std::vector<uint32_t> group_rep;
+    for (uint32_t t = 0; t < num_types; ++t) {
+        uint32_t g = num_groups;
+        for (uint32_t prev = 0; prev < num_groups; ++prev) {
+            if (same_type(t, group_rep[prev])) {
+                g = prev;
+                break;
+            }
+        }
+        if (g == num_groups) {
+            group_rep.push_back(t);
+            ++num_groups;
+        }
+        canon[t] = g;
+    }
+
+    const uint32_t wildcard_node = n + num_groups;
+    const uint32_t total_nodes = wildcard_node + 1;
+    std::vector<std::vector<uint32_t>> group_fns(num_groups + 1);
+    for (uint32_t fn = 0; fn < n; ++fn) {
+        if (!has_body(fn)) continue;
+        const uint32_t t = func_type_idx(fn);
+        if (t < num_types) group_fns[canon[t]].push_back(fn);
+        group_fns[num_groups].push_back(fn);   // wildcard matches every defined function
+    }
+
+    // Also include functions whose own type index is out-of-range in every group
+    // (preserving the original `function_types[fn] >= types.size() => true` check).
+    for (uint32_t fn = 0; fn < n; ++fn) {
+        if (!has_body(fn)) continue;
+        if (func_type_idx(fn) >= num_types) {
+            for (uint32_t g = 0; g < num_groups; ++g) group_fns[g].push_back(fn);
+        }
+    }
+
+    std::vector<uint32_t> need(total_nodes, 0);
+    std::vector<uint8_t> state(total_nodes, 0);                  // 0 new, 1 on the path, 2 done
+    struct Frame { uint32_t node; size_t next; };
     std::vector<Frame> path;
     uint32_t most = 0;
     for (uint32_t root = 0; root < n; ++root) {
@@ -434,29 +479,55 @@ uint32_t heaviest_call_chain(const std::vector<BodyInfo>& calls, HasBody has_bod
         state[root] = 1;
         path.push_back({root, 0});
         while (!path.empty()) {
-            const uint32_t fn = path.back().fn;
-            const BodyInfo& c = calls[fn];
-            const size_t direct = c.direct.size();
+            const uint32_t u = path.back().node;
             const size_t k = path.back().next;
-            if (k < direct + c.indirect.size() * n) {
-                path.back().next++;
-                const uint32_t callee = k < direct ? c.direct[k] : static_cast<uint32_t>((k - direct) % n);
-                if (callee >= n) return 0;
-                if (!has_body(callee) || (k >= direct && !same_type(c.indirect[(k - direct) / n], callee))) continue;
-                if (state[callee] == 1) return 0;
-                if (state[callee] == 0) {
-                    state[callee] = 1;
-                    path.push_back({callee, 0});
-                } else {
-                    need[fn] = std::max(need[fn], need[callee]);
+            if (u < n) {
+                const BodyInfo& c = calls[u];
+                const size_t direct = c.direct.size();
+                if (k < direct + c.indirect.size()) {
+                    path.back().next++;
+                    uint32_t target;
+                    if (k < direct) {
+                        target = c.direct[k];
+                        if (target >= n) return 0;
+                        if (!has_body(target)) continue;
+                    } else {
+                        const uint32_t t = c.indirect[k - direct];
+                        target = t < num_types ? (n + canon[t]) : wildcard_node;
+                    }
+                    if (state[target] == 1) return 0;
+                    if (state[target] == 0) {
+                        state[target] = 1;
+                        path.push_back({target, 0});
+                    } else {
+                        need[u] = std::max(need[u], need[target]);
+                    }
+                    continue;
                 }
-                continue;
+                need[u] += weight(u);
+                state[u] = 2;
+                path.pop_back();
+                if (!path.empty()) need[path.back().node] = std::max(need[path.back().node], need[u]);
+                most = std::max(most, need[u]);
+            } else {
+                const auto& members = group_fns[u - n];
+                if (k < members.size()) {
+                    path.back().next++;
+                    const uint32_t callee = members[k];
+                    if (state[callee] == 1) return 0;
+                    if (state[callee] == 0) {
+                        state[callee] = 1;
+                        path.push_back({callee, 0});
+                    } else {
+                        need[u] = std::max(need[u], need[callee]);
+                    }
+                    continue;
+                }
+                // Virtual type-group node adds zero stack weight of its own
+                state[u] = 2;
+                path.pop_back();
+                if (!path.empty()) need[path.back().node] = std::max(need[path.back().node], need[u]);
             }
-            need[fn] += weight(fn);
-            state[fn] = 2;
-            path.pop_back();
-            if (!path.empty()) need[path.back().fn] = std::max(need[path.back().fn], need[fn]);
-            most = std::max(most, need[fn]);
         }
     }
     return most;
@@ -584,16 +655,16 @@ size_t estimate_pod_memory(const uint8_t* wasm, size_t len, uint32_t memory_limi
     // each frame estimated as its arguments and results (two slots each),
     // locals, constants and a few slots for the values in flight
     if (stack_from_module && bodies_read && defined > 0) {
+        const uint32_t num_types = static_cast<uint32_t>(types.size());
         const uint32_t slots = heaviest_call_chain(
-            bodies, [&](uint32_t fn) { return fn >= imports && fn < functions; },
+            bodies, num_types, [&](uint32_t fn) { return fn >= imports && fn < functions; },
             [&](uint32_t fn) {
                 const uint32_t t = function_types[fn];
                 const uint32_t io = t < types.size() ? 2 * static_cast<uint32_t>(types[t].size()) : 0;
                 return io + bodies[fn].local_slots + bodies[fn].constant_slots + 24;
             },
-            [&](uint32_t type, uint32_t fn) {
-                return type >= types.size() || function_types[fn] >= types.size() || types[type] == types[function_types[fn]];
-            });
+            [&](uint32_t fn) { return function_types[fn]; },
+            [&](uint32_t t1, uint32_t t2) { return types[t1] == types[t2]; });
         if (slots > 0) stack_bytes = std::min<uint32_t>(stack_bytes, static_cast<uint32_t>(((slots + 1) * z.slot + 64 + 15) & ~15u));
     }
 
@@ -700,14 +771,27 @@ uint32_t module_stack_need_bytes(const M3Module* module) {
     }
     // A function's frame is what wasm3 compiled it to; an indirect call may
     // reach any function of its type
+    const uint32_t num_types = module->numFuncTypes;
+    // Map each function's IM3FuncType* back to its index in module->funcTypes
+    std::vector<uint32_t> fn_type_idx(n, num_types);
+    for (uint32_t fn = 0; fn < n; ++fn) {
+        const IM3FuncType ft = module->functions[fn].funcType;
+        if (!ft) continue;
+        for (uint32_t t = 0; t < num_types; ++t) {
+            if (module->funcTypes[t] == ft || (module->funcTypes[t] && AreFuncTypesEqual(module->funcTypes[t], ft))) {
+                fn_type_idx[fn] = t;
+                break;
+            }
+        }
+    }
     const uint32_t most = heaviest_call_chain(
-        calls, [&](uint32_t fn) { return module->functions[fn].wasm != nullptr; },
+        calls, num_types, [&](uint32_t fn) { return module->functions[fn].wasm != nullptr; },
         [&](uint32_t fn) { return static_cast<uint32_t>(module->functions[fn].maxStackSlots); },
-        [&](uint32_t type, uint32_t fn) {
-            if (type >= module->numFuncTypes) return true;
-            const IM3FuncType want = module->funcTypes[type];
-            const IM3FuncType have = module->functions[fn].funcType;
-            return want && have && (want == have || AreFuncTypesEqual(want, have));
+        [&](uint32_t fn) { return fn_type_idx[fn]; },
+        [&](uint32_t t1, uint32_t t2) {
+            const IM3FuncType a = module->funcTypes[t1];
+            const IM3FuncType b = module->funcTypes[t2];
+            return a && b && (a == b || AreFuncTypesEqual(a, b));
         });
     if (most == 0) return 0;
     // op_Entry requires the frame to end below the stack's end: one slot more
