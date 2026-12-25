@@ -15,8 +15,10 @@
 // ESP-NOW needs the radio: chips without Wi-Fi, and a node on the emulated
 // Ethernet, carry channels over UDP alone
 #define KUBE32_HAS_ESPNOW (SOC_WIFI_SUPPORTED && !CONFIG_ETH_USE_OPENETH)
+#if KUBE32_HAS_ESPNOW
 #include "esp_now.h"
 #include "esp_wifi.h"
+#endif
 #include "esp_mac.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"

@@ -8,7 +8,13 @@ namespace kube32::hal {
 
 static std::mutex s_sd_mutex;
 static SdInfo s_info;
+static SdPins s_pins;
 static uint32_t s_max_khz = 20000;
+
+void sd_set_pins(const SdPins& pins) {
+    std::lock_guard<std::mutex> lock(s_sd_mutex);
+    s_pins = pins;
+}
 
 void sd_set_max_khz(uint32_t khz) { s_max_khz = khz ? khz : 20000; }
 
@@ -26,23 +32,25 @@ void sd_set_max_khz(uint32_t khz) { s_max_khz = khz ? khz : 20000; }
 
 namespace kube32::hal {
 
-// Cardputer microSD slot: its own bus, nothing shared with the LCD (SPI2_HOST).
-static constexpr int PIN_SD_MOSI = 14;
-static constexpr int PIN_SD_MISO = 39;
-static constexpr int PIN_SD_SCK  = 40;
-static constexpr int PIN_SD_CS   = 12;
+// Active microSD SPI pinout (defaults to Cardputer's SPI3 pins: MOSI 14, MISO 39, SCK 40, CS 12).
+static spi_host_device_t sd_spi_host() {
 #if SOC_SPI_PERIPH_NUM > 2
-static constexpr spi_host_device_t SD_SPI_HOST = SPI3_HOST;
+    return s_pins.spi_host == 1 ? SPI2_HOST : SPI3_HOST;
 #else
-static constexpr spi_host_device_t SD_SPI_HOST = SPI2_HOST;
+    return SPI2_HOST;
 #endif
+}
 static constexpr const char* SD_MOUNT_POINT = "/sd";
 
 static sdmmc_card_t* s_card = nullptr;
 static bool s_bus_ready = false;
 
 uint64_t sd_gpio_mask() {
-    return (1ULL << PIN_SD_MOSI) | (1ULL << PIN_SD_MISO) | (1ULL << PIN_SD_SCK) | (1ULL << PIN_SD_CS);
+    uint64_t mask = 0;
+    for (int pin : {s_pins.mosi, s_pins.miso, s_pins.sck, s_pins.cs}) {
+        if (pin >= 0 && pin < 64) mask |= (1ULL << pin);
+    }
+    return mask;
 }
 
 static void refresh_space_locked() {
@@ -57,30 +65,31 @@ bool sd_mount() {
     std::lock_guard<std::mutex> lock(s_sd_mutex);
     if (s_card) return true;
     s_info = SdInfo{};
+    const spi_host_device_t spi_host = sd_spi_host();
 
     if (!s_bus_ready) {
         spi_bus_config_t bus = {};
-        bus.mosi_io_num = PIN_SD_MOSI;
-        bus.miso_io_num = PIN_SD_MISO;
-        bus.sclk_io_num = PIN_SD_SCK;
+        bus.mosi_io_num = s_pins.mosi;
+        bus.miso_io_num = s_pins.miso;
+        bus.sclk_io_num = s_pins.sck;
         bus.quadwp_io_num = -1;
         bus.quadhd_io_num = -1;
         bus.max_transfer_sz = 4096;   // one FAT cluster per DMA transaction is plenty
-        esp_err_t r = spi_bus_initialize(SD_SPI_HOST, &bus, SPI_DMA_CH_AUTO);
+        esp_err_t r = spi_bus_initialize(spi_host, &bus, SPI_DMA_CH_AUTO);
         if (r != ESP_OK && r != ESP_ERR_INVALID_STATE) {
-            s_info.error = std::string("spi_bus_initialize(SPI3): ") + esp_err_to_name(r);
+            s_info.error = std::string("spi_bus_initialize: ") + esp_err_to_name(r);
             return false;
         }
         s_bus_ready = true;
     }
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = SD_SPI_HOST;
+    host.slot = spi_host;
     host.max_freq_khz = static_cast<int>(s_max_khz);
 
     sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
-    slot.host_id = SD_SPI_HOST;
-    slot.gpio_cs = static_cast<gpio_num_t>(PIN_SD_CS);
+    slot.host_id = spi_host;
+    slot.gpio_cs = static_cast<gpio_num_t>(s_pins.cs);
 
     esp_vfs_fat_mount_config_t mount = {};
     mount.format_if_mount_failed = false;   // the user formats the card; we never do

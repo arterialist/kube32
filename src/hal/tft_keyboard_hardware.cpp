@@ -1,4 +1,6 @@
 #if defined(KUBE32_TARGET_ESP32)
+#include "sdkconfig.h"
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
 
 #include "hal/tft_keyboard_hardware.hpp"
 #include "hal/display_font.hpp"
@@ -9,7 +11,9 @@
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#if SOC_I2S_SUPPORTS_PDM_RX
 #include "driver/i2s_pdm.h"
+#endif
 #include "esp_timer.h"
 #include "esp_rom_gpio.h"
 #include "esp_lcd_panel_io.h"
@@ -483,6 +487,7 @@ void play_tone(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume_pct) {
 }
 
 static bool mic_on_locked() {
+#if SOC_I2S_SUPPORTS_PDM_RX
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = kMicDmaDescs;
     chan_cfg.dma_frame_num = kMicDmaFrames;
@@ -507,6 +512,9 @@ static bool mic_on_locked() {
     s_audio_mode = AudioMode::Mic;
     s_mic_settle = kMicSettleSamples;
     return true;
+#else
+    return false;
+#endif
 }
 
 static void mic_condition(int16_t* pcm, size_t n) {
@@ -717,11 +725,12 @@ bool init_keyboard_scanner() {
         .intr_type = GPIO_INTR_DISABLE
     };
     gpio_config(&row_cfg);
-    BaseType_t rc = xTaskCreatePinnedToCore(keyboard_task, "k32_kb", 2560, nullptr, 4, nullptr, 1);
+    BaseType_t rc = xTaskCreatePinnedToCore(keyboard_task, "k32_kb", 2560, nullptr, 4, nullptr, portNUM_PROCESSORS > 1 ? 1 : 0);
     ESP_LOGI(TAG, "keyboard scanner %s", rc == pdPASS ? "started" : "FAILED");
     return rc == pdPASS;
 }
 
 } // namespace kube32::hal
 
+#endif // CONFIG_IDF_TARGET_ESP32S3
 #endif // KUBE32_TARGET_ESP32

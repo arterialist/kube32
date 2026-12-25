@@ -847,7 +847,7 @@ static bool adc1_prepare(uint32_t channel) {
 
 int32_t esp32_adc_read(uint32_t channel) {
 #if defined(KUBE32_TARGET_ESP32)
-    if (channel >= 10 || !adc1_prepare(channel)) return hal::HAL_ERR_NODEV;
+    if (channel >= hal::KUBE32_ADC1_CHANNELS || !adc1_prepare(channel)) return hal::HAL_ERR_NODEV;
     int raw = 0;
     esp_err_t err = adc_oneshot_read(s_adc1_handle, static_cast<adc_channel_t>(channel), &raw);
     return (err == ESP_OK) ? raw : hal::HAL_ERR_IO;

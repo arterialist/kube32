@@ -22,6 +22,9 @@ public:
 
     // The kube32.io/board label of the node
     virtual const char* name() const = 0;
+    // Hardware verification maturity of this board profile (effective maturity is
+    // max(KUBE32_CHIP_MATURITY, board->maturity())).
+    virtual HardwareMaturity maturity() const { return HardwareMaturity::Verified; }
     // Brings up the peripherals; false when they did not answer (the
     // display, on a board with one), and the node then offers pods none of them
     virtual bool init() = 0;
@@ -73,9 +76,12 @@ public:
 Board* board_for(std::string_view name);
 // Auto-detected board when NVS "board" is unset (e.g. eFuse-identified ESP-Mosaico)
 Board* default_board();
+// Valid board profile names for the compiled chip target (including "generic")
+std::vector<std::string_view> boards_for_target();
 #else
 inline Board* board_for(std::string_view) { return nullptr; }
 inline Board* default_board() { return nullptr; }
+inline std::vector<std::string_view> boards_for_target() { return {"generic"}; }
 #endif
 
 }  // namespace kube32::hal

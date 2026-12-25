@@ -674,11 +674,17 @@ static kube32::hal::LinuxBoard* install_linux_board(const SimOptions& opts) {
     if (board->has_chip_temp()) {
         kube32::hal::set_host_chip_temp([board](int32_t& milli_c) { return board->chip_temp_read(milli_c); });
     }
-    std::cout << "[BOARD] " << cfg.name << ": " << (board->has_display() ? "display, " : "") << (board->has_keyboard() ? "keyboard, " : "")
+    std::cout << "[BOARD] " << cfg.name << " [" << kube32::hal::hardware_maturity_str(cfg.maturity) << "]: "
+              << (board->has_display() ? "display, " : "") << (board->has_keyboard() ? "keyboard, " : "")
               << __builtin_popcount(profile.i2c_bus_mask) << " I2C bus(es)" << (board->has_chip_temp() ? ", chip temperature" : "") << (board->has_speaker() ? ", speaker" : "")
               << (board->has_microphone() ? ", microphone" : "") << (board->ir_receiver() ? ", IR receiver" : "")
               << (board->ir_transmitter() ? ", IR transmitter" : "")
               << (board->ir_receiver() || board->ir_transmitter() ? "; no GPIO, ADC or UART" : "; no GPIO, ADC, UART or RMT") << std::endl;
+    if (cfg.maturity != kube32::hal::HardwareMaturity::Verified) {
+        std::cout << "[BOOT] " << cfg.name << " [EXPERIMENTAL: "
+                  << kube32::hal::hardware_maturity_str(cfg.maturity)
+                  << ", unverified on physical hardware]" << std::endl;
+    }
     return board;
 #endif
 }
@@ -830,7 +836,9 @@ int main(int argc, char* argv[]) {
         // stand-ins print what pods do, the keyboard has no keys
         uint32_t devices = 0;
         if (linux_board || !kube32::models::parse_devices(opts.sim_devices, devices)) {
-            std::cerr << "kube32-sim: --sim-devices: " << (linux_board ? "the board's own devices serve this process" : "a list of tft-display, keyboard, touch, speaker, microphone, led, qr-scanner")
+            std::cerr << "kube32-sim: --sim-devices: "
+                      << (linux_board ? "the board's own devices serve this process"
+                                      : "a list of tft-display, keyboard, touch, speaker, microphone, led, camera, interact, imu, motor, qr-scanner")
                       << std::endl;
             return 2;
         }
@@ -1069,6 +1077,8 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.heartbeat_interval_ms = opts.lease_interval_ms;
         kubelet_cfg.api_token = opts.token;
         kubelet_cfg.node_labels["kube32.io/board"] = opts.board;
+        kubelet_cfg.node_labels["kube32.io/maturity"] = kube32::hal::hardware_maturity_str(
+            linux_board ? linux_board->maturity() : kube32::hal::KUBE32_CHIP_MATURITY);
         // A Linux board's buses and devices are the board's own
         if (!linux_board) kubelet_cfg.node_labels[kube32::models::kLabelSimulator] = "true";
         static kube32::hal::I2cDiscovery discovery;
@@ -1527,6 +1537,8 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.heartbeat_interval_ms = opts.lease_interval_ms;
         kubelet_cfg.api_token = opts.token;
         kubelet_cfg.node_labels["kube32.io/board"] = opts.board;
+        kubelet_cfg.node_labels["kube32.io/maturity"] = kube32::hal::hardware_maturity_str(
+            linux_board ? linux_board->maturity() : kube32::hal::KUBE32_CHIP_MATURITY);
         if (!linux_board) kubelet_cfg.node_labels[kube32::models::kLabelSimulator] = "true";
         // The simulator's own buses belong to this node, not to the extra workers
         static kube32::hal::I2cDiscovery discovery;

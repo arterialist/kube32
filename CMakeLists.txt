@@ -172,6 +172,7 @@ else()
         src/models/device.cpp
         src/models/migration.cpp
         src/net/network_manager.cpp
+        src/net/esp_emac_network_manager.cpp
         src/net/mdns_discovery.cpp
         src/net/network_policy.cpp
         src/net/api_follow.cpp
@@ -226,6 +227,7 @@ else()
         src/hal/i2c_discovery.cpp
         src/hal/chip_temp.cpp
         src/hal/pod_rmt.cpp
+        src/hal/spi_st7789.cpp
         src/hal/mock_hal.cpp
         src/hal/mosaico_modules.cpp
         src/hal/firmware_slots.cpp
@@ -845,6 +847,11 @@ else()
     add_executable(test_linux_audio tests/test_linux_audio.cpp ${KUBE32_LINUX_AUDIO_SRCS})
     target_link_libraries(test_linux_audio PRIVATE pthread)
     add_test(NAME test_linux_audio COMMAND test_linux_audio)
+
+    # Chip capabilities, HardwareMaturity, parameterized drivers, and Linux SBC presets
+    add_executable(test_chip_caps tests/test_chip_caps.cpp)
+    target_link_libraries(test_chip_caps PRIVATE kube32_core)
+    add_test(NAME test_chip_caps COMMAND test_chip_caps)
 
 endif()
 

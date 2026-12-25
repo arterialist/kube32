@@ -55,6 +55,44 @@ bool linux_board_preset(std::string_view name, LinuxBoardConfig& out) {
         out.audio = cardputer_zero_audio();
         out.ir_rx = "/sys/devices/platform/ir-receiver@d";
         out.ir_tx = "/sys/devices/platform/gpio-ir-transmitter@c";
+        out.maturity = HardwareMaturity::Verified;
+        return true;
+    }
+    if (name == "raspberry-pi") {
+        // Raspberry Pi 3 / 4 / 5 / Zero 2 W (experimental, unverified on physical HW)
+        out = LinuxBoardConfig{};
+        out.name = "raspberry-pi";
+        out.i2c[0] = "/dev/i2c-1";
+        out.thermal = "/sys/class/thermal/thermal_zone0";
+        out.maturity = HardwareMaturity::Experimental;
+        return true;
+    }
+    if (name == "orange-pi") {
+        // Orange Pi (Allwinner / Rockchip Debian/Armbian, experimental)
+        out = LinuxBoardConfig{};
+        out.name = "orange-pi";
+        out.i2c[0] = "/dev/i2c-0";
+        out.i2c[1] = "/dev/i2c-1";
+        out.thermal = "/sys/class/thermal/thermal_zone0";
+        out.maturity = HardwareMaturity::Experimental;
+        return true;
+    }
+    if (name == "luckfox-pico") {
+        // Luckfox Pico RV1103/RV1106 Linux SBC (experimental)
+        out = LinuxBoardConfig{};
+        out.name = "luckfox-pico";
+        out.i2c[0] = "/dev/i2c-3";
+        out.thermal = "/sys/class/thermal/thermal_zone0";
+        out.maturity = HardwareMaturity::Experimental;
+        return true;
+    }
+    if (name == "linux-generic") {
+        // Generic headless Linux SBC (thermal zone + optional /dev/i2c-1, experimental)
+        out = LinuxBoardConfig{};
+        out.name = "linux-generic";
+        out.i2c[0] = "/dev/i2c-1";
+        out.thermal = "/sys/class/thermal/thermal_zone0";
+        out.maturity = HardwareMaturity::Experimental;
         return true;
     }
     return false;
@@ -288,6 +326,7 @@ void LinuxBoard::describe(BoardProfile& profile) const {
     profile.onboard_devices = (has_display() ? KUBE32_CAP_DISPLAY : 0) | (has_keyboard() ? KUBE32_CAP_KEYBOARD : 0) |
                               (has_speaker() ? KUBE32_CAP_SPEAKER : 0) | (has_microphone() ? KUBE32_CAP_MICROPHONE : 0);
     profile.chip_temp = has_chip_temp();
+    profile.maturity = config_.maturity;
 }
 
 }  // namespace kube32::hal

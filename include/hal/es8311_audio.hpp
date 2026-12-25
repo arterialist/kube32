@@ -13,10 +13,13 @@
 #include <cstdint>
 
 #if defined(KUBE32_TARGET_ESP32)
+#include "soc/soc_caps.h"
+#if SOC_I2S_SUPPORTED
 #include "driver/i2s_types.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#endif
 #endif
 
 namespace kube32::hal {
@@ -52,7 +55,7 @@ public:
 
 private:
     Es8311Pins pins_;
-#if defined(KUBE32_TARGET_ESP32)
+#if defined(KUBE32_TARGET_ESP32) && SOC_I2S_SUPPORTED
     enum class Mode : uint8_t { Off, Speaker, Mic };
 
     bool codec_setup();
