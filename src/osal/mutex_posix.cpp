@@ -182,7 +182,6 @@ void Mutex::unlock() {
     std::unique_lock<std::mutex> lk(mtx_);
     locked_ = false;
     if (timed_waiters_ > 0) {
-        lk.unlock();
         timed_cv_.notify_one();
     }
 }

@@ -739,11 +739,10 @@ static size_t find_head_end(const char* buf, size_t len, size_t from = 0) {
 // Tracks exact chunk boundaries (size line + optional extension + payload +
 // CRLF + optional trailers + final CRLF) without buffering payload bytes.
 struct ChunkPassthrough {
-    enum class State { SizeLine, SizeLF, Data, DataCR, DataLF, TrailerLineStart, TrailerLine, TrailerLineLF, FinalLF, Done, Bad };
+    enum class State { SizeLine, SizeBws, SizeExt, SizeLF, Data, DataCR, DataLF, TrailerLineStart, TrailerLine, TrailerLineLF, FinalLF, Done, Bad };
     State state{State::SizeLine};
     size_t chunk_size{0};
     bool has_digit{false};
-    bool in_ext{false};
     size_t remaining{0};
 
     size_t scan(const char* data, size_t len) {
@@ -756,21 +755,42 @@ struct ChunkPassthrough {
                         if (!has_digit) { state = State::Bad; break; }
                         state = State::SizeLF;
                     } else if (c == ';') {
-                        in_ext = true;
-                    } else if (!in_ext) {
-                        if (c == ' ' || c == '\t') {
-                            if (has_digit) in_ext = true;
-                        } else {
-                            unsigned d = 0;
-                            if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
-                            else if (c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
-                            else if (c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
-                            else { state = State::Bad; break; }
-                            if (chunk_size > (SIZE_MAX >> 4)) { state = State::Bad; break; }
-                            chunk_size = (chunk_size << 4) | d;
-                            has_digit = true;
-                        }
+                        if (!has_digit) { state = State::Bad; break; }
+                        state = State::SizeExt;
+                    } else if (c == ' ' || c == '\t') {
+                        // RFC 9112 §7.1.1: no leading whitespace before chunk-size;
+                        // trailing BWS is only allowed before ';' or CRLF.
+                        if (!has_digit) { state = State::Bad; break; }
+                        state = State::SizeBws;
+                    } else {
+                        unsigned d = 0;
+                        if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+                        else if (c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
+                        else if (c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
+                        else { state = State::Bad; break; }
+                        if (chunk_size > (SIZE_MAX >> 4)) { state = State::Bad; break; }
+                        chunk_size = (chunk_size << 4) | d;
+                        has_digit = true;
                     }
+                    break;
+                }
+                case State::SizeBws: {
+                    const char c = data[i++];
+                    if (c == ' ' || c == '\t') {
+                        break;
+                    } else if (c == ';') {
+                        state = State::SizeExt;
+                    } else if (c == '\r') {
+                        state = State::SizeLF;
+                    } else {
+                        state = State::Bad;
+                    }
+                    break;
+                }
+                case State::SizeExt: {
+                    const char c = data[i++];
+                    if (c == '\r') state = State::SizeLF;
+                    else if (c == '\n') state = State::Bad;
                     break;
                 }
                 case State::SizeLF:
@@ -783,7 +803,6 @@ struct ChunkPassthrough {
                     }
                     chunk_size = 0;
                     has_digit = false;
-                    in_ext = false;
                     break;
                 case State::Data: {
                     const size_t skip = std::min(remaining, len - i);
@@ -977,7 +996,10 @@ bool IngressController::proxy_upstream(api::HttpConnection& conn, const IngressE
                     if (used > 0) {
                         ok = conn.send_raw(ptr, used);
                     }
-                    if (scanner.state == ChunkPassthrough::State::Done) break;
+                    if (scanner.state == ChunkPassthrough::State::Done) {
+                        if (used < avail) upstream_close = true;
+                        break;
+                    }
                 }
                 if (!ok) break;
                 ssize_t r = up->sock.recv(buf, cap);

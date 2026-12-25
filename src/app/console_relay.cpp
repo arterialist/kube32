@@ -93,7 +93,9 @@ void ConsoleRelay::wake_select() {
     if (wake_port_ == 0 || !wake_sock_.is_valid()) return;
     if (wake_pending_.exchange(true, std::memory_order_acq_rel)) return;
     const char b = 1;
-    wake_sock_.sendto(&b, 1, "127.0.0.1", wake_port_);
+    if (wake_sock_.sendto(&b, 1, "127.0.0.1", wake_port_) <= 0) {
+        wake_pending_.store(false, std::memory_order_release);
+    }
 }
 
 void ConsoleRelay::reset() { push({Kind::Reset, 0, 0, {}}); }
@@ -153,11 +155,19 @@ void ConsoleRelay::entry(void* self) { static_cast<ConsoleRelay*>(self)->run(); 
 void ConsoleRelay::run() {
     std::vector<char> buf(opts_.chunk);
     std::deque<Command> commands;
+    auto drain_wake = [&] {
+        if (wake_sock_.is_valid() && wake_port_ != 0 && wake_pending_.load(std::memory_order_acquire)) {
+            wake_pending_.store(false, std::memory_order_seq_cst);
+            char drain[16];
+            while (wake_sock_.recvfrom(drain, sizeof(drain), nullptr, nullptr) > 0) {}
+        }
+    };
     while (true) {
         {
             osal::UniqueLock<osal::Mutex> lock(mu_);
             if (streams_.empty()) cv_.wait(lock, [this] { return stop_ || !inbox_.empty(); });
             if (stop_) break;
+            drain_wake();
             commands.swap(inbox_);
         }
         for (auto& c : commands) handle(c);
