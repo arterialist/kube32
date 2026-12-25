@@ -59,7 +59,7 @@ Buses without board defaults require an annotation. See `examples/i2cscan.yaml` 
 
 RMT channels take their pin the same way, from `kube32.io/rmt-tx: "pin=<n>[,carrier=<Hz>][,duty=<percent>]"` and `kube32.io/rmt-rx: "pin=<n>[,active=low|high][,idle_us=<n>]"` or the board default (the IR LED for TX: GPIO 44 on `cardputer`, GPIO 4 on `atoms3-lite`, GPIO 19 on `m5stickc-plus2`; no other defaults). Per-chip channel limits and symbol memory block sizes come directly from ESP-IDF's `SOC_RMT_*` capability macros in `include/hal/chip_caps.hpp` (`SOC_RMT_TX_CANDIDATES_PER_GROUP`, `SOC_RMT_RX_CANDIDATES_PER_GROUP`, and `SOC_RMT_MEM_WORDS_PER_CHANNEL`), capped at four channels per direction:
 
-* **4 TX / 4 RX**: `esp32s3`, `esp32s31` (48-word blocks), and classic `esp32`, `esp32s2` (64-word blocks).
+* **4 TX / 4 RX**: `esp32s3`, `esp32s31`, `esp32p4` (48-word blocks), and classic `esp32`, `esp32s2` (64-word blocks).
 * **2 TX / 2 RX**: `esp32c3`, `esp32c5`, `esp32c6`, `esp32h2` (48-word blocks).
 * **0 TX / 0 RX**: `esp32c61` (`!SOC_RMT_SUPPORTED`; RMT claims are rejected and `rmt_install` returns an error).
 
