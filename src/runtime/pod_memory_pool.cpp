@@ -281,6 +281,7 @@ int sub_try_realloc_in_place_locked(void* p, size_t bytes, size_t* out_old_have)
     const size_t have = cur_sz - sizeof(SubChunk);
     *out_old_have = have;
     if (bytes <= have) return 1;
+    if (bytes > s_block_size) return 0;
 
     const size_t need = align8(bytes) + sizeof(SubChunk);
     SubChunk* next = sub_next(c);
