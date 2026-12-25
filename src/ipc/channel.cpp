@@ -194,8 +194,9 @@ bool RingBuffer::push(uint32_t sender_hash, const uint8_t* data, size_t len) {
     slots_[index].len = static_cast<uint16_t>(len);
     std::memcpy(payload_.data() + index * slot_size_, data, len);
 
-    // Release fence guarantees payload is committed before updating head
-    head_.store(current_head + 1, std::memory_order_release);
+    // Sequentially consistent store pairs with pop()'s seq_cst waiters_/head_
+    // check so ARM64/RISC-V cannot reorder head_.store past waiters_.load.
+    head_.store(current_head + 1, std::memory_order_seq_cst);
 
     // Notify waiting receiver only when a consumer is actually waiting;
     // taking cv_mutex_ guarantees no missed wakeup against pop()'s check.
@@ -234,7 +235,7 @@ int32_t RingBuffer::pop(uint8_t* out_buf, size_t max_len, uint32_t timeout_ms, u
         osal::UniqueLock<osal::Mutex> lock(cv_mutex_);
         waiters_.fetch_add(1, std::memory_order_seq_cst);
         ready = cv_data_ready_.wait_for(lock, timeout_ms, [this]() {
-            return !is_empty();
+            return head_.load(std::memory_order_seq_cst) != tail_.load(std::memory_order_relaxed);
         });
         waiters_.fetch_sub(1, std::memory_order_release);
     }
