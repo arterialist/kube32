@@ -97,26 +97,42 @@ bool serve_modules_status(api::HttpConnection& conn) {
 }
 
 bool serve_camera_snapshot(api::HttpConnection& conn) {
-    auto& mods = hal::MosaicoModules::instance();
-    if (!mods.has_camera()) {
-        return conn.send_simple(503, "application/json", "{\"ok\":false,\"error\":\"camera module not attached\"}\n");
-    }
     const uint8_t quality = parse_quality(conn.request().query_string);
-    std::vector<uint8_t> jpeg;
-    hal::MosaicoCameraInfo cinfo{};
-    const int32_t rc = mods.camera_capture_jpeg(jpeg, &cinfo, quality);
-    if (rc != hal::HAL_OK || jpeg.empty()) {
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"camera capture failed\",\"code\":%d}\n", (int)rc);
-        return conn.send_simple(503, "application/json", msg);
+    auto& mods = hal::MosaicoModules::instance();
+    if (mods.has_camera()) {
+        std::vector<uint8_t> jpeg;
+        hal::MosaicoCameraInfo cinfo{};
+        const int32_t rc = mods.camera_capture_jpeg(jpeg, &cinfo, quality);
+        if (rc != hal::HAL_OK || jpeg.empty()) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"camera capture failed\",\"code\":%d}\n", (int)rc);
+            return conn.send_simple(503, "application/json", msg);
+        }
+        char hdr[160];
+        std::snprintf(hdr, sizeof(hdr),
+                      "Cache-Control: no-store\r\nX-Camera-Width: %u\r\nX-Camera-Height: %u\r\n",
+                      (unsigned)cinfo.width, (unsigned)cinfo.height);
+        if (!conn.begin_fixed(200, "image/jpeg", jpeg.size(), hdr)) return false;
+        if (conn.request().method == api::HttpMethod::Head) return true;
+        return conn.send_raw(jpeg.data(), jpeg.size());
     }
-    char hdr[160];
-    std::snprintf(hdr, sizeof(hdr),
-                  "Cache-Control: no-store\r\nX-Camera-Width: %u\r\nX-Camera-Height: %u\r\n",
-                  (unsigned)cinfo.width, (unsigned)cinfo.height);
-    if (!conn.begin_fixed(200, "image/jpeg", jpeg.size(), hdr)) return false;
-    if (conn.request().method == api::HttpMethod::Head) return true;
-    return conn.send_raw(jpeg.data(), jpeg.size());
+    // Fallback for boards with an integrated camera (e.g. ATOMS3R-CAM)
+    if (hal::Board* cam_board = hal::board_for("atoms3r-cam")) {
+        std::vector<uint8_t> jpeg;
+        const int32_t rc = cam_board->camera_snapshot_jpeg(jpeg, quality);
+        if (rc == hal::HAL_OK && !jpeg.empty()) {
+            static constexpr const char kHdr[] = "Cache-Control: no-store\r\nX-Camera-Width: 320\r\nX-Camera-Height: 240\r\n";
+            if (!conn.begin_fixed(200, "image/jpeg", jpeg.size(), kHdr)) return false;
+            if (conn.request().method == api::HttpMethod::Head) return true;
+            return conn.send_raw(jpeg.data(), jpeg.size());
+        }
+        if (rc != hal::HAL_ERR_NODEV) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"camera capture failed\",\"code\":%d}\n", (int)rc);
+            return conn.send_simple(503, "application/json", msg);
+        }
+    }
+    return conn.send_simple(503, "application/json", "{\"ok\":false,\"error\":\"camera module not attached\"}\n");
 }
 
 bool serve_camera_preview(api::HttpConnection& conn) {

@@ -23,8 +23,11 @@
 #include "tinyusb_default_config.h"
 #include "device/usbd.h"
 
-#if !SOC_USB_UTMI_PHY_NUM
+#if SOC_USB_SERIAL_JTAG_SUPPORTED && !SOC_USB_UTMI_PHY_NUM
+#define KUBE32_USB_OTG_HAS_USJ_FALLBACK 1
 #include "hal/usb_serial_jtag_ll.h"
+#else
+#define KUBE32_USB_OTG_HAS_USJ_FALLBACK 0
 #endif
 
 #if SOC_USB_UTMI_PHY_NUM
@@ -59,7 +62,7 @@ std::atomic<bool> s_host_open{false};
 std::atomic<bool> s_mounted{false};
 std::atomic<bool> s_line_seen{false};
 
-#if !SOC_USB_UTMI_PHY_NUM
+#if KUBE32_USB_OTG_HAS_USJ_FALLBACK
 // Set before a restart the guard asks for: the next boot stays on
 // USB-Serial/JTAG. RTC memory, so it survives the restart and not a power cut.
 RTC_NOINIT_ATTR uint32_t s_skip_magic;
@@ -173,16 +176,16 @@ void usb_shutdown() {
         usb_utmi_ll_enable_bus_clock(false);
     }
 }
-#else
+#elif KUBE32_USB_OTG_HAS_USJ_FALLBACK
 // On chips where OTG and USB-Serial/JTAG share the one USB PHY, the mapping
 // lives in RTC registers and survives a restart
 void give_phy_to_usb_serial_jtag() { usb_serial_jtag_ll_phy_enable_external(false); }
 #endif
 
 bool should_start() {
-#if SOC_USB_UTMI_PHY_NUM
-    // Dedicated HS UTMI OTG PHY (e.g. ESP32-S31 Type-C): USB-Serial/JTAG is
-    // not on this port, so always bring up the OTG console even after a crash.
+#if !KUBE32_USB_OTG_HAS_USJ_FALLBACK
+    // Dedicated USB-OTG PHY without USB-Serial/JTAG fallback (e.g. ESP32-S31
+    // HS UTMI or ESP32-S2): always bring up the OTG console even after a crash.
     const esp_reset_reason_t reason = esp_reset_reason();
     if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
         reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT) {
@@ -210,7 +213,7 @@ bool should_start() {
 #endif
 }
 
-#if CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS > 0 && !SOC_USB_UTMI_PHY_NUM
+#if CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS > 0 && KUBE32_USB_OTG_HAS_USJ_FALLBACK
 void guard_fired(void*) {
     if (s_line_seen.load(std::memory_order_relaxed)) return;
     printf("[CONSOLE] no console line over USB OTG in %d s: restarting on USB-Serial/JTAG\n", CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS);
@@ -244,7 +247,7 @@ void early_init() {
 
 bool start() {
     if (!should_start()) {
-#if !SOC_USB_UTMI_PHY_NUM
+#if KUBE32_USB_OTG_HAS_USJ_FALLBACK
         give_phy_to_usb_serial_jtag();
 #endif
         return false;
@@ -271,7 +274,7 @@ bool start() {
 #if SOC_USB_UTMI_PHY_NUM
     esp_register_shutdown_handler(usb_shutdown);
 #endif
-#if CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS > 0 && !SOC_USB_UTMI_PHY_NUM
+#if CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS > 0 && KUBE32_USB_OTG_HAS_USJ_FALLBACK
     static esp_timer_handle_t guard;
     const esp_timer_create_args_t args = {.callback = guard_fired, .arg = nullptr, .dispatch_method = ESP_TIMER_TASK, .name = "k32_cdc_guard", .skip_unhandled_events = true};
     if (esp_timer_create(&args, &guard) == ESP_OK) esp_timer_start_once(guard, CONFIG_KUBE32_CONSOLE_USB_OTG_GUARD_SECONDS * 1000000ULL);
@@ -323,7 +326,7 @@ void prepare_download_reset() {
     // answers at address 0 while the host keeps using the old one
     tud_disconnect();
     vTaskDelay(pdMS_TO_TICKS(200));
-#if !SOC_USB_UTMI_PHY_NUM
+#if KUBE32_USB_OTG_HAS_USJ_FALLBACK
     // The ROM talks to the host through USB-Serial/JTAG
     give_phy_to_usb_serial_jtag();
 #endif

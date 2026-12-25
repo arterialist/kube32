@@ -1,7 +1,13 @@
 #include "net/network_manager.hpp"
+#include "net/esp_emac_network_manager.hpp"
 #include <atomic>
 
 #if defined(KUBE32_TARGET_ESP32)
+#include "soc/soc_caps.h"
+#endif
+
+#if defined(KUBE32_TARGET_ESP32) && SOC_WIFI_SUPPORTED
+#define KUBE32_HAVE_ESP_WIFI 1
 #include "esp_wifi.h"
 #include "esp_heap_caps.h"
 #include "esp_event.h"
@@ -37,7 +43,7 @@ namespace kube32::net {
 namespace {
 std::atomic<bool> s_rejoin_held{false};
 
-#if defined(KUBE32_TARGET_ESP32)
+#if KUBE32_HAVE_ESP_WIFI
 // Without PSRAM, a received frame reaches lwIP in a buffer of its own size,
 // and the radio's receive buffer goes back to the driver at once. The driver
 // passes up the 1.7 KB buffer a frame arrives in: a 250 byte datagram
@@ -88,7 +94,7 @@ esp_netif_t* create_station_netif() {
 #endif
 }
 
-#if defined(KUBE32_TARGET_ESP32)
+#if KUBE32_HAVE_ESP_WIFI
 
 class EspNetworkManager : public NetworkManager {
 public:
@@ -433,7 +439,7 @@ private:
     esp_timer_handle_t roam_timer_{nullptr};
 };
 
-#else // Host Simulation (POSIX)
+#elif !defined(KUBE32_TARGET_ESP32) // Host Simulation (POSIX)
 
 class PosixNetworkManager : public NetworkManager {
 public:
@@ -491,9 +497,12 @@ std::unique_ptr<NetworkManager> create_openeth_network_manager();
 std::unique_ptr<NetworkManager> create_network_manager() {
 #if CONFIG_ETH_USE_OPENETH
     return create_openeth_network_manager();
-#endif
-#if defined(KUBE32_TARGET_ESP32)
+#elif KUBE32_HAVE_ESP_WIFI
     return std::make_unique<EspNetworkManager>();
+#elif defined(KUBE32_TARGET_ESP32) && defined(CONFIG_ETH_USE_ESP32_EMAC) && CONFIG_ETH_USE_ESP32_EMAC
+    return create_esp_emac_network_manager(hal::BoardProfile::EthConfig{hal::BoardProfile::EthPhyType::Ip101});
+#elif defined(KUBE32_TARGET_ESP32)
+    return create_null_network_manager();
 #else
     return std::make_unique<PosixNetworkManager>();
 #endif

@@ -109,7 +109,7 @@ uint64_t CapabilityFirewall::claimable_gpio_mask_locked() const {
 }
 
 uint16_t CapabilityFirewall::claimable_adc1_mask_locked() const {
-    uint64_t pins = claimable_gpio_mask_locked();
+    const uint64_t pins = (KUBE32_SAFE_GPIO_MASK | KUBE32_CHIP_INPUT_ONLY_MASK) & ~profile_.reserved_gpio_mask;
     uint16_t mask = 0;
     for (uint32_t ch = 0; ch < KUBE32_ADC1_CHANNELS; ++ch) {
         const int gpio = adc1_channel_gpio(ch);
@@ -141,12 +141,14 @@ PeripheralSnapshot CapabilityFirewall::peripheral_snapshot() const {
                  ~profile_.reserved_gpio_mask & ~allocated_gpio_mask_;
     free.rmt_tx = profile_.rmt_tx_pin_mask & ~allocated_gpio_mask_;
     static_assert(KUBE32_ADC1_CHANNELS <= 16);
+    const uint64_t adc_claimable = (KUBE32_SAFE_GPIO_MASK | KUBE32_CHIP_INPUT_ONLY_MASK) & ~profile_.reserved_gpio_mask;
+    const uint64_t adc_free = adc_claimable & ~allocated_gpio_mask_;
     for (uint32_t ch = 0; ch < KUBE32_ADC1_CHANNELS; ++ch) {
         const auto pin = adc1_channel_gpio(ch);
-        if (pin < 0 || pin >= 64 || !(result.gpio & (1ULL << pin))) continue;
+        if (pin < 0 || pin >= 64 || !(adc_claimable & (1ULL << pin))) continue;
         free.pins[Inventory::kAdc + ch] = static_cast<uint8_t>(pin);
         result.adc |= 1u << ch;
-        if (free.gpio & (1ULL << pin)) free.adc |= 1u << ch;
+        if (adc_free & (1ULL << pin)) free.adc |= 1u << ch;
     }
     free.uart = result.uart & ~allocated_uart_mask_;
     auto wire = [](int pin, bool fixed) {
@@ -173,12 +175,15 @@ uint8_t CapabilityFirewall::claimable_i2c_mask() const {
 
 uint32_t CapabilityFirewall::claimable_rmt_count_locked(RmtDir dir) const {
     if (profile_.rmt_fixed_mask & rmt_dir_bit(dir)) return 1;
+    uint32_t chip_channels = dir == RmtDir::Tx ? KUBE32_CHIP_RMT_TX_CHANNELS : KUBE32_CHIP_RMT_RX_CHANNELS;
+    if (chip_channels > kRmtChannels) chip_channels = kRmtChannels;
+    if (chip_channels == 0) return 0;
     uint64_t pins = claimable_gpio_mask_locked();
     if (dir == RmtDir::Tx) pins |= profile_.rmt_tx_pin_mask;
     uint32_t n = 0;
     for (; pins; pins &= pins - 1) n++;
-    uint32_t channels = kRmtChannels;
-    if (dir == RmtDir::Tx) channels -= profile_.rmt_tx_board_channels < kRmtChannels ? profile_.rmt_tx_board_channels : kRmtChannels;
+    uint32_t channels = chip_channels;
+    if (dir == RmtDir::Tx) channels -= profile_.rmt_tx_board_channels < chip_channels ? profile_.rmt_tx_board_channels : chip_channels;
     return n < channels ? n : channels;
 }
 
@@ -275,7 +280,7 @@ bool CapabilityFirewall::reserve_adc_pad(uint32_t ch, const std::string& pod_id,
         return false;
     }
     if (gpio_owners_[pin] == pod_id) return true;
-    return claim_pin(pod_id, static_cast<uint32_t>(pin), "ADC1", 0, pins, error);
+    return claim_pin(pod_id, static_cast<uint32_t>(pin), "ADC1", KUBE32_CHIP_INPUT_ONLY_MASK, pins, error);
 }
 
 bool CapabilityFirewall::allocate_generic_adc(uint32_t count, DeviceGrant& grant, const std::string& pod_id,

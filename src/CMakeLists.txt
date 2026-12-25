@@ -80,6 +80,7 @@ set(KUBE32_APP_SRCS
     hal/i2c_discovery.cpp
     hal/chip_temp.cpp
     hal/pod_rmt.cpp
+    hal/spi_st7789.cpp
     hal/tft_keyboard_hardware.cpp
     hal/board.cpp
     hal/atoms3r_cam_qr.cpp
@@ -129,6 +130,7 @@ set(KUBE32_APP_SRCS
     net/network_manager.cpp
     net/wifi_tx_lock.cpp
     net/openeth_network_manager.cpp
+    net/esp_emac_network_manager.cpp
     net/network_policy.cpp
     net/api_follow.cpp
     net/kubelet_endpoint.cpp
@@ -216,6 +218,24 @@ if(KUBE32_QEMU_TESTS)
     set_property(SOURCE main_esp32.cpp APPEND PROPERTY COMPILE_DEFINITIONS KUBE32_QEMU_TESTS=1)
 endif()
 
+# Optional ESP-IDF peripheral components gated by target hardware capabilities
+set(KUBE32_OPTIONAL_REQUIRES)
+if(NOT kube32_target STREQUAL "esp32p4" AND NOT kube32_target STREQUAL "esp32h2" AND NOT kube32_target STREQUAL "esp32h4")
+    list(APPEND KUBE32_OPTIONAL_REQUIRES esp_wifi)
+endif()
+if(NOT kube32_target STREQUAL "esp32c2" AND NOT kube32_target STREQUAL "esp32c61")
+    list(APPEND KUBE32_OPTIONAL_REQUIRES esp_driver_rmt)
+endif()
+if(NOT kube32_target STREQUAL "esp32")
+    list(APPEND KUBE32_OPTIONAL_REQUIRES esp_driver_tsens)
+endif()
+if(NOT kube32_target STREQUAL "esp32c2")
+    list(APPEND KUBE32_OPTIONAL_REQUIRES esp_driver_i2s)
+endif()
+if(NOT kube32_target STREQUAL "esp32" AND NOT kube32_target STREQUAL "esp32s2" AND NOT kube32_target STREQUAL "esp32c2")
+    list(APPEND KUBE32_OPTIONAL_REQUIRES esp_driver_usb_serial_jtag)
+endif()
+
 idf_component_register(
     SRCS ${KUBE32_APP_SRCS} ${WASM3_SRCS} ${QUIRC_SRCS}
     INCLUDE_DIRS 
@@ -225,7 +245,6 @@ idf_component_register(
     REQUIRES
         freertos
         esp_timer
-        esp_wifi
         nvs_flash
         esp_event
         esp_netif
@@ -236,12 +255,8 @@ idf_component_register(
         driver
         esp_driver_gpio
         esp_driver_i2c
-        esp_driver_i2s
         esp_driver_ledc
-        esp_driver_rmt
-        esp_driver_tsens
         esp_driver_uart
-        esp_driver_usb_serial_jtag
         esp_lcd
         esp_adc
         esp_driver_spi
@@ -252,6 +267,7 @@ idf_component_register(
         mbedtls
         app_update
         bootloader_support
+        ${KUBE32_OPTIONAL_REQUIRES}
         ${KUBE32_BOARD_REQUIRES}
 )
 

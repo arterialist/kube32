@@ -42,7 +42,7 @@ bool path_component(std::string_view s) {
 
 bool worker_label(std::string_view key) {
     return key.rfind("i2c.kube32.io/", 0) == 0 ||
-           one_of(key, {"kube32.io/board", "kube32.io/chip", models::kLabelSimulator,
+           one_of(key, {"kube32.io/board", "kube32.io/chip", "kube32.io/maturity", models::kLabelSimulator,
                         "kubernetes.io/hostname", "kubernetes.io/arch", "kubernetes.io/os",
                         "node-role.kubernetes.io/worker"});
 }

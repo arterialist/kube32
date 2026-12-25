@@ -26,6 +26,17 @@ struct SdInfo {
     std::string error;           // why the last mount failed, empty when mounted
 };
 
+struct SdPins {
+    int mosi{14};
+    int miso{39};
+    int sck{40};
+    int cs{12};
+    int spi_host{2};  // 1 = SPI2_HOST, 2 = SPI3_HOST (falls back to SPI2_HOST when SOC_SPI_PERIPH_NUM <= 2)
+};
+
+// Configures the SPI pins for the next sd_mount() (defaults to Cardputer's SPI3 pins).
+void sd_set_pins(const SdPins& pins);
+
 // SPI clock the next mount asks for, in kHz (default 20000). The bus
 // divides 80 MHz: 40000, 26667 and 20000 are the steps near the top.
 void sd_set_max_khz(uint32_t khz);

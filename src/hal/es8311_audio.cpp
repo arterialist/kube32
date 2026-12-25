@@ -1,8 +1,10 @@
 #include "hal/es8311_audio.hpp"
 
 #if defined(KUBE32_TARGET_ESP32)
-
 #include "hal/hal_types.hpp"
+#include "soc/soc_caps.h"
+
+#if SOC_I2S_SUPPORTED
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -406,5 +408,19 @@ int32_t Es8311Audio::mic_read(int16_t* out, uint32_t max_samples, uint32_t timeo
 }
 
 }  // namespace kube32::hal
+
+#else  // !SOC_I2S_SUPPORTED
+
+namespace kube32::hal {
+
+bool Es8311Audio::init() { return false; }
+int32_t Es8311Audio::tone(uint32_t, uint32_t, uint32_t) { return HAL_ERR_NODEV; }
+int32_t Es8311Audio::play(const int16_t*, uint32_t, uint32_t, uint32_t) { return HAL_ERR_NODEV; }
+int32_t Es8311Audio::mic_read(int16_t*, uint32_t, uint32_t) { return HAL_ERR_NODEV; }
+void Es8311Audio::mic_set_gain(uint32_t) {}
+
+}  // namespace kube32::hal
+
+#endif  // SOC_I2S_SUPPORTED
 
 #endif  // KUBE32_TARGET_ESP32

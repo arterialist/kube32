@@ -8,9 +8,12 @@
 #include <cstdint>
 
 #if defined(KUBE32_TARGET_ESP32)
+#include "soc/soc_caps.h"
+#if SOC_RMT_SUPPORTED
 #include "driver/rmt_types.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#endif
 #endif
 
 namespace kube32::hal {
@@ -35,7 +38,7 @@ private:
     int gpio_;
     uint32_t count_;
     uint8_t grb_[3 * kMaxLeds]{};   // wire order: green, red, blue
-#if defined(KUBE32_TARGET_ESP32)
+#if defined(KUBE32_TARGET_ESP32) && SOC_RMT_SUPPORTED
     SemaphoreHandle_t mutex_{nullptr};
     rmt_channel_handle_t chan_{nullptr};
     rmt_encoder_handle_t encoder_{nullptr};

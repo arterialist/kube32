@@ -64,6 +64,7 @@ struct LinuxBoardConfig {
     std::string ir_rx;
     std::string ir_tx;
     std::string sysfs{"/sys"};            // where the kernel lists its I2C devices
+    HardwareMaturity maturity{HardwareMaturity::Verified};
 };
 
 // The devices of a known board, by its name; false for a name without a preset
@@ -258,6 +259,7 @@ public:
     ~LinuxBoard() override;
 
     const char* name() const override { return config_.name.c_str(); }
+    HardwareMaturity maturity() const override { return config_.maturity; }
     // Opens the configured devices. One line is logged for each device that
     // cannot be opened, and the board does not offer it. True when every
     // configured device opened. Without a screen owner the node takes the

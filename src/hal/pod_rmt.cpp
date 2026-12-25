@@ -1,4 +1,5 @@
 #include "hal/pod_rmt.hpp"
+#include "hal/chip_caps.hpp"
 #include "hal/hal_types.hpp"
 #include "hal/mock_hal.hpp"
 
@@ -8,7 +9,8 @@
 #include <mutex>
 #include <new>
 
-#if defined(ESP_PLATFORM)
+#if defined(ESP_PLATFORM) && SOC_RMT_SUPPORTED
+#define KUBE32_HAVE_ESP_RMT 1
 #include "driver/gpio.h"
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_rx.h"
@@ -16,6 +18,12 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#elif defined(ESP_PLATFORM)
+#define KUBE32_HAVE_ESP_RMT 0
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#else
+#define KUBE32_HAVE_ESP_RMT 0
 #endif
 
 namespace kube32::hal {
@@ -23,10 +31,12 @@ namespace kube32::hal {
 namespace {
 
 constexpr uint32_t kMaxHalfTicks = 32767;     // a symbol half holds a 15-bit duration
-constexpr uint32_t kBlockSymbols = 48;        // one RMT memory block (TX ping-pong, RX copied out in parts)
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
+constexpr uint32_t kBlockSymbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
 constexpr uint32_t kResolutionHz = 1000000;   // one tick per microsecond
 constexpr uint32_t kRxGlitchNs = 1250;        // shorter pulses are filtered out as noise
+#else
+constexpr uint32_t kBlockSymbols = 48;        // host simulator block size
 #endif
 constexpr uint8_t kDropFull = 1;
 constexpr uint8_t kDropLong = 2;
@@ -41,14 +51,14 @@ struct TxSlot {
     std::string reserved;   // the pod the slot is held for (s_registry)
     std::mutex mutex;       // the driver; held for a whole send, so a release waits for the frame
     RmtState state;         // owner and installed: the pod the driver is up for
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     rmt_channel_handle_t chan{nullptr};
     rmt_encoder_handle_t encoder{nullptr};
     // Encoder cursor, advanced in rmt_transmit and then in the RMT interrupt
     uint32_t count{0};
     uint32_t index{0};
     uint32_t left{0};
-#else
+#elif !defined(ESP_PLATFORM)
     HostIrTransmitter* host{nullptr};   // the host's transmitter the channel runs on; null: the stub
 #endif
 };
@@ -76,12 +86,15 @@ struct RxSlot {
     uint32_t drops_full{0};
     uint32_t drops_long{0};
     bool closing{true};    // set before the driver goes: the interrupt stops re-arming
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     bool armed{false};     // a receive is pending in the driver
     portMUX_TYPE lock;
     rmt_channel_handle_t chan{nullptr};
     rmt_symbol_word_t* block{nullptr};
     rmt_receive_config_t rx_cfg{};
+    RxSlot() { portMUX_INITIALIZE(&lock); }
+#elif defined(ESP_PLATFORM)
+    portMUX_TYPE lock;
     RxSlot() { portMUX_INITIALIZE(&lock); }
 #else
     std::mutex lock;
@@ -205,7 +218,7 @@ size_t internal_free() {
 #endif
 }
 
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
 
 // The next duration half of the frame: level 1 for a mark (carrier on);
 // a duration longer than one half holds continues in the next half.
@@ -282,7 +295,7 @@ bool on_rx_done(rmt_channel_handle_t, const rmt_rx_done_event_data_t* ev, void* 
 // Slot mutex held by the caller. `free_before`: free internal RAM before the
 // slot was reserved, so the install line reports the whole cost of the claim.
 bool install_tx(TxSlot& s, const std::string& pod_id, const RmtAssignment& a, size_t free_before, std::string& err) {
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     rmt_tx_channel_config_t cfg = {};
     cfg.gpio_num = static_cast<gpio_num_t>(a.pin);
     cfg.clk_src = RMT_CLK_SRC_DEFAULT;
@@ -316,6 +329,10 @@ bool install_tx(TxSlot& s, const std::string& pod_id, const RmtAssignment& a, si
     const size_t free_after = internal_free();
     printf("[HAL] RMT TX installed for %s: GPIO %u, carrier %u Hz at %u%%, %u bytes of internal RAM\n", pod_id.c_str(), a.pin,
            (unsigned)a.carrier_hz, a.duty_pct, (unsigned)(free_before > free_after ? free_before - free_after : 0));
+#elif defined(ESP_PLATFORM)
+    (void)s; (void)pod_id; (void)a; (void)free_before;
+    err = "this chip has no RMT peripheral";
+    return false;
 #else
     (void)free_before;
     s.host = s_host_tx.load();
@@ -340,7 +357,7 @@ bool install_tx(TxSlot& s, const std::string& pod_id, const RmtAssignment& a, si
 
 void release_tx(TxSlot& s) {
     if (!s.state.installed) return;
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     rmt_disable(s.chan);
     rmt_del_encoder(s.encoder);
     rmt_del_channel(s.chan);
@@ -348,7 +365,7 @@ void release_tx(TxSlot& s) {
     s.chan = nullptr;
     gpio_reset_pin(static_cast<gpio_num_t>(s.state.config.pin));
     printf("[HAL] RMT TX on GPIO %u released by %s\n", s.state.config.pin, s.state.owner.c_str());
-#else
+#elif !defined(ESP_PLATFORM)
     if (s.host) printf("[HAL] RMT TX on %s released by %s\n", s.host->device().c_str(), s.state.owner.c_str());
     else printf("[HAL] RMT TX on GPIO %u released by %s\n", s.state.config.pin, s.state.owner.c_str());
     s.host = nullptr;
@@ -358,12 +375,17 @@ void release_tx(TxSlot& s) {
 }
 
 bool install_rx(RxSlot& s, const std::string& pod_id, const RmtAssignment& a, size_t free_before, std::string& err) {
+#if defined(ESP_PLATFORM) && !KUBE32_HAVE_ESP_RMT
+    (void)s; (void)pod_id; (void)a; (void)free_before;
+    err = "this chip has no RMT peripheral";
+    return false;
+#else
     uint16_t* ring = static_cast<uint16_t*>(alloc_internal(kRmtRxQueueDurations * sizeof(uint16_t)));
     if (!ring) {
         err = "no memory for the RMT receive queue";
         return false;
     }
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     s.block = static_cast<rmt_symbol_word_t*>(alloc_internal(kBlockSymbols * sizeof(rmt_symbol_word_t)));
     rmt_rx_channel_config_t cfg = {};
     cfg.gpio_num = static_cast<gpio_num_t>(a.pin);
@@ -445,6 +467,7 @@ bool install_rx(RxSlot& s, const std::string& pod_id, const RmtAssignment& a, si
     s.state.frames = 0;
     s.state.installs = ++s_rx_installs;
     return true;
+#endif
 }
 
 void release_rx(RxSlot& s) {
@@ -452,14 +475,14 @@ void release_rx(RxSlot& s) {
     queue_lock(s);
     s.closing = true;
     queue_unlock(s);
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     // After the channel is deleted its interrupt no longer runs: only then
     // do the queue and the driver's block go
     rmt_disable(s.chan);
     rmt_del_channel(s.chan);
     s.chan = nullptr;
     s.armed = false;
-#else
+#elif !defined(ESP_PLATFORM)
     if (s.host) s.host->stop();   // its thread no longer delivers
 #endif
     queue_lock(s);
@@ -468,12 +491,12 @@ void release_rx(RxSlot& s) {
     queue_reset(s);
     queue_unlock(s);
     std::free(ring);
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     heap_caps_free(s.block);
     s.block = nullptr;
     gpio_reset_pin(static_cast<gpio_num_t>(s.state.config.pin));
     printf("[HAL] RMT RX on GPIO %u released by %s\n", s.state.config.pin, s.state.owner.c_str());
-#else
+#elif !defined(ESP_PLATFORM)
     if (s.host) printf("[HAL] RMT RX on %s released by %s\n", s.host->device().c_str(), s.state.owner.c_str());
     else printf("[HAL] RMT RX on GPIO %u released by %s\n", s.state.config.pin, s.state.owner.c_str());
     s.host = nullptr;
@@ -635,7 +658,7 @@ int32_t rmt_send(const std::string& pod_id, const uint8_t* durations, uint32_t c
     TxSlot& s = *slot;
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.state.installed || s.state.owner != pod_id) return HAL_ERR_NODEV;
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     s.count = count;
     rmt_transmit_config_t tc = {};
     tc.flags.eot_level = 0;   // LED off after the frame
@@ -648,6 +671,8 @@ int32_t rmt_send(const std::string& pod_id, const uint8_t* durations, uint32_t c
         rmt_enable(s.chan);
         return e == ESP_ERR_TIMEOUT ? HAL_ERR_TIMEDOUT : HAL_ERR_IO;
     }
+#elif defined(ESP_PLATFORM)
+    return HAL_ERR_NODEV;
 #else
     uint16_t frame[kRmtMaxDurations];
     for (uint32_t k = 0; k < count; ++k) frame[k] = load_le16(durations + 2 * k);
@@ -684,7 +709,7 @@ int32_t rmt_receive(const std::string& pod_id, uint8_t* out, uint32_t cap, RmtDr
         out_drops->too_long = s.drops_long;
     }
     s.drops_full = s.drops_long = 0;
-#if defined(ESP_PLATFORM)
+#if KUBE32_HAVE_ESP_RMT
     if (!s.armed) rx_arm(s);   // a re-arm from the interrupt failed: try again
 #endif
     if (s.nframes == 0) {

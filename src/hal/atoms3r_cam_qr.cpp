@@ -1,5 +1,9 @@
 #include "hal/atoms3r_cam_qr.hpp"
 
+#if defined(KUBE32_TARGET_ESP32)
+#include "sdkconfig.h"
+#endif
+
 #if defined(KUBE32_TARGET_ESP32) && defined(CONFIG_KUBE32_BOARD_ATOMS3R_CAM)
 
 #include "driver/gpio.h"
@@ -253,7 +257,7 @@ bool AtomS3RCamQr::init() {
         nullptr,
         4,
         &s_decode_task,
-        1,
+        portNUM_PROCESSORS > 1 ? 1 : 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
         ESP_LOGE(kTag, "Failed to spawn k32_qr_decode task");

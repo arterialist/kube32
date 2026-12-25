@@ -31,11 +31,11 @@ struct BoardProfile {
     uint64_t input_only_gpio_mask{0};                  // board pins claimable only via esp32.io/gpio-input-N (e.g., active-low buttons)
     uint8_t i2c_bus_mask{KUBE32_CHIP_I2C_MASK};        // I2C controllers pods may claim
     uint8_t uart_port_mask{KUBE32_CHIP_UART_MASK};     // UART ports pods may claim
-    // Pins a claimed bus uses when the pod names none: I2C0 on GPIO 8/9 and
-    // UART1 on GPIO 17/18 (the ESP32-S3 defaults). A bus without defaults
-    // needs pins in the pod's annotations.
-    BusPins i2c_pins[2]{{8, 9}, {}};
-    BusPins uart_pins[3]{{}, {17, 18}, {}};
+    // Pins a claimed bus uses when the pod names none (target-conditional
+    // defaults from hal/chip_caps.hpp). A bus without defaults needs pins in
+    // the pod's annotations.
+    BusPins i2c_pins[2]{{KUBE32_DEFAULT_I2C0_SDA, KUBE32_DEFAULT_I2C0_SCL}, {}};
+    BusPins uart_pins[3]{{}, {KUBE32_DEFAULT_UART1_TX, KUBE32_DEFAULT_UART1_RX}, {}};
     // I2C buses whose pins and speed the board sets (a Linux I2C adapter):
     // a claim or device grant of one takes no pins, and no annotation sets them
     uint8_t i2c_fixed_mask{0};
@@ -44,7 +44,7 @@ struct BoardProfile {
     std::bitset<128> i2c_reserved[2];
     // The board reads its chip's temperature: the Node advertises
     // hardware.kube32.io/chip-temp
-    bool chip_temp{true};
+    bool chip_temp{KUBE32_CHIP_HAS_TEMP_SENSOR};
     // RMT (IR) channels run on claimable pins and, for TX, also on the pins
     // of rmt_tx_pin_mask: an IR LED on a pad the chip mask reserves (a
     // console UART pin the board leaves unused). The default pins serve a
@@ -64,6 +64,30 @@ struct BoardProfile {
     // KUBE32_CAP_SPEAKER, KUBE32_CAP_LED): the Node advertises their
     // hardware.kube32.io/* grants
     uint32_t onboard_devices{0};
+    // Optional internal RMII Ethernet PHY configuration (for ESP32 / ESP32-P4 boards)
+    enum class EthPhyType : uint8_t { None = 0, Ip101, Lan87xx, Rtl8201, Dp83848, Ksz80xx };
+    struct EthConfig {
+        EthPhyType phy{EthPhyType::None};
+        int8_t mdc_gpio{-1};
+        int8_t mdio_gpio{-1};
+        int8_t phy_rst_gpio{-1};
+        int8_t phy_power_gpio{-1};  // pulled HIGH before init when >= 0 (e.g. WT32-ETH01 GPIO 16, Olimex GPIO 12)
+        int8_t phy_addr{1};
+        // RMII clock: true = MAC outputs 50 MHz clock on rmii_clk_gpio, false = external clock input on rmii_clk_gpio
+        bool rmii_clk_out{false};
+        int8_t rmii_clk_gpio{-1};
+        // Explicit RMII data pins when SOC_EMAC_USE_MULTI_IO_MUX (ESP32-P4); -1 uses IDF default
+        int8_t tx_en_gpio{-1};
+        int8_t txd0_gpio{-1};
+        int8_t txd1_gpio{-1};
+        int8_t crs_dv_gpio{-1};
+        int8_t rxd0_gpio{-1};
+        int8_t rxd1_gpio{-1};
+        bool enabled() const { return phy != EthPhyType::None; }
+    };
+    EthConfig eth;
+    // Verification maturity of this board profile
+    HardwareMaturity maturity{KUBE32_CHIP_MATURITY};
 };
 
 struct PeripheralSnapshot {

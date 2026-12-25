@@ -418,6 +418,16 @@ void test_preset() {
     assert(cfg.i2c.size() == 1 && cfg.i2c.at(0) == "/dev/i2c-1" && !cfg.framebuffer.empty() && !cfg.keyboard.empty());
     assert(cfg.screen_owner == "APPLaunch.service");
     assert(cfg.ir_rx == "/sys/devices/platform/ir-receiver@d" && cfg.ir_tx == "/sys/devices/platform/gpio-ir-transmitter@c");
+    assert(cfg.maturity == HardwareMaturity::Verified);
+
+    for (const char* name : {"raspberry-pi", "orange-pi", "luckfox-pico", "linux-generic"}) {
+        LinuxBoardConfig sbc;
+        assert(linux_board_preset(name, sbc));
+        assert(sbc.name == name);
+        assert(sbc.maturity == HardwareMaturity::Experimental);
+        assert(sbc.thermal == "/sys/class/thermal/thermal_zone0");
+        assert(!sbc.i2c.empty());
+    }
 }
 
 // The watcher gives the screen back once no pod holds a display or keyboard

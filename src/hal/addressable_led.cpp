@@ -3,6 +3,9 @@
 #if defined(KUBE32_TARGET_ESP32)
 
 #include "hal/hal_types.hpp"
+#include "soc/soc_caps.h"
+
+#if SOC_RMT_SUPPORTED
 
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
@@ -29,7 +32,7 @@ bool AddressableLed::init() {
     cfg.gpio_num = static_cast<gpio_num_t>(gpio_);
     cfg.clk_src = RMT_CLK_SRC_DEFAULT;
     cfg.resolution_hz = kResolutionHz;
-    cfg.mem_block_symbols = 48;
+    cfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
     cfg.trans_queue_depth = 1;
     rmt_bytes_encoder_config_t ec = {};
     ec.bit0.level0 = 1;
@@ -85,5 +88,17 @@ int32_t AddressableLed::send_locked() {
 }
 
 }  // namespace kube32::hal
+
+#else  // !SOC_RMT_SUPPORTED
+
+namespace kube32::hal {
+
+bool AddressableLed::init() { return false; }
+int32_t AddressableLed::set(uint32_t, uint32_t) { return HAL_ERR_NODEV; }
+int32_t AddressableLed::send_locked() { return HAL_ERR_NODEV; }
+
+}  // namespace kube32::hal
+
+#endif  // SOC_RMT_SUPPORTED
 
 #endif  // KUBE32_TARGET_ESP32

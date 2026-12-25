@@ -212,7 +212,7 @@ bool Kubelet::start() {
     // A stale idle connection can require a full TLS handshake while
     // the heartbeat's status patch and HTTP buffers are still live.
     h_cfg.stack_size = config_.api_tls ? 14336 : config_.task_stack_in_psram ? 12288 : 8192;
-#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#if defined(__riscv) && !defined(CONFIG_SPIRAM)
     // Reconnecting with a status patch live peaks at 9.1 KiB on RV32.
     if (config_.api_tls) h_cfg.stack_size = 12288;
 #endif

@@ -45,6 +45,9 @@
 #if __has_include("soc/lp_system_reg.h")
 #include "soc/lp_system_reg.h"
 #endif
+#if __has_include("soc/lp_aon_reg.h")
+#include "soc/lp_aon_reg.h"
+#endif
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "api/http_server.hpp"
@@ -55,6 +58,7 @@
 #include "kubelet/kubelet.hpp"
 #include "ipc/channel.hpp"
 #include "net/api_follow.hpp"
+#include "net/esp_emac_network_manager.hpp"
 #include "net/kubelet_endpoint.hpp"
 #include "net/network_manager.hpp"
 #include "app/ingress_controller.hpp"
@@ -107,7 +111,10 @@
 
 #include "esp_system.h"
 #include "esp_ota_ops.h"
+#include "soc/soc_caps.h"
+#if SOC_WIFI_SUPPORTED
 #include "esp_wifi.h"
+#endif
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_random.h"
@@ -122,7 +129,7 @@
 #include "lwip/priv/tcpip_priv.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
+#if SOC_USB_SERIAL_JTAG_SUPPORTED && (CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG)
 #define KUBE32_HAVE_USJ_CONSOLE 1
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
@@ -156,6 +163,7 @@ struct NodeIdentity {
     bool is_control_plane{true};
     bool has_display{false};
     kube32::hal::Board* board{nullptr};   // on-board peripherals of the board profile
+    kube32::hal::HardwareMaturity maturity{kube32::hal::KUBE32_CHIP_MATURITY};
     bool has_psram{false};
     std::string name;
     uint32_t id{1};       // channel node id, from the MAC address
@@ -181,7 +189,13 @@ bool valid_ap_password(const std::string& p);
 
 NodeIdentity detect_identity() {
     uint8_t mac[6] = {0};
+#if SOC_WIFI_SUPPORTED
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
+#elif SOC_EMAC_SUPPORTED
+    if (esp_read_mac(mac, ESP_MAC_ETH) != ESP_OK) esp_read_mac(mac, ESP_MAC_BASE);
+#else
+    esp_read_mac(mac, ESP_MAC_BASE);
+#endif
     char mac_str[24];
     snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     NodeIdentity id;
@@ -189,7 +203,7 @@ NodeIdentity detect_identity() {
     id.has_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
     id.has_display = false;
     nvs_handle_t h;
-    char role[24] = {0}, board[24] = {0};
+    char role[24] = {0}, board[32] = {0};
     size_t len = sizeof(role), blen = sizeof(board);
     if (nvs_open("k32", NVS_READONLY, &h) == ESP_OK) {
         if (nvs_get_str(h, "role", role, &len) != ESP_OK) role[0] = 0;
@@ -204,9 +218,12 @@ NodeIdentity detect_identity() {
         id.board = kube32::hal::default_board();
     }
     if (id.board) {
+        id.maturity = kube32::hal::effective_maturity(kube32::hal::KUBE32_CHIP_MATURITY, id.board->maturity());
         kube32::hal::BoardProfile profile;
         id.board->describe(profile);
         id.has_display = (profile.onboard_devices & kube32::hal::KUBE32_CAP_DISPLAY) != 0;
+    } else {
+        id.maturity = kube32::hal::KUBE32_CHIP_MATURITY;
     }
     id.is_control_plane = control_plane;
     char derived[16];
@@ -980,6 +997,7 @@ static void console_tcp_pcbs(Console& con) {
     }
 }
 
+#if SOC_WIFI_SUPPORTED
 // Networks in range, at most `max`. The cluster access point alone cannot
 // scan, so the radio adds its station interface first (it stays up, idle). A
 // station still looking for its network refuses to scan: it stops looking
@@ -1026,8 +1044,6 @@ static std::string station_ip() {
 }
 
 static std::atomic<uint32_t> s_join_ip{0};
-// K32_CMD:THROW: the housekeeping loop raises std::bad_alloc on its next pass
-static std::atomic<bool> s_cluster_throw{false};
 
 // Joins `ssid` as a station beside the cluster access point and waits up to
 // `timeout_ms` for an address. Returns the address, or "" after putting the
@@ -1082,6 +1098,10 @@ static std::string join_station(const std::string& ssid, const std::string& pass
     }
     return "";
 }
+#endif  // SOC_WIFI_SUPPORTED
+
+// K32_CMD:THROW: the housekeeping loop raises std::bad_alloc on its next pass
+static std::atomic<bool> s_cluster_throw{false};
 
 void write_nvs_wifi(const std::string& ssid, const std::string& pass) {
     nvs_handle_t h;
@@ -1116,17 +1136,22 @@ static void improv_command(Console& con, const NodeIdentity& ident, const std::s
     };
     switch (rpc.command) {
     case improv::kCurrentStateRequest: {
+#if SOC_WIFI_SUPPORTED
         // Provisioned: joined to the network the node has credentials for
         std::string ssid, pass;
         const std::string ip = read_nvs_wifi(ssid, pass) ? station_ip() : "";
         improv_send(con, improv::state_packet(ip.empty() ? improv::kReady : improv::kProvisioned));
         if (!ip.empty()) improv_send(con, improv::rpc_result(improv::kCurrentStateRequest, urls(ip)));
+#else
+        improv_send(con, improv::state_packet(improv::kReady));
+#endif
         break;
     }
     case improv::kDeviceInfo:
         improv_send(con, improv::rpc_result(improv::kDeviceInfo, {"kube32", kube32::api::firmware_version(), kube32::hal::chip_display_name(), ident.name}));
         break;
     case improv::kScanNetworks: {
+#if SOC_WIFI_SUPPORTED
         // One result per network name, the strongest first; an empty one ends the list
         std::vector<wifi_ap_record_t> aps;
         scan_networks(aps, 20);
@@ -1138,10 +1163,12 @@ static void improv_command(Console& con, const NodeIdentity& ident, const std::s
             improv_send(con, improv::rpc_result(improv::kScanNetworks,
                                                 {name, std::to_string(aps[i].rssi), aps[i].authmode == WIFI_AUTH_OPEN ? "NO" : "YES"}));
         }
+#endif
         improv_send(con, improv::rpc_result(improv::kScanNetworks, {}));
         break;
     }
     case improv::kWifiSettings: {
+#if SOC_WIFI_SUPPORTED
         improv_send(con, improv::state_packet(improv::kProvisioning));
         const std::string ip = join_station(rpc.ssid, rpc.password, 20000);
         if (ip.empty()) {
@@ -1157,6 +1184,9 @@ static void improv_command(Console& con, const NodeIdentity& ident, const std::s
         // port drops its connection
         vTaskDelay(pdMS_TO_TICKS(3000));
         esp_restart();
+#else
+        improv_send(con, improv::error_packet(improv::kUnableToConnect));
+#endif
         break;
     }
     default:
@@ -1323,10 +1353,10 @@ void console_task(void* arg) {
                     con.write(frame.data(), frame.size());
                 }
             } else if (line == "K32_CMD:STATUS") {
-                char buf[544];
+                char buf[576];
                 const std::string chip = kube32::hal::chip_display_name();
                 int l = snprintf(buf, sizeof(buf),
-                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s total_psram=%u worker_auth=%s api_ca_pem_sha256=%s api_tls=%s\n",
+                    "K32_STATUS node=%s role=%s mac=%s free_heap=%u min_free_heap=%u largest_block=%u pod_pool_free=%u free_psram=%u uptime_ms=%llu pods=%u storage=%s auth=%s tls=%s board=%s chip=%s arch=%s maturity=%s total_psram=%u worker_auth=%s api_ca_pem_sha256=%s api_tls=%s\n",
                     ident.name.c_str(), ident.is_control_plane ? "control-plane" : "worker", ident.mac.c_str(),
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1339,6 +1369,7 @@ void console_task(void* arg) {
                     s_tls ? "on" : "off",
                     ident.board ? ident.board->name() : "generic",
                     chip.c_str(), kube32::api::build_info().arch,
+                    kube32::hal::hardware_maturity_str(ident.maturity),
                     (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM), s_worker_credential ? "scoped" : "off",
                     s_api_ca_digest.empty() ? "-" : s_api_ca_digest.c_str(), s_worker_tls ? "on" : "off");
                 con.write(buf, std::min(static_cast<size_t>(l), sizeof(buf) - 1));
@@ -1516,12 +1547,32 @@ void console_task(void* arg) {
                 con.write("K32_OK wifi stored, rebooting\n", 30);
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
+            } else if (line == "K32_CMD:BOARDS") {
+                std::string out = "K32_BOARDS";
+                for (std::string_view b : kube32::hal::boards_for_target()) {
+                    out += ' ';
+                    out.append(b.data(), b.size());
+                }
+                out += '\n';
+                con.write(out.data(), out.size());
             } else if (line.rfind("K32_CMD:BOARD:", 0) == 0 || line.rfind("K32_CMD:ROLE:", 0) == 0 || line.rfind("K32_CMD:AP:", 0) == 0 || line.rfind("K32_CMD:API:", 0) == 0) {
-                // Profile keys: board=<esp-mosaico|cardputer|atoms3-lite|atoms3r-cam|s31-coreboard|generic|auto>, role=<auto|worker>, ap=<on|off>, api=<control plane host|auto>
+                // Profile keys: board=<target board|generic|auto>, role=<auto|worker>, ap=<on|off>, api=<control plane host|auto>
                 bool is_board = line.rfind("K32_CMD:BOARD:", 0) == 0;
                 bool is_ap = line.rfind("K32_CMD:AP:", 0) == 0;
                 bool is_api = line.rfind("K32_CMD:API:", 0) == 0;
                 std::string value = line.substr(is_board ? 14 : (is_ap ? 11 : (is_api ? 12 : 13)));
+                if (is_board && !value.empty() && value != "auto" && value != "generic" &&
+                    !kube32::hal::board_for(value)) {
+                    std::string err = "K32_ERR unknown board for " CONFIG_IDF_TARGET "; valid:";
+                    for (std::string_view b : kube32::hal::boards_for_target()) {
+                        err += ' ';
+                        err.append(b.data(), b.size());
+                    }
+                    err += '\n';
+                    con.write(err.data(), err.size());
+                    line.clear();
+                    continue;
+                }
                 if (s_worker_credential && !is_board && !is_ap && !is_api && value != "worker") {
                     constexpr char msg[] = "K32_ERR clear the worker credential before changing roles\n";
                     con.write(msg, sizeof msg - 1);
@@ -1642,7 +1693,7 @@ void console_task(void* arg) {
             } else if (line == "K32_CMD:BOOTLOADER") {
                 // Reboot into the ROM serial bootloader so a host can flash with
                 // "--before no-reset" when the USB auto-reset does not work.
-#if defined(RTC_CNTL_FORCE_DOWNLOAD_BOOT) || defined(LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT)
+#if defined(RTC_CNTL_FORCE_DOWNLOAD_BOOT) || defined(LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT) || defined(LP_AON_FORCE_DOWNLOAD_BOOT)
                 con.write("K32_OK entering download mode\n", 30);
                 vTaskDelay(pdMS_TO_TICKS(100));
                 if (s_board) s_board->shutdown();
@@ -1651,8 +1702,10 @@ void console_task(void* arg) {
 #endif
 #ifdef RTC_CNTL_FORCE_DOWNLOAD_BOOT
                 REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-#else
+#elif defined(LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT)
                 REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG, LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);
+#elif defined(LP_AON_FORCE_DOWNLOAD_BOOT)
+                REG_SET_BIT(LP_AON_SYS_CFG_REG, LP_AON_FORCE_DOWNLOAD_BOOT);
 #endif
                 esp_restart();
 #else
@@ -1760,8 +1813,12 @@ void console_task(void* arg) {
                 // The Wi-Fi driver's buffer and RX/TX counters, in its own log
                 // format: a buffer type whose alloc column stays at its max
                 // has stopped the driver
+#if SOC_WIFI_SUPPORTED
                 console_run_deep(con, [&] { esp_wifi_statis_dump(WIFI_STATIS_BUFFER | WIFI_STATIS_RXTX); });
                 con.write("K32_OK wifistats\n", 17);
+#else
+                con.write("K32_ERR no Wi-Fi radio on this chip\n", 36);
+#endif
             } else if (line == "K32_CMD:TCP") {
                 // lwIP's TCP connections and the bytes each one holds
                 console_tcp_pcbs(con);
@@ -1817,6 +1874,7 @@ void console_task(void* arg) {
                 int ll = snprintf(l, sizeof(l), "K32_OK %d key(s) queued\n", n);
                 con.write(l, static_cast<size_t>(ll));
             } else if (line == "K32_CMD:SCAN") {
+#if SOC_WIFI_SUPPORTED
                 // 2.4 GHz networks as seen by this radio (the only band an ESP32 has)
                 const int64_t scan_t0 = esp_timer_get_time();
                 std::vector<wifi_ap_record_t> aps;
@@ -1836,6 +1894,9 @@ void console_task(void* arg) {
                     int ll = snprintf(l, sizeof(l), "K32_ERR scan failed: %s\n", esp_err_to_name(scan));
                     con.write(l, static_cast<size_t>(ll));
                 }
+#else
+                con.write("K32_ERR no Wi-Fi radio on this chip\n", 36);
+#endif
             } else if (line.rfind("K32_CMD:MOTOR:", 0) == 0) {
                 // Pulse the vibration motor: K32_CMD:MOTOR:<pct>[:<ms>] (default 200 ms, max 2000 ms)
                 if (!s_board) {
@@ -2040,8 +2101,17 @@ void print_banner(const NodeIdentity& id) {
     printf("\n================================================================\n");
     printf("  KUBE32  Kubernetes control plane + Wasm runtime on %s\n", kube32::hal::chip_display_name().c_str());
     printf("================================================================\n");
-    printf("[BOOT] MAC %s -> %s (%s%s%s)\n", id.mac.c_str(), id.name.c_str(), id.is_control_plane ? "control-plane" : "worker",
-           id.has_psram ? ", psram" : "", id.has_display ? ", display board" : "");
+    printf("[BOOT] MAC %s -> %s (%s%s%s, board=%s, maturity=%s)\n", id.mac.c_str(), id.name.c_str(),
+           id.is_control_plane ? "control-plane" : "worker",
+           id.has_psram ? ", psram" : "", id.has_display ? ", display board" : "",
+           id.board ? id.board->name() : "generic",
+           kube32::hal::hardware_maturity_str(id.maturity));
+    if (id.maturity != kube32::hal::HardwareMaturity::Verified) {
+        printf("[BOOT] %s (%s) [EXPERIMENTAL: %s, unverified on physical hardware]\n",
+               kube32::hal::chip_display_name().c_str(),
+               id.board ? id.board->name() : "generic",
+               kube32::hal::hardware_maturity_str(id.maturity));
+    }
     printf("[BOOT] Free internal SRAM: %u bytes | PSRAM: %u bytes\n",
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -2266,11 +2336,10 @@ void cluster_task(void* pv) {
     // peripherals use, and the buses the board has pins for. A bare devkit
     // offers both I2C controllers and UART1/UART2 (defaults: I2C0 on GPIO
     // 8/9, UART1 on 17/18); a board profile describes its own (Board::describe).
-    {
-        kube32::hal::BoardProfile profile;
-        if (ident.board) ident.board->describe(profile);
-        kube32::hal::CapabilityFirewall::instance().set_board_profile(profile);
-    }
+    kube32::hal::BoardProfile board_profile;
+    if (ident.board) ident.board->describe(board_profile);
+    board_profile.maturity = ident.maturity;
+    kube32::hal::CapabilityFirewall::instance().set_board_profile(board_profile);
     log_memory("after peripherals");
 
     // Network
@@ -2308,7 +2377,22 @@ void cluster_task(void* pv) {
         printf("[NET] no password for the cluster access point: send K32_CMD:APPASS:<password> "
                "(K32_CMD:APPASS on the control plane prints it)\n");
     }
-    auto net_mgr = kube32::net::create_network_manager();
+    std::unique_ptr<kube32::net::NetworkManager> net_mgr;
+#if CONFIG_ETH_USE_OPENETH
+    net_mgr = kube32::net::create_network_manager();
+#elif defined(CONFIG_ETH_USE_ESP32_EMAC) && CONFIG_ETH_USE_ESP32_EMAC
+    if (board_profile.eth.enabled()) {
+        net_mgr = kube32::net::create_esp_emac_network_manager(board_profile.eth);
+    } else if (!SOC_WIFI_SUPPORTED) {
+        kube32::hal::BoardProfile::EthConfig default_eth;
+        default_eth.phy = kube32::hal::BoardProfile::EthPhyType::Ip101;
+        net_mgr = kube32::net::create_esp_emac_network_manager(default_eth);
+    } else {
+        net_mgr = kube32::net::create_network_manager();
+    }
+#else
+    net_mgr = kube32::net::create_network_manager();
+#endif
     net_mgr->init(wifi_cfg);
     if (ident.is_control_plane) {
         if (uplink && !ap_enabled) net_mgr->start_station();
@@ -2413,6 +2497,7 @@ void cluster_task(void* pv) {
     if (s_api_token_set) kubelet_cfg.api_token = api_token;
     kubelet_cfg.node_labels["kube32.io/board"] = ident.board ? ident.board->name() : "generic";
     kubelet_cfg.node_labels["kube32.io/chip"] = CONFIG_IDF_TARGET;
+    kubelet_cfg.node_labels["kube32.io/maturity"] = kube32::hal::hardware_maturity_str(ident.maturity);
     if (board_ready && ident.board) ident.board->extra_labels(kubelet_cfg.node_labels);
     // Devices answering on the board's I2C pins become node labels, and the
     // parts identified among them a node annotation for the Device controller
