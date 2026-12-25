@@ -2189,16 +2189,19 @@ void cluster_task(void* pv) {
     // Without PSRAM, reserve one Wasm page (+ interpreter headroom) now, before
     // Wi-Fi and lwIP fragment the heap, so a 64 KiB pod can still be placed.
     if (!ident.has_psram) {
-        // Chips with less internal RAM (ESP32-C3) keep a smaller block
-        const bool small_ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 260 * 1024;
-        kube32_pool_reserve((small_ram ? 56 : 80) * 1024);
+        // Scale pod pool by free internal SRAM: 320 KiB chips (ESP32-C61 without
+        // PSRAM) have ~185 KiB free at boot; 400 KiB chips (ESP32-C3) ~260 KiB;
+        // 512 KiB chips (ESP32-C6 / S3 no-PSRAM) ~320-375 KiB.
+        const size_t free_ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const size_t pool_kb = free_ram < 210 * 1024 ? 28 : (free_ram < 260 * 1024 ? 56 : 80);
+        kube32_pool_reserve(pool_kb * 1024);
         // One stack for the interpreter, while a contiguous block still
         // exists: every call into a pod (k32_init, k32_handle, k32_tick,
         // k32_event) runs on it, so the threads that make those calls need
         // no large stacks of their own. Xtensa makes no tail calls, so the
         // interpreter holds a native frame per instruction until a function
         // returns: a request handler needs 20-40 KB.
-        kube32_pool_reserve_stack(28672);
+        kube32_pool_reserve_stack(free_ram < 210 * 1024 ? 20480 : 28672);
         size_t interp_size = kube32_pool_stack_size();
         kube32_interp_stack_set(kube32_pool_stack_alloc(interp_size), interp_size);
         // Events reach k32_event the way ticks reach k32_tick, on the shared

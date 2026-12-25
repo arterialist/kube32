@@ -6,7 +6,9 @@
 
 #if defined(KUBE32_TARGET_ESP32)
 #include "sdkconfig.h"
+#include "esp_event.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include <cstdio>
 #endif
 
@@ -15,7 +17,16 @@ namespace {
 
 class NullNetworkManager final : public NetworkManager {
 public:
-    bool init(const WifiConfig&) override { return true; }
+    bool init(const WifiConfig&) override {
+#if defined(KUBE32_TARGET_ESP32)
+        // Ensure lwIP / tcpip_thread and the default event loop exist even on
+        // chips with neither Wi-Fi nor EMAC (e.g. ESP32-H2), because loopback
+        // HTTP, IPC sockets, and the serial relay all use lwIP sockets.
+        esp_netif_init();
+        esp_event_loop_create_default();
+#endif
+        return true;
+    }
     bool start_station() override { return false; }
     bool start_softap() override { return false; }
     bool start_station_and_softap() override { return false; }
@@ -94,7 +105,8 @@ public:
         if (cfg_.mdio_gpio >= 0) emac_cfg.smi_gpio.mdio_num = cfg_.mdio_gpio;
         if (cfg_.rmii_clk_gpio >= 0) {
             emac_cfg.clock_config.rmii.clock_mode = cfg_.rmii_clk_out ? EMAC_CLK_OUT : EMAC_CLK_EXT_IN;
-            emac_cfg.clock_config.rmii.clock_gpio = static_cast<emac_rmii_clock_gpio_t>(cfg_.rmii_clk_gpio);
+            emac_cfg.clock_config.rmii.clock_gpio =
+                static_cast<decltype(emac_cfg.clock_config.rmii.clock_gpio)>(cfg_.rmii_clk_gpio);
         }
 #if SOC_EMAC_USE_MULTI_IO_MUX
         if (cfg_.tx_en_gpio >= 0) emac_cfg.emac_dataif_gpio.rmii.tx_en_num = cfg_.tx_en_gpio;

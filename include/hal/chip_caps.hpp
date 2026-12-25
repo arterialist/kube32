@@ -10,6 +10,9 @@
 #include "esp_bit_defs.h"
 #include "sdkconfig.h"
 #include "soc/soc_caps.h"
+#if SOC_RMT_SUPPORTED && !defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && __has_include("hal/rmt_ll.h")
+#include "hal/rmt_ll.h"
+#endif
 #endif
 
 namespace kube32::hal {
@@ -57,8 +60,16 @@ constexpr uint32_t KUBE32_ADC1_CHANNELS = SOC_ADC_CHANNEL_NUM(0);
 constexpr uint8_t KUBE32_CHIP_I2C_MASK = SOC_HP_I2C_NUM >= 2 ? 0x3 : 0x1;
 constexpr uint8_t KUBE32_CHIP_UART_MASK = SOC_UART_HP_NUM >= 3 ? 0x6 : 0x2;
 #if SOC_RMT_SUPPORTED
+#if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP)
 constexpr uint32_t KUBE32_CHIP_RMT_TX_CHANNELS = SOC_RMT_TX_CANDIDATES_PER_GROUP;
 constexpr uint32_t KUBE32_CHIP_RMT_RX_CHANNELS = SOC_RMT_RX_CANDIDATES_PER_GROUP;
+#elif defined(RMT_LL_TX_CANDIDATES_PER_INST)
+constexpr uint32_t KUBE32_CHIP_RMT_TX_CHANNELS = RMT_LL_TX_CANDIDATES_PER_INST;
+constexpr uint32_t KUBE32_CHIP_RMT_RX_CHANNELS = RMT_LL_RX_CANDIDATES_PER_INST;
+#else
+constexpr uint32_t KUBE32_CHIP_RMT_TX_CHANNELS = 4;
+constexpr uint32_t KUBE32_CHIP_RMT_RX_CHANNELS = 4;
+#endif
 #else
 constexpr uint32_t KUBE32_CHIP_RMT_TX_CHANNELS = 0;
 constexpr uint32_t KUBE32_CHIP_RMT_RX_CHANNELS = 0;

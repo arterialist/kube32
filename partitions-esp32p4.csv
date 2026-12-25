@@ -1,0 +1,16 @@
+# ==============================================================================
+# Kube32 ESP32-P4 16MB Flash Partition Table
+# Total Flash: 0x1000000 (16777216 bytes)
+# Sector Alignment: 4KB (0x1000). MMU App Alignment: 64KB (0x10000).
+# ==============================================================================
+# Two 5 MiB OTA app slots + 1 MiB control-plane journal + 4 MiB flash blob
+# partition + 896 KiB FAT storage (uses the full 16 MiB flash on Function-EV).
+# Name,      Type, SubType, Offset,   Size,     Flags
+nvs,         data, nvs,     0x9000,   0x8000,
+otadata,     data, ota,     0x11000,  0x2000,
+phy_init,    data, phy,     0x13000,  0x1000,
+ota_0,       app,  ota_0,   0x20000,  0x500000,
+ota_1,       app,  ota_1,   0x520000, 0x500000,
+journal,     data, 0x40,    0xA20000, 0x100000,
+blobs,       data, 0x41,    0xB20000, 0x400000,
+storage,     data, fat,     0xF20000, 0xE0000,
