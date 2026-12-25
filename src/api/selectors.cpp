@@ -1,6 +1,8 @@
 #include "api/selectors.hpp"
+#include "models/json_view.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 
 namespace kube32::api {
@@ -112,6 +114,16 @@ static bool parse_field_selector(std::string_view fs, std::vector<FieldRequireme
             return false;
         }
         if (r.path.empty()) { err = "invalid field selector: empty field"; return false; }
+        std::string_view rem = r.path;
+        while (!rem.empty()) {
+            const size_t dot = rem.find('.');
+            if (dot == std::string_view::npos) {
+                r.segments.emplace_back(rem);
+                break;
+            }
+            r.segments.emplace_back(rem.substr(0, dot));
+            rem.remove_prefix(dot + 1);
+        }
         out.push_back(std::move(r));
     }
     return true;
@@ -179,64 +191,193 @@ bool ListSelector::from_query(std::string_view query, ListSelector& out, std::st
     return parse(fs, ls, out, err);
 }
 
+static std::string scalar_to_string(const models::JsonValue* cur) {
+    if (!cur) return {};
+    switch (cur->type()) {
+        case models::JsonType::String: return cur->string();
+        case models::JsonType::Boolean: return cur->boolean() ? "true" : "false";
+        case models::JsonType::Number: {
+            char buf[32];
+            const double num = cur->number();
+            if (num >= -9223372036854775808.0 && num < 9223372036854775808.0 &&
+                num == static_cast<double>(static_cast<long long>(num))) {
+                const auto res = std::to_chars(buf, buf + sizeof(buf), static_cast<long long>(num));
+                if (res.ec == std::errc{}) return std::string(buf, static_cast<size_t>(res.ptr - buf));
+            }
+            snprintf(buf, sizeof(buf), "%g", num);
+            return buf;
+        }
+        default: return {};
+    }
+}
+
+static bool field_equals(const models::JsonValue* cur, std::string_view expected) {
+    if (!cur) return expected.empty();
+    switch (cur->type()) {
+        case models::JsonType::String: return cur->string() == expected;
+        case models::JsonType::Boolean: return (cur->boolean() ? "true" : "false") == expected;
+        case models::JsonType::Number: return scalar_to_string(cur) == expected;
+        default: return expected.empty();
+    }
+}
+
 std::string ListSelector::field_value(const models::JsonValue& obj, std::string_view path) {
     const models::JsonValue* cur = &obj;
     while (!path.empty()) {
         size_t dot = path.find('.');
         std::string_view seg = (dot == std::string_view::npos) ? path : path.substr(0, dot);
         if (!cur->is_object()) return "";
-        cur = cur->get(std::string(seg));
+        cur = cur->get(seg);
         if (!cur) return "";
         if (dot == std::string_view::npos) break;
         path = path.substr(dot + 1);
     }
-    switch (cur->type()) {
-        case models::JsonType::String: return cur->string();
-        case models::JsonType::Boolean: return cur->boolean() ? "true" : "false";
-        case models::JsonType::Number: {
-            char buf[32];
-            if (cur->number() == static_cast<double>(static_cast<long long>(cur->number()))) {
-                snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(cur->number()));
-            } else {
-                snprintf(buf, sizeof(buf), "%g", cur->number());
-            }
-            return buf;
-        }
-        default: return "";
-    }
+    return scalar_to_string(cur);
 }
 
-bool ListSelector::matches(const models::JsonValue& obj) const {
-    for (const auto& f : fields_) {
-        bool eq = (field_value(obj, f.path) == f.value);
-        if (eq != f.equals) return false;
+static const models::JsonValue* resolve_segments(const models::JsonValue& obj, const std::vector<std::string>& segments,
+                                                 std::string_view fallback_path) {
+    const models::JsonValue* cur = &obj;
+    if (!segments.empty()) {
+        for (const auto& seg : segments) {
+            if (!cur->is_object()) return nullptr;
+            cur = cur->get(seg);
+            if (!cur) return nullptr;
+        }
+        return cur;
     }
-    if (!labels_.empty()) {
-        const models::JsonValue* meta = obj.get("metadata");
-        const models::JsonValue* labels = (meta && meta->is_object()) ? meta->get("labels") : nullptr;
-        for (const auto& r : labels_) {
-            const models::JsonValue* v = (labels && labels->is_object()) ? labels->get(r.key) : nullptr;
-            bool present = (v != nullptr);
-            std::string val = (present && v->is_string()) ? v->string() : "";
-            auto in_set = [&]() {
-                for (const auto& s : r.values) if (s == val) return true;
-                return false;
-            };
-            switch (r.op) {
-                case LabelRequirement::Op::Equals: if (!present || !in_set()) return false; break;
-                case LabelRequirement::Op::NotEquals: if (present && in_set()) return false; break;
-                case LabelRequirement::Op::Exists: if (!present) return false; break;
-                case LabelRequirement::Op::DoesNotExist: if (present) return false; break;
-                case LabelRequirement::Op::In: if (!present || !in_set()) return false; break;
-                case LabelRequirement::Op::NotIn: if (present && in_set()) return false; break;
-            }
+    std::string_view path = fallback_path;
+    while (!path.empty()) {
+        size_t dot = path.find('.');
+        std::string_view seg = (dot == std::string_view::npos) ? path : path.substr(0, dot);
+        if (!cur->is_object()) return nullptr;
+        cur = cur->get(seg);
+        if (!cur) return nullptr;
+        if (dot == std::string_view::npos) break;
+        path = path.substr(dot + 1);
+    }
+    return cur;
+}
+
+static bool match_labels_obj(const models::JsonValue* labels, const std::vector<LabelRequirement>& reqs) {
+    for (const auto& r : reqs) {
+        const models::JsonValue* v = (labels && labels->is_object()) ? labels->get(r.key) : nullptr;
+        const bool present = (v != nullptr);
+        const std::string_view val = (present && v->is_string()) ? std::string_view(v->string()) : std::string_view{};
+        auto in_set = [&]() {
+            for (const auto& s : r.values) if (s == val) return true;
+            return false;
+        };
+        switch (r.op) {
+            case LabelRequirement::Op::Equals: if (!present || !in_set()) return false; break;
+            case LabelRequirement::Op::NotEquals: if (present && in_set()) return false; break;
+            case LabelRequirement::Op::Exists: if (!present) return false; break;
+            case LabelRequirement::Op::DoesNotExist: if (present) return false; break;
+            case LabelRequirement::Op::In: if (!present || !in_set()) return false; break;
+            case LabelRequirement::Op::NotIn: if (present && in_set()) return false; break;
         }
     }
     return true;
 }
 
+bool ListSelector::matches(const models::JsonValue& obj) const {
+    for (const auto& f : fields_) {
+        const bool eq = field_equals(resolve_segments(obj, f.segments, f.path), f.value);
+        if (eq != f.equals) return false;
+    }
+    if (!labels_.empty()) {
+        const models::JsonValue* meta = obj.get("metadata");
+        const models::JsonValue* labels = (meta && meta->is_object()) ? meta->get("labels") : nullptr;
+        if (!match_labels_obj(labels, labels_)) return false;
+    }
+    return true;
+}
+
+static bool is_json_object_envelope(std::string_view json) {
+    const size_t first = json.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || json[first] != '{') return false;
+    const size_t last = json.find_last_not_of(" \t\r\n");
+    return last != std::string_view::npos && json[last] == '}';
+}
+
+// Evaluates a single field requirement directly on raw JSON via member_view.
+// Returns true on fast-path decision (setting `matched`), false to request fallback.
+static bool fast_match_field(std::string_view json, const FieldRequirement& f, bool& matched) {
+    if (f.segments.empty()) return false;
+    std::string_view cur = json;
+    for (size_t i = 0; i < f.segments.size(); ++i) {
+        if (cur.empty() || cur.front() != '{') {
+            matched = f.value.empty();
+            return true;
+        }
+        cur = models::member_view(cur, f.segments[i]);
+        if (cur.empty()) {
+            matched = f.value.empty();
+            return true;
+        }
+    }
+    const char c0 = cur.front();
+    if (c0 == '"') {
+        if (cur.size() < 2 || cur.back() != '"') return false;
+        const std::string_view inner = cur.substr(1, cur.size() - 2);
+        if (inner.find('\\') == std::string_view::npos) {
+            matched = (inner == f.value);
+            return true;
+        }
+        models::JsonValue parsed;
+        std::string err;
+        if (!models::parse_json(cur, parsed, err)) return false;
+        matched = field_equals(&parsed, f.value);
+        return true;
+    }
+    if (c0 == 't' && cur == "true") {
+        matched = (f.value == "true");
+        return true;
+    }
+    if (c0 == 'f' && cur == "false") {
+        matched = (f.value == "false");
+        return true;
+    }
+    if (c0 == 'n' && cur == "null") {
+        matched = f.value.empty();
+        return true;
+    }
+    if (c0 == '{' || c0 == '[') {
+        matched = f.value.empty();
+        return true;
+    }
+    models::JsonValue parsed;
+    std::string err;
+    if (!models::parse_json(cur, parsed, err)) return false;
+    matched = field_equals(&parsed, f.value);
+    return true;
+}
+
 bool ListSelector::matches_json(std::string_view json) const {
     if (empty()) return true;
+    if (is_json_object_envelope(json)) {
+        bool fast_ok = true;
+        for (const auto& f : fields_) {
+            bool eq = false;
+            if (!fast_match_field(json, f, eq)) {
+                fast_ok = false;
+                break;
+            }
+            if (eq != f.equals) return false;
+        }
+        if (fast_ok) {
+            if (labels_.empty()) return true;
+            const std::string_view meta = models::member_view(json, "metadata");
+            if (meta.empty() || meta.front() != '{') return match_labels_obj(nullptr, labels_);
+            const std::string_view labels_slice = models::member_view(meta, "labels");
+            if (labels_slice.empty() || labels_slice.front() != '{') return match_labels_obj(nullptr, labels_);
+            models::JsonValue labels_doc;
+            std::string err;
+            if (models::parse_json(labels_slice, labels_doc, err) && labels_doc.is_object()) {
+                return match_labels_obj(&labels_doc, labels_);
+            }
+        }
+    }
     models::JsonValue doc;
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return false;

@@ -69,9 +69,12 @@ struct ListKey {
         if (set) return item.is_string() ? "v:" + item.to_string() : "";
         const auto* value = key ? item.get(key) : nullptr;
         if (!value || !(value->is_string() || value->is_number())) return {};
-        std::string out = "k:{\"";
+        std::string out;
+        out.reserve(64);
+        out += "k:{\"";
         out += key;
-        out += "\":" + value->to_string();
+        out += "\":";
+        out += value->to_string();
         if (second) {
             const auto* b = item.get(second);
             if (b && !b->is_string()) return {};
@@ -81,7 +84,15 @@ struct ListKey {
             out += "\":";
             out += b ? b->to_string() : "\"TCP\"";
         }
-        return out + "}";
+        out += '}';
+        return out;
+    }
+
+    static size_t find_token(const std::vector<std::string>& tokens, std::string_view id) {
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] == id) return i;
+        }
+        return tokens.size();
     }
 
     size_t find(const JsonValue& list, const std::string& id) const {
@@ -217,12 +228,15 @@ private:
         if (!apply_ && !changed) return 0;
         auto* node = &mine_;
         for (const auto& key : path_) {
-            if (!node->get(key)) {
+            if (!node->is_object()) node->reset(JsonType::Object);
+            JsonValue* child = node->get_mut(key);
+            if (!child) {
                 bytes_ += key.size();
                 if (++added_ > kMaxFields || bytes_ > kMaxBytes) return too_large();
-                node->set(key, JsonValue(JsonType::Object));
+                node->mutable_members().emplace_back(key, JsonValue(JsonType::Object));
+                child = &node->mutable_members().back().second;
             }
-            node = node->get_mut(key);
+            node = child;
         }
         return 0;
     }
@@ -275,13 +289,23 @@ private:
     int list(const JsonValue* before, const JsonValue& next, JsonValue* out, std::string_view field) {
         if (path_.size() >= kMaxDepth || next.items().size() > kMaxFields) return too_large();
         const ListKey key(field, next);
+        std::vector<std::string> before_tokens;
+        if (before) {
+            before_tokens.reserve(before->items().size());
+            for (const auto& item : before->items()) before_tokens.push_back(key.token(item));
+        }
+        std::vector<std::string> next_tokens;
+        next_tokens.reserve(next.items().size());
         for (size_t i = 0; i < next.items().size(); ++i) {
             const auto& item = next.items()[i];
             auto token = key.token(item);
             if (token.empty()) return fail(422, "Missing or invalid list key at " + path_name());
-            if (key.find(next, token) != i) return fail(422, "Duplicate list key at " + path_name());
-            const auto pos = before ? key.find(*before, token) : 0;
-            const bool found = before && pos < before->items().size();
+            if (ListKey::find_token(next_tokens, token) < next_tokens.size()) {
+                return fail(422, "Duplicate list key at " + path_name());
+            }
+            const auto pos = before ? ListKey::find_token(before_tokens, token) : 0;
+            const bool found = before && pos < before_tokens.size();
+            next_tokens.push_back(token);
             path_.push_back(std::move(token));
             if (key.set) {
                 if (int code = claim(!found, true)) return code;
@@ -302,10 +326,9 @@ private:
             path_.pop_back();
         }
         if (!apply_ && before) {
-            for (const auto& item : before->items()) {
-                auto token = key.token(item);
-                if (key.find(next, token) < next.items().size()) continue;
-                path_.push_back(std::move(token));
+            for (size_t i = 0; i < before_tokens.size(); ++i) {
+                if (ListKey::find_token(next_tokens, before_tokens[i]) < next_tokens.size()) continue;
+                path_.push_back(std::move(before_tokens[i]));
                 if (int code = claim(true, false)) return code;
                 path_.pop_back();
             }
@@ -320,6 +343,12 @@ private:
               const ListKey* identity = nullptr) {
         if (path_.size() >= kMaxDepth) return too_large();
         const ListKey key(field, live);
+        std::vector<std::string> live_tokens;
+        const bool cache_live_tokens = live.is_array() && previous.members().size() > 1;
+        if (cache_live_tokens) {
+            live_tokens.reserve(live.items().size());
+            for (const auto& item : live.items()) live_tokens.push_back(key.token(item));
+        }
         for (const auto& kv : previous.members()) {
             const auto& id = kv.first;
             if (id == ".") continue;
@@ -332,7 +361,7 @@ private:
                                        (identity->second && name == identity->second))) continue;
             const auto* keep = now ? now->get(id) : nullptr;
             if (keep && (keep->members().empty() || kv.second.members().empty())) continue;
-            size_t pos = member ? 0 : key.find(live, id);
+            size_t pos = member ? 0 : (cache_live_tokens ? ListKey::find_token(live_tokens, id) : key.find(live, id));
             JsonValue* child = member ? live.get_mut(name) :
                 (pos < live.items().size() ? &live.mutable_items()[pos] : nullptr);
             if (!child) continue;
@@ -347,8 +376,12 @@ private:
             }
             path_.pop_back();
             if (remove) {
-                if (member) live.remove(name);
-                else live.mutable_items().erase(live.mutable_items().begin() + pos);
+                if (member) {
+                    live.remove(name);
+                } else {
+                    live.mutable_items().erase(live.mutable_items().begin() + static_cast<std::ptrdiff_t>(pos));
+                    if (cache_live_tokens) live_tokens.erase(live_tokens.begin() + static_cast<std::ptrdiff_t>(pos));
+                }
             }
         }
         return 0;

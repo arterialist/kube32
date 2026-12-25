@@ -24,6 +24,14 @@ WatchHub::~WatchHub() {
 bool WatchHub::start() {
     if (running_.load()) return true;
     running_.store(true);
+    wake_pending_.store(false, std::memory_order_relaxed);
+    if (wake_sock_.create(osal::SocketType::Udp) && wake_sock_.bind("127.0.0.1", 0)) {
+        wake_sock_.set_nonblocking(true);
+        wake_port_ = wake_sock_.local_port();
+    } else {
+        wake_sock_.close();
+        wake_port_ = 0;
+    }
     uint64_t start_version = 0;
     store_watch_id_ = store_.observe_revisions("/registry/", [this](const EventPtr& event) {
         on_store_event(event);
@@ -47,8 +55,16 @@ bool WatchHub::start() {
         running_.store(false);
         store_.unwatch(store_watch_id_);
         store_watch_id_ = 0;
+        wake_port_ = 0;
+        wake_sock_.close();
     }
     return ok;
+}
+
+void WatchHub::wake() noexcept {
+    if (wake_port_ && !wake_pending_.exchange(true, std::memory_order_acq_rel)) {
+        wake_sock_.sendto("w", 1, "127.0.0.1", wake_port_);
+    }
 }
 
 void WatchHub::stop() {
@@ -58,10 +74,14 @@ void WatchHub::stop() {
         store_.unwatch(store_watch_id_);
         store_watch_id_ = 0;
     }
+    wake();
     if (thread_) {
         thread_->join();
         thread_.reset();
     }
+    wake_port_ = 0;
+    wake_sock_.close();
+    wake_pending_.store(false, std::memory_order_relaxed);
     std::vector<std::unique_ptr<Stream>> closing;
     {
         osal::LockGuard guard(mutex_);
@@ -93,11 +113,14 @@ bool WatchHub::add_watch(osal::Socket sock, WatchSpec spec, StreamGrant grant) {
     s->deadline_ms = now + static_cast<uint64_t>(timeout_s) * 1000ULL;
     s->next_bookmark_ms = now + options_.bookmark_interval_ms;
     s->sock.set_timeout(50, options_.send_timeout_ms);
-    osal::LockGuard guard(mutex_);
-    if (!running_.load() || streams_.size() >= options_.max_streams) {
-        return false;
+    {
+        osal::LockGuard guard(mutex_);
+        if (!running_.load() || streams_.size() >= options_.max_streams) {
+            return false;
+        }
+        streams_.push_back(std::move(s));
     }
-    streams_.push_back(std::move(s));
+    wake();
     return true;
 }
 
@@ -122,11 +145,14 @@ bool WatchHub::add_log_follow(osal::Socket sock, LogFollowSpec spec, StreamGrant
     s->deadline_ms = now + static_cast<uint64_t>(timeout_s) * 1000ULL;
     s->watch.prefix = "/registry/pods/" + s->log.pod_key;
     s->sock.set_timeout(50, options_.send_timeout_ms);
-    osal::LockGuard guard(mutex_);
-    if (!running_.load() || streams_.size() >= options_.max_streams) {
-        return false;
+    {
+        osal::LockGuard guard(mutex_);
+        if (!running_.load() || streams_.size() >= options_.max_streams) {
+            return false;
+        }
+        streams_.push_back(std::move(s));
     }
-    streams_.push_back(std::move(s));
+    wake();
     return true;
 }
 
@@ -151,46 +177,54 @@ std::string WatchHub::expired_status(uint64_t resource_version) {
 // may call back into the store or do socket I/O. Share the original
 // event across the replay buffer and all live streams.
 void WatchHub::on_store_event(const EventPtr& qe) noexcept {
-    osal::LockGuard guard(mutex_);
-    const auto& ev = *qe;
-    latest_version_ = ev.resource_version;
-    auto bytes = [](const auto& e) { return e->key.size() + e->json.size() + e->previous.size(); };
-    bool ring_kept = false;
-    if (options_.replay_ring > 0 && bytes(qe) <= options_.replay_ring_bytes) {
-        try {
-            replay_.push_back(qe);
-            replay_bytes_ += bytes(qe);
-            ring_kept = true;
-        } catch (const std::bad_alloc&) {
+    bool notify = false;
+    {
+        osal::LockGuard guard(mutex_);
+        const auto& ev = *qe;
+        latest_version_ = ev.resource_version;
+        auto bytes = [](const auto& e) { return e->key.size() + e->json.size() + e->previous.size(); };
+        bool ring_kept = false;
+        if (options_.replay_ring > 0 && bytes(qe) <= options_.replay_ring_bytes) {
+            try {
+                replay_.push_back(qe);
+                replay_bytes_ += bytes(qe);
+                ring_kept = true;
+            } catch (const std::bad_alloc&) {
+            }
+            while (!replay_.empty() && (replay_.size() > options_.replay_ring || replay_bytes_ > options_.replay_ring_bytes)) {
+                oldest_evicted_version_ = replay_.front()->resource_version;
+                replay_bytes_ -= bytes(replay_.front());
+                replay_.pop_front();
+            }
         }
-        while (!replay_.empty() && (replay_.size() > options_.replay_ring || replay_bytes_ > options_.replay_ring_bytes)) {
-            oldest_evicted_version_ = replay_.front()->resource_version;
-            replay_bytes_ -= bytes(replay_.front());
-            replay_.pop_front();
+        // A resourceVersion watch from before this event cannot be served from the ring
+        if (!ring_kept) {
+            oldest_evicted_version_ = ev.resource_version;
+            replay_.clear();
+            replay_bytes_ = 0;
+        }
+        for (auto& s : streams_) {
+            if (s->is_log) {
+                if (s->watch.prefix == ev.key) {
+                    s->check_log_pod.store(true);
+                    notify = true;
+                }
+                continue;
+            }
+            if (ev.key.compare(0, s->watch.prefix.size(), s->watch.prefix) != 0) continue;
+            notify = true;
+            if (s->queue.size() >= options_.queue_depth) {
+                s->overflow_at = ev.resource_version;
+                continue;
+            }
+            try {
+                s->queue.push_back(qe);
+            } catch (const std::bad_alloc&) {
+                s->overflow_at = ev.resource_version;
+            }
         }
     }
-    // A resourceVersion watch from before this event cannot be served from the ring
-    if (!ring_kept) {
-        oldest_evicted_version_ = ev.resource_version;
-        replay_.clear();
-        replay_bytes_ = 0;
-    }
-    for (auto& s : streams_) {
-        if (s->is_log) {
-            if (s->watch.prefix == ev.key) s->check_log_pod.store(true);
-            continue;
-        }
-        if (ev.key.compare(0, s->watch.prefix.size(), s->watch.prefix) != 0) continue;
-        if (s->queue.size() >= options_.queue_depth) {
-            s->overflow_at = ev.resource_version;
-            continue;
-        }
-        try {
-            s->queue.push_back(qe);
-        } catch (const std::bad_alloc&) {
-            s->overflow_at = ev.resource_version;
-        }
-    }
+    if (notify) wake();
 }
 
 bool WatchHub::history(const std::string& prefix, uint64_t after, uint64_t through, std::vector<EventPtr>& out) const {
@@ -206,13 +240,21 @@ bool WatchHub::history(const std::string& prefix, uint64_t after, uint64_t throu
 bool WatchHub::send_frame(Stream& s, const std::string& payload) {
     if (!s.grant.valid()) return false;
     char head[16];
-    int n = snprintf(head, sizeof(head), "%zx\r\n", payload.size());
-    std::string wire;
-    wire.reserve(payload.size() + static_cast<size_t>(n) + 2);
-    wire.append(head, static_cast<size_t>(n));
-    wire += payload;
-    wire += "\r\n";
-    if (!s.sock.send_all(wire.data(), wire.size())) return false;
+    const int n = snprintf(head, sizeof(head), "%zx\r\n", payload.size());
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(head)) return false;
+    const size_t hl = static_cast<size_t>(n);
+    if (hl + payload.size() + 2 <= 512) {
+        char wire[512];
+        std::memcpy(wire, head, hl);
+        if (!payload.empty()) std::memcpy(wire + hl, payload.data(), payload.size());
+        wire[hl + payload.size()] = '\r';
+        wire[hl + payload.size() + 1] = '\n';
+        if (!s.sock.send_all(wire, hl + payload.size() + 2)) return false;
+    } else {
+        if (!s.sock.send_all(head, hl)) return false;
+        if (!payload.empty() && !s.sock.send_all(payload.data(), payload.size())) return false;
+        if (!s.sock.send_all("\r\n", 2)) return false;
+    }
     frames_sent_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -372,31 +414,45 @@ bool WatchHub::serve(Stream& s, uint64_t now, std::vector<EventPtr>& pending, ui
 }
 
 void WatchHub::run() {
+    std::vector<Stream*> active;
+    std::vector<Stream*> closed;
+    std::vector<std::vector<EventPtr>> pending;
+    std::vector<uint64_t> overflowed;
+    const int wake_fd = wake_sock_.native_handle();
     while (running_.load()) {
+        // Clear pending wake flag before inspecting queues so any event
+        // posted concurrently sets wake_pending_ and sends a fresh wake byte.
+        wake_pending_.store(false, std::memory_order_release);
+        if (wake_fd >= 0) {
+            char drain[32];
+            while (wake_sock_.recv(drain, sizeof(drain)) > 0) {}
+        }
+
         uint64_t now = osal::System::get_uptime_ms();
 
         // Snapshot the stream pointers and their pending events under the lock;
         // socket I/O happens outside it so store writers never wait on a client.
         // Out of memory, a stream whose events cannot be taken is told to
         // start over (410) rather than miss them.
-        std::vector<Stream*> active;
-        std::vector<Stream*> closed;
-        std::vector<std::vector<EventPtr>> pending;
-        std::vector<uint64_t> overflowed;
+        active.clear();
+        closed.clear();
+        overflowed.clear();
         bool reserved = true;
         {
             osal::LockGuard guard(mutex_);
+            const size_t count = streams_.size();
             try {
-                active.reserve(streams_.size());
-                closed.reserve(streams_.size());
-                pending.reserve(streams_.size());
-                overflowed.reserve(streams_.size());
+                active.reserve(count);
+                closed.reserve(count);
+                if (pending.size() < count) pending.resize(count);
+                overflowed.reserve(count);
             } catch (const std::bad_alloc&) {
                 reserved = false;
             }
-            for (size_t i = 0; reserved && i < streams_.size(); ++i) {
+            for (size_t i = 0; reserved && i < count; ++i) {
                 Stream& s = *streams_[i];
-                std::vector<EventPtr> batch;
+                auto& batch = pending[i];
+                batch.clear();
                 try {
                     batch.assign(s.queue.begin(), s.queue.end());
                     s.queue.clear();
@@ -405,7 +461,6 @@ void WatchHub::run() {
                     batch.clear();
                 }
                 active.push_back(&s);
-                pending.push_back(std::move(batch));
                 overflowed.push_back(s.overflow_at);
                 s.overflow_at = 0;
                 s.batch_version = latest_version_;
@@ -416,6 +471,7 @@ void WatchHub::run() {
             continue;
         }
 
+        size_t live = 0;
         for (size_t i = 0; i < active.size(); ++i) {
             Stream& s = *active[i];
             bool alive = false;
@@ -427,50 +483,69 @@ void WatchHub::run() {
             }
             pending[i].clear();
             if (alive && now >= s.deadline_ms) alive = false;   // client re-watches, as with kube-apiserver timeouts
-            if (!alive) closed.push_back(&s);
+            if (alive) active[live++] = &s;
+            else closed.push_back(&s);
         }
+        active.resize(live);
 
-        // Hang-up detection: a readable stream socket means EOF or stray bytes
-        if (!active.empty()) {
+        auto drop_closed = [&]() {
+            for (auto* stream : closed) {
+                std::unique_ptr<Stream> dropping;
+                {
+                    osal::LockGuard guard(mutex_);
+                    auto it = std::find_if(streams_.begin(), streams_.end(), [stream](const auto& s) { return s.get() == stream; });
+                    if (it == streams_.end()) continue;
+                    dropping = std::move(*it);
+                    streams_.erase(it);
+                }
+                finish(*dropping);
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
+            closed.clear();
+        };
+
+        drop_closed();
+
+        // Wait on active stream sockets (for hang-up) and the loopback wake socket.
+        // Skip sleeping if another event or stream arrived while we were serving.
+        if (running_.load() && !wake_pending_.load(std::memory_order_acquire)) {
             fd_set rfds;
             FD_ZERO(&rfds);
             int maxfd = -1;
+            if (wake_fd >= 0) {
+                FD_SET(wake_fd, &rfds);
+                maxfd = wake_fd;
+            }
             for (Stream* s : active) {
                 int fd = s->sock.native_handle();
                 if (fd < 0) continue;
                 FD_SET(fd, &rfds);
                 if (fd > maxfd) maxfd = fd;
             }
-            struct timeval tv;
-            tv.tv_sec = 0;
-            tv.tv_usec = static_cast<int>(options_.poll_interval_ms) * 1000;
-            int ready = (maxfd >= 0) ? ::select(maxfd + 1, &rfds, nullptr, nullptr, &tv) : 0;
-            if (ready > 0) {
-                for (Stream* s : active) {
-                    int fd = s->sock.native_handle();
-                    if (fd < 0 || !FD_ISSET(fd, &rfds)) continue;
-                    char scratch[64];
-                    ssize_t n = s->sock.recv(scratch, sizeof(scratch));
-                    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        if (std::find(closed.begin(), closed.end(), s) == closed.end()) closed.push_back(s);
+            if (maxfd >= 0) {
+                struct timeval tv;
+                tv.tv_sec = static_cast<long>(options_.poll_interval_ms / 1000);
+                tv.tv_usec = static_cast<int>(options_.poll_interval_ms % 1000) * 1000;
+                int ready = ::select(maxfd + 1, &rfds, nullptr, nullptr, &tv);
+                if (ready > 0) {
+                    if (wake_fd >= 0 && FD_ISSET(wake_fd, &rfds)) {
+                        char drain[32];
+                        while (wake_sock_.recv(drain, sizeof(drain)) > 0) {}
                     }
+                    for (Stream* s : active) {
+                        int fd = s->sock.native_handle();
+                        if (fd < 0 || !FD_ISSET(fd, &rfds)) continue;
+                        char scratch[64];
+                        ssize_t n = s->sock.recv(scratch, sizeof(scratch));
+                        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                            closed.push_back(s);
+                        }
+                    }
+                    drop_closed();
                 }
+            } else {
+                osal::Thread::sleep_ms(options_.poll_interval_ms);
             }
-        } else {
-            osal::Thread::sleep_ms(options_.poll_interval_ms);
-        }
-
-        for (auto* stream : closed) {
-            std::unique_ptr<Stream> dropping;
-            {
-                osal::LockGuard guard(mutex_);
-                auto it = std::find_if(streams_.begin(), streams_.end(), [stream](const auto& s) { return s.get() == stream; });
-                if (it == streams_.end()) continue;
-                dropping = std::move(*it);
-                streams_.erase(it);
-            }
-            finish(*dropping);
-            dropped_.fetch_add(1, std::memory_order_relaxed);
         }
         osal::System::feed_watchdog();
     }

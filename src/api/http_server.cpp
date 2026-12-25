@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <vector>
 #include <algorithm>
 #include <sys/select.h>
@@ -77,7 +78,12 @@ bool HttpConnection::send_simple(int status, std::string_view content_type, std:
     snprintf(framing, sizeof(framing), "Content-Length: %zu\r\n", body.size());
     char head[640];
     size_t hl = write_head(head, sizeof(head), status, content_type, keep_alive_, framing, extra_headers);
-    if (hl == 0 || !sock_->send_all(head, hl)) return false;
+    if (hl == 0) return false;
+    if (body_len > 0 && hl + body_len <= sizeof(head)) {
+        std::memcpy(head + hl, body.data(), body_len);
+        return sock_->send_all(head, hl + body_len);
+    }
+    if (!sock_->send_all(head, hl)) return false;
     if (body_len > 0 && !sock_->send_all(body.data(), body_len)) return false;
     return true;
 }
@@ -673,14 +679,13 @@ bool HttpServer::parse_request_headers(const char* buf, size_t len, HttpRequest&
         } else if (header_is(key, "Content-Type")) {
             out_req.content_type = std::string(val);
         } else if (header_is(key, "Content-Length")) {
-            bool ok = !val.empty();
-            for (char c : val) if (!std::isdigit(static_cast<unsigned char>(c))) { ok = false; break; }
-            if (!ok) {
+            size_t cl = 0;
+            const auto res = std::from_chars(val.data(), val.data() + val.size(), cl);
+            if (val.empty() || res.ec != std::errc{} || res.ptr != val.data() + val.size()) {
                 out_req.invalid_content_length = true;
                 out_req.content_length = 0;
             } else {
-                try { out_req.content_length = std::stoul(std::string(val)); }
-                catch (...) { out_req.invalid_content_length = true; out_req.content_length = 0; }
+                out_req.content_length = cl;
             }
         } else if (header_is(key, "Connection")) {
             if (val.size() >= 5 && strncasecmp(val.data(), "close", 5) == 0) out_req.keep_alive = false;
@@ -739,10 +744,19 @@ size_t HttpServer::serve_one(Worker& w, osal::Socket& sock, const std::string& c
     size_t header_bytes = 0;
     bool have_head = false;
     uint64_t t_start = 0;
+    size_t scanned = 0;
     while (true) {
         if (have > 0) {
-            buf[have] = '\0';
-            if (parse_request_headers(buf, have, req, header_bytes)) { have_head = true; break; }
+            const size_t start = scanned >= 3 ? scanned - 3 : 0;
+            const std::string_view view(buf + start, have - start);
+            const bool found_end = view.find("\r\n\r\n") != std::string_view::npos ||
+                                   view.find("\n\n") != std::string_view::npos;
+            scanned = have;
+            if (found_end) {
+                buf[have] = '\0';
+                if (parse_request_headers(buf, have, req, header_bytes)) { have_head = true; break; }
+                break;
+            }
             if (have >= cap - 1) break;
         }
         ssize_t n = sock.recv(buf + have, cap - 1 - have);

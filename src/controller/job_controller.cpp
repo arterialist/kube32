@@ -475,7 +475,7 @@ void WorkloadController::reconcile_job(const std::string& key, JsonValue& job, u
             if (!now.empty()) status.set("completionTime", text(now));
         }
     }
-    if (!retries_changed && prev && prev->to_string() == status.to_string()) return;
+    if (!retries_changed && prev && models::json_equal(*prev, status)) return;
     job.set("status", std::move(status));
     if (!store_.put_extended(key, job.to_string(), true, true, version).ok()) {
         trigger_.wake_at(now_ms + cfg_.reconcile_interval_ms);

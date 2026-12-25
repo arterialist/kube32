@@ -58,13 +58,21 @@ void ReconcileTrigger::interrupt() {
     cv_.notify_all();
 }
 
+uint64_t ReconcileTrigger::hash_str(uint64_t h, std::string_view part) {
+    for (unsigned char c : part) { h ^= c; h *= 1099511628211ull; }
+    h ^= 0xFF;
+    h *= 1099511628211ull;
+    return h;
+}
+
+uint64_t ReconcileTrigger::hash_json(uint64_t h, const models::JsonValue* v) {
+    if (!v) return hash_str(h, {});
+    return models::hash_json(h, *v);
+}
+
 uint64_t ReconcileTrigger::hash(std::initializer_list<std::string> parts) {
-    uint64_t h = 1469598103934665603ull;
-    for (const auto& s : parts) {
-        for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
-        h ^= 0xFF;
-        h *= 1099511628211ull;
-    }
+    uint64_t h = kFnvOffsetBasis;
+    for (const auto& s : parts) h = hash_str(h, s);
     return h;
 }
 

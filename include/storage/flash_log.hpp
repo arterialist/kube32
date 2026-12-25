@@ -232,12 +232,22 @@ private:
     bool unreadable_{false};   // recover() could not read the region
     Error error_{Error::None};
     std::vector<IndexEntry> index_;   // sorted by key_hash
+    std::vector<uint8_t> erased_sectors_;  // bitset of sectors proven erased since boot/recover
     size_t live_bytes_{0};
     uint64_t revision_mark_{0};
     FlashLogStats counters_;
 
     size_t phys(uint32_t seq) const { return static_cast<size_t>(seq % sectors_); }
     uint64_t pos_of(uint32_t seq, size_t off) const { return static_cast<uint64_t>(seq) * sector_ + off; }
+    bool sector_is_erased(size_t index) const {
+        return index < sectors_ && (erased_sectors_[index >> 3] & static_cast<uint8_t>(1u << (index & 7))) != 0;
+    }
+    void set_sector_erased(size_t index, bool erased) {
+        if (index >= sectors_) return;
+        const uint8_t mask = static_cast<uint8_t>(1u << (index & 7));
+        if (erased) erased_sectors_[index >> 3] |= mask;
+        else erased_sectors_[index >> 3] &= static_cast<uint8_t>(~mask);
+    }
     bool read_region(size_t offset, void* dst, size_t len);
     bool read_header(size_t index, SectorHeader& out);
     bool newest_sector(uint32_t& head);

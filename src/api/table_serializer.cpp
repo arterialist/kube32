@@ -122,8 +122,45 @@ bool write_row(ChunkedStreamWriter& w, bool first, std::initializer_list<std::st
     return w.write("}}}");
 }
 
+bool write_json_labels(ChunkedStreamWriter& w, const models::JsonValue* labels) {
+    if (!labels || !labels->is_object() || labels->members().empty()) return true;
+    if (!w.write(",\"labels\":{")) return false;
+    bool first_label = true;
+    for (const auto& kv : labels->members()) {
+        if (!kv.second.is_string()) continue;
+        if ((!first_label && !w.write(",")) || !quoted(w, kv.first) ||
+            !w.write(":") || !quoted(w, kv.second.string())) return false;
+        first_label = false;
+    }
+    return w.write("}");
+}
+
+bool write_row_json_labels(ChunkedStreamWriter& w, bool first, std::initializer_list<std::string_view> cells,
+                           std::string_view name, std::string_view ns, const models::JsonValue* labels) {
+    if (!write_cells(w, first, cells, name, ns)) return false;
+    if (labels && labels->is_object()) {
+        bool any_string = false;
+        for (const auto& kv : labels->members()) {
+            if (kv.second.is_string()) { any_string = true; break; }
+        }
+        if (any_string && !write_json_labels(w, labels)) return false;
+    }
+    osal::Thread::yield();
+    return w.write("}}}");
+}
+
 std::string_view shown(const std::string& value, std::string_view fallback = "<none>") {
     return value.empty() ? fallback : std::string_view(value);
+}
+
+std::string_view shown_sv(std::string_view value, std::string_view fallback = "<none>") {
+    return value.empty() ? fallback : value;
+}
+
+std::string_view jstr_view(const models::JsonValue* obj, std::string_view key, std::string_view fallback = {}) {
+    if (!obj || !obj->is_object()) return fallback;
+    const models::JsonValue* v = obj->get(key);
+    return (v && v->is_string()) ? std::string_view(v->string()) : fallback;
 }
 
 } // namespace
@@ -248,8 +285,74 @@ bool TableSerializer::serialize_pods_table_from_json(ChunkedStreamWriter& writer
     if (!write_table_header(writer, ResourceKind::Pod, resource_version)) return false;
 
     for (size_t i = 0; i < pod_jsons.size(); ++i) {
-        models::KubePod pod = models::parse_pod_manifest(pod_jsons[i]);
-        if (!write_pod_row(writer, pod, i == 0)) return false;
+        models::JsonValue doc;
+        std::string err;
+        if (!models::parse_json(pod_jsons[i], doc, err) || !doc.is_object()) {
+            models::KubePod empty;
+            if (!write_pod_row(writer, empty, i == 0)) return false;
+            continue;
+        }
+        const models::JsonValue* meta = doc.get("metadata");
+        const models::JsonValue* spec = doc.get("spec");
+        const models::JsonValue* st = doc.get("status");
+
+        const std::string_view name = jstr_view(meta, "name", "");
+        const std::string_view ns = jstr_view(meta, "namespace", "default");
+        const uint64_t age_sec = models::age_seconds_since(jstr_view(meta, "creationTimestamp", ""));
+        const bool is_deleting = models::deleting(meta);
+        const models::JsonValue* labels = (meta && meta->is_object()) ? meta->get("labels") : nullptr;
+
+        std::string_view node_name = jstr_view(spec, "nodeName", "<none>");
+        uint32_t total_containers = 1;
+        if (spec && spec->is_object()) {
+            if (const models::JsonValue* containers = spec->get("containers"); containers && containers->is_array()) {
+                total_containers = static_cast<uint32_t>(containers->items().size());
+            }
+        }
+
+        std::string_view status = "Pending";
+        std::string_view ip = "<none>";
+        uint32_t ready_containers = 1;
+        uint32_t restart_count = 0;
+        if (st && st->is_object()) {
+            status = jstr_view(st, "phase", "Pending");
+            const models::JsonValue* cstatuses = st->get("containerStatuses");
+            if (cstatuses && cstatuses->is_array()) {
+                uint32_t ready_c = 0;
+                uint32_t restarts = 0;
+                for (const auto& cs : cstatuses->items()) {
+                    if (!cs.is_object()) continue;
+                    if (const models::JsonValue* state = cs.get("state")) {
+                        if (const models::JsonValue* w = state->get("waiting")) {
+                            const std::string_view r = jstr_view(w, "reason", "");
+                            if (!r.empty()) status = r;
+                        } else if (const models::JsonValue* t = state->get("terminated")) {
+                            const std::string_view r = jstr_view(t, "reason", "");
+                            if (!r.empty() && status != "Running") status = r;
+                        }
+                    }
+                    if (cs.get_bool("ready", false)) ++ready_c;
+                    restarts += static_cast<uint32_t>(cs.get_int("restartCount", 0));
+                }
+                ready_containers = ready_c;
+                restart_count = restarts;
+            } else {
+                ready_containers = (status == "Running") ? total_containers : 0;
+            }
+            if (is_deleting && status != "Succeeded" && status != "Failed") status = "Terminating";
+            ip = jstr_view(st, "podIP", "<none>");
+        }
+
+        char age[16], ready[22], restarts_buf[16];
+        format_age(age_sec, age, sizeof(age));
+        snprintf(ready, sizeof(ready), "%" PRIu32 "/%" PRIu32, ready_containers, total_containers);
+        snprintf(restarts_buf, sizeof(restarts_buf), "%" PRIu32, restart_count);
+        if (!write_row_json_labels(writer, i == 0,
+                                   {name, ready, shown_sv(status, "Pending"), restarts_buf, age,
+                                    shown_sv(ip), shown_sv(node_name), "<none>", "<none>"},
+                                   name, ns, labels)) {
+            return false;
+        }
     }
 
     return write_table_footer(writer);
@@ -739,7 +842,18 @@ bool TableSerializer::serialize_generic_table(ChunkedStreamWriter& writer, std::
 
         if (!write_cells(writer, first_row, cells, name, ns)) return false;
         if (const auto* labels = meta ? meta->get("labels") : nullptr; labels && labels->is_object() && !labels->members().empty()) {
-            if (!writer.write(",\"labels\":") || !writer.write(labels->to_string())) return false;
+            if (!writer.write(",\"labels\":{")) return false;
+            bool first_label = true;
+            for (const auto& kv : labels->members()) {
+                if ((!first_label && !writer.write(",")) || !quoted(writer, kv.first) || !writer.write(":")) return false;
+                if (kv.second.is_string()) {
+                    if (!quoted(writer, kv.second.string())) return false;
+                } else {
+                    if (!writer.write(kv.second.to_string())) return false;
+                }
+                first_label = false;
+            }
+            if (!writer.write("}")) return false;
         }
         if (!writer.write("}}}")) return false;
         first_row = false;

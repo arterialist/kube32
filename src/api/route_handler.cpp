@@ -665,234 +665,50 @@ RouteHandler::~RouteHandler() {
 RouteMatch RouteHandler::match_route(std::string_view path) {
     RouteMatch match;
 
-    if (path == "/healthz" || path == "/livez" || path == "/readyz" || path.rfind("/healthz/", 0) == 0 ||
-        path.rfind("/livez/", 0) == 0 || path.rfind("/readyz/", 0) == 0) {
-        match.category = RouteCategory::Health;
-        return match;
-    }
-
-    if (path == "/metrics") {
-        match.category = RouteCategory::Prometheus;
-        return match;
-    }
-
-    // 1. Discovery Endpoints
-    if (path == "/version") {
-        match.category = RouteCategory::DiscoveryVersion;
-        return match;
-    }
-    if (path == "/api") {
-        match.category = RouteCategory::DiscoveryApi;
-        return match;
-    }
-    if (path == "/apis") {
-        match.category = RouteCategory::DiscoveryApis;
-        return match;
-    }
-    if (path == "/api/v1") {
-        match.category = RouteCategory::DiscoveryApiV1;
-        return match;
-    }
-    if (path.rfind("/apis/", 0) == 0) {
-        match.category = group_discovery_route(path);
-        if (match.category != RouteCategory::NotFound) return match;
-    }
-    static constexpr std::string_view kMetricsPrefix = "/apis/metrics.k8s.io/v1beta1/";
-    if (path.rfind(kMetricsPrefix, 0) == 0) {
-        std::string_view rest = path.substr(kMetricsPrefix.size());
-        match.api_group = "metrics.k8s.io";
-        if (rest == "nodes") { match.category = RouteCategory::MetricsNodes; return match; }
-        if (rest.rfind("nodes/", 0) == 0) {
-            match.category = RouteCategory::MetricsNodeItem;
-            match.resource_name = rest.substr(6);
-            return match;
-        }
-        if (rest == "pods") { match.category = RouteCategory::MetricsPods; return match; }
-        if (rest.rfind("namespaces/", 0) == 0) {
-            std::string_view sub = rest.substr(11);
-            size_t sl = sub.find('/');
-            if (sl != std::string_view::npos) {
-                match.namespace_name = sub.substr(0, sl);
-                std::string_view r2 = sub.substr(sl + 1);
-                if (r2 == "pods") { match.category = RouteCategory::MetricsPods; return match; }
-                if (r2.rfind("pods/", 0) == 0) {
-                    match.category = RouteCategory::MetricsPodItem;
-                    match.resource_name = r2.substr(5);
-                    return match;
-                }
-            }
-        }
-    }
-    if (path == "/api/v1/events") {
-        match.category = RouteCategory::EventsCollection;
-        return match;
-    }
-    if (path == "/api/v1/serviceaccounts") {
-        match.category = RouteCategory::ServiceAccountsCollection;
-        return match;
-    }
-    if (path == "/api/v1/configmaps") {
-        match.category = RouteCategory::ConfigMapsCollection;
-        return match;
-    }
-    if (path == "/api/v1/resourcequotas") {
-        match.category = RouteCategory::QuotasCollection;
-        return match;
-    }
-    if (path == "/api/v1/limitranges") {
-        match.category = RouteCategory::LimitRangesCollection;
-        return match;
-    }
-    if (path == "/api/v1/persistentvolumeclaims") {
-        match.category = RouteCategory::ClaimsCollection;
-        return match;
-    }
-    if (path == "/api/v1/secrets") {
-        match.category = RouteCategory::SecretsCollection;
-        return match;
-    }
-    if (path == "/apis/events.k8s.io/v1/events") {
-        match.category = RouteCategory::EventsCollection;
-        match.api_group = "events.k8s.io";
-        return match;
-    }
-    static constexpr std::string_view kEventsNsPrefix = "/apis/events.k8s.io/v1/namespaces/";
-    if (path.rfind(kEventsNsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kEventsNsPrefix.size());
-        size_t sl = sub.find('/');
-        if (sl != std::string_view::npos) {
-            match.namespace_name = sub.substr(0, sl);
-            match.api_group = "events.k8s.io";
-            std::string_view rest = sub.substr(sl + 1);
-            if (rest == "events") { match.category = RouteCategory::EventsCollection; return match; }
-            if (rest.rfind("events/", 0) == 0) {
-                match.category = RouteCategory::EventItem;
-                match.resource_name = rest.substr(7);
-                return match;
-            }
-        }
-    }
-    if (path == "/apis/apps/v1/deployments") {
-        match.category = RouteCategory::DeploymentsNsCollection;
-        return match;
-    }
-    static constexpr std::string_view kRbac = "/apis/rbac.authorization.k8s.io/v1/";
-    if (path.rfind(kRbac, 0) == 0) {
-        auto rest = path.substr(kRbac.size());
-        if (rest.rfind("namespaces/", 0) == 0) {
-            rest.remove_prefix(11);
-            auto slash = rest.find('/');
-            if (slash == std::string_view::npos || !models::valid_namespace_name(rest.substr(0, slash))) return match;
-            match.namespace_name = rest.substr(0, slash);
-            rest.remove_prefix(slash + 1);
-        }
-        const auto slash = rest.find('/');
-        const auto resource = rest.substr(0, slash);
-        if (slash != std::string_view::npos) {
-            if (match.namespace_name.empty() || !valid_resource_segment(rest.substr(slash + 1))) return match;
-            match.resource_name = rest.substr(slash + 1);
-        }
-        if (resource == "roles") match.category = match.resource_name.empty() ? RouteCategory::RolesCollection : RouteCategory::RoleItem;
-        if (resource == "rolebindings") match.category = match.resource_name.empty() ? RouteCategory::RoleBindingsCollection : RouteCategory::RoleBindingItem;
-        return match;
-    }
-    if (path == "/apis/authentication.k8s.io/v1/selfsubjectreviews") {
-        match.category = RouteCategory::SelfSubjectReviews;
-        return match;
-    }
-    if (path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews") {
-        match.category = RouteCategory::SelfSubjectAccessReviews;
-        return match;
-    }
-    if (path == "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews") {
-        match.category = RouteCategory::SelfSubjectRulesReviews;
-        return match;
-    }
-    if (path == "/api/v1/namespaces") {
-        match.category = RouteCategory::NamespacesCollection;
-        return match;
-    }
-    if (path == "/openapi/v3" || path.rfind("/openapi/v3/", 0) == 0) {
-        match.category = RouteCategory::DiscoveryOpenApiV3;
-        return match;
-    }
-
-    // Endpoints (core/v1) and EndpointSlices (discovery.k8s.io/v1)
-    if (path == "/api/v1/endpoints") {
-        match.category = RouteCategory::EndpointsCollection;
-        return match;
-    }
-    if (path == "/apis/discovery.k8s.io/v1/endpointslices") {
-        match.category = RouteCategory::EndpointSlicesCollection;
-        match.api_group = "discovery.k8s.io";
-        return match;
-    }
-    static constexpr std::string_view kSlicesNsPrefix = "/apis/discovery.k8s.io/v1/namespaces/";
-    if (path.rfind(kSlicesNsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kSlicesNsPrefix.size());
-        size_t sl = sub.find('/');
-        if (sl != std::string_view::npos) {
-            match.namespace_name = sub.substr(0, sl);
-            match.api_group = "discovery.k8s.io";
-            std::string_view rest = sub.substr(sl + 1);
-            if (rest == "endpointslices") { match.category = RouteCategory::EndpointSlicesCollection; return match; }
-            if (rest.rfind("endpointslices/", 0) == 0 && rest.size() > 15 && rest.find('/', 15) == std::string_view::npos) {
-                match.category = RouteCategory::EndpointSliceItem;
-                match.resource_name = rest.substr(15);
-                return match;
-            }
-        }
-    }
-
-    // 2. Nodes Endpoints: /api/v1/nodes, /api/v1/nodes/{name}, /api/v1/nodes/{name}/status
-    if (path == "/api/v1/nodes") {
-        match.category = RouteCategory::NodesCollection;
-        return match;
-    }
-    if (path.rfind("/api/v1/nodes/", 0) == 0) {
-        std::string_view sub = path.substr(14); // Skip "/api/v1/nodes/"
-        if (!sub.empty()) {
-            size_t slash = sub.find('/');
-            if (slash == std::string_view::npos) {
-                match.category = RouteCategory::NodeItem;
+    // Fast prefix-first dispatch: most control-plane traffic hits /api/v1/ or /apis/.
+    if (path.rfind("/api/v1/", 0) == 0) {
+        std::string_view v1 = path.substr(8);
+        if (v1.rfind("namespaces/", 0) == 0) {
+            std::string_view sub = v1.substr(11);
+            size_t slash1 = sub.find('/');
+            if (slash1 == std::string_view::npos) {
+                match.category = RouteCategory::NamespaceItem;
                 match.resource_name = sub;
                 return match;
-            } else if (sub.substr(slash + 1) == "status") {
-                match.category = RouteCategory::NodeStatus;
-                match.resource_name = sub.substr(0, slash);
-                match.subresource = "status";
-                return match;
             }
-        }
-    }
-
-    // 3. Pods Endpoints:
-    // /api/v1/pods
-    if (path == "/api/v1/pods") {
-        match.category = RouteCategory::PodsClusterCollection;
-        return match;
-    }
-
-    // Namespaced Pods: /api/v1/namespaces/{ns}/pods, /api/v1/namespaces/{ns}/pods/{name}, /api/v1/namespaces/{ns}/pods/{name}/status
-    if (path.rfind("/api/v1/namespaces/", 0) == 0) {
-        std::string_view sub = path.substr(19); // Skip "/api/v1/namespaces/"
-        size_t slash1 = sub.find('/');
-        if (slash1 == std::string_view::npos) {
-            match.category = RouteCategory::NamespaceItem;
-            match.resource_name = sub;
-            return match;
-        }
-        if (slash1 != std::string_view::npos) {
             match.namespace_name = sub.substr(0, slash1);
             std::string_view rest = sub.substr(slash1 + 1);
 
-            if (rest == "finalize") {
+            if (rest == "pods") {
+                match.category = RouteCategory::PodsNsCollection;
+                return match;
+            } else if (rest.rfind("pods/", 0) == 0) {
+                std::string_view pod_rest = rest.substr(5);
+                size_t slash2 = pod_rest.find('/');
+                if (slash2 == std::string_view::npos) {
+                    match.category = RouteCategory::PodItem;
+                    match.resource_name = pod_rest;
+                    return match;
+                } else if (pod_rest.substr(slash2 + 1) == "status") {
+                    match.category = RouteCategory::PodStatus;
+                    match.resource_name = pod_rest.substr(0, slash2);
+                    match.subresource = "status";
+                    return match;
+                } else if (pod_rest.substr(slash2 + 1) == "log") {
+                    match.category = RouteCategory::PodLog;
+                    match.resource_name = pod_rest.substr(0, slash2);
+                    match.subresource = "log";
+                    return match;
+                } else if (pod_rest.substr(slash2 + 1) == "eviction") {
+                    match.category = RouteCategory::PodEviction;
+                    match.resource_name = pod_rest.substr(0, slash2);
+                    match.subresource = "eviction";
+                    return match;
+                }
+            } else if (rest == "finalize") {
                 match.category = RouteCategory::NamespaceFinalize;
                 match.resource_name = match.namespace_name;
                 match.namespace_name = {};
-                return match;
-            } else if (rest == "pods") {
-                match.category = RouteCategory::PodsNsCollection;
                 return match;
             } else if (rest == "events") {
                 match.category = RouteCategory::EventsCollection;
@@ -970,379 +786,473 @@ RouteMatch RouteHandler::match_route(std::string_view path) {
                 match.category = RouteCategory::ServiceItem;
                 match.resource_name = rest.substr(9);
                 return match;
-            } else if (rest.rfind("pods/", 0) == 0) {
-                std::string_view pod_rest = rest.substr(5);
-                size_t slash2 = pod_rest.find('/');
-                if (slash2 == std::string_view::npos) {
-                    match.category = RouteCategory::PodItem;
-                    match.resource_name = pod_rest;
+            }
+            return match;
+        }
+        if (v1 == "nodes") { match.category = RouteCategory::NodesCollection; return match; }
+        if (v1.rfind("nodes/", 0) == 0) {
+            std::string_view sub = v1.substr(6);
+            if (!sub.empty()) {
+                size_t slash = sub.find('/');
+                if (slash == std::string_view::npos) {
+                    match.category = RouteCategory::NodeItem;
+                    match.resource_name = sub;
                     return match;
-                } else if (pod_rest.substr(slash2 + 1) == "status") {
-                    match.category = RouteCategory::PodStatus;
-                    match.resource_name = pod_rest.substr(0, slash2);
+                } else if (sub.substr(slash + 1) == "status") {
+                    match.category = RouteCategory::NodeStatus;
+                    match.resource_name = sub.substr(0, slash);
                     match.subresource = "status";
-                    return match;
-                } else if (pod_rest.substr(slash2 + 1) == "log") {
-                    match.category = RouteCategory::PodLog;
-                    match.resource_name = pod_rest.substr(0, slash2);
-                    match.subresource = "log";
-                    return match;
-                } else if (pod_rest.substr(slash2 + 1) == "eviction") {
-                    match.category = RouteCategory::PodEviction;
-                    match.resource_name = pod_rest.substr(0, slash2);
-                    match.subresource = "eviction";
                     return match;
                 }
             }
+            return match;
         }
+        if (v1 == "pods") { match.category = RouteCategory::PodsClusterCollection; return match; }
+        if (v1 == "events") { match.category = RouteCategory::EventsCollection; return match; }
+        if (v1 == "services") { match.category = RouteCategory::ServicesNsCollection; return match; }
+        if (v1 == "namespaces") { match.category = RouteCategory::NamespacesCollection; return match; }
+        if (v1 == "endpoints") { match.category = RouteCategory::EndpointsCollection; return match; }
+        if (v1 == "configmaps") { match.category = RouteCategory::ConfigMapsCollection; return match; }
+        if (v1 == "secrets") { match.category = RouteCategory::SecretsCollection; return match; }
+        if (v1 == "serviceaccounts") { match.category = RouteCategory::ServiceAccountsCollection; return match; }
+        if (v1 == "resourcequotas") { match.category = RouteCategory::QuotasCollection; return match; }
+        if (v1 == "limitranges") { match.category = RouteCategory::LimitRangesCollection; return match; }
+        if (v1 == "persistentvolumeclaims") { match.category = RouteCategory::ClaimsCollection; return match; }
+        return match;
     }
 
-    // 4. Deployments Endpoints:
-    // /apis/apps/v1/namespaces/{ns}/deployments
-    // /apis/apps/v1/namespaces/{ns}/deployments/{name}
-    // /apis/apps/v1/namespaces/{ns}/deployments/{name}/status
-    // /apis/apps/v1/namespaces/{ns}/deployments/{name}/scale
-    if (path.rfind("/apis/apps/v1/namespaces/", 0) == 0) {
-        std::string_view sub = path.substr(25); // Skip "/apis/apps/v1/namespaces/" (25 chars)
-        size_t slash1 = sub.find('/');
-        if (slash1 != std::string_view::npos) {
-            match.namespace_name = sub.substr(0, slash1);
-            std::string_view rest = sub.substr(slash1 + 1);
+    if (path.rfind("/apis/", 0) == 0) {
+        match.category = group_discovery_route(path);
+        if (match.category != RouteCategory::NotFound) return match;
 
-            if (rest == "deployments") {
-                match.category = RouteCategory::DeploymentsNsCollection;
-                return match;
-            } else if (rest == "statefulsets" || rest.rfind("statefulsets/", 0) == 0) {
-                if (!valid_resource_segment(match.namespace_name, 63)) return match;
-                if (rest == "statefulsets") {
-                    match.category = RouteCategory::StatefulSetsNsCollection;
+        static constexpr std::string_view kCoordNsPrefix = "/apis/coordination.k8s.io/v1/namespaces/";
+        if (path.rfind(kCoordNsPrefix, 0) == 0) {
+            std::string_view sub = path.substr(kCoordNsPrefix.length());
+            size_t slash1 = sub.find('/');
+            if (slash1 != std::string_view::npos) {
+                match.namespace_name = sub.substr(0, slash1);
+                std::string_view rest = sub.substr(slash1 + 1);
+                if (rest == "leases") {
+                    match.category = RouteCategory::LeasesNsCollection;
                     return match;
-                }
-                const auto item = rest.substr(sizeof("statefulsets/") - 1);
-                const auto slash = item.find('/');
-                if (!valid_resource_segment(item.substr(0, slash), 63)) return match;
-                if (slash == std::string_view::npos) match.category = RouteCategory::StatefulSetItem;
-                else if (item.substr(slash) == "/status") match.category = RouteCategory::StatefulSetStatus;
-                else if (item.substr(slash) == "/scale") match.category = RouteCategory::StatefulSetScale;
-                else return match;
-                if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
-                match.resource_name = item.substr(0, slash);
-                return match;
-            } else if (rest == "replicasets" || rest.rfind("replicasets/", 0) == 0) {
-                if (!valid_resource_segment(match.namespace_name, 63)) return match;
-                if (rest == "replicasets") {
-                    match.category = RouteCategory::ReplicaSetsNsCollection;
-                    return match;
-                }
-                const auto item = rest.substr(12);
-                const auto slash = item.find('/');
-                if (!valid_resource_segment(item.substr(0, slash))) return match;
-                if (slash == std::string_view::npos) match.category = RouteCategory::ReplicaSetItem;
-                else if (item.substr(slash) == "/status") match.category = RouteCategory::ReplicaSetStatus;
-                else if (item.substr(slash) == "/scale") match.category = RouteCategory::ReplicaSetScale;
-                else return match;
-                if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
-                match.resource_name = item.substr(0, slash);
-                return match;
-            } else if (rest == "controllerrevisions" || rest.rfind("controllerrevisions/", 0) == 0) {
-                if (!valid_resource_segment(match.namespace_name, 63)) return match;
-                if (rest == "controllerrevisions") {
-                    match.category = RouteCategory::ControllerRevisionsNsCollection;
-                } else {
-                    const auto item = rest.substr(sizeof("controllerrevisions/") - 1);
-                    if (!valid_resource_segment(item)) return match;
-                    match.category = RouteCategory::ControllerRevisionItem;
-                    match.resource_name = item;
-                }
-                return match;
-            } else if (rest == "daemonsets") {
-                match.category = RouteCategory::DaemonSetsNsCollection;
-                return match;
-            } else if (rest.rfind("daemonsets/", 0) == 0) {
-                const auto item = rest.substr(11);
-                const auto slash = item.find('/');
-                if (!valid_resource_segment(item.substr(0, slash)) || !valid_resource_segment(match.namespace_name, 63)) return match;
-                if (slash == std::string_view::npos) match.category = RouteCategory::DaemonSetItem;
-                else if (item.substr(slash) == "/status") match.category = RouteCategory::DaemonSetStatus;
-                else return match;
-                match.resource_name = item.substr(0, slash);
-                return match;
-            } else if (rest.rfind("deployments/", 0) == 0) {
-                std::string_view dep_rest = rest.substr(12);
-                size_t slash2 = dep_rest.find('/');
-                if (slash2 == std::string_view::npos) {
-                    match.category = RouteCategory::DeploymentItem;
-                    match.resource_name = dep_rest;
-                    return match;
-                } else {
-                    std::string_view subres = dep_rest.substr(slash2 + 1);
-                    if (subres == "status") {
-                        match.category = RouteCategory::DeploymentStatus;
-                        match.resource_name = dep_rest.substr(0, slash2);
-                        match.subresource = "status";
-                        return match;
-                    } else if (subres == "scale") {
-                        match.category = RouteCategory::DeploymentScale;
-                        match.resource_name = dep_rest.substr(0, slash2);
-                        match.subresource = "scale";
+                } else if (rest.rfind("leases/", 0) == 0) {
+                    std::string_view lease_rest = rest.substr(7);
+                    size_t slash2 = lease_rest.find('/');
+                    if (slash2 == std::string_view::npos) {
+                        match.category = RouteCategory::LeaseItem;
+                        match.resource_name = lease_rest;
                         return match;
                     }
                 }
             }
+            return match;
         }
-    }
+        if (path == "/apis/coordination.k8s.io/v1/leases") {
+            match.category = RouteCategory::LeasesNsCollection;
+            return match;
+        }
 
-    // 5. Coordination Leases Endpoints:
-    // /apis/coordination.k8s.io/v1/namespaces/{ns}/leases
-    // /apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}
-    // /apis/coordination.k8s.io/v1/leases
-    if (path == "/apis/coordination.k8s.io/v1/leases") {
-        match.category = RouteCategory::LeasesNsCollection;
-        return match;
-    }
-    static constexpr std::string_view kCoordNsPrefix = "/apis/coordination.k8s.io/v1/namespaces/";
-    if (path.rfind(kCoordNsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kCoordNsPrefix.length());
-        size_t slash1 = sub.find('/');
-        if (slash1 != std::string_view::npos) {
-            match.namespace_name = sub.substr(0, slash1);
-            std::string_view rest = sub.substr(slash1 + 1);
-
-            if (rest == "leases") {
-                match.category = RouteCategory::LeasesNsCollection;
+        if (path.rfind("/apis/apps/v1/", 0) == 0) {
+            std::string_view apps = path.substr(14);
+            if (apps.rfind("namespaces/", 0) == 0) {
+                std::string_view sub = apps.substr(11);
+                size_t slash1 = sub.find('/');
+                if (slash1 != std::string_view::npos) {
+                    match.namespace_name = sub.substr(0, slash1);
+                    std::string_view rest = sub.substr(slash1 + 1);
+                    if (rest == "deployments") {
+                        match.category = RouteCategory::DeploymentsNsCollection;
+                        return match;
+                    } else if (rest.rfind("deployments/", 0) == 0) {
+                        std::string_view dep_rest = rest.substr(12);
+                        size_t slash2 = dep_rest.find('/');
+                        if (slash2 == std::string_view::npos) {
+                            match.category = RouteCategory::DeploymentItem;
+                            match.resource_name = dep_rest;
+                            return match;
+                        } else {
+                            std::string_view subres = dep_rest.substr(slash2 + 1);
+                            if (subres == "status") {
+                                match.category = RouteCategory::DeploymentStatus;
+                                match.resource_name = dep_rest.substr(0, slash2);
+                                match.subresource = "status";
+                                return match;
+                            } else if (subres == "scale") {
+                                match.category = RouteCategory::DeploymentScale;
+                                match.resource_name = dep_rest.substr(0, slash2);
+                                match.subresource = "scale";
+                                return match;
+                            }
+                        }
+                    } else if (rest == "statefulsets" || rest.rfind("statefulsets/", 0) == 0) {
+                        if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                        if (rest == "statefulsets") {
+                            match.category = RouteCategory::StatefulSetsNsCollection;
+                            return match;
+                        }
+                        const auto item = rest.substr(sizeof("statefulsets/") - 1);
+                        const auto slash = item.find('/');
+                        if (!valid_resource_segment(item.substr(0, slash), 63)) return match;
+                        if (slash == std::string_view::npos) match.category = RouteCategory::StatefulSetItem;
+                        else if (item.substr(slash) == "/status") match.category = RouteCategory::StatefulSetStatus;
+                        else if (item.substr(slash) == "/scale") match.category = RouteCategory::StatefulSetScale;
+                        else return match;
+                        if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
+                        match.resource_name = item.substr(0, slash);
+                        return match;
+                    } else if (rest == "replicasets" || rest.rfind("replicasets/", 0) == 0) {
+                        if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                        if (rest == "replicasets") {
+                            match.category = RouteCategory::ReplicaSetsNsCollection;
+                            return match;
+                        }
+                        const auto item = rest.substr(12);
+                        const auto slash = item.find('/');
+                        if (!valid_resource_segment(item.substr(0, slash))) return match;
+                        if (slash == std::string_view::npos) match.category = RouteCategory::ReplicaSetItem;
+                        else if (item.substr(slash) == "/status") match.category = RouteCategory::ReplicaSetStatus;
+                        else if (item.substr(slash) == "/scale") match.category = RouteCategory::ReplicaSetScale;
+                        else return match;
+                        if (slash != std::string_view::npos) match.subresource = item.substr(slash + 1);
+                        match.resource_name = item.substr(0, slash);
+                        return match;
+                    } else if (rest == "controllerrevisions" || rest.rfind("controllerrevisions/", 0) == 0) {
+                        if (!valid_resource_segment(match.namespace_name, 63)) return match;
+                        if (rest == "controllerrevisions") {
+                            match.category = RouteCategory::ControllerRevisionsNsCollection;
+                        } else {
+                            const auto item = rest.substr(sizeof("controllerrevisions/") - 1);
+                            if (!valid_resource_segment(item)) return match;
+                            match.category = RouteCategory::ControllerRevisionItem;
+                            match.resource_name = item;
+                        }
+                        return match;
+                    } else if (rest == "daemonsets") {
+                        match.category = RouteCategory::DaemonSetsNsCollection;
+                        return match;
+                    } else if (rest.rfind("daemonsets/", 0) == 0) {
+                        const auto item = rest.substr(11);
+                        const auto slash = item.find('/');
+                        if (!valid_resource_segment(item.substr(0, slash)) || !valid_resource_segment(match.namespace_name, 63)) return match;
+                        if (slash == std::string_view::npos) match.category = RouteCategory::DaemonSetItem;
+                        else if (item.substr(slash) == "/status") match.category = RouteCategory::DaemonSetStatus;
+                        else return match;
+                        match.resource_name = item.substr(0, slash);
+                        return match;
+                    }
+                }
                 return match;
-            } else if (rest.rfind("leases/", 0) == 0) {
-                std::string_view lease_rest = rest.substr(7);
-                size_t slash2 = lease_rest.find('/');
-                if (slash2 == std::string_view::npos) {
-                    match.category = RouteCategory::LeaseItem;
-                    match.resource_name = lease_rest;
+            }
+            if (apps == "deployments") { match.category = RouteCategory::DeploymentsNsCollection; return match; }
+            if (apps == "statefulsets") { match.category = RouteCategory::StatefulSetsNsCollection; return match; }
+            if (apps == "controllerrevisions") { match.category = RouteCategory::ControllerRevisionsNsCollection; return match; }
+            if (apps == "replicasets") { match.category = RouteCategory::ReplicaSetsNsCollection; return match; }
+            if (apps == "daemonsets") { match.category = RouteCategory::DaemonSetsNsCollection; return match; }
+            return match;
+        }
+
+        static constexpr std::string_view kMetricsPrefix = "/apis/metrics.k8s.io/v1beta1/";
+        if (path.rfind(kMetricsPrefix, 0) == 0) {
+            std::string_view rest = path.substr(kMetricsPrefix.size());
+            match.api_group = "metrics.k8s.io";
+            if (rest == "nodes") { match.category = RouteCategory::MetricsNodes; return match; }
+            if (rest.rfind("nodes/", 0) == 0) {
+                match.category = RouteCategory::MetricsNodeItem;
+                match.resource_name = rest.substr(6);
+                return match;
+            }
+            if (rest == "pods") { match.category = RouteCategory::MetricsPods; return match; }
+            if (rest.rfind("namespaces/", 0) == 0) {
+                std::string_view sub = rest.substr(11);
+                size_t sl = sub.find('/');
+                if (sl != std::string_view::npos) {
+                    match.namespace_name = sub.substr(0, sl);
+                    std::string_view r2 = sub.substr(sl + 1);
+                    if (r2 == "pods") { match.category = RouteCategory::MetricsPods; return match; }
+                    if (r2.rfind("pods/", 0) == 0) {
+                        match.category = RouteCategory::MetricsPodItem;
+                        match.resource_name = r2.substr(5);
+                        return match;
+                    }
+                }
+            }
+            return match;
+        }
+
+        if (path == "/apis/events.k8s.io/v1/events") {
+            match.category = RouteCategory::EventsCollection;
+            match.api_group = "events.k8s.io";
+            return match;
+        }
+        static constexpr std::string_view kEventsNsPrefix = "/apis/events.k8s.io/v1/namespaces/";
+        if (path.rfind(kEventsNsPrefix, 0) == 0) {
+            std::string_view sub = path.substr(kEventsNsPrefix.size());
+            size_t sl = sub.find('/');
+            if (sl != std::string_view::npos) {
+                match.namespace_name = sub.substr(0, sl);
+                match.api_group = "events.k8s.io";
+                std::string_view rest = sub.substr(sl + 1);
+                if (rest == "events") { match.category = RouteCategory::EventsCollection; return match; }
+                if (rest.rfind("events/", 0) == 0) {
+                    match.category = RouteCategory::EventItem;
+                    match.resource_name = rest.substr(7);
                     return match;
                 }
             }
+            return match;
         }
-    }
 
-    // 6. Batch Jobs Endpoints
-    static constexpr std::string_view kBatchNsPrefix = "/apis/batch/v1/namespaces/";
-    if (path.rfind(kBatchNsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kBatchNsPrefix.length());
-        size_t slash1 = sub.find('/');
-        if (slash1 != std::string_view::npos && valid_resource_segment(sub.substr(0, slash1), 63)) {
-            match.namespace_name = sub.substr(0, slash1);
-            std::string_view rest = sub.substr(slash1 + 1);
-
-            const bool cron = rest == "cronjobs" || rest.rfind("cronjobs/", 0) == 0;
-            if (rest == "jobs" || rest == "cronjobs") {
-                match.category = cron ? RouteCategory::CronJobsNsCollection : RouteCategory::JobsNsCollection;
-                return match;
-            } else if (cron || rest.rfind("jobs/", 0) == 0) {
-                std::string_view job_rest = rest.substr(cron ? 9 : 5);
-                size_t slash2 = job_rest.find('/');
-                if (!valid_resource_segment(job_rest.substr(0, slash2), 63)) return match;
-                if (slash2 == std::string_view::npos) match.category = cron ? RouteCategory::CronJobItem : RouteCategory::JobItem;
-                else if (job_rest.substr(slash2) == "/status") match.category = cron ? RouteCategory::CronJobStatus : RouteCategory::JobStatus;
-                else return match;
-                match.resource_name = job_rest.substr(0, slash2);
-                return match;
+        static constexpr std::string_view kRbac = "/apis/rbac.authorization.k8s.io/v1/";
+        if (path.rfind(kRbac, 0) == 0) {
+            auto rest = path.substr(kRbac.size());
+            if (rest.rfind("namespaces/", 0) == 0) {
+                rest.remove_prefix(11);
+                auto slash = rest.find('/');
+                if (slash == std::string_view::npos || !models::valid_namespace_name(rest.substr(0, slash))) return match;
+                match.namespace_name = rest.substr(0, slash);
+                rest.remove_prefix(slash + 1);
             }
-        }
-    }
-
-    // Root collections across namespaces
-    if (path == "/api/v1/services") {
-        match.category = RouteCategory::ServicesNsCollection;
-        return match;
-    }
-    if (path == "/apis/apps/v1/statefulsets") {
-        match.category = RouteCategory::StatefulSetsNsCollection;
-        return match;
-    }
-    if (path == "/apis/apps/v1/controllerrevisions") {
-        match.category = RouteCategory::ControllerRevisionsNsCollection;
-        return match;
-    }
-    if (path == "/apis/apps/v1/replicasets") {
-        match.category = RouteCategory::ReplicaSetsNsCollection;
-        return match;
-    }
-    if (path == "/apis/apps/v1/daemonsets") {
-        match.category = RouteCategory::DaemonSetsNsCollection;
-        return match;
-    }
-    if (path == "/apis/batch/v1/jobs") {
-        match.category = RouteCategory::JobsNsCollection;
-        return match;
-    }
-    if (path == "/apis/batch/v1/cronjobs") {
-        match.category = RouteCategory::CronJobsNsCollection;
-        return match;
-    }
-
-    // 7. kube32.io FirmwareRollouts (cluster-scoped) and Devices (namespaced)
-    static constexpr std::string_view kCredentials = "/apis/kube32.io/v1/workercredentials";
-    if (path.substr(0, kCredentials.size()) == kCredentials) {
-        const auto rest = path.substr(kCredentials.size());
-        match.api_group = "kube32.io";
-        if (rest.empty()) match.category = RouteCategory::WorkerCredentialsCollection;
-        else if (rest.size() > 1 && rest.front() == '/' && rest.find('/', 1) == std::string_view::npos) {
-            match.category = RouteCategory::WorkerCredentialItem;
-            match.resource_name = rest.substr(1);
-        }
-        return match;
-    }
-    static constexpr std::string_view kRolloutsPrefix = "/apis/kube32.io/v1/firmwarerollouts";
-    if (path.rfind(kRolloutsPrefix, 0) == 0) {
-        std::string_view rest = path.substr(kRolloutsPrefix.size());
-        match.api_group = "kube32.io";
-        if (rest.empty()) {
-            match.category = RouteCategory::FirmwareRolloutsCollection;
+            const auto slash = rest.find('/');
+            const auto resource = rest.substr(0, slash);
+            if (slash != std::string_view::npos) {
+                if (match.namespace_name.empty() || !valid_resource_segment(rest.substr(slash + 1))) return match;
+                match.resource_name = rest.substr(slash + 1);
+            }
+            if (resource == "roles") match.category = match.resource_name.empty() ? RouteCategory::RolesCollection : RouteCategory::RoleItem;
+            if (resource == "rolebindings") match.category = match.resource_name.empty() ? RouteCategory::RoleBindingsCollection : RouteCategory::RoleBindingItem;
             return match;
         }
-        if (rest.size() > 1 && rest[0] == '/' && rest.find('/', 1) == std::string_view::npos) {
-            match.category = RouteCategory::FirmwareRolloutItem;
-            match.resource_name = rest.substr(1);
+
+        if (path == "/apis/authentication.k8s.io/v1/selfsubjectreviews") {
+            match.category = RouteCategory::SelfSubjectReviews;
             return match;
         }
-    }
-    static constexpr std::string_view kImagesPrefix = "/apis/kube32.io/v1/images/";
-    if (path.rfind(kImagesPrefix, 0) == 0 && path.size() > kImagesPrefix.size() &&
-        path.find('/', kImagesPrefix.size()) == std::string_view::npos) {
-        match.category = RouteCategory::WasmImage;
-        match.api_group = "kube32.io";
-        match.resource_name = path.substr(kImagesPrefix.size());
-        return match;
-    }
-    if (path == "/apis/kube32.io/v1/devices") {
-        match.category = RouteCategory::DevicesCollection;
-        match.api_group = "kube32.io";
-        return match;
-    }
-    if (path == "/apis/kube32.io/v1/checkpoints") {
-        match.category = RouteCategory::CheckpointsCollection;
-        match.api_group = "kube32.io";
-        return match;
-    }
-    static constexpr std::string_view kKube32NsPrefix = "/apis/kube32.io/v1/namespaces/";
-    if (path.rfind(kKube32NsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kKube32NsPrefix.size());
-        size_t sl = sub.find('/');
-        if (sl != std::string_view::npos && sl > 0) {
-            match.namespace_name = sub.substr(0, sl);
+        if (path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews") {
+            match.category = RouteCategory::SelfSubjectAccessReviews;
+            return match;
+        }
+        if (path == "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews") {
+            match.category = RouteCategory::SelfSubjectRulesReviews;
+            return match;
+        }
+
+        if (path == "/apis/discovery.k8s.io/v1/endpointslices") {
+            match.category = RouteCategory::EndpointSlicesCollection;
+            match.api_group = "discovery.k8s.io";
+            return match;
+        }
+        static constexpr std::string_view kSlicesNsPrefix = "/apis/discovery.k8s.io/v1/namespaces/";
+        if (path.rfind(kSlicesNsPrefix, 0) == 0) {
+            std::string_view sub = path.substr(kSlicesNsPrefix.size());
+            size_t sl = sub.find('/');
+            if (sl != std::string_view::npos) {
+                match.namespace_name = sub.substr(0, sl);
+                match.api_group = "discovery.k8s.io";
+                std::string_view rest = sub.substr(sl + 1);
+                if (rest == "endpointslices") { match.category = RouteCategory::EndpointSlicesCollection; return match; }
+                if (rest.rfind("endpointslices/", 0) == 0 && rest.size() > 15 && rest.find('/', 15) == std::string_view::npos) {
+                    match.category = RouteCategory::EndpointSliceItem;
+                    match.resource_name = rest.substr(15);
+                    return match;
+                }
+            }
+            return match;
+        }
+
+        if (path.rfind("/apis/batch/v1/", 0) == 0) {
+            std::string_view batch = path.substr(15);
+            if (batch == "jobs") { match.category = RouteCategory::JobsNsCollection; return match; }
+            if (batch == "cronjobs") { match.category = RouteCategory::CronJobsNsCollection; return match; }
+            if (batch.rfind("namespaces/", 0) == 0) {
+                std::string_view sub = batch.substr(11);
+                size_t slash1 = sub.find('/');
+                if (slash1 != std::string_view::npos && valid_resource_segment(sub.substr(0, slash1), 63)) {
+                    match.namespace_name = sub.substr(0, slash1);
+                    std::string_view rest = sub.substr(slash1 + 1);
+                    const bool cron = rest == "cronjobs" || rest.rfind("cronjobs/", 0) == 0;
+                    if (rest == "jobs" || rest == "cronjobs") {
+                        match.category = cron ? RouteCategory::CronJobsNsCollection : RouteCategory::JobsNsCollection;
+                        return match;
+                    } else if (cron || rest.rfind("jobs/", 0) == 0) {
+                        std::string_view job_rest = rest.substr(cron ? 9 : 5);
+                        size_t slash2 = job_rest.find('/');
+                        if (!valid_resource_segment(job_rest.substr(0, slash2), 63)) return match;
+                        if (slash2 == std::string_view::npos) match.category = cron ? RouteCategory::CronJobItem : RouteCategory::JobItem;
+                        else if (job_rest.substr(slash2) == "/status") match.category = cron ? RouteCategory::CronJobStatus : RouteCategory::JobStatus;
+                        else return match;
+                        match.resource_name = job_rest.substr(0, slash2);
+                        return match;
+                    }
+                }
+            }
+            return match;
+        }
+
+        if (path.rfind("/apis/kube32.io/v1/", 0) == 0) {
+            std::string_view k32 = path.substr(19);
             match.api_group = "kube32.io";
-            std::string_view rest = sub.substr(sl + 1);
-            if (rest == "devices") { match.category = RouteCategory::DevicesCollection; return match; }
-            if (rest == "checkpoints") { match.category = RouteCategory::CheckpointsCollection; return match; }
-            if (rest.rfind("checkpoints/", 0) == 0 && rest.size() > 12) {
-                std::string_view item = rest.substr(12);
-                size_t sl2 = item.find('/');
-                if (sl2 == std::string_view::npos) {
-                    match.category = RouteCategory::CheckpointItem;
-                    match.resource_name = item;
-                    return match;
+            if (k32.rfind("namespaces/", 0) == 0) {
+                std::string_view sub = k32.substr(11);
+                size_t sl = sub.find('/');
+                if (sl != std::string_view::npos && sl > 0) {
+                    match.namespace_name = sub.substr(0, sl);
+                    std::string_view rest = sub.substr(sl + 1);
+                    if (rest == "devices") { match.category = RouteCategory::DevicesCollection; return match; }
+                    if (rest == "checkpoints") { match.category = RouteCategory::CheckpointsCollection; return match; }
+                    if (rest.rfind("checkpoints/", 0) == 0 && rest.size() > 12) {
+                        std::string_view item = rest.substr(12);
+                        size_t sl2 = item.find('/');
+                        if (sl2 == std::string_view::npos) {
+                            match.category = RouteCategory::CheckpointItem;
+                            match.resource_name = item;
+                            return match;
+                        }
+                        if (item.substr(sl2 + 1) == "status" && sl2 > 0) {
+                            match.category = RouteCategory::CheckpointStatus;
+                            match.resource_name = item.substr(0, sl2);
+                            match.subresource = "status";
+                            return match;
+                        }
+                    }
+                    if (rest.rfind("devices/", 0) == 0 && rest.size() > 8) {
+                        std::string_view item = rest.substr(8);
+                        size_t sl2 = item.find('/');
+                        if (sl2 == std::string_view::npos) {
+                            match.category = RouteCategory::DeviceItem;
+                            match.resource_name = item;
+                            return match;
+                        }
+                        if (item.substr(sl2 + 1) == "status" && sl2 > 0) {
+                            match.category = RouteCategory::DeviceStatus;
+                            match.resource_name = item.substr(0, sl2);
+                            match.subresource = "status";
+                            return match;
+                        }
+                        if (item.substr(sl2 + 1) == "activate" && sl2 > 0) {
+                            match.category = RouteCategory::DeviceActivate;
+                            match.resource_name = item.substr(0, sl2);
+                            match.subresource = "activate";
+                            return match;
+                        }
+                    }
                 }
-                if (item.substr(sl2 + 1) == "status" && sl2 > 0) {
-                    match.category = RouteCategory::CheckpointStatus;
-                    match.resource_name = item.substr(0, sl2);
-                    match.subresource = "status";
-                    return match;
-                }
+                return match;
             }
-            if (rest.rfind("devices/", 0) == 0 && rest.size() > 8) {
-                std::string_view item = rest.substr(8);
-                size_t sl2 = item.find('/');
-                if (sl2 == std::string_view::npos) {
-                    match.category = RouteCategory::DeviceItem;
-                    match.resource_name = item;
-                    return match;
+            if (k32.rfind("workercredentials", 0) == 0) {
+                const auto rest = k32.substr(17);
+                if (rest.empty()) match.category = RouteCategory::WorkerCredentialsCollection;
+                else if (rest.size() > 1 && rest.front() == '/' && rest.find('/', 1) == std::string_view::npos) {
+                    match.category = RouteCategory::WorkerCredentialItem;
+                    match.resource_name = rest.substr(1);
                 }
-                if (item.substr(sl2 + 1) == "status" && sl2 > 0) {
-                    match.category = RouteCategory::DeviceStatus;
-                    match.resource_name = item.substr(0, sl2);
-                    match.subresource = "status";
-                    return match;
-                }
-                if (item.substr(sl2 + 1) == "activate" && sl2 > 0) {
-                    match.category = RouteCategory::DeviceActivate;
-                    match.resource_name = item.substr(0, sl2);
-                    match.subresource = "activate";
-                    return match;
-                }
+                return match;
             }
-        }
-    }
-
-    struct StatusResource {
-        std::string_view prefix, group, plural;
-        RouteCategory collection, item, status;
-    };
-    static constexpr StatusResource resources[] = {
-        {"/apis/policy/v1/", "policy", "poddisruptionbudgets", RouteCategory::PodDisruptionBudgetsCollection,
-         RouteCategory::PodDisruptionBudgetItem, RouteCategory::PodDisruptionBudgetStatus},
-        {"/apis/autoscaling/v2/", "autoscaling", "horizontalpodautoscalers", RouteCategory::AutoscalersCollection,
-         RouteCategory::AutoscalerItem, RouteCategory::AutoscalerStatus},
-    };
-    for (const auto& resource : resources) {
-        if (path.rfind(resource.prefix, 0) != 0) continue;
-        auto rest = path.substr(resource.prefix.size());
-        match.api_group = resource.group;
-        if (rest == resource.plural) {
-            match.category = resource.collection;
+            if (k32.rfind("firmwarerollouts", 0) == 0) {
+                const auto rest = k32.substr(16);
+                if (rest.empty()) {
+                    match.category = RouteCategory::FirmwareRolloutsCollection;
+                    return match;
+                }
+                if (rest.size() > 1 && rest[0] == '/' && rest.find('/', 1) == std::string_view::npos) {
+                    match.category = RouteCategory::FirmwareRolloutItem;
+                    match.resource_name = rest.substr(1);
+                    return match;
+                }
+                return match;
+            }
+            if (k32.rfind("images/", 0) == 0 && k32.size() > 7 && k32.find('/', 7) == std::string_view::npos) {
+                match.category = RouteCategory::WasmImage;
+                match.resource_name = k32.substr(7);
+                return match;
+            }
+            if (k32 == "devices") { match.category = RouteCategory::DevicesCollection; return match; }
+            if (k32 == "checkpoints") { match.category = RouteCategory::CheckpointsCollection; return match; }
             return match;
         }
-        if (rest.rfind("namespaces/", 0) != 0) return match;
-        rest.remove_prefix(sizeof("namespaces/") - 1);
-        const auto slash = rest.find('/');
-        if (slash == std::string_view::npos || !valid_resource_segment(rest.substr(0, slash), 63)) return match;
-        match.namespace_name = rest.substr(0, slash);
-        rest.remove_prefix(slash + 1);
-        if (rest == resource.plural) match.category = resource.collection;
-        else if (rest.substr(0, rest.find('/')) == resource.plural) {
-            rest.remove_prefix(resource.plural.size() + 1);
-            const auto sep = rest.find('/');
-            if (!valid_resource_segment(rest.substr(0, sep))) return match;
-            match.resource_name = rest.substr(0, sep);
-            if (sep == std::string_view::npos) match.category = resource.item;
-            else if (rest.substr(sep) == "/status") {
-                match.category = resource.status;
-                match.subresource = "status";
+
+        struct StatusResource {
+            std::string_view prefix, group, plural;
+            RouteCategory collection, item, status;
+        };
+        static constexpr StatusResource resources[] = {
+            {"/apis/policy/v1/", "policy", "poddisruptionbudgets", RouteCategory::PodDisruptionBudgetsCollection,
+             RouteCategory::PodDisruptionBudgetItem, RouteCategory::PodDisruptionBudgetStatus},
+            {"/apis/autoscaling/v2/", "autoscaling", "horizontalpodautoscalers", RouteCategory::AutoscalersCollection,
+             RouteCategory::AutoscalerItem, RouteCategory::AutoscalerStatus},
+        };
+        for (const auto& resource : resources) {
+            if (path.rfind(resource.prefix, 0) != 0) continue;
+            auto rest = path.substr(resource.prefix.size());
+            match.api_group = resource.group;
+            if (rest == resource.plural) {
+                match.category = resource.collection;
+                return match;
             }
+            if (rest.rfind("namespaces/", 0) != 0) return match;
+            rest.remove_prefix(sizeof("namespaces/") - 1);
+            const auto slash = rest.find('/');
+            if (slash == std::string_view::npos || !valid_resource_segment(rest.substr(0, slash), 63)) return match;
+            match.namespace_name = rest.substr(0, slash);
+            rest.remove_prefix(slash + 1);
+            if (rest == resource.plural) match.category = resource.collection;
+            else if (rest.substr(0, rest.find('/')) == resource.plural) {
+                rest.remove_prefix(resource.plural.size() + 1);
+                const auto sep = rest.find('/');
+                if (!valid_resource_segment(rest.substr(0, sep))) return match;
+                match.resource_name = rest.substr(0, sep);
+                if (sep == std::string_view::npos) match.category = resource.item;
+                else if (rest.substr(sep) == "/status") {
+                    match.category = resource.status;
+                    match.subresource = "status";
+                }
+            }
+            return match;
         }
+
+        if (path.rfind("/apis/networking.k8s.io/v1/", 0) == 0) {
+            std::string_view net = path.substr(27);
+            match.api_group = "networking.k8s.io";
+            if (net == "ingresses") { match.category = RouteCategory::IngressesCollection; return match; }
+            if (net == "networkpolicies") { match.category = RouteCategory::NetworkPoliciesCollection; return match; }
+            if (net.rfind("namespaces/", 0) == 0) {
+                std::string_view sub = net.substr(11);
+                size_t sl = sub.find('/');
+                if (sl != std::string_view::npos) {
+                    match.namespace_name = sub.substr(0, sl);
+                    std::string_view rest = sub.substr(sl + 1);
+                    if (rest == "ingresses") { match.category = RouteCategory::IngressesCollection; return match; }
+                    if (rest.rfind("ingresses/", 0) == 0 && rest.find('/', 10) == std::string_view::npos && rest.size() > 10) {
+                        match.category = RouteCategory::IngressItem;
+                        match.resource_name = rest.substr(10);
+                        return match;
+                    }
+                    if (rest == "networkpolicies") { match.category = RouteCategory::NetworkPoliciesCollection; return match; }
+                    if (rest.rfind("networkpolicies/", 0) == 0 && rest.find('/', 16) == std::string_view::npos && rest.size() > 16) {
+                        match.category = RouteCategory::NetworkPolicyItem;
+                        match.resource_name = rest.substr(16);
+                        return match;
+                    }
+                }
+            }
+            return match;
+        }
+
         return match;
     }
 
-    // 8. networking.k8s.io Ingresses and NetworkPolicies
-    if (path == "/apis/networking.k8s.io/v1/ingresses") {
-        match.category = RouteCategory::IngressesCollection;
-        match.api_group = "networking.k8s.io";
+    if (path == "/healthz" || path == "/livez" || path == "/readyz" || path.rfind("/healthz/", 0) == 0 ||
+        path.rfind("/livez/", 0) == 0 || path.rfind("/readyz/", 0) == 0) {
+        match.category = RouteCategory::Health;
         return match;
     }
-    if (path == "/apis/networking.k8s.io/v1/networkpolicies") {
-        match.category = RouteCategory::NetworkPoliciesCollection;
-        match.api_group = "networking.k8s.io";
+    if (path == "/metrics") { match.category = RouteCategory::Prometheus; return match; }
+    if (path == "/version") { match.category = RouteCategory::DiscoveryVersion; return match; }
+    if (path == "/api") { match.category = RouteCategory::DiscoveryApi; return match; }
+    if (path == "/apis") { match.category = RouteCategory::DiscoveryApis; return match; }
+    if (path == "/api/v1") { match.category = RouteCategory::DiscoveryApiV1; return match; }
+    if (path == "/openapi/v3" || path.rfind("/openapi/v3/", 0) == 0) {
+        match.category = RouteCategory::DiscoveryOpenApiV3;
         return match;
-    }
-    static constexpr std::string_view kNetNsPrefix = "/apis/networking.k8s.io/v1/namespaces/";
-    if (path.rfind(kNetNsPrefix, 0) == 0) {
-        std::string_view sub = path.substr(kNetNsPrefix.size());
-        size_t sl = sub.find('/');
-        if (sl != std::string_view::npos) {
-            match.namespace_name = sub.substr(0, sl);
-            match.api_group = "networking.k8s.io";
-            std::string_view rest = sub.substr(sl + 1);
-            if (rest == "ingresses") { match.category = RouteCategory::IngressesCollection; return match; }
-            if (rest.rfind("ingresses/", 0) == 0 && rest.find('/', 10) == std::string_view::npos && rest.size() > 10) {
-                match.category = RouteCategory::IngressItem;
-                match.resource_name = rest.substr(10);
-                return match;
-            }
-            if (rest == "networkpolicies") { match.category = RouteCategory::NetworkPoliciesCollection; return match; }
-            if (rest.rfind("networkpolicies/", 0) == 0 && rest.find('/', 16) == std::string_view::npos && rest.size() > 16) {
-                match.category = RouteCategory::NetworkPolicyItem;
-                match.resource_name = rest.substr(16);
-                return match;
-            }
-        }
     }
 
     match.category = RouteCategory::NotFound;
@@ -2927,11 +2837,13 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
     if (req.method != HttpMethod::Put && req.method != HttpMethod::Patch)
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
 
+    models::JsonValue input;
+    std::string err;
+    if (req.body.empty() || !models::parse_json(req.body, input, err) || (req.method == HttpMethod::Put && !input.is_object()))
+        return make_status(400, "BadRequest", "Failed to parse request body: " + err);
+
     for (;;) {
-        models::JsonValue input, old_doc;
-        std::string err;
-        if (req.body.empty() || !models::parse_json(req.body, input, err) || (req.method == HttpMethod::Put && !input.is_object()))
-            return make_status(400, "BadRequest", "Failed to parse request body: " + err);
+        models::JsonValue old_doc;
         HttpResponse failure;
         if (!write.read(store_, key, "deployments.apps", name, old_doc, failure)) return failure;
         const models::FinalizerGuard guard(old_doc.get("metadata"));
@@ -2940,7 +2852,7 @@ HttpResponse RouteHandler::handle_deployments(const HttpRequest& req, const Rout
             doc = old_doc;
             if (int code = patch_resource(req, doc, input, write.version, err)) return patch_failure(code, err);
         } else {
-            doc = std::move(input);
+            doc = input;
         }
         if (!identity_matches(doc.get("metadata"), write.uid, write.version))
             return store_failure(storage::Status::VersionConflict(), "deployments.apps", name);
@@ -3123,12 +3035,113 @@ std::string RouteHandler::openapi_v3_document(const std::string& path) const {
     return out;
 }
 
+namespace {
+
+// Zero-allocation scanner for top-level keys of a JSON object. Calls `on_key`
+// for each unescaped member name (and optionally inspects the value slice).
+// Returns false if the slice is malformed or contains escaped keys so the
+// caller can fall back to full parsing (which preserves exact 400 behavior).
+template <class Fn>
+bool scan_object_keys(std::string_view s, Fn&& on_key) {
+    size_t i = 0;
+    auto skip_ws = [&] {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    };
+    auto skip_string = [&]() -> bool {
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        while (i < s.size()) {
+            const char c = s[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= s.size()) return false;
+                ++i;
+            } else if (static_cast<unsigned char>(c) < 0x20) {
+                return false;
+            }
+        }
+        return false;
+    };
+    auto skip_value = [&](size_t& val_start, size_t& val_end) -> bool {
+        skip_ws();
+        if (i >= s.size()) return false;
+        val_start = i;
+        const char c = s[i];
+        if (c == '"') {
+            if (!skip_string()) return false;
+            val_end = i;
+            return true;
+        }
+        if (c == '{' || c == '[') {
+            int depth = 0;
+            while (i < s.size()) {
+                const char ch = s[i];
+                if (ch == '"') {
+                    if (!skip_string()) return false;
+                    continue;
+                }
+                if (ch == '{' || ch == '[') {
+                    if (++depth > 32) return false;
+                } else if (ch == '}' || ch == ']') {
+                    if (--depth == 0) {
+                        ++i;
+                        val_end = i;
+                        return true;
+                    }
+                }
+                ++i;
+            }
+            return false;
+        }
+        while (i < s.size()) {
+            const char ch = s[i];
+            if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+            ++i;
+        }
+        val_end = i;
+        return val_end > val_start;
+    };
+
+    skip_ws();
+    if (i >= s.size() || s[i] != '{') return false;
+    ++i;
+    skip_ws();
+    if (i < s.size() && s[i] == '}') {
+        ++i;
+        skip_ws();
+        return i == s.size();
+    }
+    while (i < s.size()) {
+        skip_ws();
+        if (i >= s.size() || s[i] != '"') return false;
+        const size_t key_start = i + 1;
+        if (!skip_string()) return false;
+        const size_t key_end = i - 1;
+        const std::string_view key = s.substr(key_start, key_end - key_start);
+        if (key.find('\\') != std::string_view::npos) return false;
+        skip_ws();
+        if (i >= s.size() || s[i] != ':') return false;
+        ++i;
+        size_t val_start = 0, val_end = 0;
+        if (!skip_value(val_start, val_end)) return false;
+        if (!on_key(key, s.substr(val_start, val_end - val_start))) return true;
+        skip_ws();
+        if (i < s.size() && s[i] == '}') {
+            ++i;
+            skip_ws();
+            return i == s.size();
+        }
+        if (i >= s.size() || s[i] != ',') return false;
+        ++i;
+    }
+    return false;
+}
+
+} // namespace
+
 bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api_group, const std::string& body, std::string& out_unknown) const {
     ResourceInfo info;
     if (!resource_info(category, info)) return true;   // not a stored kind: nothing to check here
-    models::JsonValue doc;
-    std::string err;
-    if (!models::parse_json(body, doc, err) || !doc.is_object()) return true;   // the handler reports parse errors
     static const char* const kCommon[] = {"apiVersion", "kind", "metadata"};
     static const char* const kSpecStatus[] = {"spec", "status"};
     static const char* const kConfigMap[] = {"data", "binaryData", "immutable"};
@@ -3142,26 +3155,57 @@ bool RouteHandler::strict_fields_ok(RouteCategory category, std::string_view api
     static const char* const kMeta[] = {"name", "generateName", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp",
                                         "deletionTimestamp", "deletionGracePeriodSeconds", "labels", "annotations", "ownerReferences",
                                         "finalizers", "managedFields", "selfLink"};
-    auto in = [](const std::string& key, const char* const* list, size_t n) {
+    auto in = [](std::string_view key, const char* const* list, size_t n) {
         for (size_t i = 0; i < n; ++i) if (key == list[i]) return true;
         return false;
     };
-    const std::string kind = info.kind;
-    for (const auto& kv : doc.members()) {
-        const std::string& key = kv.first;
-        bool ok = in(key, kCommon, 3);
-        if (!ok) {
-            if (kind == "ConfigMap") ok = in(key, kConfigMap, 3);
-            else if (kind == "ServiceAccount") ok = key == "secrets" || key == "imagePullSecrets" || key == "automountServiceAccountToken";
-            else if (kind == "Role") ok = key == "rules";
-            else if (kind == "RoleBinding") ok = key == "subjects" || key == "roleRef";
-            else if (kind == "Secret") ok = in(key, kSecret, 4);
-            else if (kind == "Event" && api_group == "events.k8s.io") ok = in(key, kEventV1, sizeof(kEventV1) / sizeof(kEventV1[0]));
-            else if (kind == "Event") ok = in(key, kEvent, sizeof(kEvent) / sizeof(kEvent[0]));
-            else if (kind == "Lease") ok = in(key, kLease, 1);
-            else ok = in(key, kSpecStatus, 2);
+    const std::string_view kind = info.kind;
+    auto check_top_key = [&](std::string_view key) -> bool {
+        if (in(key, kCommon, 3)) return true;
+        if (kind == "ConfigMap") return in(key, kConfigMap, 3);
+        if (kind == "ServiceAccount") return key == "secrets" || key == "imagePullSecrets" || key == "automountServiceAccountToken";
+        if (kind == "Role") return key == "rules";
+        if (kind == "RoleBinding") return key == "subjects" || key == "roleRef";
+        if (kind == "Secret") return in(key, kSecret, 4);
+        if (kind == "Event" && api_group == "events.k8s.io") return in(key, kEventV1, sizeof(kEventV1) / sizeof(kEventV1[0]));
+        if (kind == "Event") return in(key, kEvent, sizeof(kEvent) / sizeof(kEvent[0]));
+        if (kind == "Lease") return in(key, kLease, 1);
+        return in(key, kSpecStatus, 2);
+    };
+
+    // Fast path: scan top-level and metadata keys without building a DOM.
+    // On any suspected unknown key or escape, confirm with strict parse_json
+    // so malformed JSON always falls through to the handler's 400 parse error.
+    bool saw_unknown = false;
+    std::string_view meta_slice;
+    const bool scanned_top = scan_object_keys(body, [&](std::string_view key, std::string_view val) {
+        if (!check_top_key(key)) {
+            out_unknown.assign(key);
+            saw_unknown = true;
+            return false;
         }
-        if (!ok) { out_unknown = key; return false; }
+        if (key == "metadata") meta_slice = val;
+        return true;
+    });
+    if (scanned_top && !saw_unknown) {
+        if (meta_slice.empty() || meta_slice.front() != '{') return true;
+        bool meta_unknown = false;
+        const bool scanned_meta = scan_object_keys(meta_slice, [&](std::string_view key, std::string_view) {
+            if (!in(key, kMeta, sizeof(kMeta) / sizeof(kMeta[0]))) {
+                out_unknown = "metadata." + std::string(key);
+                meta_unknown = true;
+                return false;
+            }
+            return true;
+        });
+        if (scanned_meta && !meta_unknown) return true;
+    }
+
+    models::JsonValue doc;
+    std::string err;
+    if (!models::parse_json(body, doc, err) || !doc.is_object()) return true;   // the handler reports parse errors
+    for (const auto& kv : doc.members()) {
+        if (!check_top_key(kv.first)) { out_unknown = kv.first; return false; }
     }
     if (const models::JsonValue* meta = doc.get("metadata")) {
         if (meta->is_object()) {
@@ -3263,6 +3307,30 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
         return false;
     }
 
+    // Exact metadata.name=<exact> prefix narrowing when prefix already scopes
+    // to a single namespace or cluster-scoped resource (keys are <prefix><name>).
+    std::string scan_prefix = prefix;
+    bool exact_key_only = false;
+    {
+        auto is_scoped_prefix = [](std::string_view p) {
+            if (p == "/registry/nodes/" || p == controller::kNamespaceRoot || p == "/registry/firmwarerollouts/") return true;
+            // Namespaced single-namespace prefix has 4 slashes: /registry/<kind>/<ns>/
+            size_t slashes = 0;
+            for (char c : p) if (c == '/') ++slashes;
+            return slashes == 4 && !p.empty() && p.back() == '/';
+        };
+        if (is_scoped_prefix(prefix)) {
+            for (const auto& f : sel.fields()) {
+                if (f.path == "metadata.name" && f.equals && !f.value.empty() &&
+                    f.value.find('/') == std::string::npos) {
+                    scan_prefix = prefix + f.value;
+                    exact_key_only = true;
+                    break;
+                }
+            }
+        }
+    }
+
     // For each changed key, the first change after the requested revision
     // contains its value at that revision. Keep references into the shared
     // replay ring. No second list or full snapshot is kept between requests.
@@ -3273,8 +3341,9 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
         prepared = true;
         if (window.requested > version) return false;
         if (!window.exact || window.requested == version) return true;
-        if (!watch_hub_ || !watch_hub_->history(prefix, window.requested, version, history)) return false;
+        if (!watch_hub_ || !watch_hub_->history(scan_prefix, window.requested, version, history)) return false;
         for (const auto& e : history) {
+            if (exact_key_only && e->key != scan_prefix) continue;
             using storage::WatchEventType;
             before.try_emplace(e->key, e->type == WatchEventType::Added ? nullptr :
                                       e->type == WatchEventType::Deleted ? e->value : e->displaced);
@@ -3286,8 +3355,9 @@ bool RouteHandler::select_list(const HttpRequest& req, const std::string& prefix
         if (window.paged()) window.add(key, json);
         else jsons.push_back(json);
     };
-    auto read = store_.visit_snapshot(prefix, [&](const std::string& key, const storage::StoredValue& json) {
+    auto read = store_.visit_snapshot(scan_prefix, [&](const std::string& key, const storage::StoredValue& json) {
         if (!prepared && !prepare()) return available = false;
+        if (exact_key_only && key != scan_prefix) return true;
         if (before.empty() || !before.count(key)) emit(key, json);
         return true;
     }, version);
@@ -3679,15 +3749,15 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
     }
     if (req.method != HttpMethod::Put && req.method != HttpMethod::Patch)
         return make_status(405, "MethodNotAllowed", std::string(http_method_str(req.method)) + " not allowed on " + req.path);
+    if (req.body.empty()) return make_status(400, "BadRequest", "Failed to parse request body: empty body");
+    models::JsonValue in;
+    std::string err;
+    const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
+    if (!models::parse_json(req.body, in, err) || !(in.is_object() || json_patch)) {
+        return make_status(400, "BadRequest", "Failed to parse request body: " + err);
+    }
     ObjectWrite write;
     for (;;) {
-        if (req.body.empty()) return make_status(400, "BadRequest", "Failed to parse request body: empty body");
-        models::JsonValue in;
-        std::string err;
-        const bool json_patch = req.method == HttpMethod::Patch && models::is_json_patch(req.content_type);
-        if (!models::parse_json(req.body, in, err) || !(in.is_object() || json_patch)) {
-            return make_status(400, "BadRequest", "Failed to parse request body: " + err);
-        }
         models::JsonValue old_doc, target;
         HttpResponse failure;
         const bool lease = match.category == RouteCategory::LeaseItem;
@@ -3702,7 +3772,7 @@ HttpResponse RouteHandler::handle_generic(const HttpRequest& req, const RouteMat
             target = old_doc;
             if (int code = patch_resource(req, target, in, write.version, err)) return patch_failure(code, err);
         } else {
-            target = std::move(in);
+            target = in;
         }
         if (match.category == RouteCategory::DaemonSetItem) models::default_daemonset(target);
         if (match.category == RouteCategory::StatefulSetItem) models::default_statefulset(target);

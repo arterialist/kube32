@@ -90,38 +90,68 @@ std::string quote_path(const std::string& path) { return "\"" + path + "\""; }
 } // namespace
 
 bool json_equal(const JsonValue& a, const JsonValue& b) {
-    std::vector<std::pair<const JsonValue*, const JsonValue*>> work;
-    work.emplace_back(&a, &b);
-    while (!work.empty()) {
-        auto [x, y] = work.back();
-        work.pop_back();
+    if (&a == &b) return true;
+    if (a.type() != b.type()) return false;
+    switch (a.type()) {
+        case JsonType::Null: return true;
+        case JsonType::Boolean: return a.boolean() == b.boolean();
+        case JsonType::Number: return a.number() == b.number();
+        case JsonType::String: return a.string() == b.string();
+        case JsonType::Array:
+            if (a.items().size() != b.items().size()) return false;
+            if (a.items().empty()) return true;
+            break;
+        case JsonType::Object:
+            if (a.members().size() != b.members().size()) return false;
+            if (a.members().empty()) return true;
+            break;
+    }
+
+    auto compare_or_queue = [](const JsonValue* x, const JsonValue* y,
+                               std::vector<std::pair<const JsonValue*, const JsonValue*>>& work) -> bool {
+        if (x == y) return true;
         if (x->type() != y->type()) return false;
         switch (x->type()) {
-            case JsonType::Null: break;
-            case JsonType::Boolean:
-                if (x->boolean() != y->boolean()) return false;
-                break;
-            case JsonType::Number:
-                if (x->number() != y->number()) return false;
-                break;
-            case JsonType::String:
-                if (x->string() != y->string()) return false;
-                break;
+            case JsonType::Null: return true;
+            case JsonType::Boolean: return x->boolean() == y->boolean();
+            case JsonType::Number: return x->number() == y->number();
+            case JsonType::String: return x->string() == y->string();
             case JsonType::Array:
                 if (x->items().size() != y->items().size()) return false;
-                for (size_t i = 0; i < x->items().size(); ++i) work.emplace_back(&x->items()[i], &y->items()[i]);
-                break;
+                if (!x->items().empty()) work.emplace_back(x, y);
+                return true;
             case JsonType::Object:
                 if (x->members().size() != y->members().size()) return false;
-                for (const auto& kv : x->members()) {
-                    const JsonValue* other = y->get(kv.first);
-                    if (!other) return false;
-                    work.emplace_back(&kv.second, other);
-                }
-                break;
+                if (!x->members().empty()) work.emplace_back(x, y);
+                return true;
         }
+        return false;
+    };
+
+    std::vector<std::pair<const JsonValue*, const JsonValue*>> work;
+    const JsonValue* x = &a;
+    const JsonValue* y = &b;
+    for (;;) {
+        if (x->is_array()) {
+            const auto& xi = x->items();
+            const auto& yi = y->items();
+            for (size_t i = 0; i < xi.size(); ++i) {
+                if (!compare_or_queue(&xi[i], &yi[i], work)) return false;
+            }
+        } else {
+            const auto& xm = x->members();
+            const auto& ym = y->members();
+            for (size_t i = 0; i < xm.size(); ++i) {
+                const JsonValue* other = (i < ym.size() && ym[i].first == xm[i].first)
+                    ? &ym[i].second : y->get(xm[i].first);
+                if (!other || !compare_or_queue(&xm[i].second, other, work)) return false;
+            }
+        }
+        if (work.empty()) return true;
+        x = work.back().first;
+        y = work.back().second;
+        work.pop_back();
     }
-    return true;
 }
 
 namespace {

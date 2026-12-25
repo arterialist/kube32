@@ -193,8 +193,11 @@ DeviceController::DeviceController(storage::Store& store, scheduler::Scheduler* 
                 }
             }
         }
-        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), ann ? ann->get_string(models::kAnnotationI2cDevices, "") : std::string(),
-                                       ready, std::to_string(models::node_pod_port(node))});
+        uint64_t h = ReconcileTrigger::kFnvOffsetBasis;
+        h = ReconcileTrigger::hash_json(h, labels);
+        h = ReconcileTrigger::hash_str(h, ann ? ann->get_string(models::kAnnotationI2cDevices, "") : std::string());
+        h = ReconcileTrigger::hash_str(h, ready);
+        return ReconcileTrigger::hash_str(h, std::to_string(models::node_pod_port(node)));
     });
 }
 
@@ -276,9 +279,17 @@ void DeviceController::reconcile(uint64_t now) {
     if (now == 0) now = osal::System::get_uptime_ms();
     passes_.fetch_add(1);
     const std::vector<NodeView> nodes = load_nodes();
-    std::vector<std::string> jsons, keys;
-    store_.list_extended(kDevicePrefix, jsons, &keys);
-    discover(nodes, keys, jsons);
+    std::vector<std::string> keys;
+    std::vector<models::JsonValue> docs;
+    store_.visit(kDevicePrefix, [&](const std::string& key, const std::string& json) {
+        models::JsonValue doc;
+        std::string err;
+        if (!models::parse_json(json, doc, err) || !doc.is_object()) return true;
+        keys.push_back(key);
+        docs.push_back(std::move(doc));
+        return true;
+    });
+    discover(nodes, keys, docs);
 
     // Driver pods by key: only pods named <device>-driver are parsed, and
     // the pods that subscribe to device.<name> topics (Device names in `subscribed`)
@@ -298,6 +309,10 @@ void DeviceController::reconcile(uint64_t now) {
         v.json = json;
         const models::JsonValue* meta = p.get("metadata");
         v.terminating = models::deleting(meta);
+        if (const models::JsonValue* plabels = meta ? meta->get("labels") : nullptr) {
+            v.labels = *plabels;
+            v.has_labels = true;
+        }
         const models::JsonValue* ann = meta ? meta->get("annotations") : nullptr;
         v.hash = ann ? ann->get_string(kSpecAnnotation, "") : "";
         const models::JsonValue* st = p.get("status");
@@ -310,11 +325,9 @@ void DeviceController::reconcile(uint64_t now) {
 
     std::set<std::string> live;
     std::set<std::string> live_names;   // "<namespace>/<name>"
-    for (size_t i = 0; i < jsons.size(); ++i) {
+    for (size_t i = 0; i < docs.size(); ++i) {
         osal::Thread::yield();
-        models::JsonValue doc;
-        std::string err;
-        if (!models::parse_json(jsons[i], doc, err) || !doc.is_object()) continue;
+        const models::JsonValue& doc = docs[i];
         const models::JsonValue* meta = doc.get("metadata");
         if (meta) {
             live.insert(meta->get_string("uid", ""));
@@ -349,8 +362,9 @@ void DeviceController::reconcile(uint64_t now) {
     }
 }
 
-void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<std::string>& keys, std::vector<std::string>& jsons) {
-    // The I2C parts the Devices name, each Device parsed once
+void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<std::string>& keys,
+                                std::vector<models::JsonValue>& docs) {
+    // The I2C parts the Devices name, using the already-parsed Device docs
     struct Part {
         size_t index;
         uint64_t version;
@@ -359,11 +373,11 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
         models::I2cLocation where;
     };
     std::vector<Part> parts;
-    for (size_t i = 0; i < jsons.size(); ++i) {
-        models::JsonValue doc;
-        std::string err, why;
+    for (size_t i = 0; i < docs.size(); ++i) {
+        const models::JsonValue& doc = docs[i];
+        std::string why;
         models::DeviceSpec spec;
-        if (!models::parse_json(jsons[i], doc, err) || !models::parse_device_spec(doc.get("spec"), spec, why) || !spec.has_i2c) continue;
+        if (!models::parse_device_spec(doc.get("spec"), spec, why) || !spec.has_i2c) continue;
         const models::JsonValue* meta = doc.get("metadata");
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         const models::JsonValue* st = doc.get("status");
@@ -390,7 +404,7 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
     }
     for (auto it = replaced.rbegin(); it != replaced.rend(); ++it) {
         keys.erase(keys.begin() + static_cast<long>(*it));
-        jsons.erase(jsons.begin() + static_cast<long>(*it));
+        docs.erase(docs.begin() + static_cast<long>(*it));
     }
     for (const auto& n : nodes) {
         for (const auto& part : n.parts) {
@@ -434,11 +448,11 @@ void DeviceController::discover(const std::vector<NodeView>& nodes, std::vector<
             if (!store_.put(key, json, false).ok()) continue;   // there already, or no room
             covered.emplace_back(n.name, part.where);
             keys.push_back(key);
-            jsons.push_back(json);
             DeviceView d;
             d.name = name;
             d.ns = config_.discovered_namespace;
             d.uid = doc.get("metadata")->get_string("uid", "");
+            docs.push_back(std::move(doc));
             event(d, "Discovered", (part.chip.empty() ? std::string(driver->name) : part.chip) + " found on node " + n.name + " at " +
                                    models::i2c_location_text(part.where), false);
             printf("[DEVICE] %s/%s: %s on %s at %s\n", d.ns.c_str(), name.c_str(), part.chip.c_str(), n.name.c_str(),
@@ -619,14 +633,10 @@ void DeviceController::reconcile_device(const std::string& key, const models::Js
     }
     // Labels follow the Device's without a new pod
     {
-        models::JsonValue p;
-        models::parse_json(pod->json, p, err);
-        const models::JsonValue* pmeta = p.get("metadata");
-        const models::JsonValue* plabels = pmeta ? pmeta->get("labels") : nullptr;
         models::JsonValue want = d.labels;
         set_str(want, models::kLabelDevice, d.name);
         set_str(want, models::kLabelDriver, d.spec.driver->name);
-        if (!plabels || plabels->to_string() != want.to_string()) update_pod_labels(*pod, want);
+        if (!pod->has_labels || !models::json_equal(pod->labels, want)) update_pod_labels(*pod, want);
     }
     if (pod->phase == "Failed" || pod->phase == "Succeeded") {
         Retry& r = retries_[d.uid];
@@ -792,7 +802,7 @@ void DeviceController::ensure_service(const DeviceView& d, std::string& message)
             return;
         }
         const models::JsonValue* old = svc.get("spec");
-        if (old && old->to_string() == spec.to_string()) return;
+        if (old && models::json_equal(*old, spec)) return;
         set_val(svc, "spec", std::move(spec));
         store_.put_extended(key, svc.to_string(), true, true, version, nullptr);
         return;
@@ -852,7 +862,7 @@ void DeviceController::write_status(const std::string& key, const models::JsonVa
     std::string err;
     if (!models::parse_json(json, doc, err) || !doc.is_object()) return;
     const models::JsonValue* old = doc.get("status");
-    if (old && old->to_string() == status.to_string()) return;
+    if (old && models::json_equal(*old, status)) return;
     doc.set("status", status);
     store_.put_extended(key, doc.to_string(), true, true, version, nullptr);
 }

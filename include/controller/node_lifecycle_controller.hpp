@@ -85,6 +85,12 @@ private:
         bool no_execute{false};         // the unreachable NoExecute taint is on the node
         uint64_t no_execute_seen_ms{0}; // when the controller added it, or first saw it
         uint64_t no_execute_age_ms{0};  // its age at no_execute_seen_ms (from timeAdded)
+        uint64_t last_node_version{0};
+        uint64_t last_lease_version{0};
+        bool cached_has_custom_taints{false};
+        bool cached_unreachable_schedule{false};
+        bool cached_stored_taint{false};
+        std::string cached_taint_added;
     };
 
     static void task_entry(void* arg);

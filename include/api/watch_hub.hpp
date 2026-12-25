@@ -116,6 +116,7 @@ private:
     };
 
     void run();
+    void wake() noexcept;
     void on_store_event(const EventPtr& event) noexcept;
     bool prime(Stream& s);
     bool send_initial_events_end(Stream& s);
@@ -135,6 +136,9 @@ private:
     uint64_t oldest_evicted_version_{0};
     uint64_t latest_version_{0};
     uint32_t store_watch_id_{0};
+    osal::Socket wake_sock_;
+    uint16_t wake_port_{0};
+    std::atomic<bool> wake_pending_{false};
     std::unique_ptr<osal::Thread> thread_;
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> frames_sent_{0};

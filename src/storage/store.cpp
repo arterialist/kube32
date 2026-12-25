@@ -725,21 +725,26 @@ private:
             Item& item = items[i];
             bool ok = true;
             if (item.present) {
-                // The append reads the value in the tree, so the tree holds
-                // still until it is written
-                std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
-                bool ephemeral = false;
-                bool released = false;
-                const std::string* value = tree_.value_of(item.slot->first, &item.rev, &ephemeral, &released);
-                // Removed since (its delete is pending), or written already
-                if (!value || ephemeral || released) continue;
-                const uint64_t fp = value_fingerprint(*value);
+                // Pin the immutable value via refcount under rw_mutex_, then
+                // fingerprint and write to the flash journal outside the lock.
+                StoredValue retained;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+                    bool ephemeral = false;
+                    bool released = false;
+                    if (!tree_.stat(item.slot->first, nullptr, &item.rev, &ephemeral, &released, &retained) ||
+                        ephemeral || released) {
+                        continue;
+                    }
+                }
+                const std::string& value = value_text(retained);
+                const uint64_t fp = value_fingerprint(value);
                 if (log_->has_value(item.slot->first, fp)) {
                     unchanged_skipped_++;
                     continue;
                 }
                 sync_pending_ = true;
-                ok = log_->append_put(item.slot->first, *value, item.rev, fp);
+                ok = log_->append_put(item.slot->first, value, item.rev, fp);
             } else {
                 sync_pending_ = true;
                 ok = log_->append_delete(item.slot->first, item.rev);

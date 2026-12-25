@@ -3,11 +3,13 @@
 #include "controller/checkpoint_controller.hpp"
 #include "models/availability.hpp"
 #include "models/job.hpp"
+#include "models/json_view.hpp"
 #include "models/migration.hpp"
 #include "models/kube_models.hpp"
 #include "models/tolerations.hpp"
 #include "osal/system.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <vector>
 
@@ -128,67 +130,156 @@ static uint64_t ms_since(const std::string& rfc3339, uint64_t wall_ms) {
     return wall_ms - at;
 }
 
+// Fast extraction of Lease renew marker and duration without full DOM parse.
+static bool extract_lease_fields(std::string_view lease_json, std::string& marker, uint64_t& grace,
+                                 uint64_t default_grace_ms) {
+    const auto spec_view = models::member_view(lease_json, "spec");
+    const auto lmeta_view = models::member_view(lease_json, "metadata");
+    if (spec_view.find('\\') == std::string_view::npos && lmeta_view.find('\\') == std::string_view::npos &&
+        !lease_json.empty() && lease_json.front() == '{') {
+        auto unquote = [](std::string_view v) -> std::string_view {
+            return (v.size() >= 2 && v.front() == '"' && v.back() == '"') ? v.substr(1, v.size() - 2) : std::string_view{};
+        };
+        const auto renew = !spec_view.empty() ? unquote(models::member_view(spec_view, "renewTime")) : std::string_view{};
+        if (!renew.empty()) {
+            marker.assign(renew);
+        } else if (!lmeta_view.empty()) {
+            const auto rv = unquote(models::member_view(lmeta_view, "resourceVersion"));
+            marker = "rv:" + std::string(rv);
+        } else {
+            marker.clear();
+        }
+        grace = default_grace_ms;
+        if (!spec_view.empty()) {
+            const auto dur = models::member_view(spec_view, "leaseDurationSeconds");
+            if (!dur.empty() && dur.front() != '"' && dur.front() != '{' && dur.front() != '[') {
+                int64_t duration_s = 0;
+                const auto res = std::from_chars(dur.data(), dur.data() + dur.size(), duration_s);
+                if (res.ec == std::errc{} && res.ptr == dur.data() + dur.size() && duration_s > 0) {
+                    grace = static_cast<uint64_t>(duration_s) * 1000ULL;
+                }
+            }
+        }
+        return true;
+    }
+    models::JsonValue lease;
+    std::string err;
+    if (!models::parse_json(lease_json, lease, err) || !lease.is_object()) return false;
+    const models::JsonValue* spec = lease.get("spec");
+    const models::JsonValue* lmeta = lease.get("metadata");
+    marker = spec ? spec->get_string("renewTime", "") : "";
+    if (marker.empty() && lmeta) marker = "rv:" + lmeta->get_string("resourceVersion", "");
+    grace = default_grace_ms;
+    const int64_t duration_s = spec ? spec->get_int("leaseDurationSeconds", 0) : 0;
+    if (duration_s > 0) grace = static_cast<uint64_t>(duration_s) * 1000ULL;
+    return true;
+}
+
 void NodeLifecycleController::reconcile_nodes(uint64_t now) {
     if (now == 0) now = osal::System::get_uptime_ms();
     const uint64_t eviction_delay = config_.eviction_threshold_ms > config_.not_ready_threshold_ms
                                         ? config_.eviction_threshold_ms - config_.not_ready_threshold_ms : 0;
     const uint64_t wall = wall_clock_ms();
 
-    // Keep only keys across the pass. A single heartbeat can carry
+    // Keep only keys and versions across the pass. A single heartbeat can carry
     // kilobytes of node inventory, and the lease controller runs each second.
-    std::vector<std::string> keys;
-    if (!store_.visit("/registry/nodes/", [&](const std::string& key, const std::string&) {
-        keys.push_back(key);
+    static constexpr size_t kNodePrefixLen = sizeof("/registry/nodes/") - 1;
+    std::vector<std::pair<std::string, uint64_t>> keys;
+    if (!store_.visit_versioned("/registry/nodes/", [&](const std::string& key, const std::string&, uint64_t ver) {
+        keys.emplace_back(key, ver);
         return true;
     }).ok()) return;
     std::vector<std::string> seen;
+    seen.reserve(keys.size());
     std::map<std::string, Unreachable> lost;
     Taints custom;
     bool complete = true;
-    for (const auto& key : keys) {
+    for (const auto& [key, listed_node_ver] : keys) {
         osal::Thread::yield();
-        models::JsonValue doc;
-        std::string err, nj;
-        if (!store_.get(key, nj).ok() || !models::parse_json(nj, doc, err) || !doc.is_object()) {
-            complete = false;
-            continue;
-        }
-        const models::JsonValue* meta = doc.get("metadata");
-        const std::string name = meta ? meta->get_string("name", "") : "";
-        if (name.empty()) continue;
-        seen.push_back(name);
-        bool unreachable_schedule = false;
-        const auto* node_spec = doc.get("spec");
-        if (const auto* list = node_spec ? node_spec->get("taints") : nullptr) {
-            for (const auto& t : list->items()) {
-                if (t.get_string("effect") == "NoSchedule" && t.get_string("key") == kUnreachableTaint)
-                    unreachable_schedule = true;
-                if (t.get_string("effect") == "NoExecute" && t.get_string("key") != kUnreachableTaint)
-                    custom[name].push_back(t);
+        const std::string key_name = key.size() > kNodePrefixLen ? key.substr(kNodePrefixLen) : std::string();
+
+        // Fast path: when a known node's Node resourceVersion is unchanged and
+        // it has no custom NoExecute taints, skip fetching and parsing the
+        // multi-KB Node JSON document entirely!
+        bool can_skip_node_parse = false;
+        bool cached_unreachable_schedule = false;
+        bool cached_stored_taint = false;
+        std::string cached_taint_added;
+        uint64_t cached_lease_ver = 0;
+        std::string cached_marker;
+        uint64_t cached_grace = config_.not_ready_threshold_ms;
+        if (!key_name.empty() && listed_node_ver != 0) {
+            osal::LockGuard guard(mutex_);
+            auto it = nodes_.find(key_name);
+            if (it != nodes_.end() && it->second.last_node_version == listed_node_ver &&
+                !it->second.cached_has_custom_taints) {
+                can_skip_node_parse = true;
+                cached_unreachable_schedule = it->second.cached_unreachable_schedule;
+                cached_stored_taint = it->second.cached_stored_taint;
+                cached_taint_added = it->second.cached_taint_added;
+                cached_lease_ver = it->second.last_lease_version;
+                cached_marker = it->second.renew_marker;
+                cached_grace = it->second.grace_ms;
             }
         }
+
+        std::string name;
+        models::JsonValue doc;
+        uint64_t node_version = listed_node_ver;
+        bool unreachable_schedule = false;
+        bool has_stored_taint = false;
+        bool has_custom_taints = false;
+        std::string taint_added;
+
+        if (can_skip_node_parse) {
+            name = key_name;
+            unreachable_schedule = cached_unreachable_schedule;
+            has_stored_taint = cached_stored_taint;
+            taint_added = cached_taint_added;
+        } else {
+            std::string err, nj;
+            if (!store_.get_extended(key, nj, &node_version).ok() || !models::parse_json(nj, doc, err) || !doc.is_object()) {
+                complete = false;
+                continue;
+            }
+            const models::JsonValue* meta = doc.get("metadata");
+            name = meta ? meta->get_string("name", "") : "";
+            if (name.empty()) continue;
+            const auto* node_spec = doc.get("spec");
+            if (const auto* list = node_spec ? node_spec->get("taints") : nullptr) {
+                for (const auto& t : list->items()) {
+                    if (t.get_string("effect") == "NoSchedule" && t.get_string("key") == kUnreachableTaint)
+                        unreachable_schedule = true;
+                    if (t.get_string("effect") == "NoExecute" && t.get_string("key") != kUnreachableTaint) {
+                        custom[name].push_back(t);
+                        has_custom_taints = true;
+                    }
+                }
+            }
+            const models::JsonValue* stored_taint = unreachable_no_execute(doc);
+            has_stored_taint = (stored_taint != nullptr);
+            taint_added = stored_taint ? stored_taint->get_string("timeAdded", "") : "";
+        }
+        seen.push_back(name);
 
         // What the Lease says
         bool has_lease = false;
         std::string marker;
         uint64_t grace = config_.not_ready_threshold_ms;
-        models::JsonValue lease;
+        uint64_t lease_ver = 0;
         std::string lease_json;
-        const auto read = store_.get(kLeasePrefix + name, lease_json);
+        const auto read = store_.get_extended(kLeasePrefix + name, lease_json, &lease_ver);
         if (!read.ok() && read.code != storage::StatusCode::NotFound) continue;
         if (read.ok()) {
-            if (!models::parse_json(lease_json, lease, err) || !lease.is_object()) continue;
-            has_lease = true;
-            const models::JsonValue* spec = lease.get("spec");
-            const models::JsonValue* lmeta = lease.get("metadata");
-            marker = spec ? spec->get_string("renewTime", "") : "";
-            if (marker.empty() && lmeta) marker = "rv:" + lmeta->get_string("resourceVersion", "");
-            int64_t duration_s = spec ? spec->get_int("leaseDurationSeconds", 0) : 0;
-            if (duration_s > 0) grace = static_cast<uint64_t>(duration_s) * 1000ULL;
+            if (can_skip_node_parse && lease_ver != 0 && lease_ver == cached_lease_ver) {
+                has_lease = true;
+                marker = cached_marker;
+                grace = cached_grace;
+            } else {
+                if (!extract_lease_fields(lease_json, marker, grace, config_.not_ready_threshold_ms)) continue;
+                has_lease = true;
+            }
         }
-
-        const models::JsonValue* stored_taint = unreachable_no_execute(doc);
-        const std::string taint_added = stored_taint ? stored_taint->get_string("timeAdded", "") : "";
 
         bool renewed = false, add_no_execute = false, no_execute = false, not_ready = false;
         uint64_t not_ready_since = 0, no_execute_for = 0;
@@ -214,7 +305,7 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
                     uint64_t elapsed = ms_since(since, wall);
                     if (elapsed > eviction_delay) elapsed = eviction_delay;
                     h.not_ready_since_ms = now > elapsed ? now - elapsed : 0;
-                    if (stored_taint) {
+                    if (has_stored_taint) {
                         // Tolerations keep running from the taint's timeAdded
                         h.no_execute = true;
                         h.no_execute_seen_ms = now;
@@ -233,6 +324,14 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
                 }
             }
             NodeHealth& h = it->second;
+            if (!can_skip_node_parse) {
+                h.last_node_version = (name == key_name) ? node_version : 0;
+                h.cached_has_custom_taints = has_custom_taints;
+                h.cached_unreachable_schedule = unreachable_schedule;
+                h.cached_stored_taint = has_stored_taint;
+                h.cached_taint_added = taint_added;
+            }
+            h.last_lease_version = has_lease ? lease_ver : 0;
             if (!h.not_ready && (h.probe_ms == 0 || now >= h.probe_ms + h.grace_ms)) {
                 h.not_ready = true;
                 h.not_ready_since_ms = (h.probe_ms == 0) ? now : h.probe_ms + h.grace_ms;
@@ -251,15 +350,15 @@ void NodeLifecycleController::reconcile_nodes(uint64_t now) {
         }
 
         // Retry a lost compare-and-swap on the next pass.
-        if (renewed || (!not_ready && has_lease && (unreachable_schedule || stored_taint))) mark_recovered(name);
+        if (renewed || (!not_ready && has_lease && (unreachable_schedule || has_stored_taint))) mark_recovered(name);
         if (become_not_ready || (not_ready && !no_execute && !unreachable_schedule))
             mark_not_ready(name, not_ready_since);
         if (not_ready) lost[name] = {false, 0};
         if (no_execute) {
             // Written when added, when removed from the node by hand, and when
             // timeAdded is missing (no wall clock then) and can be set now
-            if ((add_no_execute || !stored_taint || !unreachable_schedule || (taint_added.empty() && wall > 0)) &&
-                !update_node(name, true, true, no_execute_for) && !stored_taint) continue;
+            if ((add_no_execute || !has_stored_taint || !unreachable_schedule || (taint_added.empty() && wall > 0)) &&
+                !update_node(name, true, true, no_execute_for) && !has_stored_taint) continue;
             lost[name] = {true, no_execute_for};
         }
     }

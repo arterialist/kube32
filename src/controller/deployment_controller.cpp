@@ -587,10 +587,9 @@ void DeploymentController::reconcile_one(const std::string& key, uint64_t versio
     }
     if (!failed.empty()) conds.mutable_items().push_back(condition("ReplicaFailure", "True", failed, failure));
     status.set("conditions", std::move(conds));
-    std::string new_status = status.to_string();
-    std::string old_status = (prev && prev->is_object()) ? prev->to_string() : "";
+    const bool status_changed = !prev || !prev->is_object() || !models::json_equal(*prev, status);
     const bool changed_revision = recorded.ok() && history.stamp(dep);
-    if (changed_revision || new_status != old_status) {
+    if (changed_revision || status_changed) {
         // Over the version read: a spec written meanwhile (kubectl scale) is
         // kept, and its change makes the next pass due
         dep.set("status", std::move(status));

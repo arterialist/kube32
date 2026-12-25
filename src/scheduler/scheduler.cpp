@@ -9,6 +9,7 @@
 #include "models/kube_models.hpp"
 #include "models/availability.hpp"
 #include "models/image.hpp"
+#include "models/json_view.hpp"
 #include "models/firmware.hpp"
 #include "models/migration.hpp"
 #include "models/placement.hpp"
@@ -165,12 +166,39 @@ using NodeUsage = std::map<std::string, NodeUse>;
 //   (Pending), containers waiting to restart, and pods that started after
 //   the node's last status write (the store's resourceVersion is one global
 //   counter, so a pod written after the node is newer than its report).
+static bool unquote_plain_string(std::string_view raw, std::string_view& out) {
+    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') return false;
+    const std::string_view inner = raw.substr(1, raw.size() - 2);
+    if (inner.find('\\') != std::string_view::npos) return false;
+    out = inner;
+    return true;
+}
+
 static void account_pods(storage::Store& store, NodeUsage& nodes, const std::string& exclude_pod_key,
                          Topology* topology = nullptr, const models::JsonValue* preview = nullptr) {
     const auto* moving = preview ? preview->get("uid") : nullptr;
-    // Each pod is read in place and parsed once
+    // Each pod is read in place and parsed once; unbound, non-target-node and
+    // terminal pods are fast-skipped via member_view before full DOM parsing.
     store.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t version) {
         if (!exclude_pod_key.empty() && key == exclude_pod_key) return true;
+
+        const auto spec_view = models::member_view(json, "spec");
+        if (!spec_view.empty() && spec_view.front() == '{') {
+            const auto node_view = models::member_view(spec_view, "nodeName");
+            if (node_view.empty() || node_view == "null" || node_view == "\"\"" || node_view == "\"<none>\"") {
+                return true;
+            }
+            std::string_view node_sv;
+            if (unquote_plain_string(node_view, node_sv)) {
+                auto it = nodes.find(std::string(node_sv));
+                if (it == nodes.end()) return true;
+            }
+        }
+        const auto status_view = models::member_view(json, "status");
+        if (!status_view.empty() && status_view.front() == '{') {
+            const auto phase_view = models::member_view(status_view, "phase");
+            if (phase_view == "\"Succeeded\"" || phase_view == "\"Failed\"") return true;
+        }
 
         models::JsonValue doc;
         std::string err;
@@ -511,14 +539,17 @@ static uint64_t node_fingerprint(const models::JsonValue& node) {
             if (c.get_string("type", "") == "Ready") ready = c.get_string("status", "");
         }
     }
-    const auto hash = controller::ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), spec ? spec->to_string() : std::string(), ready,
-                                               models::deleting(meta) ? "deleting" : "",
-                                               models::firmware_update_pending(node) ? "updating" : "",
-                                               allocatable ? allocatable->to_string() : std::string(),
-                                               ann ? ann->get_string(models::kFreePeripherals) : std::string(),
-                                               models::volume_annotation(node, models::kStorageMedium),
-                                               models::volume_annotation(node, models::kStorageCapacity),
-                                               models::volume_annotation(node, models::kStorageFree)});
+    uint64_t hash = controller::ReconcileTrigger::kFnvOffsetBasis;
+    hash = controller::ReconcileTrigger::hash_json(hash, labels);
+    hash = controller::ReconcileTrigger::hash_json(hash, spec);
+    hash = controller::ReconcileTrigger::hash_str(hash, ready);
+    hash = controller::ReconcileTrigger::hash_str(hash, models::deleting(meta) ? "deleting" : "");
+    hash = controller::ReconcileTrigger::hash_str(hash, models::firmware_update_pending(node) ? "updating" : "");
+    hash = controller::ReconcileTrigger::hash_json(hash, allocatable);
+    hash = controller::ReconcileTrigger::hash_str(hash, ann ? ann->get_string(models::kFreePeripherals) : std::string());
+    hash = controller::ReconcileTrigger::hash_str(hash, models::volume_annotation(node, models::kStorageMedium));
+    hash = controller::ReconcileTrigger::hash_str(hash, models::volume_annotation(node, models::kStorageCapacity));
+    hash = controller::ReconcileTrigger::hash_str(hash, models::volume_annotation(node, models::kStorageFree));
     return models::hash_images(hash, status);
 }
 
@@ -624,9 +655,20 @@ public:
         return schedule_key("/registry/pods/" + pod_namespace + "/" + pod_name, nullptr);
     }
 
+    // Lightweight per-pass NodeUsage cache reused across back-to-back binds
+    // when no external store mutation occurred between binds and no existing
+    // pod in the cluster declares inter-pod anti-affinity.
+    struct PassCache {
+        bool valid{false};
+        bool cluster_has_anti_affinity{false};
+        uint64_t store_version{0};
+        NodeUsage nodes;
+    };
+
     // Binds the stored pod, or writes why it does not fit when that changed.
     // `read_version` (optional): the pod's version the attempt started from.
-    ScheduleResult schedule_key(const std::string& pod_key, uint64_t* read_version, uint64_t observed_version = 0) {
+    ScheduleResult schedule_key(const std::string& pod_key, uint64_t* read_version, uint64_t observed_version = 0,
+                                PassCache* cache = nullptr) {
         std::string pod_json;
         uint64_t version = 0;
 
@@ -634,6 +676,8 @@ public:
             ScheduleResult result;
             storage::Status put_s;
             api::EventSpec event;
+            ResourceSpec bound_req;
+            bool bound_uses_simple_cache = false;
             {
                 osal::LockGuard guard(mutex_);
                 storage::Status s = store_.get_extended(pod_key, pod_json, &version);
@@ -652,7 +696,7 @@ public:
                 osal::UniqueLock<osal::Mutex> volume_lock;
                 if (pod_json.find("persistentVolumeClaim") != std::string::npos)
                     volume_lock = osal::UniqueLock<osal::Mutex>(controller::volume_mutex());
-                result = evaluate_and_bind_manifest(pod_json, &event, pod_key);
+                result = evaluate_and_bind_manifest(pod_json, &event, pod_key, "", cache, &bound_req, &bound_uses_simple_cache);
                 // Still unschedulable for the same reasons: nothing to write
                 if (!result.scheduled && pod_json == stored) {
                     put_s = storage::Status::Ok();
@@ -660,14 +704,46 @@ public:
                     // Keep the version the attempt evaluated. Clearing a
                     // vanished node changes the Pod and makes it eligible
                     // for the next pass without waiting for backoff.
-                    put_s = store_.put_extended(pod_key, pod_json, true, true, version, nullptr);
+                    uint64_t new_ver = 0;
+                    put_s = store_.put_extended(pod_key, pod_json, true, true, version, &new_ver);
+                    if (cache && cache->valid) {
+                        if (put_s.ok() && result.scheduled && bound_uses_simple_cache) {
+                            auto it = cache->nodes.find(result.target_node);
+                            if (it != cache->nodes.end()) {
+                                ResourceSpec& used = it->second.allocated;
+                                used.pods++;
+                                add_resource(used.memory_bytes, bound_req.memory_bytes);
+                                add_resource(used.psram_bytes, bound_req.psram_bytes);
+                                add_resource(used.cpu_milli, bound_req.cpu_milli);
+                                used.gpio_pins += std::min(bound_req.gpio_pins, UINT32_MAX - used.gpio_pins);
+                                used.i2c_buses += std::min(bound_req.i2c_buses, UINT32_MAX - used.i2c_buses);
+                                used.uart_ports += std::min(bound_req.uart_ports, UINT32_MAX - used.uart_ports);
+                                used.rmt_tx_channels += std::min(bound_req.rmt_tx_channels, UINT32_MAX - used.rmt_tx_channels);
+                                used.rmt_rx_channels += std::min(bound_req.rmt_rx_channels, UINT32_MAX - used.rmt_rx_channels);
+                                used.adc_channels += std::min(bound_req.adc_channels, UINT32_MAX - used.adc_channels);
+                                cache->store_version = new_ver;
+                            } else {
+                                cache->valid = false;
+                            }
+                        } else {
+                            cache->valid = false;
+                        }
+                    }
                 }
             }
 
             if (put_s.ok()) {
                 record_decision(event);
+                // Recording an Event advances store_.current_version() for ephemeral
+                // /registry/events/ only; update cache->store_version if the only
+                // change was that event, or let next call re-verify via store version.
+                if (cache && cache->valid) {
+                    const uint64_t after_ev = store_.current_version();
+                    if (after_ev == cache->store_version + 1) cache->store_version = after_ev;
+                }
                 return result;
             }
+            if (cache) cache->valid = false;
             if (put_s.code != storage::StatusCode::VersionConflict) {
                 return {false, "", "Store error: " + put_s.message};
             }
@@ -714,9 +790,29 @@ private:
             return true;
         }).ok()) return;
 
-        // 2. The pods that need a node, found in place: their keys and versions
+        // 2. The pods that need a node, found in place: their keys and versions.
+        // Fast-filter healthy bound pods and terminal pods via member_view so
+        // routine passes don't DOM-parse every running pod under rw_mutex_.
         std::vector<std::pair<std::string, uint64_t>> unplaced;
-        store_.visit("/registry/pods/", [&](const std::string& key, const std::string& json) {
+        bool cluster_has_anti_affinity = false;
+        store_.visit_versioned("/registry/pods/", [&](const std::string& key, const std::string& json, uint64_t rv) {
+            if (!cluster_has_anti_affinity && json.find("\"podAntiAffinity\"") != std::string::npos) {
+                cluster_has_anti_affinity = true;
+            }
+            const auto status_view = models::member_view(json, "status");
+            if (!status_view.empty() && status_view.front() == '{') {
+                const auto phase_view = models::member_view(status_view, "phase");
+                if (phase_view == "\"Succeeded\"" || phase_view == "\"Failed\"") return true;
+            }
+            const auto spec_view = models::member_view(json, "spec");
+            if (!spec_view.empty() && spec_view.front() == '{') {
+                const auto node_view = models::member_view(spec_view, "nodeName");
+                std::string_view node_sv;
+                if (unquote_plain_string(node_view, node_sv) && !node_sv.empty() && node_sv != "<none>") {
+                    if (existing_nodes.count(std::string(node_sv))) return true;
+                }
+            }
+
             models::JsonValue doc;
             std::string err;
             if (!models::parse_json(json, doc, err) || !doc.is_object()) return true;
@@ -740,10 +836,13 @@ private:
             // pod stays Pending until its kubelet starts it; it is not re-evaluated.
             const bool unbound = assigned_node.empty() || assigned_node == "<none>";
             if (!unbound && existing_nodes.count(assigned_node)) return true;
-            unplaced.emplace_back(key, resource_version_of(doc));
+            unplaced.emplace_back(key, rv ? rv : resource_version_of(doc));
             return true;
         });
 
+        PassCache cache;
+        cache.cluster_has_anti_affinity = cluster_has_anti_affinity;
+        PassCache* cache_ptr = (unplaced.size() > 1 && !cluster_has_anti_affinity) ? &cache : nullptr;
         std::set<std::string> waiting;   // pods tried and still unbound
         for (const auto& [key, pod_version] : unplaced) {
             osal::Thread::yield();
@@ -752,7 +851,7 @@ private:
                 continue;
             }
             uint64_t version = 0;
-            const ScheduleResult r = schedule_key(key, &version, pod_version);
+            const ScheduleResult r = schedule_key(key, &version, pod_version, cache_ptr);
             if (r.scheduled || version == 0) continue;
             Attempt& a = attempts_[key];
             a.delay_ms = a.delay_ms ? std::min(a.delay_ms * 2, config_.backoff_max_ms) : config_.backoff_initial_ms;
@@ -795,7 +894,10 @@ private:
     // Without an event this is a preview. Build the Event here, then let
     // the caller publish it only after a successful store operation.
     ScheduleResult evaluate_and_bind_manifest(std::string& in_out_pod_json, api::EventSpec* event,
-                                              const std::string& exclude_pod_key = "", const std::string& exclude_node = "") {
+                                              const std::string& exclude_pod_key = "", const std::string& exclude_node = "",
+                                              PassCache* cache = nullptr, ResourceSpec* out_pod_req = nullptr,
+                                              bool* out_cacheable = nullptr) {
+        if (out_cacheable) *out_cacheable = false;
         models::JsonValue pod_doc;
         std::string err;
         if (!models::parse_json(in_out_pod_json, pod_doc, err) || !pod_doc.is_object()) {
@@ -838,32 +940,78 @@ private:
 
         PeripheralRequest peripheral_request;
         ResourceSpec pod_req = pod_resource_requests(pod_doc, peripheral_request);
+        if (out_pod_req) *out_pod_req = pod_req;
         // A hardware-following pod fits only nodes with its current need;
         // kube32.io/prefer-nodes ranks the nodes that fit any pod
         const uint32_t need = models::follows_hardware(pod_doc) ? models::pod_needs(pod_doc) : 0;
         const bool prefers = in_out_pod_json.find(models::kAnnotationPreferNodes) != std::string::npos;
 
+        // Check whether this pod is unbound (no existing node binding to exclude)
+        // and eligible to reuse the per-pass NodeUsage cache.
+        const std::string prev_node = pod_spec ? pod_spec->get_string("nodeName", "") : "";
+        const bool pod_unbound = prev_node.empty() || prev_node == "<none>";
+        const bool want_cache = cache && event && pod_unbound && !volume && peripheral_request.empty();
+
         // Keep names, revisions and usage across the Pod pass. A full set
         // of Node documents can exhaust a 2 MiB board's remaining heap.
         constexpr char prefix[] = "/registry/nodes/";
-        NodeUsage nodes;
-        store_.visit_versioned(prefix, [&](const std::string& key, const std::string& json, uint64_t version) {
-            const size_t index = nodes.size();
-            auto& usage = nodes[key.substr(sizeof(prefix) - 1)];
-            if (!version || !peripheral_request.empty()) {
-                models::JsonValue doc;
-                if (models::parse_json(json, doc, err)) {
-                    if (!version) version = resource_version_of(doc);
-                    if (!peripheral_request.empty()) usage.hardware = std::make_unique<BoardPeripherals>(doc, peripheral_request);
+        NodeUsage local_nodes;
+        NodeUsage* nodes_ptr = &local_nodes;
+        uint64_t current_ver = 0;
+        bool cache_hit = false;
+        if (want_cache && !cache->cluster_has_anti_affinity) {
+            current_ver = store_.current_version();
+            if (cache->valid && cache->store_version == current_ver) {
+                // Only reuse cached NodeUsage when incoming Pod has no topology rules
+                // and no existing Pod in the cluster has podAntiAffinity.
+                Topology probe_topo(pod_doc, cache->nodes.size());
+                if (probe_topo.empty()) {
+                    nodes_ptr = &cache->nodes;
+                    cache_hit = true;
                 }
             }
-            usage.version = version;
-            usage.index = index;
-            return true;
-        });
-        Topology topology(pod_doc, nodes.size());
-        if (!topology.load_namespaces(store_)) return {false, "", "could not read Namespace labels for Pod affinity"};
-        account_pods(store_, nodes, exclude_pod_key, &topology, event ? nullptr : pod_doc.get("metadata"));
+        }
+        NodeUsage& nodes = *nodes_ptr;
+        std::unique_ptr<Topology> topo_holder;
+        if (cache_hit) {
+            topo_holder = std::make_unique<Topology>(pod_doc, nodes.size());
+        } else {
+            if (want_cache) {
+                cache->valid = false;
+                cache->nodes.clear();
+            }
+            store_.visit_versioned(prefix, [&](const std::string& key, const std::string& json, uint64_t version) {
+                const size_t index = nodes.size();
+                auto& usage = nodes[key.substr(sizeof(prefix) - 1)];
+                if (!version || !peripheral_request.empty()) {
+                    models::JsonValue doc;
+                    if (models::parse_json(json, doc, err)) {
+                        if (!version) version = resource_version_of(doc);
+                        if (!peripheral_request.empty()) usage.hardware = std::make_unique<BoardPeripherals>(doc, peripheral_request);
+                    }
+                }
+                usage.version = version;
+                usage.index = index;
+                return true;
+            });
+            topo_holder = std::make_unique<Topology>(pod_doc, nodes.size());
+            if (!topo_holder->load_namespaces(store_)) return {false, "", "could not read Namespace labels for Pod affinity"};
+            account_pods(store_, nodes, exclude_pod_key, topo_holder.get(), event ? nullptr : pod_doc.get("metadata"));
+            if (want_cache && !cache->cluster_has_anti_affinity && topo_holder->empty()) {
+                // Populate lightweight cache (only ResourceSpec + version + index, no hardware/JSON).
+                cache->nodes.clear();
+                for (const auto& [name, usage] : nodes) {
+                    auto& dst = cache->nodes[name];
+                    dst.version = usage.version;
+                    dst.allocated = usage.allocated;
+                    dst.index = usage.index;
+                }
+                cache->store_version = store_.current_version();
+                cache->valid = true;
+            }
+        }
+        Topology& topology = *topo_holder;
+        if (out_cacheable) *out_cacheable = want_cache && !cache->cluster_has_anti_affinity && topology.empty();
 
         // Score one node at a time outside the store lock. Reuse its parsed
         // fields for all built-in filters. Map order breaks ties by name.

@@ -89,6 +89,8 @@ JsonValue jbool(bool value);
 bool parse_json(std::string_view input, JsonValue& out_value, std::string& out_error);
 // Size on the wire without constructing a second copy of the document.
 size_t compact_json_size(const JsonValue& value);
+// Structural FNV-1a hash of a JSON value without serializing it to a string.
+uint64_t hash_json(uint64_t seed, const JsonValue& value);
 // Object field order is insignificant. Array element order is significant.
 bool json_equal(const JsonValue& a, const JsonValue& b);
 // JSON merge patch (RFC 7386): objects merge, null removes a member, any

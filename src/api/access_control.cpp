@@ -261,33 +261,73 @@ HttpResponse AccessControl::issue(const HttpRequest& req, const RouteMatch& rout
 // scans invalidates the result, including a role deletion and re-creation.
 bool AccessControl::rules(const Account& account, std::string_view ns, const ResourceAccess* request, std::string* summary) {
     if (!models::valid_namespace_name(ns)) return false;
-    std::set<std::string> roles;
-    bool valid = true;
-    auto scan = store_.visit(models::kRoleBindings + std::string(ns) + "/", [&](const auto&, const std::string& raw) {
-        JsonValue binding;
-        std::string why;
-        if (!models::parse_json(raw, binding, why)) return valid = false;
-        if (models::applies_to(binding, account.ns, account.name))
-            roles.insert(binding.get("roleRef")->get_string("name"));
-        return true;
-    });
-    if (!scan.ok() || !valid) return false;
-    for (const auto& role_name : roles) {
-        if (role_name.empty() || role_name.find('/') != std::string::npos) return false;
-        std::string raw, why;
-        auto read = store_.get(models::kRoles + std::string(ns) + "/" + role_name, raw);
-        if (read.code == storage::StatusCode::NotFound) continue;
-        JsonValue role;
-        if (!read.ok() || !models::parse_json(raw, role, why) || !role.get("metadata")) return false;
-        if (models::deleting(role.get("metadata"))) continue;
-        const auto* list = role.get("rules");
-        if (!list) continue;
-        for (const auto& rule : list->items()) {
-            if (request && models::rule_allows(rule, *request)) return account.grant.valid();
-            if (summary) {
-                if (!summary->empty()) *summary += ',';
-                *summary += rule.to_string();
+    const uint32_t pv = policy_->load();
+    std::shared_ptr<const std::vector<JsonValue>> cached;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (rules_cache_version_ != pv) {
+            rules_cache_.clear();
+            rules_cache_version_ = pv;
+        } else {
+            for (const auto& entry : rules_cache_) {
+                if (entry.account_ns == account.ns && entry.account_name == account.name && entry.target_ns == ns) {
+                    cached = entry.rules;
+                    break;
+                }
             }
+        }
+    }
+    if (!cached) {
+        std::set<std::string> roles;
+        bool valid = true;
+        auto scan = store_.visit(models::kRoleBindings + std::string(ns) + "/", [&](const auto&, const std::string& raw) {
+            JsonValue binding;
+            std::string why;
+            if (!models::parse_json(raw, binding, why)) return valid = false;
+            if (models::applies_to(binding, account.ns, account.name))
+                roles.insert(binding.get("roleRef")->get_string("name"));
+            return true;
+        });
+        if (!scan.ok() || !valid) return false;
+        auto collected = std::make_shared<std::vector<JsonValue>>();
+        for (const auto& role_name : roles) {
+            if (role_name.empty() || role_name.find('/') != std::string::npos) return false;
+            std::string raw, why;
+            auto read = store_.get(models::kRoles + std::string(ns) + "/" + role_name, raw);
+            if (read.code == storage::StatusCode::NotFound) continue;
+            JsonValue role;
+            if (!read.ok() || !models::parse_json(raw, role, why) || !role.get("metadata")) return false;
+            if (models::deleting(role.get("metadata"))) continue;
+            const auto* list = role.get("rules");
+            if (!list) continue;
+            for (const auto& rule : list->items()) collected->push_back(rule);
+        }
+        cached = collected;
+        if (policy_->load() == pv) {
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (rules_cache_version_ != pv) {
+                rules_cache_.clear();
+                rules_cache_version_ = pv;
+            }
+            bool exists = false;
+            for (const auto& entry : rules_cache_) {
+                if (entry.account_ns == account.ns && entry.account_name == account.name && entry.target_ns == ns) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                constexpr size_t kMaxRulesCache = 16;
+                if (rules_cache_.size() >= kMaxRulesCache) rules_cache_.erase(rules_cache_.begin());
+                rules_cache_.push_back({account.ns, account.name, std::string(ns), cached});
+            }
+        }
+    }
+    for (const auto& rule : *cached) {
+        if (request && models::rule_allows(rule, *request)) return account.grant.valid();
+        if (summary) {
+            if (!summary->empty()) *summary += ',';
+            *summary += rule.to_string();
         }
     }
     return !request && account.grant.valid();

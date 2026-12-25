@@ -51,6 +51,12 @@ private:
         Account account;
         std::string key, bound_key, bound_uid;
     };
+    struct RulesCacheEntry {
+        std::string account_ns;
+        std::string account_name;
+        std::string target_ns;
+        std::shared_ptr<const std::vector<models::JsonValue>> rules;
+    };
 
     bool allows(const Account& account, const models::ResourceAccess& request);
     bool rules(const Account& account, std::string_view ns, const models::ResourceAccess* request, std::string* summary);
@@ -59,6 +65,8 @@ private:
     uint32_t observer_{0};
     std::mutex mutex_;
     std::list<Credential> credentials_;
+    uint32_t rules_cache_version_{0};
+    std::vector<RulesCacheEntry> rules_cache_;
 };
 
 } // namespace kube32::api

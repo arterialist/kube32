@@ -106,8 +106,10 @@ WorkloadController::WorkloadController(storage::Store& store, scheduler::Schedul
         const models::JsonValue* labels = meta ? meta->get("labels") : nullptr;
         const auto* spec = node.get("spec");
         const auto* taints = spec ? spec->get("taints") : nullptr;
-        return ReconcileTrigger::hash({labels ? labels->to_string() : std::string(), taints ? taints->to_string() : std::string(),
-                                       models::firmware_update_pending(node) ? "updating" : ""});
+        uint64_t h = ReconcileTrigger::kFnvOffsetBasis;
+        h = ReconcileTrigger::hash_json(h, labels);
+        h = ReconcileTrigger::hash_json(h, taints);
+        return ReconcileTrigger::hash_str(h, models::firmware_update_pending(node) ? "updating" : "");
     });
 }
 
@@ -623,7 +625,7 @@ void WorkloadController::reconcile_daemonset(const std::string& key, models::Jso
     status.set("numberAvailable", jnum(static_cast<double>(available)));
     if (desired > available) status.set("numberUnavailable", jnum(static_cast<double>(desired - available)));
     const models::JsonValue* prev = ds.get("status");
-    if (defaulted || !prev || prev->to_string() != status.to_string()) {
+    if (defaulted || !prev || !models::json_equal(*prev, status)) {
         ds.set("status", std::move(status));
         store_.put_extended(key, ds.to_string(), true, true, version);
     }

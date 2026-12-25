@@ -288,7 +288,7 @@ bool reconcile_disruption_budgets(storage::Store& store) {
         Counts counts;
         if (!count(store, doc.get("metadata")->get_string("namespace", "default"), doc.get("spec")->get("selector"), budget, counts, maintenance)) continue;
         auto st = budget_status(doc, counts);
-        if (const auto* prev = doc.get("status"); prev && prev->to_string() == st.to_string()) continue;
+        if (const auto* prev = doc.get("status"); prev && models::json_equal(*prev, st)) continue;
         doc.set("status", std::move(st));
         // A concurrent spec update wakes another pass. Never publish our
         // observation over a different generation or a same-name replacement.

@@ -117,13 +117,16 @@ private:
         std::string owner_uid;
         std::string phase;
         std::string hash;          // kube32.io/device-spec annotation
+        models::JsonValue labels;  // metadata.labels (avoids re-parsing pod json each pass)
+        bool has_labels{false};
         bool terminating{false};
         bool ready{false};
         std::string message;       // why it is not running
     };
 
     std::vector<NodeView> load_nodes();
-    void discover(const std::vector<NodeView>& nodes, std::vector<std::string>& keys, std::vector<std::string>& jsons);
+    void discover(const std::vector<NodeView>& nodes, std::vector<std::string>& keys,
+                  std::vector<models::JsonValue>& docs);
     void reconcile_device(const std::string& key, const models::JsonValue& doc, const std::vector<NodeView>& nodes,
                           std::map<std::string, PodView>& pods, const std::set<std::string>& subscribed, uint64_t now);
     // An OnDemand Device: whether it is in use at `now` (the time of its

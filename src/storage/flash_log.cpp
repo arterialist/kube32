@@ -1,6 +1,7 @@
 #include "storage/flash_log.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 
 #if defined(KUBE32_TARGET_ESP32)
 #include "esp_partition.h"
+#include "esp_rom_crc.h"
 #endif
 
 namespace kube32::storage {
@@ -25,20 +27,36 @@ const std::string kRevisionKey("\x01revision", 9);
 
 } // namespace
 
-// CRC-32 (IEEE 802.3), four bits at a time: a 64-byte table instead of 1 KB.
+#if !defined(KUBE32_TARGET_ESP32)
+namespace {
+constexpr std::array<uint32_t, 256> make_crc32_table() {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        table[i] = c;
+    }
+    return table;
+}
+} // namespace
+#endif
+
+// CRC-32 (IEEE 802.3): ROM 256-entry table on ESP32, 1 KiB constexpr table on host.
 uint32_t crc32_update(uint32_t crc, const void* data, size_t len) {
-    static constexpr uint32_t kTable[16] = {
-        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
-        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu, 0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
-    };
+    if (len == 0) return crc;
     const uint8_t* p = static_cast<const uint8_t*>(data);
+#if defined(KUBE32_TARGET_ESP32)
+    return esp_rom_crc32_le(crc, p, static_cast<uint32_t>(len));
+#else
+    static constexpr auto kTable = make_crc32_table();
     crc = ~crc;
     for (size_t i = 0; i < len; ++i) {
-        crc ^= p[i];
-        crc = (crc >> 4) ^ kTable[crc & 0x0F];
-        crc = (crc >> 4) ^ kTable[crc & 0x0F];
+        crc = (crc >> 8) ^ kTable[(crc ^ p[i]) & 0xFFu];
     }
     return ~crc;
+#endif
 }
 
 namespace {
@@ -207,7 +225,8 @@ std::unique_ptr<FlashRegion> create_partition_flash_region(const std::string& la
 // ---------------------------------------------------------------------------
 
 FlashLog::FlashLog(FlashRegion& region, size_t max_record_bytes)
-    : region_(region), sector_(region.sector_size()), sectors_(region.size() / region.sector_size()) {
+    : region_(region), sector_(region.sector_size()), sectors_(region.size() / region.sector_size()),
+      erased_sectors_((sectors_ + 7) / 8, 0) {
     payload_ = sector_ - kSectorHeader;
     max_record_ = max_record_bytes;
     // Reclaiming a sector may move a record of up to max_record_bytes before
@@ -282,17 +301,21 @@ bool FlashLog::read_header(size_t index, SectorHeader& out) {
 bool FlashLog::open_sector(uint32_t seq, size_t first) {
     const size_t index = phys(seq);
     if (region_.erase_required()) {
-        // Reclaimed sectors are erased already; anything else is erased now
-        bool erased = true;
-        uint8_t buf[256];
-        for (size_t off = 0; off < sector_ && erased; off += sizeof(buf)) {
-            if (!region_.read(index * sector_ + off, buf, sizeof(buf))) return false;
-            for (uint8_t c : buf) if (c != 0xFF) { erased = false; break; }
+        // Reclaimed sectors erased this boot skip the 4 KiB blank check;
+        // anything else is scanned and erased if needed.
+        if (!sector_is_erased(index)) {
+            bool erased = true;
+            uint8_t buf[256];
+            for (size_t off = 0; off < sector_ && erased; off += sizeof(buf)) {
+                if (!region_.read(index * sector_ + off, buf, sizeof(buf))) return false;
+                for (uint8_t c : buf) if (c != 0xFF) { erased = false; break; }
+            }
+            if (!erased) {
+                if (!region_.erase_sector(index)) return false;
+                counters_.sectors_erased++;
+            }
         }
-        if (!erased) {
-            if (!region_.erase_sector(index)) return false;
-            counters_.sectors_erased++;
-        }
+        set_sector_erased(index, false);
     }
     uint8_t h[kSectorHeader];
     put32(h, kSectorMagic);
@@ -414,17 +437,44 @@ bool FlashLog::append_record(RecordType type, const std::string& key, const std:
     put32(h + 20, crc);
 
     size_t remaining = total;
-    bool ok = stream_write(h, sizeof(h), remaining);
-    remaining -= sizeof(h);
-    ok = ok && stream_write(key.data(), key.size(), remaining);
-    remaining -= key.size();
-    if (ok && !value.empty()) {
-        ok = stream_write(value.data(), value.size(), remaining);
-        remaining -= value.size();
-    }
-    if (ok && remaining > 0) {
-        static const uint8_t kPad[4] = {0, 0, 0, 0};
-        ok = stream_write(kPad, remaining, remaining);
+    bool ok = true;
+    {
+        uint8_t frame[256];
+        if (total <= sizeof(frame)) {
+            std::memcpy(frame, h, sizeof(h));
+            if (!key.empty()) std::memcpy(frame + sizeof(h), key.data(), key.size());
+            if (!value.empty()) std::memcpy(frame + sizeof(h) + key.size(), value.data(), value.size());
+            if (total > body) std::memset(frame + body, 0, total - body);
+            ok = stream_write(frame, total, remaining);
+            remaining = 0;
+        } else if (sizeof(h) + key.size() <= sizeof(frame)) {
+            const size_t hk = sizeof(h) + key.size();
+            std::memcpy(frame, h, sizeof(h));
+            if (!key.empty()) std::memcpy(frame + sizeof(h), key.data(), key.size());
+            ok = stream_write(frame, hk, remaining);
+            remaining -= hk;
+            if (ok && !value.empty()) {
+                ok = stream_write(value.data(), value.size(), remaining);
+                remaining -= value.size();
+            }
+            if (ok && remaining > 0) {
+                static const uint8_t kPad[4] = {0, 0, 0, 0};
+                ok = stream_write(kPad, remaining, remaining);
+            }
+        } else {
+            ok = stream_write(h, sizeof(h), remaining);
+            remaining -= sizeof(h);
+            ok = ok && stream_write(key.data(), key.size(), remaining);
+            remaining -= key.size();
+            if (ok && !value.empty()) {
+                ok = stream_write(value.data(), value.size(), remaining);
+                remaining -= value.size();
+            }
+            if (ok && remaining > 0) {
+                static const uint8_t kPad[4] = {0, 0, 0, 0};
+                ok = stream_write(kPad, remaining, remaining);
+            }
+        }
     }
     if (!ok) {
         abandon_head();
@@ -448,6 +498,7 @@ bool FlashLog::append_record(RecordType type, const std::string& key, const std:
 // a buffer the size of the record. `crc_at` receives the CRC the record has
 // when it starts in sector `crc_seq` instead.
 bool FlashLog::check_record(uint32_t seq, size_t off, RecordRef& r, uint32_t crc_seq, uint32_t& crc_at) {
+    const uint64_t start_pos = pos_of(seq, off);
     uint8_t seqb[4];
     put32(seqb, seq);
     if (!stream_read(seq, off, r.header, kRecordHeader)) return false;
@@ -466,12 +517,21 @@ bool FlashLog::check_record(uint32_t seq, size_t off, RecordRef& r, uint32_t crc
     uint32_t moved = crc32_update(crc32_update(0, seqb, 4), r.header, 20);
     uint64_t kh = 1469598103934665603ull;
     uint8_t buf[128];
-    for (size_t done = 0, len = r.key_len + r.value_len; done < len;) {
-        const size_t n = std::min(sizeof(buf), len - done);
+    for (size_t done = 0; done < r.key_len;) {
+        const size_t n = std::min(sizeof(buf), r.key_len - done);
         if (!stream_read(seq, off, buf, n)) return false;
         crc = crc32_update(crc, buf, n);
         moved = crc32_update(moved, buf, n);
-        if (done < r.key_len) kh = fnv1a(kh, reinterpret_cast<const char*>(buf), std::min(n, r.key_len - done));
+        kh = fnv1a(kh, reinterpret_cast<const char*>(buf), n);
+        done += n;
+    }
+    const IndexEntry* e = find(kh);
+    const bool need_moved = (e != nullptr && e->pos == start_pos && r.type != RecordType::Delete);
+    for (size_t done = 0; done < r.value_len;) {
+        const size_t n = std::min(sizeof(buf), r.value_len - done);
+        if (!stream_read(seq, off, buf, n)) return false;
+        crc = crc32_update(crc, buf, n);
+        if (need_moved) moved = crc32_update(moved, buf, n);
         done += n;
     }
     if (crc != get32(r.header + 20)) return false;
@@ -616,6 +676,7 @@ bool FlashLog::reclaim_tail() {
     // finds it; elsewhere its stale records are older than every copy made
     if (region_.erase_required()) {
         if (!region_.erase_sector(phys(seq))) return fail(Error::Io);
+        set_sector_erased(phys(seq), true);
         counters_.sectors_erased++;
     }
     tail_seq_ = seq + 1;
@@ -625,6 +686,7 @@ bool FlashLog::reclaim_tail() {
         if (read_header(phys(tail_seq_), next) && next.first != kNoRecordStart) break;
         if (region_.erase_required()) {
             if (!region_.erase_sector(phys(tail_seq_))) break;
+            set_sector_erased(phys(tail_seq_), true);
             counters_.sectors_erased++;
         }
         ++tail_seq_;
@@ -697,6 +759,7 @@ bool FlashLog::reclaim_through_ram() {
     if (region_.erase_required()) {
         for (uint32_t seq = tail_seq_; seq < end; ++seq) {
             if (!region_.erase_sector(phys(seq))) return fail(Error::Io);
+            set_sector_erased(phys(seq), true);
             counters_.sectors_erased++;
         }
     }
@@ -731,6 +794,7 @@ bool FlashLog::newest_sector(uint32_t& head) {
 bool FlashLog::recover(const ApplyFn& apply, uint64_t& max_revision) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     index_.clear();
+    std::fill(erased_sectors_.begin(), erased_sectors_.end(), 0);
     live_bytes_ = 0;
     have_head_ = false;
     max_revision = 0;

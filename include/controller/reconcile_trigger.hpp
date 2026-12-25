@@ -72,6 +72,10 @@ public:
 
     // Fingerprint of an object's fields, FNV-1a over `parts` (for Fingerprint functions)
     static uint64_t hash(std::initializer_list<std::string> parts);
+    // Incremental zero-allocation FNV-1a helpers for Fingerprint functions
+    static constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
+    static uint64_t hash_str(uint64_t seed, std::string_view part);
+    static uint64_t hash_json(uint64_t seed, const models::JsonValue* v);
 
 private:
     struct FieldWatch {

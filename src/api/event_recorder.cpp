@@ -49,20 +49,21 @@ bool EventRecorder::find_duplicate(const std::string& ns, const EventSpec& spec,
 // Drops the oldest events (lowest resourceVersion, the first in key order
 // among equals) until `max_` are left; one key is copied per event dropped
 void EventRecorder::enforce_bound() {
-    size_t n = count();
     std::string oldest;
-    while (n > max_) {
+    for (;;) {
+        size_t n = 0;
         uint64_t oldest_rv = ~0ULL;
         oldest.clear();
         store_.visit_versioned("/registry/events/", [&](const std::string& key, const std::string&, uint64_t rv) {
+            ++n;
             if (rv < oldest_rv) {
                 oldest_rv = rv;
                 oldest = key;
             }
             return true;
         });
-        if (oldest.empty() || !store_.remove(oldest, oldest_rv).ok()) break;
-        --n;
+        if (n <= max_ || oldest.empty() || !store_.remove(oldest, oldest_rv).ok()) break;
+        if (n == max_ + 1) break;
     }
 }
 

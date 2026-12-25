@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <stdexcept>
 #include <algorithm>
@@ -159,51 +160,56 @@ bool JsonValue::get_bool(std::string_view key, bool def) const {
 }
 
 static void escape_json_string(std::string_view s, std::string& out) {
+    static constexpr char kHex[] = "0123456789abcdef";
     out.push_back('"');
-    for (char c : s) {
+    size_t run = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 0x20 && c != '"' && c != '\\') continue;
+        if (i > run) out.append(s.data() + run, i - run);
         switch (c) {
-            case '"': out.append("\\\""); break;
-            case '\\': out.append("\\\\"); break;
-            case '\b': out.append("\\b"); break;
-            case '\f': out.append("\\f"); break;
-            case '\n': out.append("\\n"); break;
-            case '\r': out.append("\\r"); break;
-            case '\t': out.append("\\t"); break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char buf[8];
-                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                    out.append(buf);
-                } else {
-                    out.push_back(c);
-                }
+            case '"': out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                char buf[6] = {'\\', 'u', '0', '0', kHex[(uc >> 4) & 0x0F], kHex[uc & 0x0F]};
+                out.append(buf, 6);
                 break;
+            }
         }
+        run = i + 1;
     }
+    if (run < s.size()) out.append(s.data() + run, s.size() - run);
     out.push_back('"');
 }
 
 // Bytes escape_json_string() appends for `s`
 static size_t escaped_size(std::string_view s) {
-    size_t n = 2;
+    size_t n = 2 + s.size();
     for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 0x20 && c != '"' && c != '\\') continue;
         switch (c) {
-            case '"': case '\\': case '\b': case '\f': case '\n': case '\r': case '\t': n += 2; break;
-            default: n += static_cast<unsigned char>(c) < 0x20 ? 6 : 1; break;
+            case '"': case '\\': case '\b': case '\f': case '\n': case '\r': case '\t': n += 1; break;
+            default: n += 5; break;
         }
     }
     return n;
 }
 
 static size_t format_number(double v, char* buf, size_t cap) {
-    int n;
     if (v >= -9223372036854775808.0 && v < 9223372036854775808.0 && v == std::trunc(v)) {
-        n = snprintf(buf, cap, "%lld", static_cast<long long>(v));
-    } else {
-        // A resource amount must have the same value after admission,
-        // storage and a later parse by the scheduler or kubelet.
-        n = snprintf(buf, cap, "%.17g", v);
+        const auto res = std::to_chars(buf, buf + cap, static_cast<long long>(v));
+        if (res.ec == std::errc{}) return static_cast<size_t>(res.ptr - buf);
     }
+    // A resource amount must have the same value after admission,
+    // storage and a later parse by the scheduler or kubelet.
+    const int n = snprintf(buf, cap, "%.17g", v);
     return n > 0 ? static_cast<size_t>(n) : 0;
 }
 
@@ -293,7 +299,89 @@ static void write_json(const JsonValue& v, std::string& out, bool pretty, int le
 
 size_t compact_json_size(const JsonValue& value) { return serialized_size(value, false, 0); }
 
+namespace {
+inline uint64_t fnv_mix_byte(uint64_t h, uint8_t b) {
+    return (h ^ b) * 1099511628211ULL;
+}
+inline uint64_t fnv_mix_bytes(uint64_t h, const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
+    return h;
+}
+inline uint64_t fnv_mix_u64(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        h = (h ^ static_cast<uint8_t>(v & 0xFFu)) * 1099511628211ULL;
+        v >>= 8;
+    }
+    return h;
+}
+} // namespace
+
+uint64_t hash_json(uint64_t h, const JsonValue& v) {
+    h = fnv_mix_byte(h, static_cast<uint8_t>(v.type()));
+    switch (v.type()) {
+        case JsonType::Null:
+            break;
+        case JsonType::Boolean:
+            h = fnv_mix_byte(h, v.boolean() ? 1 : 0);
+            break;
+        case JsonType::Number: {
+            double d = v.number();
+            if (d == 0.0) d = 0.0; // canonicalize -0.0
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            h = fnv_mix_u64(h, bits);
+            break;
+        }
+        case JsonType::String: {
+            const auto& s = v.string();
+            h = fnv_mix_u64(h, s.size());
+            h = fnv_mix_bytes(h, s.data(), s.size());
+            break;
+        }
+        case JsonType::Array:
+            for (const auto& item : v.items()) {
+                h = fnv_mix_byte(h, 0x01);
+                h = hash_json(h, item);
+            }
+            h = fnv_mix_byte(h, 0x00);
+            break;
+        case JsonType::Object:
+            for (const auto& kv : v.members()) {
+                h = fnv_mix_byte(h, 0x01);
+                h = fnv_mix_u64(h, kv.first.size());
+                h = fnv_mix_bytes(h, kv.first.data(), kv.first.size());
+                h = hash_json(h, kv.second);
+            }
+            h = fnv_mix_byte(h, 0x00);
+            break;
+    }
+    return fnv_mix_byte(h, 0xFF);
+}
+
 std::string JsonValue::to_string(bool pretty, int indent_level) const {
+    switch (type()) {
+        case JsonType::Null:
+            return "null";
+        case JsonType::Boolean:
+            return boolean() ? "true" : "false";
+        case JsonType::Number: {
+            char buf[64];
+            return std::string(buf, format_number(number(), buf, sizeof(buf)));
+        }
+        case JsonType::String: {
+            std::string out;
+            out.reserve(escaped_size(string()));
+            escape_json_string(string(), out);
+            return out;
+        }
+        case JsonType::Array:
+            if (items().empty()) return "[]";
+            break;
+        case JsonType::Object:
+            if (members().empty()) return "{}";
+            break;
+    }
     std::string out;
     out.reserve(serialized_size(*this, pretty, indent_level));
     write_json(*this, out, pretty, indent_level);
@@ -588,7 +676,8 @@ private:
 
     bool parse_number(JsonValue& val, std::string& err) {
         size_t start = pos_;
-        if (peek() == '-') pos_++;
+        const bool negative = (peek() == '-');
+        if (negative) pos_++;
 
         if (pos_ >= input_.size()) {
             err = "invalid number format";
@@ -606,7 +695,9 @@ private:
             return false;
         }
 
+        bool has_frac_or_exp = false;
         if (peek() == '.') {
+            has_frac_or_exp = true;
             pos_++;
             if (pos_ >= input_.size() || !std::isdigit(static_cast<unsigned char>(peek()))) {
                 err = "invalid fraction in number";
@@ -618,6 +709,7 @@ private:
         }
 
         if (peek() == 'e' || peek() == 'E') {
+            has_frac_or_exp = true;
             pos_++;
             if (peek() == '+' || peek() == '-') pos_++;
             if (pos_ >= input_.size() || !std::isdigit(static_cast<unsigned char>(peek()))) {
@@ -629,10 +721,33 @@ private:
             }
         }
 
-        std::string num_str(input_.substr(start, pos_ - start));
+        const size_t len = pos_ - start;
+        const size_t digits = len - (negative ? 1 : 0);
+        // Any decimal integer with <= 15 digits is exact in IEEE-754 double (< 2^53).
+        if (!has_frac_or_exp && digits <= 15 && !(negative && digits == 1 && input_[start + 1] == '0')) {
+            int64_t iv = 0;
+            const char* p = input_.data() + start;
+            const auto res = std::from_chars(p, p + len, iv);
+            if (res.ec == std::errc{} && res.ptr == p + len) {
+                val.set_number(static_cast<double>(iv));
+                return true;
+            }
+        }
+
+        char num_buf[64];
+        std::string num_str;
+        const char* num_cstr = nullptr;
+        if (len < sizeof(num_buf)) {
+            std::memcpy(num_buf, input_.data() + start, len);
+            num_buf[len] = '\0';
+            num_cstr = num_buf;
+        } else {
+            num_str.assign(input_.data() + start, len);
+            num_cstr = num_str.c_str();
+        }
         char* end_p = nullptr;
         errno = 0;
-        double d = std::strtod(num_str.c_str(), &end_p);
+        double d = std::strtod(num_cstr, &end_p);
         if (!std::isfinite(d) || (d == 0 && errno == ERANGE) || *end_p) {
             err = "number outside supported range";
             return false;
@@ -766,7 +881,7 @@ const char* list_merge_key(std::string_view field, const JsonValue& patch_list) 
 namespace {
 
 bool same_value(const JsonValue& a, const JsonValue& b) {
-    return a.type() == b.type() && a.to_string() == b.to_string();
+    return json_equal(a, b);
 }
 
 void merge_list(const std::string& field, JsonValue& target, const JsonValue& patch) {

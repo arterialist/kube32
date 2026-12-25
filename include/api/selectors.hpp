@@ -24,6 +24,7 @@ bool query_uint(std::string_view query, std::string_view key, uint64_t& out);
 
 struct FieldRequirement {
     std::string path;   // dotted, e.g. "spec.nodeName", "involvedObject.name"
+    std::vector<std::string> segments; // pre-split path components
     bool equals{true};  // "=" / "==" vs "!="
     std::string value;
 };

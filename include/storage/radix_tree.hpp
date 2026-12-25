@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -75,23 +76,24 @@ public:
 private:
     std::unique_ptr<RadixNode> root_;
 
-    static size_t common_prefix_len(const std::string& a, const std::string& b);
-    bool insert_recursive(RadixNode* current, const std::string& key, 
-                          StoredValue& value, uint64_t version,
-                          bool ephemeral, bool overwrite, bool* out_is_new);
-    const RadixNode* find_node(const RadixNode* current, const std::string& key) const;
-    void collect_all(const RadixNode* node, const std::string& current_path, 
-                     std::vector<std::string>& out_values, 
-                     std::vector<std::string>* out_keys) const;
-    void list_prefix(const RadixNode* current, const std::string& remaining_prefix, 
-                     const std::string& current_path, std::vector<std::string>& out_values, 
-                     std::vector<std::string>* out_keys) const;
+    static size_t common_prefix_len(std::string_view a, std::string_view b);
+    static size_t find_child_index(const std::vector<std::unique_ptr<RadixNode>>& children, char ch,
+                                   size_t* out_insert_pos = nullptr);
+    bool insert_key(RadixNode* current, std::string_view key,
+                    StoredValue& value, uint64_t version,
+                    bool ephemeral, bool overwrite, bool* out_is_new);
+    const RadixNode* find_node(const RadixNode* current, std::string_view key) const;
+    void collect_all(const RadixNode* node, std::string& path,
+                     std::vector<std::string>& out_values,
+                     std::vector<std::string>* out_keys, size_t& leaves) const;
     bool visit_all(const RadixNode* node, std::string& path,
-                   mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn) const;
-    void iterate_recursive(const RadixNode* current, const std::string& current_path,
-                           const std::function<void(const std::string&, const std::string&, 
-                                                    uint64_t, bool)>& fn) const;
-    bool remove_recursive(RadixNode* current, const std::string& key, 
+                   mem::FunctionRef<bool(const std::string&, const StoredValue&, uint64_t)> fn,
+                   size_t& leaves) const;
+    void iterate_recursive(const RadixNode* current, std::string& path,
+                           const std::function<void(const std::string&, const std::string&,
+                                                    uint64_t, bool)>& fn,
+                           size_t& leaves) const;
+    bool remove_recursive(RadixNode* current, std::string_view key,
                           std::string* out_val, uint64_t* out_ver);
     static void merge_node_with_child(RadixNode* node, size_t child_idx);
     static void maybe_merge_with_single_child(RadixNode* node);
