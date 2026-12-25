@@ -198,7 +198,9 @@ class TestPackageFirmware(unittest.TestCase):
 
         # Re-assemble cleanly into a fresh output dir from the *-flash.json files
         assembled = os.path.join(self.tmp, "assembled")
-        rc, out, err = self.run_pkg("--version", "0.4.0", "--assemble", dist, "--out", assembled)
+        assembled_merged = os.path.join(self.tmp, "assembled-merged.json")
+        rc, out, err = self.run_pkg("--version", "0.4.0", "--assemble", dist, "--out", assembled,
+                                    "--merge-manifest", assembled_merged)
         self.assertEqual(rc, 0, out + err)
 
         with open(os.path.join(assembled, "manifest.json")) as f:
@@ -235,11 +237,14 @@ class TestPackageFirmware(unittest.TestCase):
         self.assertEqual(index["manifests"]["experimental"], "manifest-experimental.json")
         self.assertEqual(index["manifests"]["variants"]["esp32s3-atoms3r-cam"], "manifest-esp32s3-atoms3r-cam.json")
 
-        # --merge-manifest accumulated all distinct chipFamily entries
-        with open(combined_manifest) as f:
-            merged_mf = json.load(f)
-        self.assertEqual(merged_mf["builds"][0]["chipFamily"], "ESP32-S3")
-        self.assertGreaterEqual(len(merged_mf["builds"]), 8)
+        # --merge-manifest (both per-target and --assemble) keeps default ESP32-S3 intact
+        # and does not allow variants (atoms3r-cam) to overwrite the default chipFamily entry
+        for mf_path in (combined_manifest, assembled_merged):
+            with open(mf_path) as f:
+                merged_mf = json.load(f)
+            self.assertEqual(merged_mf["builds"][0]["chipFamily"], "ESP32-S3")
+            self.assertEqual(merged_mf["builds"][0]["parts"][0]["path"], "kube32-firmware-esp32s3-0.4.0.bin")
+            self.assertEqual(len(merged_mf["builds"]), 8)
 
     def test_refuses_version_mismatch_kit_layout_and_chip_conflict(self):
         dist = os.path.join(self.tmp, "dist-err")

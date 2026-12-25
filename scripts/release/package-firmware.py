@@ -443,7 +443,7 @@ def assemble_manifests(src_dir, out_dir, version, extra_manifest=None):
         mf_path = os.path.join(out_dir, mf_name)
         build_entry = build_entry_for_flash(flash_data)
         upsert_manifest(mf_path, version, manifest_title(chip, variant, maturity), build_entry)
-        if extra_manifest:
+        if extra_manifest and not variant:
             upsert_manifest(extra_manifest, version, "kube32", build_entry)
         entries.append(chip_index_entry(flash_data, os.path.basename(flash_path), sha256_of(flash_path), mf_name))
     index = write_chips_index(out_dir, version, entries)
@@ -601,7 +601,7 @@ def package_build(args):
     mf_path = os.path.join(args.out, mf_name)
     build_entry = build_entry_for_flash(flash)
     upsert_manifest(mf_path, args.version, manifest_title(chip, variant, maturity), build_entry)
-    if args.merge_manifest:
+    if args.merge_manifest and not variant:
         merge_path = args.merge_manifest
         if os.path.abspath(merge_path) != os.path.abspath(mf_path):
             upsert_manifest(merge_path, args.version, manifest_title(chip, variant, maturity), build_entry)

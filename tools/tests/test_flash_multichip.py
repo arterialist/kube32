@@ -396,6 +396,30 @@ class TestFlashShellScript(TempDirCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("disagrees", err)
 
+    def test_platformio_flash_args_with_idf_subpaths_resolves_top_level_bins(self):
+        # PlatformIO generates flash_args with IDF-style subpaths while writing
+        # top-level bootloader.bin, partitions.bin, ota_data_initial.bin, firmware.bin.
+        bdir = os.path.join(self.tmp, "pio-idf-style")
+        os.makedirs(bdir)
+        for name in ("bootloader.bin", "partitions.bin", "ota_data_initial.bin", "firmware.bin"):
+            with open(os.path.join(bdir, name), "wb") as f:
+                f.write(b"\xe9" + b"\x00" * 16)
+        with open(os.path.join(bdir, "flash_args"), "w") as f:
+            f.write("--flash_mode dio --flash_freq 80m --flash_size 8MB\n"
+                    "0x0 bootloader/bootloader.bin\n"
+                    "0x8000 partition_table/partition-table.bin\n"
+                    "0x11000 ota_data_initial.bin\n"
+                    "0x20000 kube32.bin\n")
+        rc, out, err = self.run_flash_sh("--dry-run", "--build", bdir, "--chip", "esp32s3", "/dev/fake0")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("0x0 %s/bootloader.bin" % bdir, out)
+        self.assertIn("0x8000 %s/partitions.bin" % bdir, out)
+        self.assertIn("0x11000 %s/ota_data_initial.bin" % bdir, out)
+        self.assertIn("0x20000 %s/firmware.bin" % bdir, out)
+        self.assertNotIn("bootloader/bootloader.bin", out)
+        self.assertNotIn("partition_table/partition-table.bin", out)
+        self.assertNotIn("kube32.bin", out)
+
     def test_refuses_partitions_kit_csv(self):
         bdir = os.path.join(self.tmp, "build-kit")
         os.makedirs(os.path.join(bdir, "config"))

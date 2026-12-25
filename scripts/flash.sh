@@ -244,7 +244,48 @@ def sdkconfig_val(path, key):
                 return line[len(prefix):].strip().strip('"')
     return None
 
-def parse_flash_args(d):
+def resolve_otadata_size(pio_env):
+    sdkcfg = "sdkconfig." + pio_env
+    part_csv = sdkconfig_val(sdkcfg, "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME") or "partitions.csv"
+    if not os.path.isfile(part_csv):
+        part_csv = "partitions.csv"
+    if os.path.isfile(part_csv):
+        with open(part_csv) as f:
+            for line in f:
+                cols = [c.strip() for c in line.split("#", 1)[0].split(",")]
+                if len(cols) >= 5 and cols[1] == "data" and cols[2] == "ota" and cols[4]:
+                    return int(cols[4], 0)
+    return 0x2000
+
+def resolve_flash_part(d, rel_path, is_pio=False):
+    direct = os.path.join(d, rel_path)
+    if os.path.isfile(direct):
+        return direct
+    base = os.path.basename(rel_path).lower()
+    if base.startswith("bootloader"):
+        fallbacks = ("bootloader.bin", os.path.join("bootloader", "bootloader.bin"))
+    elif base.startswith("partition"):
+        fallbacks = ("partitions.bin", os.path.join("partition_table", "partition-table.bin"))
+    elif base.startswith("ota_data") or base.startswith("otadata"):
+        fallbacks = ("ota_data_initial.bin",)
+    else:
+        fallbacks = ("firmware.bin", "kube32.bin")
+    for name in fallbacks:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    if base.startswith("ota_data") or base.startswith("otadata"):
+        target = os.path.join(d, "ota_data_initial.bin") if is_pio else direct
+        if not dry_run and not os.path.exists(target):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(b"\xff" * resolve_otadata_size(pio_env))
+        return target
+    if is_pio:
+        return os.path.join(d, fallbacks[0])
+    return direct
+
+def parse_flash_args(d, is_pio=False):
     with open(os.path.join(d, "flash_args")) as f:
         lines = [l.split() for l in f if l.strip()]
     opts = []
@@ -260,18 +301,18 @@ def parse_flash_args(d):
             i += 1
     imgs = []
     for offset, path in lines[1:]:
-        imgs += [offset, os.path.join(d, path)]
+        imgs += [offset, resolve_flash_part(d, path, is_pio=is_pio)]
     return opts, imgs
 
 if build_dir:
     # idf.py's flash_args: the flash settings, then the bootloader (at the
     # chip's own offset), the partition table, an empty otadata and the app
     # in the first slot
-    flash_opts, images = parse_flash_args(build_dir)
+    flash_opts, images = parse_flash_args(build_dir, is_pio=False)
 else:
     pio_dir = os.path.dirname(firmware)
     if os.path.isfile(os.path.join(pio_dir, "flash_args")):
-        flash_opts, images = parse_flash_args(pio_dir)
+        flash_opts, images = parse_flash_args(pio_dir, is_pio=True)
     else:
         # Resolve partition CSV and flash mode from sdkconfig.<env> when present.
         # Note: PlatformIO esp32s3 sdkconfig.esp32s3 defaults to dio while
