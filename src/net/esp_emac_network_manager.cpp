@@ -53,6 +53,7 @@ std::unique_ptr<NetworkManager> create_null_network_manager() {
 #include "esp_eth_mac_esp.h"
 #include "esp_eth_phy.h"
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
@@ -159,6 +160,7 @@ public:
 
 private:
     static esp_eth_phy_t* create_phy(hal::BoardProfile::EthPhyType type, const eth_phy_config_t* cfg) {
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
         using Type = hal::BoardProfile::EthPhyType;
         switch (type) {
             case Type::Ip101: return esp_eth_phy_new_ip101(cfg);
@@ -168,6 +170,9 @@ private:
             case Type::Ksz80xx: return esp_eth_phy_new_ksz80xx(cfg);
             case Type::None: return esp_eth_phy_new_generic(cfg);
         }
+#else
+        (void)type;
+#endif
         return esp_eth_phy_new_generic(cfg);
     }
 

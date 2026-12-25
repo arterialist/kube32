@@ -88,6 +88,43 @@ void test_rmt_board_channel_accounting() {
     fw.reset();
 }
 
+void test_adc1_board_masks() {
+    auto& fw = CapabilityFirewall::instance();
+    fw.reset();
+
+    // Host simulator maps ADC1 channel ch -> GPIO (ch + 1): ch0=GPIO1, ch1=GPIO2, ch2=GPIO3.
+    BoardProfile p;
+    p.reserved_gpio_mask = (1ULL << 1);     // board reserves GPIO 1 (ADC1 ch 0)
+    p.input_only_gpio_mask = (1ULL << 2);   // board button on GPIO 2 (ADC1 ch 1)
+    fw.set_board_profile(p);
+
+    // Neither ch 0 (reserved) nor ch 1 (board input-only button) may be advertised as claimable ADC1
+    const uint16_t mask = fw.claimable_adc1_mask();
+    assert((mask & (1U << 0)) == 0);
+    assert((mask & (1U << 1)) == 0);
+    assert((mask & (1U << 2)) != 0);
+
+    const PeripheralSnapshot snap = fw.peripheral_snapshot();
+    assert((snap.adc & (1U << 0)) == 0);
+    assert((snap.adc & (1U << 1)) == 0);
+    assert((snap.adc & (1U << 2)) != 0);
+
+    // Explicitly requesting ADC1 ch 0 or ch 1 must fail admission cleanly
+    std::string err;
+    assert(!fw.register_pod("default/adc-res",
+                            R"({"spec":{"containers":[{"name":"c","resources":{"requests":{"esp32.io/adc1-channel-0":"1"}}}]}})",
+                            err));
+    assert(!fw.register_pod("default/adc-btn",
+                            R"({"spec":{"containers":[{"name":"c","resources":{"requests":{"esp32.io/adc1-channel-1":"1"}}}]}})",
+                            err));
+    // Claiming unreserved ch 2 succeeds
+    assert(fw.register_pod("default/adc-ok",
+                           R"({"spec":{"containers":[{"name":"c","resources":{"requests":{"esp32.io/adc1-channel-2":"1"}}}]}})",
+                           err));
+    fw.unregister_pod("default/adc-ok");
+    fw.reset();
+}
+
 void test_spi_display_and_sd_pins() {
     SpiSt7789Config cfg;
     cfg.width = 172;
@@ -107,6 +144,38 @@ void test_spi_display_and_sd_pins() {
     assert(disp.info().width == 172 && disp.info().height == 320);
     assert(!disp.init());
     assert(disp.rect(0, 0, 10, 10, 0) == HAL_ERR_NODEV);
+
+    // Clipping bounds safety for rect (including negative x/y and non-positive w/h)
+    {
+        int x = -10, y = -5, w = 20, h = 15;
+        assert(SpiSt7789Display::clip_rect(240, 135, x, y, w, h));
+        assert(x == 0 && y == 0 && w == 10 && h == 10);
+
+        x = 0; y = 0; w = 0; h = 10;
+        assert(!SpiSt7789Display::clip_rect(240, 135, x, y, w, h));
+        x = 0; y = 0; w = -5; h = 10;
+        assert(!SpiSt7789Display::clip_rect(240, 135, x, y, w, h));
+        x = -20; y = 0; w = 10; h = 10;
+        assert(!SpiSt7789Display::clip_rect(240, 135, x, y, w, h));
+    }
+
+    // Clipping bounds safety for text spans (negative x/y, overflow width, off-screen)
+    {
+        int ox = 0, ow = 0, skip_px = 0, oy = 0, orows = 0, skip_row = 0;
+        // Negative x: must clamp out_x to 0, out_w <= width, skip_px == -x
+        assert(SpiSt7789Display::clip_text_span(240, 135, -10, 0, 100, ox, ow, skip_px, oy, orows, skip_row));
+        assert(ox == 0 && ow == 240 && skip_px == 10 && oy == 0 && orows == 8 && skip_row == 0);
+
+        // Partially visible from negative x ("ABCD" = 24px at x=-18 -> 6px visible at x=0)
+        assert(SpiSt7789Display::clip_text_span(240, 135, -18, -3, 4, ox, ow, skip_px, oy, orows, skip_row));
+        assert(ox == 0 && ow == 6 && skip_px == 18 && oy == 0 && orows == 5 && skip_row == 3);
+
+        // Completely off-screen left / right / top / bottom
+        assert(!SpiSt7789Display::clip_text_span(240, 135, -24, 0, 4, ox, ow, skip_px, oy, orows, skip_row));
+        assert(!SpiSt7789Display::clip_text_span(240, 135, 240, 0, 4, ox, ow, skip_px, oy, orows, skip_row));
+        assert(!SpiSt7789Display::clip_text_span(240, 135, 0, -8, 4, ox, ow, skip_px, oy, orows, skip_row));
+        assert(!SpiSt7789Display::clip_text_span(240, 135, 0, 135, 4, ox, ow, skip_px, oy, orows, skip_row));
+    }
 
     // sd_set_pins works cleanly on host
     sd_set_pins({6, 5, 7, 4, 1});
@@ -131,11 +200,30 @@ void test_null_and_emac_network_manager_stub() {
 }
 
 void test_version_json_and_node_labels() {
-    const std::string vj = api::version_json();
-    models::JsonValue doc;
-    std::string err;
-    assert(models::parse_json(vj, doc, err));
-    assert(doc.get_string("maturity", "") == "verified");
+    auto& fw = CapabilityFirewall::instance();
+    fw.reset();
+
+    {
+        const std::string vj = api::version_json();
+        models::JsonValue doc;
+        std::string err;
+        assert(models::parse_json(vj, doc, err));
+        assert(doc.get_string("maturity", "") == "verified");
+    }
+
+    // /version reflects effective board+chip maturity when an experimental board profile is active
+    {
+        BoardProfile exp_profile;
+        exp_profile.name = "raspberry-pi";
+        exp_profile.maturity = HardwareMaturity::Experimental;
+        fw.set_board_profile(exp_profile);
+        const std::string vj = api::version_json();
+        models::JsonValue doc;
+        std::string err;
+        assert(models::parse_json(vj, doc, err));
+        assert(doc.get_string("maturity", "") == "experimental");
+        fw.reset();
+    }
 
     // NodeStatusReporter emits kube32.io/maturity label when configured
     kubelet::NodeStatusReporter reporter("esp32-c6-node", "10.0.0.5", false);
@@ -195,6 +283,7 @@ int main() {
     test_maturity_precedence();
     test_chip_caps_and_defaults();
     test_rmt_board_channel_accounting();
+    test_adc1_board_masks();
     test_spi_display_and_sd_pins();
     test_null_and_emac_network_manager_stub();
     test_version_json_and_node_labels();

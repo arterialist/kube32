@@ -14,6 +14,47 @@ uint64_t SpiSt7789Display::gpio_mask() const {
     return mask;
 }
 
+bool SpiSt7789Display::clip_rect(int width, int height, int& x, int& y, int& w, int& h) {
+    if (width <= 0 || height <= 0 || w <= 0 || h <= 0) return false;
+    if (x < 0) {
+        if (w <= -x) return false;
+        w += x;
+        x = 0;
+    }
+    if (y < 0) {
+        if (h <= -y) return false;
+        h += y;
+        y = 0;
+    }
+    if (x >= width || y >= height) return false;
+    if (w > width - x) w = width - x;
+    if (h > height - y) h = height - y;
+    return w > 0 && h > 0;
+}
+
+bool SpiSt7789Display::clip_text_span(int width, int height, int x, int y, size_t len,
+                                      int& out_x, int& out_w, int& skip_px,
+                                      int& out_y, int& out_rows, int& skip_row) {
+    if (width <= 0 || height <= 0 || len == 0) return false;
+    if (y >= height || y + 8 <= 0 || x >= width) return false;
+    const size_t max_len = static_cast<size_t>((width + 6) / 6) + (x < 0 ? static_cast<size_t>((-x + 5) / 6) : 0);
+    const size_t clamped_len = len > max_len ? max_len : len;
+    const int64_t total_w = static_cast<int64_t>(clamped_len) * 6;
+    const int64_t x0 = x < 0 ? 0 : x;
+    const int64_t x1 = (static_cast<int64_t>(x) + total_w) > width ? width : (static_cast<int64_t>(x) + total_w);
+    if (x1 <= x0) return false;
+    out_x = static_cast<int>(x0);
+    out_w = static_cast<int>(x1 - x0);
+    skip_px = static_cast<int>(x0 - x);
+    const int y0 = y < 0 ? 0 : y;
+    const int y1 = (y + 8) > height ? height : (y + 8);
+    if (y1 <= y0) return false;
+    out_y = y0;
+    out_rows = y1 - y0;
+    skip_row = y0 - y;
+    return true;
+}
+
 #if defined(KUBE32_TARGET_ESP32)
 
 }  // namespace kube32::hal
@@ -152,11 +193,7 @@ void SpiSt7789Display::shutdown() {
 }
 
 bool SpiSt7789Display::clip(int& x, int& y, int& w, int& h) const {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > cfg_.width) w = cfg_.width - x;
-    if (y + h > cfg_.height) h = cfg_.height - y;
-    return w > 0 && h > 0;
+    return clip_rect(cfg_.width, cfg_.height, x, y, w, h);
 }
 
 void SpiSt7789Display::flush_rows(int x, int y, int w, int rows) {
@@ -185,6 +222,7 @@ int32_t SpiSt7789Display::rect(int32_t x, int32_t y, int32_t w, int32_t h, uint1
 
 int32_t SpiSt7789Display::bar(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t pct, uint16_t fg, uint16_t bg) {
     if (!ok_) return HAL_ERR_NODEV;
+    if (w <= 0 || h <= 0) return HAL_OK;
     if (pct > 100) pct = 100;
     const int32_t filled = static_cast<int32_t>((static_cast<uint32_t>(w) * pct) / 100);
     if (filled > 0) rect(x, y, filled, h, fg);
@@ -220,34 +258,25 @@ int32_t SpiSt7789Display::blit(int32_t x, int32_t y, int32_t w, int32_t h, const
 int32_t SpiSt7789Display::text(int32_t x, int32_t y, const char* str, size_t len, uint16_t fg, uint16_t bg) {
     if (!ok_) return HAL_ERR_NODEV;
     if (!str || len == 0) return HAL_OK;
-    if (y >= cfg_.height || y + 8 <= 0 || x >= cfg_.width) return HAL_OK;
+    int out_x = 0, out_w = 0, skip_px = 0, out_y = 0, out_rows = 0, skip_row = 0;
+    if (!clip_text_span(cfg_.width, cfg_.height, x, y, len, out_x, out_w, skip_px, out_y, out_rows, skip_row)) {
+        return HAL_OK;
+    }
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const uint16_t fg16 = swap16(fg);
     const uint16_t bg16 = swap16(bg);
-    const size_t max_chars = static_cast<size_t>(cfg_.width / 6 > 0 ? cfg_.width / 6 : 1);
-    size_t pos = 0;
-    int cx = x;
-    while (pos < len && cx < cfg_.width) {
-        size_t n = len - pos;
-        if (n > max_chars) n = max_chars;
-        int w = static_cast<int>(n) * 6;
-        if (cx + w > cfg_.width) w = cfg_.width - cx;
-        if (w <= 0) break;
-        for (int row = 0; row < 8; ++row) {
-            uint16_t* line = linebuf_ + row * w;
-            for (int col = 0; col < w; ++col) {
-                const int ci = col / 6;
-                const int cc = col % 6;
-                line[col] = font_pixel(static_cast<unsigned char>(str[pos + ci]), cc, row) ? fg16 : bg16;
-            }
+    // out_w <= cfg_.width and out_rows <= 8, so out_w * out_rows <= cfg_.width * kLinebufRows
+    for (int r = 0; r < out_rows; ++r) {
+        uint16_t* line = linebuf_ + static_cast<size_t>(r) * out_w;
+        const int font_row = skip_row + r;
+        for (int col = 0; col < out_w; ++col) {
+            const int src_px = skip_px + col;
+            const size_t ci = static_cast<size_t>(src_px / 6);
+            const int cc = src_px % 6;
+            line[col] = font_pixel(static_cast<unsigned char>(str[ci]), cc, font_row) ? fg16 : bg16;
         }
-        int rows = 8;
-        const int yy = y < 0 ? 0 : y;
-        if (yy + rows > cfg_.height) rows = cfg_.height - yy;
-        flush_rows(cx, yy, w, rows);
-        cx += w;
-        pos += n;
     }
+    flush_rows(out_x, out_y, out_w, out_rows);
     xSemaphoreGive(mutex_);
     return HAL_OK;
 }

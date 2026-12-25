@@ -331,7 +331,7 @@ public:
         profile.i2c_pins[1] = {};
         profile.i2c_reserved[0].set(0x18);  // ES8311
         profile.uart_port_mask = 0x2;
-        profile.uart_pins[1] = {43, 44};
+        profile.uart_pins[1] = {};  // Pmod/expansion pins chosen by pod annotations
         profile.onboard_devices = (display_ok_ ? KUBE32_CAP_DISPLAY : 0) |
                                   (audio_ok_ ? (KUBE32_CAP_SPEAKER | KUBE32_CAP_MICROPHONE) : 0);
     }
@@ -399,6 +399,8 @@ public:
         profile.i2c_bus_mask = 0x1;
         profile.i2c_pins[0] = i2c0_;
         profile.i2c_pins[1] = {};
+        profile.uart_port_mask = 0x2;
+        profile.uart_pins[1] = {};  // default ESP32 UART1 {25,26} collides with RMII RXD0/RXD1
         profile.eth = eth_cfg_;
     }
 
@@ -610,7 +612,7 @@ public:
         profile.i2c_pins[1] = {};
         profile.i2c_reserved[0].set(0x18);  // ES8311
         profile.uart_port_mask = 0x2;
-        profile.uart_pins[1] = {10, 11};
+        profile.uart_pins[1] = {};  // default P4 UART1 {10,11} collides with ES8311 I2S WS/DIN
         profile.eth.phy = BoardProfile::EthPhyType::Ip101;
         profile.eth.mdc_gpio = 31;
         profile.eth.mdio_gpio = 52;
@@ -654,6 +656,10 @@ public:
     void describe(BoardProfile& profile) const override {
         profile.name = name();
         profile.maturity = KUBE32_CHIP_MATURITY;
+        const uint64_t eth_pins = (1ULL << 28) | (1ULL << 29) | (1ULL << 30) | (1ULL << 31) |
+                                  (1ULL << 34) | (1ULL << 35) | (1ULL << 49) | (1ULL << 50) |
+                                  (1ULL << 51) | (1ULL << 52);
+        profile.reserved_gpio_mask = eth_pins;
         profile.eth.phy = BoardProfile::EthPhyType::Ip101;
         profile.eth.mdc_gpio = 31;
         profile.eth.mdio_gpio = 52;
@@ -768,8 +774,8 @@ Board* board_for(std::string_view name) {
     static SimpleDevkitBoard xiao_s3(
         "xiao-esp32s3", HardwareMaturity::Experimental,
         (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) |
-        (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 43) | (1ULL << 44),
-        {5, 6}, {43, 44}, 21);
+        (1ULL << 7) | (1ULL << 8) | (1ULL << 9),
+        {5, 6}, {}, 21);
     static FeatherS3TftBoard feather_s3_tft;
     static Esp32S3Box3Board s3_box_3;
     if (name == "cardputer" || name == "display") return &cardputer;
@@ -815,12 +821,12 @@ Board* board_for(std::string_view name) {
     if (name == "feather-s2") return &feather_s2;
 #elif defined(CONFIG_IDF_TARGET_ESP32C3)
     static Ws2812DevkitBoard c3_devkitm("esp32c3-devkitm", 2, HardwareMaturity::Experimental);
-    // Seeed XIAO ESP32C3: D0-D10 -> GPIO 2,3,4,5,6,7,21,20,8,9,10; I2C 6/7, UART 21/20
+    // Seeed XIAO ESP32C3: D0-D10 -> GPIO 2,3,4,5,6,7,21,20,8,9,10; I2C 6/7 (D6/D7 are UART0 console)
     static SimpleDevkitBoard xiao_c3(
         "xiao-esp32c3", HardwareMaturity::Experimental,
         (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) |
-        (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 20) | (1ULL << 21),
-        {6, 7}, {21, 20});
+        (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 10),
+        {6, 7}, {});
     if (name == "esp32c3-devkitm") return &c3_devkitm;
     if (name == "xiao-esp32c3") return &xiao_c3;
 #elif defined(CONFIG_IDF_TARGET_ESP32C5)
@@ -828,12 +834,12 @@ Board* board_for(std::string_view name) {
     if (name == "esp32c5-devkitc") return &c5_devkitc;
 #elif defined(CONFIG_IDF_TARGET_ESP32C6)
     static Ws2812DevkitBoard c6_devkitc("esp32c6-devkitc", 8, HardwareMaturity::Experimental);
-    // Seeed XIAO ESP32C6: I2C 22/23, LED 15
+    // Seeed XIAO ESP32C6: I2C 22/23, LED 15 (GPIO 16/17 are UART0 console)
     static SimpleDevkitBoard xiao_c6(
         "xiao-esp32c6", HardwareMaturity::Experimental,
-        (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 16) | (1ULL << 17) |
+        (1ULL << 0) | (1ULL << 1) | (1ULL << 2) |
         (1ULL << 18) | (1ULL << 19) | (1ULL << 20) | (1ULL << 21) | (1ULL << 22) | (1ULL << 23),
-        {22, 23}, {16, 17}, 15);
+        {22, 23}, {}, 15);
     static WaveshareC6LcdBoard waveshare_c6_lcd;
     if (name == "esp32c6-devkitc") return &c6_devkitc;
     if (name == "xiao-esp32c6") return &xiao_c6;

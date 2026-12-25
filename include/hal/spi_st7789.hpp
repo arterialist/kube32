@@ -59,6 +59,16 @@ public:
     // Mask of GPIOs owned by this display configuration (excluding -1 pins)
     uint64_t gpio_mask() const;
 
+    // Clips a rectangle to [0, width) x [0, height); returns false when empty
+    static bool clip_rect(int width, int height, int& x, int& y, int& w, int& h);
+    // Clips a horizontal text span starting at (x, y) of `len` 6x8 glyphs to
+    // the display bounds. Outputs the first visible glyph column offset
+    // `skip_px`, visible screen x `out_x`, visible width `out_w`, and vertical
+    // slice `out_y`, `out_rows`, `skip_row`. Returns false when fully clipped.
+    static bool clip_text_span(int width, int height, int x, int y, size_t len,
+                               int& out_x, int& out_w, int& skip_px,
+                               int& out_y, int& out_rows, int& skip_row);
+
 private:
     SpiSt7789Config cfg_;
     bool ok_{false};

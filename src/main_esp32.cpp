@@ -1705,7 +1705,7 @@ void console_task(void* arg) {
 #elif defined(LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT)
                 REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG, LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);
 #elif defined(LP_AON_FORCE_DOWNLOAD_BOOT)
-                REG_SET_BIT(LP_AON_SYS_CFG_REG, LP_AON_FORCE_DOWNLOAD_BOOT);
+                REG_SET_FIELD(LP_AON_SYS_CFG_REG, LP_AON_FORCE_DOWNLOAD_BOOT, 1);
 #endif
                 esp_restart();
 #else
@@ -2383,12 +2383,14 @@ void cluster_task(void* pv) {
 #elif defined(CONFIG_ETH_USE_ESP32_EMAC) && CONFIG_ETH_USE_ESP32_EMAC
     if (board_profile.eth.enabled()) {
         net_mgr = kube32::net::create_esp_emac_network_manager(board_profile.eth);
-    } else if (!SOC_WIFI_SUPPORTED) {
+    } else {
+#if !SOC_WIFI_SUPPORTED
         kube32::hal::BoardProfile::EthConfig default_eth;
         default_eth.phy = kube32::hal::BoardProfile::EthPhyType::Ip101;
         net_mgr = kube32::net::create_esp_emac_network_manager(default_eth);
-    } else {
+#else
         net_mgr = kube32::net::create_network_manager();
+#endif
     }
 #else
     net_mgr = kube32::net::create_network_manager();
