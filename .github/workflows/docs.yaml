@@ -25,8 +25,9 @@ jobs:
       - name: Build documentation
         run: uv run --with "mkdocs-material>=9.5" mkdocs build --strict --site-dir site
       # The browser installer (docs/flash.md) loads the latest release's merged
-      # firmware and manifest from this site: GitHub release downloads carry no
-      # CORS headers. The release workflow starts this workflow after a release.
+      # firmware images, manifests, and chips index from this site: GitHub
+      # release downloads carry no CORS headers. The release workflow starts
+      # this workflow after a release.
       - name: Firmware of the latest release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,8 +35,17 @@ jobs:
           mkdir -p site/firmware/latest
           cd site/firmware/latest
           if gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json; then
-            # The merged image the manifest names
-            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$(jq -r '.builds[0].parts[0].path' manifest.json)"
+            # Optional experimental manifest, board-variant manifests, and chip metadata index
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "manifest-*.json" || true
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "chips.json" || true
+            # Download every merged firmware image referenced by any downloaded manifest
+            for mf in manifest.json manifest-*.json; do
+              [ -f "$mf" ] || continue
+              jq -r '.builds[].parts[].path' "$mf"
+            done | sort -u | while IFS= read -r img; do
+              [ -n "$img" ] || continue
+              gh release download --repo "$GITHUB_REPOSITORY" --pattern "$img"
+            done
             ls -l
           else
             echo "::notice::no release yet: the installer has no firmware to offer"

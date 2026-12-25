@@ -32,7 +32,7 @@ concurrency:
 env:
   RUST_TOOLCHAIN: "1.96.0"
   PLATFORMIO_VERSION: "6.1.18"
-  ESPTOOL_VERSION: "5.4.0"
+  ESPTOOL_VERSION: "5.6.0"
   # The oldest macOS the simulator runs on
   MACOSX_DEPLOYMENT_TARGET: "13.0"
 
@@ -93,7 +93,7 @@ jobs:
           if-no-files-found: error
 
   firmware:
-    name: Firmware (esp32s3)
+    name: Firmware (esp32s3, verified)
     needs: version
     runs-on: ubuntu-24.04
     env:
@@ -113,11 +113,102 @@ jobs:
         env:
           KUBE32_VERSION: ${{ needs.version.outputs.version }}
         run: pio run -e esp32s3
-      - name: Merged image, parts, flash.json, manifest and checksums
-        run: python scripts/release/package-firmware.py --version "$VERSION" --out dist
+      - name: Package verified ESP32-S3 firmware
+        run: python3 scripts/release/package-firmware.py --version "$VERSION" --chip esp32s3 --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: firmware
+          name: firmware-esp32s3
+          path: dist/
+          if-no-files-found: error
+
+  firmware-atoms3r-cam:
+    name: Firmware (esp32s3-atoms3r-cam, experimental)
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      - name: Install PlatformIO and esptool
+        run: pip install "platformio==$PLATFORMIO_VERSION" "esptool==$ESPTOOL_VERSION"
+      - name: pio run -e atoms3r-cam
+        env:
+          KUBE32_VERSION: ${{ needs.version.outputs.version }}
+        run: pio run -e atoms3r-cam
+      - name: Package ATOMS3R-CAM variant firmware
+        run: python3 scripts/release/package-firmware.py --version "$VERSION" --chip esp32s3 --variant atoms3r-cam --build-dir .pio/build/atoms3r-cam --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-esp32s3-atoms3r-cam
+          path: dist/
+          if-no-files-found: error
+
+  firmware-experimental:
+    name: Firmware (${{ matrix.target }}, experimental/emulated)
+    needs: version
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v6.1.1
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32, esp32s2, esp32c3, esp32c5, esp32c6, esp32c61, esp32h2, esp32p4]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      IDF_COMPONENT_MANAGER: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build ${{ matrix.target }} with ESP-IDF v6.1.1
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          out="build-${{ matrix.target }}"
+          KUBE32_VERSION="$VERSION" idf.py -B "$out" -DIDF_TARGET="${{ matrix.target }}" -DSDKCONFIG="$out/sdkconfig" build
+      - name: Package ${{ matrix.target }} firmware
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          python3 scripts/release/package-firmware.py --version "$VERSION" --chip "${{ matrix.target }}" \
+            --build-dir "build-${{ matrix.target }}" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  firmware-assemble:
+    name: Assemble multi-chip manifests and chips.json
+    needs: [version, firmware, firmware-atoms3r-cam, firmware-experimental]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: firmware-*
+          path: dist
+          merge-multiple: true
+      - name: Assemble manifest.json, manifest-experimental.json, manifest-<variant>.json and chips.json
+        run: |
+          python3 scripts/release/package-firmware.py --version "$VERSION" --assemble dist --out dist
+          for f in manifest.json manifest-experimental.json manifest-esp32s3-atoms3r-cam.json chips.json chips.json.sha256; do
+            test -f "dist/$f" || { echo "::error::missing assembled $f"; exit 1; }
+          done
+          (cd dist && sha256sum -c ./*.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-all
           path: dist/
           if-no-files-found: error
 
@@ -222,7 +313,7 @@ jobs:
 
   container:
     name: Container image
-    needs: [version, firmware, sim, c-sdk]
+    needs: [version, firmware-assemble, sim, c-sdk]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -273,7 +364,7 @@ jobs:
 
   crate:
     name: Rust crate (kube32-sdk)
-    needs: [version, firmware, sim, c-sdk]
+    needs: [version, firmware-assemble, sim, c-sdk]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -320,7 +411,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [version, firmware, sim, c-sdk, container, crate]
+    needs: [version, firmware-assemble, sim, c-sdk, container, crate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -334,16 +425,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-notes
+          path: .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: firmware-all
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sim-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: c-sdk
+          path: dist
       - name: Check the assets
         run: |
-          mv dist/release-notes.md .
           cd dist
           for f in "kube32-firmware-esp32s3-$VERSION"{,-bootloader,-partitions,-otadata,-app}.bin \
-                   "kube32-firmware-esp32s3-$VERSION-flash.json" manifest.json "kube32-c-sdk-$VERSION.tar.gz" \
+                   "kube32-firmware-esp32s3-$VERSION-flash.json" \
+                   manifest.json manifest-experimental.json manifest-esp32s3-atoms3r-cam.json chips.json \
+                   "kube32-c-sdk-$VERSION.tar.gz" \
                    "kube32-sim-$VERSION"-{macos-arm64,macos-x86_64,linux-x86_64,linux-arm64}.tar.gz; do
             test -f "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          for target in esp32 esp32s2 esp32c3 esp32c5 esp32c6 esp32c61 esp32h2 esp32p4 esp32s3-atoms3r-cam; do
+            test -f "kube32-firmware-$target-$VERSION.bin" || { echo "::error::missing firmware for $target"; exit 1; }
+            test -f "kube32-firmware-$target-$VERSION-flash.json" || { echo "::error::missing flash.json for $target"; exit 1; }
           done
           sha256sum -c ./*.sha256
           ls -l

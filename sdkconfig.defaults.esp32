@@ -1,0 +1,28 @@
+# ESP32 (classic): 8 MB flash, optional PSRAM (WROVER control plane / WROOM worker),
+# dual core at 240 MHz, internal RMII Ethernet MAC enabled for WT32-ETH01 / Olimex POE.
+# Requires silicon revision >= v3.0 (avoids PSRAM cache workaround overhead).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESP32_REV_MIN_3=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# IDF defaults FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=n on classic ESP32, forcing
+# all control-plane HTTP/controller/pod stacks into 180 KiB of internal DRAM.
+# Enable external stacks (safe on ESP32 rev >= 3.0) so control-plane services
+# fit comfortably alongside Wi-Fi and lwIP.
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# Classic ESP32 has no USB-Serial/JTAG peripheral; UART0 is the only console.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set
+
+# Internal RMII Ethernet MAC (used when K32_CMD:BOARD:wt32-eth01 or olimex-esp32-poe)
+CONFIG_ETH_ENABLED=y
+CONFIG_ETH_USE_ESP32_EMAC=y
+
+# Keep binary and IRAM/DRAM footprint comfortable in both OTA slots.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=n

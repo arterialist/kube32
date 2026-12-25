@@ -250,31 +250,48 @@ jobs:
           key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
       - name: Install PlatformIO, esptool and Espressif esp-emu
         run: |
-          pip install platformio==6.1.18 esptool==5.4.0
-          archive=esp-emu-1.2.0-x86_64-unknown-linux-gnu.tar.gz
-          curl --fail --location --retry 3 "https://github.com/espressif/esp-emulator/releases/download/v1.2.0/$archive" -o "$RUNNER_TEMP/$archive"
-          echo "560236344fd69dc8d74bc862c79aea01f7a69ac626ae3f54b1b0946bbce078c1  $RUNNER_TEMP/$archive" | sha256sum --check
+          pip install platformio==6.1.18 esptool==5.6.0
+          archive=esp-emu-1.6.0-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --location --retry 3 "https://github.com/espressif/esp-emulator/releases/download/v1.6.0/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "702c6b3e10eeca2634c4a760cb7f03997a47cbf30c58fc155c95f7b610402dec  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$archive"
-          echo "$RUNNER_TEMP/esp-emu-1.2.0-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/esp-emu-1.6.0-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+      - name: Build ATOMS3R-CAM variant (PlatformIO)
+        run: pio run -e atoms3r-cam
       - name: Build and test Wi-Fi, disruption budgets and both OTA slots in esp-emu
         timeout-minutes: 20
         run: bash tools/ci/test_esp_emu.sh
 
+  docs-check:
+    name: Docs (mkdocs build --strict)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Build documentation strictly
+        run: uv run --with "mkdocs-material>=9.5" mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
   firmware-idf:
-    name: Firmware (ESP-IDF ${{ matrix.idf }}, ${{ matrix.target }})
+    name: Firmware (ESP-IDF ${{ matrix.idf }}, ${{ matrix.name || matrix.target }})
     runs-on: ubuntu-24.04
     container: espressif/idf:${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: esp32c3, idf: "6.1", image: v6.1 }
-          - { target: esp32p4, idf: "6.1", image: v6.1 }
-          # No ESP-IDF release supports the ESP32-S31 yet: master at a fixed commit
-          - { target: esp32s31, idf: master, image: latest, idf_ref: 7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe }
+          - { target: esp32,    idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
+          - { target: esp32s2,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB }
+          - { target: esp32c3,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB,  smoke: esp-emu, qemu_suite: true }
+          - { target: esp32c5,  idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
+          - { target: esp32c6,  idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
+          - { target: esp32c61, idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: qemu-c61 }
+          - { target: esp32h2,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB,  smoke: esp-emu }
+          - { target: esp32p4,  idf: "6.1.1", image: v6.1.1, flash_size: 16MB, smoke: esp-emu }
+          - { target: esp32s3,  name: esp32s3-usb-otg, idf: "6.1.1", image: v6.1.1, defaults: "sdkconfig.defaults;sdkconfig.defaults.usb-otg", component_mgr: "1" }
+          # No ESP-IDF release supports ESP32-S31 Mosaico (>=6.2) yet: master at a fixed commit
+          - { target: esp32s31, idf: master, image: latest, idf_ref: 7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe, component_mgr: "1", build_coreboard: true }
     env:
-      # The S31 BSP needs managed drivers (camera, touch, codecs, LED strip).
-      IDF_COMPONENT_MANAGER: ${{ matrix.target == 'esp32s31' && '1' || '0' }}
+      IDF_COMPONENT_MANAGER: ${{ matrix.component_mgr || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: ESP-IDF at ${{ matrix.idf_ref }}
@@ -291,9 +308,54 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . "$IDF_PATH/export.sh"
-          idf.py -B "build-${{ matrix.target }}" -DIDF_TARGET="${{ matrix.target }}" -DSDKCONFIG="build-${{ matrix.target }}/sdkconfig" build
+          out="build-${{ matrix.name || matrix.target }}"
+          extra=()
+          if [ -n "${{ matrix.defaults }}" ]; then
+            extra+=("-DSDKCONFIG_DEFAULTS=${{ matrix.defaults }}")
+          fi
+          KUBE32_VERSION=ci-check idf.py -B "$out" -DIDF_TARGET="${{ matrix.target }}" -DSDKCONFIG="$out/sdkconfig" "${extra[@]}" build
+          if [ -n "${{ matrix.flash_size }}" ]; then
+            (cd "$out" && esptool --chip "${{ matrix.target }}" merge-bin -o flash-merged.bin --pad-to-size "${{ matrix.flash_size }}" @flash_args)
+          fi
+      - name: idf.py build (ESP32-S31 CoreBoard)
+        if: matrix.build_coreboard
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          out="build-esp32s31-coreboard"
+          KUBE32_VERSION=ci-check idf.py -B "$out" -DIDF_TARGET=esp32s31 -DSDKCONFIG="$out/sdkconfig" \
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32s31;sdkconfig.coreboard" build
+      - name: Boot & smoke-test in esp-emu v1.6.0
+        if: matrix.smoke == 'esp-emu'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          archive=esp-emu-1.6.0-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --location --retry 3 "https://github.com/espressif/esp-emulator/releases/download/v1.6.0/$archive" -o "/tmp/$archive"
+          echo "702c6b3e10eeca2634c4a760cb7f03997a47cbf30c58fc155c95f7b610402dec  /tmp/$archive" | sha256sum --check
+          tar -C /tmp -xzf "/tmp/$archive"
+          export ESP_EMU_PATH="/tmp/esp-emu-1.6.0-x86_64-unknown-linux-gnu/esp-emu"
+          python3 tools/ci/chip_emu_smoke.py --chip "${{ matrix.target }}" --flash "build-${{ matrix.target }}/flash-merged.bin"
+      - name: Build OpenETH image and boot-test ESP32-C61 in Espressif QEMU 20261109
+        if: matrix.smoke == 'qemu-c61'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          out="build-esp32c61-qemu"
+          KUBE32_VERSION=ci-check idf.py -B "$out" -DIDF_TARGET=esp32c61 -DSDKCONFIG="$out/sdkconfig" \
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
+          (cd "$out" && esptool --chip esp32c61 merge-bin -o flash-merged.bin --pad-to-size 8MB @flash_args)
+          qemu_tgz=qemu-riscv32-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz
+          curl --fail --location --retry 3 \
+            "https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/$qemu_tgz" -o "/tmp/$qemu_tgz"
+          mkdir -p /tmp/qemu-riscv32
+          tar -C /tmp/qemu-riscv32 -xJf "/tmp/$qemu_tgz"
+          export QEMU_RISCV32="/tmp/qemu-riscv32/qemu/bin/qemu-system-riscv32"
+          python3 tools/ci/chip_emu_smoke.py --chip esp32c61 --backend qemu --net openeth --skip-pod \
+            --flash "$out/flash-merged.bin"
       - name: Run an S3 control plane and C3 worker in Espressif QEMU and recover the flash journal
-        if: matrix.target == 'esp32c3'
+        if: matrix.qemu_suite
         timeout-minutes: 20
         shell: bash
         run: |
