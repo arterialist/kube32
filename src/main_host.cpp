@@ -309,6 +309,7 @@ struct SimOptions {
     // A file standing in for the board's flash blob region (<data-dir>/blobs.img):
     // the size of a board's app slot by default, 0 for none
     size_t blob_region_bytes{0x340000};
+    size_t firmware_slot_bytes{0x340000};
 };
 
 static void print_sim_usage(std::ostream& out) {
@@ -349,6 +350,7 @@ static void print_sim_usage(std::ostream& out) {
            "                              --psram, the PSRAM besides the pool block (default: not modelled)\n"
            "  --system-reserved <size>    memory kept back for the system in the modelled heap budget\n"
            "                              (default 16Ki, 24Ki with --psram 0); a control plane board keeps 192Ki\n"
+           "  --firmware-slot-size <size> OTA app slots for all nodes in this process: 3328Ki (default) or 5Mi\n"
            "  --blob-region <size>        flash blob region of this process's node, a file in <data-dir>\n"
            "                              (default 3328Ki, a board's app slot; 0 for none)\n"
            "  --sim-i2c <parts>           simulated I2C parts on bus 0 of this process's node, e.g.\n"
@@ -512,6 +514,15 @@ static SimOptions parse_sim_args(int argc, char* argv[]) {
             }
             opts.i2c_buses.emplace_back(static_cast<uint8_t>(v[0] - '0'), v.substr(2));
         }
+        else if (arg == "--firmware-slot-size" && i + 1 < argc) {
+            const std::string size = argv[++i];
+            if (size == "5Mi") opts.firmware_slot_bytes = 0x500000;  // partitions-kit.csv and ESP32-S31/P4
+            else if (size == "3328Ki") opts.firmware_slot_bytes = 0x340000;  // partitions.csv
+            else {
+                std::cerr << "kube32-sim: --firmware-slot-size takes 3328Ki or 5Mi\n";
+                std::exit(2);
+            }
+        }
         else if (arg == "--blob-region" && i + 1 < argc) opts.blob_region_bytes = static_cast<size_t>(kube32::models::parse_quantity(argv[++i]));
         else if (arg == "--pod-cores" && i + 1 < argc) {
             opts.pod_cores = std::atoi(argv[++i]);
@@ -600,8 +611,9 @@ static kube32::hal::FirmwareInfo sim_firmware(const char* argv0) {
 // switched slots it "reboots": an in-process worker restarts its kubelet,
 // the process's own node ends the process (started again, it boots the new
 // slot).
-static std::shared_ptr<kube32::hal::FileFirmwareSlots> sim_slots(const std::string& dir, const kube32::hal::FirmwareInfo& builtin) {
-    return std::make_shared<kube32::hal::FileFirmwareSlots>(dir, builtin);
+static std::shared_ptr<kube32::hal::FileFirmwareSlots> sim_slots(
+    const std::string& dir, const kube32::hal::FirmwareInfo& builtin, size_t slot_bytes) {
+    return std::make_shared<kube32::hal::FileFirmwareSlots>(dir, builtin, slot_bytes);
 }
 
 // A Linux board's own devices for this process's nodes (hal/linux_board.hpp):
@@ -1094,7 +1106,7 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.node_annotations["kube32.io/interp-check"] = interp_check;
         // As a board without PSRAM starts its pods: one per sync pass
         if (opts.board_without_psram) kubelet_cfg.max_starts_per_sync = 1;
-        auto worker_slots = sim_slots(opts.data_dir + "/firmware", sim_firmware(argv[0]));
+        auto worker_slots = sim_slots(opts.data_dir + "/firmware", sim_firmware(argv[0]), opts.firmware_slot_bytes);
         kubelet_cfg.firmware_slots = worker_slots;
 
         // k32_http_call: Services resolved through the API server; the
@@ -1410,7 +1422,7 @@ int main(int argc, char* argv[]) {
     // Firmware rollouts: the image is staged in this node's update slot (a
     // file under --data-dir), the controller runs in the loop below
     const kube32::hal::FirmwareInfo builtin_firmware = sim_firmware(argv[0]);
-    auto cp_slots = sim_slots(opts.data_dir + "/firmware", builtin_firmware);
+    auto cp_slots = sim_slots(opts.data_dir + "/firmware", builtin_firmware, opts.firmware_slot_bytes);
     // Checkpoint data (/apis/kube32.io/v1/.../checkpoints/<name>/data), in memory
     kube32::api::CheckpointApi checkpoint_api(*store, server->route_handler(), 16u * 1024 * 1024, &node_proxy);
     kube32::api::FirmwareApi firmware_api(*cp_slots, *store, server->route_handler(), &checkpoint_api);
@@ -1567,7 +1579,7 @@ int main(int argc, char* argv[]) {
             wcfg.node_label_source = nullptr;
             wcfg.node_annotation_source = nullptr;
             wcfg.node_label_prefix.clear();
-            wcfg.firmware_slots = sim_slots(opts.data_dir + "/firmware-" + worker, builtin_firmware);
+            wcfg.firmware_slots = sim_slots(opts.data_dir + "/firmware-" + worker, builtin_firmware, opts.firmware_slot_bytes);
             wcfg.firmware.local_staging = false;
             worker_configs.push_back(wcfg);
             worker_kubelets.push_back(std::make_unique<kube32::kubelet::Kubelet>(wcfg, *wasm_runtime));
@@ -1631,7 +1643,7 @@ int main(int argc, char* argv[]) {
                 if (!slots->reboot_requested()) continue;
                 worker_kubelets[i]->stop();
                 worker_kubelets[i].reset();
-                worker_configs[i].firmware_slots = sim_slots(opts.data_dir + "/firmware-" + worker_configs[i].node_name, builtin_firmware);
+                worker_configs[i].firmware_slots = sim_slots(opts.data_dir + "/firmware-" + worker_configs[i].node_name, builtin_firmware, opts.firmware_slot_bytes);
                 worker_kubelets[i] = std::make_unique<kube32::kubelet::Kubelet>(worker_configs[i], *wasm_runtime);
                 worker_kubelets[i]->start();
                 std::cout << "[SIM] " << worker_configs[i].node_name << " rebooted" << std::endl;

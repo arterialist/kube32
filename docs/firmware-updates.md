@@ -203,6 +203,8 @@ kube32 firmware rollout
 
 ## Simulator
 
+The default OTA slot size is `3328Ki` (3.25 MiB). Pass `--firmware-slot-size 5Mi` to model the larger slots on ESP32-S31, ESP-Mosaico and ESP32-P4 boards. This applies to every node in that simulator process. Use separate processes for a mixed fleet. The blob region has its own size setting, `--blob-region`.
+
 `kube32-sim` stores node slots as files under `--data-dir` (`firmware/` for the local node, `firmware-<worker>/` for in-process workers). It creates `ota_0.bin`, `ota_1.bin`, and `otadata`, and it runs the same state machine. Before an update, a simulated node reports the version and SHA-256 of the `kube32-sim` executable. When an in-process worker switches slots, it restarts its kubelet. When the local node switches slots, `kube32-sim` exits and boots from the target slot on the next launch (pass `--enable-flash` to persist the object store).
 
 ## Limitations

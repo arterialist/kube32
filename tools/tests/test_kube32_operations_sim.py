@@ -219,6 +219,20 @@ class PagedTables(Simulator):
         check("--certificate-authority", ca, "--tls-server-name", "kube32-apiserver", "--token", "table-test")
 
 
+class LargeFirmwareSlots(Simulator):
+    workers = "board-b"
+    extra_args = ("--firmware-slot-size", "5Mi")
+
+    def test_slot_capacity(self):
+        self.kubectl("wait", "--for=condition=Ready", "node/board-b", "--timeout=20s")
+        with urllib.request.urlopen(self.api + "/apis/kube32.io/v1/firmware", timeout=5) as response:
+            self.assertEqual(json.load(response)["status"]["slotSize"], 5 * 1024 * 1024)
+        nodes = json.loads(self.kubectl("get", "nodes", "-o", "json"))["items"]
+        self.assertEqual(len(nodes), 2)
+        for node in nodes:
+            self.assertEqual(node["metadata"]["annotations"]["kube32.io/firmware-slot-bytes"], "5242880")
+
+
 class MultiBoard(Simulator):
     workers = "board-b,board-c"
 

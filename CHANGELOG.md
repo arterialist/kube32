@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file. The format 
 ### Added
 
 - ESP-Mosaico camera pods can request `K32_CAM_TENSOR_GRAY_I8` for one byte per pixel with the same luminance and rotation as YCbCr.
+- `kube32-sim --firmware-slot-size 5Mi` models larger OTA slots for ESP32-S31 and ESP32-P4. The default remains 3.25 MiB.
 
 ## [0.2.0] - 2026-12-23
 
