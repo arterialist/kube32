@@ -281,7 +281,7 @@ jobs:
         include:
           - { target: esp32,    idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
           - { target: esp32s2,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB }
-          - { target: esp32c3,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB,  smoke: esp-emu, qemu_suite: true }
+          - { target: esp32c3,  idf: "6.1.1", image: v6.1.1, flash_size: 4MB,  smoke: esp-emu }
           - { target: esp32c5,  idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
           - { target: esp32c6,  idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: esp-emu }
           - { target: esp32c61, idf: "6.1.1", image: v6.1.1, flash_size: 8MB,  smoke: qemu-c61 }
@@ -358,10 +358,19 @@ jobs:
           export QEMU_RISCV32="/tmp/qemu-riscv32/qemu/bin/qemu-system-riscv32"
           python3 tools/ci/chip_emu_smoke.py --chip esp32c61 --backend qemu --net openeth --skip-pod \
             --flash "$out/flash-merged.bin"
+
+  # The S3 stops during startup under IDF 6.1.1 in QEMU. Keep the
+  # two-board test on the working SDK independently of the release builds.
+  firmware-qemu:
+    name: QEMU (ESP-IDF 6.1, ESP32-S3 and ESP32-C3)
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v6.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run an S3 control plane and C3 worker in Espressif QEMU and recover the flash journal
-        if: matrix.qemu_suite
         timeout-minutes: 20
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           bash tools/ci/test_qemu.sh

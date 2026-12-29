@@ -58,10 +58,10 @@ idf.py -B build-esp32s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-esp32s31/sdkcon
 
 ### Two-board cluster in Espressif QEMU
 
-Run the committed sources in [Espressif QEMU](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/tools/qemu.html) with Docker (`espressif/idf:v6.1.1`). The container uses no host ports, board, kubeconfig, or network connection.
+Run the committed sources in [Espressif QEMU](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/tools/qemu.html) with Docker (`espressif/idf:v6.1`). The container uses no host ports, board, kubeconfig, or network connection.
 
 ```bash
-git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1.1 \
+git archive HEAD | docker run --rm -i --network none -w /work espressif/idf:v6.1 \
   bash -ec 'tar -xf - && bash tools/ci/test_qemu.sh'
 ```
 

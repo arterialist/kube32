@@ -82,7 +82,8 @@ def run_sandbox_suite():
         sys.exit(1)
 
     print(f"[INIT] Spawning {sim_binary} process...")
-    proc = subprocess.Popen([sim_binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Bound both nodes to internal RAM so the quota test is independent of host memory.
+    proc = subprocess.Popen([sim_binary, "--psram", "0"], stdout=subprocess.DEVNULL)
     initial_pid = proc.pid
     print(f"[INIT] kube32-sim running with PID: {initial_pid}")
 

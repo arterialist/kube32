@@ -1,0 +1,2 @@
+# QEMU also runs the FreeRTOS handoff suite on the app_main stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576

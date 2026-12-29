@@ -8,7 +8,7 @@ build_board() {
     local chip=$1 out=$2 flash=$3 images=$4
     idf.py -B "$out" -DIDF_TARGET="$chip" -DSDKCONFIG="$out/sdkconfig" -DKUBE32_QEMU_TESTS=ON \
         -DKUBE32_EMBED_IMAGES="$images" \
-        '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu' build
+        '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu;sdkconfig.defaults.qemu-cluster' build
     (cd "$out" && esptool --chip "$chip" merge-bin -o flash-merged.bin --pad-to-size "$flash" @flash_args)
 }
 
