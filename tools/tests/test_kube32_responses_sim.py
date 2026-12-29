@@ -8,7 +8,7 @@ from test_kube32_cli import ALLOC, I32, wasm_module
 from test_kube32_operations_sim import Simulator
 
 
-def responder(length, fault):
+def responder(length, fault, buffered_tail=False):
     # Begin a 200, add a header from the GET request block, then echo
     # bytes from linear memory. No toolchain required to run these tests.
     imports = [("env", "k32_resp_begin", ([I32] * 3, [])),
@@ -18,6 +18,8 @@ def responder(length, fault):
     body = b"\x41\xc8\x01\x41\x00\x41\x00\x10\x00"  # begin(200, 0, 0)
     body += b"\x20\x00\x41\x03\x20\x00\x41\x03\x10\x01"  # header("GET", "GET")
     body += b"\x20\x00\x41" + length + b"\x10\x02\x1a"  # write(ptr, length)
+    if buffered_tail:
+        body += b"\x20\x00\x41\x03\x10\x02\x1a"  # a separate write(ptr, 3) buffers "GET"
     if fault == "trap":
         body += b"\x00"  # unreachable
     if fault == "bounds":
@@ -28,8 +30,8 @@ def responder(length, fault):
 
 
 class Responses(Simulator):
-    def start_pod(self, name, length=b"\x05", fault="trap", probe=False):
-        code = responder(length, fault)
+    def start_pod(self, name, length=b"\x05", fault="trap", probe=False, buffered_tail=False):
+        code = responder(length, fault, buffered_tail)
         container = {"name": "app", "image": "inline/app", "resources": {"limits": {"memory": "16Ki"}}}
         if probe:
             container["livenessProbe"] = {"httpGet": {"port": 8080, "path": "/health"},
@@ -84,20 +86,22 @@ class Responses(Simulator):
                     self.assertEqual(json.load(reply)["error"], "pod_failure")
 
     def test_committed_stream(self):
-        # 8000 bytes exceed one HTTP send buffer. A trap can no longer
-        # change the status but it must not send a normal final chunk.
-        self.start_pod("stream", length=b"\xc0\x3e")
+        # A single large write bypasses the staging buffer. A trap must
+        # discard the next small write and omit the terminating chunk.
+        self.start_pod("stream", length=b"\xc0\x3e", buffered_tail=True)
         with self.reply("stream") as reply:
             self.assertEqual(reply.status, 200)
             self.assertEqual(reply.getheader("GET"), "GET")
             with self.assertRaises(http.client.IncompleteRead) as error:
                 reply.read()
             self.assertTrue(error.exception.partial.startswith(b"GET /test"))
-            self.assertLess(len(error.exception.partial), 8000)
-        self.start_pod("complete", length=b"\xc0\x3e", fault=None)
+            self.assertEqual(len(error.exception.partial), 8000)
+        self.start_pod("complete", length=b"\xc0\x3e", buffered_tail=True, fault=None)
         with self.reply("complete") as reply:
             self.assertEqual(reply.status, 200)
-            self.assertEqual(len(reply.read()), 8000)
+            body = reply.read()
+            self.assertEqual(len(body), 8003)
+            self.assertEqual(body[-3:], b"GET")
 
     def test_failed_probe(self):
         self.start_pod("broken", fault="bounds", probe=True)
