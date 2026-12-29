@@ -303,6 +303,9 @@ jobs:
           git checkout --force FETCH_HEAD
           git submodule update --init --recursive --depth 1 --jobs 8
           ./install.sh "${{ matrix.target }}"
+          # The pinned checkout may require different host tools from the
+          # container. Both are on-request tools in this IDF revision.
+          python3 tools/idf_tools.py install cmake ninja
       - name: idf.py build
         shell: bash
         run: |
