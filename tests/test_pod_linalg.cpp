@@ -99,7 +99,8 @@ static void test_kernels_match_reference() {
 // n vectors at once give the bits of n matvec calls, at every group size
 // (kMatmulGroup) and remainder, with float operands off their alignment
 static void test_matmul_kernels() {
-    const Case cases[] = {{8, 64, 64, 64}, {8, 7, 13, 20}, {8, 1, 1, 1}, {4, 64, 172, 86}, {4, 9, 13, 9}, {4, 3, 1, 1}, {8, 3, 0, 0}};
+    const Case cases[] = {{8, 2, 3, 5}, {8, 3, 27, 32}, {8, 5, 144, 152},
+                          {8, 64, 64, 64}, {8, 7, 13, 20}, {8, 1, 1, 1}, {4, 64, 172, 86}, {4, 9, 13, 9}, {4, 3, 1, 1}, {8, 3, 0, 0}};
     for (const Case& k : cases) {
         for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 7u, 9u}) {
             std::vector<int8_t> w, x0;

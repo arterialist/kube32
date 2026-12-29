@@ -404,6 +404,19 @@ static inline void dots4_i8(const int8_t* w, const int8_t* x, uint32_t cols, siz
     acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
 }
 
+// Reuse each group of four input values across two weight rows.
+static inline void dots2x4_i8(const int8_t* w, size_t stride, const int8_t* x,
+                              uint32_t cols, size_t xs, uint32_t (&acc)[2][4]) {
+    for (uint32_t c = 0; c < cols; ++c) {
+        const int32_t a = w[c], b = w[stride + c];
+        for (uint32_t i = 0; i < 4; ++i) {
+            const int32_t v = x[i * xs + c];
+            acc[0][i] += static_cast<uint32_t>(a * v);
+            acc[1][i] += static_cast<uint32_t>(b * v);
+        }
+    }
+}
+
 static inline void dots4_i4(const int8_t* w, const int8_t* x, uint32_t cols, size_t xs, uint32_t* acc) {
     const int8_t *x0 = x, *x1 = x + xs, *x2 = x + 2 * xs, *x3 = x + 3 * xs;
     uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
@@ -430,7 +443,21 @@ static inline void dots4_i4(const int8_t* w, const int8_t* x, uint32_t cols, siz
 template <bool I4>
 static void matmul_core(uint8_t* out, const int8_t* w, size_t row_stride, const uint8_t* w_scale, const int8_t* x, size_t xs,
                         const uint8_t* x_scale, uint32_t rows, uint32_t cols, uint32_t n) {
-    for (uint32_t r = 0; r < rows; r++, w += row_stride) {
+    uint32_t r = 0;
+    if (!I4 && n == 4) {
+        for (; r + 1 < rows; r += 2, w += 2 * row_stride) {
+            uint32_t acc[2][4]{};
+            dots2x4_i8(w, row_stride, x, cols, xs, acc);
+            const float ws0 = load_f32(w_scale + 4 * r), ws1 = load_f32(w_scale + 4 * (r + 1));
+            for (size_t i = 0; i < 4; ++i) {
+                uint8_t* dst = out + 4 * (i * rows + r);
+                const float scale = load_f32(x_scale + 4 * i);
+                store_f32(dst, static_cast<float>(static_cast<int32_t>(acc[0][i])) * (ws0 * scale));
+                store_f32(dst + 4, static_cast<float>(static_cast<int32_t>(acc[1][i])) * (ws1 * scale));
+            }
+        }
+    }
+    for (; r < rows; r++, w += row_stride) {
         const float ws = load_f32(w_scale + 4 * r);
         for (uint32_t p = 0; p < n;) {
             uint32_t acc[4];
@@ -728,17 +755,19 @@ void quantize_i8_static(int8_t* q, const uint8_t* x, float inv, uint32_t n) {
 // The patch of output pixel (y, x) of one map: the 3 x 3 x cin taps, row by
 // row, a row's three taps adjacent input pixels (one pixel copied up to three
 // times when the input is read upsampled), zero outside the map
-static void conv_patch(int8_t* dst, const int8_t* in, uint32_t cin, uint32_t h, uint32_t w, uint32_t stride, uint32_t up,
-                       uint32_t y, uint32_t x) {
+static inline void conv_patch(int8_t* dst, const int8_t* in, uint32_t cin, uint32_t h, uint32_t w, uint32_t stride, uint32_t up,
+                              uint32_t y, uint32_t x) {
     const uint32_t hin = h << up, win = w << up;
+    const int32_t ix0 = static_cast<int32_t>(stride * x) - 1;
+    const uint32_t lo = ix0 < 0 ? 1u : 0u, hi = static_cast<uint32_t>(ix0 + 2) >= win ? 2u : 3u;
+    const size_t row_stride = static_cast<size_t>(w) * cin;
     for (uint32_t ky = 0; ky < 3; ky++, dst += 3 * cin) {
-        const int32_t iy = static_cast<int32_t>(stride * y + ky) - 1, ix0 = static_cast<int32_t>(stride * x) - 1;
+        const int32_t iy = static_cast<int32_t>(stride * y + ky) - 1;
         if (iy < 0 || static_cast<uint32_t>(iy) >= hin) {
             __builtin_memset(dst, 0, 3 * cin);
             continue;
         }
-        const int8_t* row = in + static_cast<size_t>(static_cast<uint32_t>(iy) >> up) * w * cin;
-        const uint32_t lo = ix0 < 0 ? 1u : 0u, hi = static_cast<uint32_t>(ix0 + 2) >= win ? 2u : 3u;
+        const int8_t* row = in + static_cast<size_t>(static_cast<uint32_t>(iy) >> up) * row_stride;
         if (lo) __builtin_memset(dst, 0, cin);
         if (hi < 3) __builtin_memset(dst + 2 * cin, 0, cin);
         if (up) {
@@ -773,10 +802,13 @@ void conv3x3_i8(uint8_t* out, const int8_t* w, const uint8_t* w_scale, const uin
         for (uint32_t m = 0; m < n; m++) {
             const int8_t* map = in + static_cast<size_t>(m) * h * w_ * cin;
             uint8_t* omap = out + 4 * static_cast<size_t>(m) * pixels * cout;
+            uint32_t py = y0, px = 0;
             for (uint32_t p0 = 0; p0 < pixels; p0 += kMatmulGroup) {
                 const uint32_t g = pixels - p0 < kMatmulGroup ? pixels - p0 : kMatmulGroup;
-                for (uint32_t i = 0; i < g; i++)
-                    conv_patch(patch + static_cast<size_t>(i) * xs, map, cin, h, w_, stride, up, y0 + (p0 + i) / wo, (p0 + i) % wo);
+                for (uint32_t i = 0; i < g; i++) {
+                    conv_patch(patch + static_cast<size_t>(i) * xs, map, cin, h, w_, stride, up, py, px);
+                    if (++px == wo) { px = 0; ++py; }
+                }
                 matmul_i8_aligned(acc, wb, cols, sb, patch, xs, scales, nr, cols, g);
                 for (uint32_t i = 0; i < g; i++) {
                     uint8_t* op = omap + 4 * (static_cast<size_t>(p0 + i) * cout + r0);
