@@ -265,16 +265,15 @@ bool Kubelet::start() {
     // initialises Wasm modules (seconds on a 240 MHz core).
     osal::Thread::Config h_cfg;
     h_cfg.name = "k32_kubelet_hb";
-    // A stale idle connection can require a full TLS handshake while
-    // the heartbeat's status patch and HTTP buffers are still live.
-    // The Atom S3 Lite exhausts 8 KiB during heartbeats on both direct
-    // Wi-Fi and the loopback bridge. PSRAM is optional on this target.
-    bool large_stack = config_.task_stack_in_psram ||
-                       (!config_.control_plane && config_.api_server_host == "127.0.0.1");
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    // Heartbeats build ~1.2 KiB status patches and HTTP exchange buffers on the
+    // stack while executing lwIP/VFS calls (and optional TLS handshakes). Xtensa
+    // register-window spill frames and PSRAM stacks require 12 KiB (14 KiB with
+    // TLS); RV32 no-PSRAM targets fit in 8 KiB (12 KiB with TLS).
+    bool large_stack = config_.task_stack_in_psram;
+#if defined(__XTENSA__) || (defined(ESP_PLATFORM) && !defined(__riscv))
     if (!config_.control_plane) large_stack = true;
 #endif
-    h_cfg.stack_size = config_.api_tls ? 14336 : large_stack ? 12288 : 8192;
+    h_cfg.stack_size = config_.api_tls ? 14336 : (large_stack ? 12288 : 8192);
 #if defined(__riscv) && !defined(CONFIG_SPIRAM)
     // Reconnecting with a status patch live peaks at 9.1 KiB on RV32.
     if (config_.api_tls) h_cfg.stack_size = 12288;

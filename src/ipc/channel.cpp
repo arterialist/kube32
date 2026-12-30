@@ -403,10 +403,10 @@ public:
 
     int32_t send_frame(const NodeEndpoint& target, const uint8_t* frame, size_t len) override {
         if (!running_) return IPC_ERR_IO;
-        ensure_peer(target.mac_address);
-        // Serialize sends: ESP-NOW has one in-flight frame per peer and
-        // returns ESP_ERR_ESPNOW_NO_MEM when flooded.
+        // Serialize sends and peer-table LRU updates: ESP-NOW holds at most 20
+        // unicast peers in hardware and allows one in-flight frame per peer.
         osal::LockGuard guard(send_mutex_);
+        ensure_peer(target.mac_address);
         xSemaphoreTake(s_send_sem, 0);
         esp_err_t err = esp_now_send(target.mac_address, frame, len);
         if (err != ESP_OK) return IPC_ERR_IO;
@@ -420,21 +420,44 @@ private:
     static volatile bool s_last_send_ok;
     osal::Mutex send_mutex_;
     wifi_interface_t ifx_{WIFI_IF_STA};
+    std::deque<std::array<uint8_t, 6>> unicast_lru_;
 
     void ensure_peer(const uint8_t* mac) {
-        if (esp_now_is_peer_exist(mac)) return;
+        static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const bool is_bcast = std::memcmp(mac, bcast, 6) == 0;
+        std::array<uint8_t, 6> key{};
+        std::memcpy(key.data(), mac, 6);
+
+        if (esp_now_is_peer_exist(mac)) {
+            if (!is_bcast) {
+                auto it = std::find(unicast_lru_.begin(), unicast_lru_.end(), key);
+                if (it != unicast_lru_.end()) unicast_lru_.erase(it);
+                unicast_lru_.push_back(key);
+            }
+            return;
+        }
         esp_now_peer_info_t peer_info = {};
         std::memcpy(peer_info.peer_addr, mac, 6);
         peer_info.channel = 0;
         peer_info.encrypt = false;
         peer_info.ifidx = ifx_;
-        esp_now_add_peer(&peer_info);
+        esp_err_t err = esp_now_add_peer(&peer_info);
+        if (err == ESP_ERR_ESPNOW_FULL && !unicast_lru_.empty()) {
+            esp_now_del_peer(unicast_lru_.front().data());
+            unicast_lru_.pop_front();
+            err = esp_now_add_peer(&peer_info);
+        }
+        if (err == ESP_OK && !is_bcast) {
+            unicast_lru_.push_back(key);
+        }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
-        // The rate is set per peer here
-        esp_now_rate_config_t rate = {};
-        rate.phymode = WIFI_PHY_MODE_11G;
-        rate.rate = WIFI_PHY_RATE_24M;
-        esp_now_set_peer_rate_config(mac, &rate);
+        if (err == ESP_OK) {
+            // The rate is set per peer here
+            esp_now_rate_config_t rate = {};
+            rate.phymode = WIFI_PHY_MODE_11G;
+            rate.rate = WIFI_PHY_RATE_24M;
+            esp_now_set_peer_rate_config(mac, &rate);
+        }
 #endif
     }
 

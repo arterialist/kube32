@@ -1,197 +1,316 @@
 # Cluster links and redundant control planes
 
-This experimental mode carries kubelet API connections and control-plane
-replication over datagrams. Ordinary kube32 still uses HTTP or HTTPS over
-IP by default. A single [board hotspot](../quickstart.md#run-on-boards-alone)
-is the simplest choice when every device needs IP connectivity.
+The cluster link carries kubelet API connections, reverse node proxy connections,
+and control-plane quorum replication over encrypted datagrams. Standard Kube32
+clusters still use HTTP or HTTPS over IP by default, and a single
+[board hotspot](../quickstart.md#run-on-boards-alone) remains the simplest
+deployment when every device shares an IP subnet.
 
-| Choice | What crosses the network | What a worker needs |
+| Mode | Wire carrier | Worker requirement |
 | --- | --- | --- |
-| Default | HTTP or HTTPS | An IP route to the API |
-| Link over UDP | Encrypted binary datagrams | Stable IPv4 addresses and reachable UDP ports |
-| Link over ESP-NOW | Encrypted binary radio frames | A supported Wi-Fi radio on the same channel, with no SSID or DHCP |
+| Default | HTTP or HTTPS over TCP | IP route to the API server |
+| Link over UDP | Encrypted datagrams up to 1400 bytes | Reachable voter IPv4 UDP endpoints |
+| Link over ESP-NOW | Encrypted radio frames up to 250 bytes | Wi-Fi radio on the same channel, without SSID or DHCP |
 
-The worker connects to a local proxy. For each new connection the proxy asks
-the configured voters which one is serving. The leader connects to its own
-API locally and the proxies transfer the stream in both directions. Existing
-HTTP methods, JSON, bearer credentials and TLS stay intact. Loopback sockets
-are required locally. No IP packets need to cross the radio in ESP-NOW mode.
-The ordinary pod event channel remains independent.
+## Architecture
 
-There is no IP overlay for pod traffic. Direct HTTP to another node, external
-downloads, network time, remote device calls and IP-based ingress need
-separate connectivity. Use embedded images for disconnected operation.
-Manage a radio-only leader over the [USB gateway](../cluster-access.md).
-An active watch or request can break during a transfer of leadership.
-Clients must reconnect. A client with a fixed address for the old API must
-change endpoints or use a worker proxy.
+### Stream proxy and reverse node connections
 
-## Configure the boards
+Every linked worker binds a local TCP proxy on `127.0.0.1:6443`, and every
+redundant voting control plane binds a local proxy on `127.0.0.1:16443`. When the
+local kubelet or serial console relay connects to that loopback port, the link
+runtime discovers which voter is currently serving, opens a reliable stream over
+UDP or ESP-NOW, and splices the byte stream into the leader's local API port.
+HTTP methods, JSON payloads, bearer tokens, watches, and TLS handshakes pass
+through unchanged.
 
-Choose a fixed ordered list of endpoints. Number them starting at 1, placing
-all voters first and workers after them. Set the role explicitly on each
-board, waiting for reboot. Use `K32_CMD:STATUS` for the station MAC. Strip
-colons when entering it. Generate a random 32-byte link key, for example
-with `openssl rand -hex 32`. For multiple voters generate a second,
-independent key and give it only to voters. Use private consoles. Do not
-paste actual keys into source files or issue reports.
+Workers also send periodic presence beacons carrying their node name and local pod
+HTTP server port. When the active leader handles a node proxy request, reads
+container logs, or fetches a pod checkpoint from a linked worker, the leader binds
+an ephemeral local listener and opens a reverse stream back to that worker's pod
+server. Management endpoints therefore work even on radio-only workers that hold
+no IPv4 address.
 
-For a single control plane and one worker on channel 6, replace both example
-MACs with the actual station MACs, in the same order on both boards.
+The link does not create a general IP overlay for arbitrary pod sockets, external
+internet downloads, or network time on radio-only workers. Disconnected nodes
+should run embedded WebAssembly images. Operators can administer a radio-only
+cluster through the [USB serial gateway](../cluster-access.md) attached to any
+voting board, whether that board is currently leading or in standby. The
+[pod event channel](espnow-ipc.md) continues to run independently.
+
+### Standby voters and in-process failover
+
+Only boards with PSRAM and writable storage participate as voters. Every voting
+board starts its local pod HTTP server, kubelet, console task, and USB serial
+relay at boot, regardless of leadership state. A standby voter registers its own
+node with the active leader through the local link proxy, remains available to
+run scheduled pods, and forwards port 6443 requests arriving over its USB serial
+console to whichever voter leads.
+
+Leadership transitions happen in-process. When a standby board wins an election,
+it recovers the latest replicated registry state and starts the API server,
+scheduler, controllers, and ingress without rebooting. When a leader loses its
+majority lease or observes a higher ballot, it stops those control-plane services
+in-process and returns to standby while its local kubelet and running pods
+continue uninterrupted. The host simulator follows the same in-process promotion
+and step-down lifecycle.
+
+### Shared TLS identity
+
+When TLS is enabled on a redundant control plane configured with a voter key, the
+first elected leader generates the cluster ECDSA P-256 keypair and self-signed
+certificate, then stores them in `/_cluster/tls_key` and `/_cluster/tls_crt`
+encrypted with AES-256-GCM under a subkey derived from the voter key. Any
+subsequent leader unseals and serves the same certificate, preserving client and
+worker TLS trust across failovers. Workers hold only the transport link key and
+cannot decrypt voter-sealed secrets.
+
+## Configuring boards
+
+The static roster lists only the voting control planes, ordered from `1` to the
+voter count. Workers join and leave dynamically without appearing in the voter
+roster, so adding or replacing workers never invalidates voter storage or hits NVS
+length limits.
+
+Assign roles explicitly before configuring the link. Generate a 32-byte link key
+in hexadecimal with `openssl rand -hex 32` and install it on every participating
+node. For redundant voters, generate a second, independent 32-byte voter key and
+install it only on the voting control planes. Provision keys over private local
+consoles and never commit them to source control.
+
+### ESP-NOW links
+
+For a single radio control plane on channel 6, read the board's station MAC from
+`K32_CMD:STATUS`, strip the colons, and list that one voter:
 
 ```text
 K32_CMD:ROLE:control-plane
 K32_CMD:LINKKEY:<64-hex-link-key>
-K32_CMD:LINK:1,1,now:6,020000000001,020000000002
+K32_CMD:LINK:1,1,now:6,020000000001
 ```
+
+Any number of radio workers on channel 6 join dynamically without listing MAC
+addresses:
 
 ```text
 K32_CMD:ROLE:worker
 K32_CMD:LINKKEY:<64-hex-link-key>
-K32_CMD:LINK:2,1,now:6,020000000001,020000000002
+K32_CMD:LINK:now:6
 ```
 
-The LINK command stores the roster and reboots. Its fields are local ID,
-voter count, transport and ordered addresses. Channels 1–11 are accepted.
-All nodes must use the same transport and roster. For three voters and two
-workers the third voter would use these settings after setting its role.
+Workers also accept `K32_CMD:LINK:worker,now:6` or an optional explicit voter MAC
+list `K32_CMD:LINK:worker,now:6,020000000001,...` to restrict discovery to
+specific voters on a shared channel. Radio-only mode skips Wi-Fi association even
+when station credentials are stored in NVS.
+
+For a three-voter redundant control plane on channel 6, list the three voter
+station MACs in the same order on voters `1`, `2`, and `3`:
 
 ```text
+K32_CMD:ROLE:control-plane
 K32_CMD:LINKKEY:<64-hex-link-key>
 K32_CMD:VOTEKEY:<different-64-hex-voter-key>
-K32_CMD:LINK:3,3,now:6,020000000001,020000000002,020000000003,020000000004,020000000005
+K32_CMD:LINK:1,3,now:6,020000000001,020000000002,020000000003
 ```
 
-The workers in this example use IDs 4 and 5 with voter count 3 and the
-same five addresses. For UDP replace the transport and addresses on every
-member, for example `udp,192.168.1.10:7500,192.168.1.11:7500` for two nodes.
-Reserve the addresses on the router. A hotspot provided by a single voter
-would itself be a single point of failure. LOCAL mode controls Wi-Fi
-selection independently. Radio-only mode skips association even when
-Wi-Fi credentials are saved.
+### UDP links
 
-To disconnect the link, send `K32_CMD:LINK:off`. This also works while
-waiting for election or after a link startup failure. It returns to the
-previous independent store and networking settings. It does not migrate
-the quorum data. On an active console, `LINKKEY:off` and `VOTEKEY:off`
-with the usual `K32_CMD:` prefix erase the respective stored keys. Restart
-to apply a changed key. Protect the stored keys and voter storage as secrets.
-A shared link key admits its holders to the transport. Keep API authorization
-enabled, and provision compatible trust anchors and credentials for every
-possible leader. The link does not replicate private TLS keys.
+Over an IP network that permits peer UDP traffic, list the ordered voter
+`ip:port` endpoints on each voter:
 
-## Quorum behavior and limits
+```text
+K32_CMD:ROLE:control-plane
+K32_CMD:LINKKEY:<64-hex-link-key>
+K32_CMD:VOTEKEY:<different-64-hex-voter-key>
+K32_CMD:LINK:1,3,udp,192.168.1.10:7500,192.168.1.11:7500,192.168.1.12:7500
+```
 
-One voter needs no election. For redundancy use an odd number of PSRAM
-boards with writable storage. A group of N voters needs floor(N / 2) + 1
-to elect or commit. Three tolerate one unavailable voter, five tolerate two.
-Two need both. Workers never vote. A standby waits before starting the API,
-controllers and local kubelet, so plan capacity accordingly.
+Dynamic UDP workers point to the same voter list and bind an ephemeral local UDP
+port automatically:
 
-Each voter persists its promised ballot and accepted registry image before
-acknowledging. A candidate obtains promises from a majority, adopts the
-highest accepted ballot and revision in those replies, and replicates that
-image to a majority before starting the API. Each subsequent store mutation
-waits for majority acceptance under the store lock. A timed-out write may
-have taken effect. Read the object before retrying a non-idempotent request.
-An isolated leader can serve stale reads until its timeout. This prototype
-does not implement a linearizable read barrier.
+```text
+K32_CMD:ROLE:worker
+K32_CMD:LINKKEY:<64-hex-link-key>
+K32_CMD:LINK:worker,udp,192.168.1.10:7500,192.168.1.11:7500,192.168.1.12:7500
+```
 
-On loss of quorum or a higher ballot, an active board restarts. A host
-voter exits with code 75 and needs supervision to rejoin. New worker
-connections discover the replacement. An individual process or board may
-keep executing a workload through a partition. There is no external fence
-for physical actuators.
+### Disconnecting and key rotation
 
-* Membership is static. Never clone an ID, erase a voter's state to rejoin,
-  or change the roster or keys on a running quorum. Use a separate fresh
-  cluster for membership changes. The board roster string is limited to
-  128 bytes. Radio peer tables, airtime, heap and the 12-stream limit also
-  bound practical size.
-* Use a fresh storage directory. The separate 256 KiB `k32.vote` file uses
-  the flash log. Replication transfers complete images up to 48 KiB including
-  key and version overhead. Every write incurs flash wear and radio traffic.
-  Large clusters or sustained heartbeat traffic can exhaust this budget.
-  FAT metadata loss and flash endurance require further qualification.
-* Only registry state replicates. Node storage, firmware slots, local volumes,
-  external image blobs, live memory, wall clocks and credentials remain local.
-  Plan capacity and workload recovery separately. Election does not move a
-  running process or provide uninterrupted service.
+Send `K32_CMD:LINK:off` to disable the link and reboot back into standard
+networking and the local store journal. `K32_CMD:LINKKEY:off` and
+`K32_CMD:VOTEKEY:off` erase the stored keys. Reboot after rotating keys.
 
-## Protocol and verification
+## Quorum and delta replication
 
-`cluster::Driver` supplies send and nonblocking receive of datagrams of at
-most 250 bytes. Another carrier can implement this interface. MQTT has no
-built-in adapter. The six-byte header contains KL, version 1, source,
-destination and traffic class. AES-256-GCM authenticates the header and
-protects the payload with a fresh 12-byte IV and 16-byte tag. Worker streams
-use an open/challenge exchange, directional sequence numbers, acknowledgments,
-retries and idle expiry. Voting uses separate keys, ballot numbers, revisions,
-rounds and chunk offsets. This assumes trusted participants with shared keys,
-not Byzantine consensus.
+### Pre-Vote and leader leases
 
-On a host with OpenSSL 3 set `K32_LINK` to the roster after `K32_CMD:LINK:`,
-`K32_LINK_KEY` to the hex link key and `K32_VOTE_KEY` on redundant voters.
-Use distinct data directories, API ports and node names. Workers use a local
-proxy on 16443, overridable with `K32_PROXY_PORT`. Omit `--enable-flash` for
-a replicated store. Run from the repository root after building the simulator.
+A single voter starts serving immediately without running elections. Redundant
+clusters should use an odd voter count such as three or five so a majority of
+`floor(V / 2) + 1` voters can elect a leader and commit writes despite one or two
+offline boards.
+
+Before starting a real ballot, a candidate runs a Pre-Vote round that neither
+increments its persisted promise nor forces other voters to step down. Voters
+reject Pre-Vote requests while they hold an active follower lease from a healthy
+leader. A rebooting standby board or a voter behind an asymmetric link drop
+therefore cannot disrupt an established leader.
+
+Once a candidate gathers a Pre-Vote majority, it persists a higher ballot,
+collects accepted state summaries from a majority, fetches the newest registry
+image if another voter holds a newer revision, and synchronizes that baseline to
+a majority before opening the API server.
+
+### Incremental delta replication and flash persistence
+
+During normal operation, the leader replicates each store mutation as a compact,
+SHA-256-verified delta record from a 256-entry ring buffer rather than sending
+full registry snapshots. Full chunked snapshot transfers occur only during initial
+promotion or when a lagging voter falls behind the leader's delta history. The
+[object store](radix-store.md) releases its read lock before awaiting quorum
+acknowledgment, keeping concurrent API reads responsive while writes replicate.
+
+Each voter stores its ballot metadata and durable objects in `quorum/k32.vote`
+using `FlashLog`, routed through the dedicated internal-RAM storage task on ESP32.
+Voter persistence follows the store's persistence classes:
+
+- Ephemeral objects such as `Lease` renewals and `Event` records replicate in RAM
+  across the quorum without writing to flash, bounded by a 32 KiB LRU budget.
+- Deferred status updates such as routine `Node` heartbeats skip flash writes
+  while their durable fields are unchanged, coalescing periodic flash checkpoints
+  to five-minute intervals.
+- Durable registry mutations append incremental `Put` or `Delete` records and
+  sync `FlashLog` on a majority before the API server returns success. Revision
+  numbers are reserved ahead in steps of 256 so `resourceVersion` stays monotonic
+  across failovers without extra metadata writes on ephemeral updates.
+
+### Operational boundaries
+
+Voter membership is fixed for a given `k32.vote` file. Changing the voter count or
+voter order requires starting with a fresh quorum directory. Do not clone voter
+IDs or wipe an individual voter's file to rejoin an active quorum.
+
+Durable replicated registry capacity is bounded to 128 KiB. Node-local blobs,
+firmware slots, local volumes, wall clocks, and live WebAssembly linear memory do
+not replicate. Reads are served from the lease-holding leader's local store
+without a cross-quorum read barrier, so a partitioned leader can serve stale
+reads briefly until its lease expires and it steps down. Keep API authentication
+enabled on untrusted networks because possession of the transport link key admits
+a node to the datagram carrier.
+
+## Wire protocol
+
+`cluster::Driver` sends and receives datagrams up to 250 bytes on ESP-NOW and up
+to 1400 bytes on UDP. Zero-PSRAM UDP workers cap outbound datagrams at 576 bytes
+to keep socket and reassembly buffers small in internal SRAM.
+
+### Packet header
+
+Every packet uses version 2 of the `KL` envelope, with 24 bytes of authenticated
+associated data and a 16-byte AES-256-GCM tag:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 2 | Magic `KL` |
+| 2 | 1 | Protocol version `2` |
+| 3 | 1 | Traffic class: `0` for discovery and streams, `1` for voter consensus |
+| 4 | 4 | Source node ID, little-endian `u32` |
+| 8 | 4 | Destination node ID, little-endian `u32`, or `0` for voter broadcast |
+| 12 | 6 | Sender random per-boot salt, first 48 bits of the 96-bit GCM IV |
+| 18 | 6 | Sender monotonic packet sequence, low 48 bits of the 96-bit GCM IV |
+| 24 | n | AES-256-GCM ciphertext |
+| 24 + n | 16 | AES-256-GCM authentication tag |
+
+Each sender derives a per-boot subkey as `SHA-256(master_key || "KL2-SUBKEY" ||
+class || src_id || boot_salt)`, using the link key for class `0` and the voter key
+for class `1`. Deterministic packet counters therefore never reuse a key-and-nonce
+pair across nodes or reboots. Receivers maintain a 64-packet sliding replay
+window per peer and permanently retire superseded boot salts. Class `1` consensus
+traffic additionally requires a live `v` / `w` challenge-response exchange before
+accepting a new peer boot salt.
+
+### Stream and discovery messages
+
+Class `0` payloads begin with a one-byte frame type:
+
+| Type | Direction | Purpose |
+| --- | --- | --- |
+| `D` | Client to voters | Probe for the active leader with an 8-byte nonce |
+| `L` | Leader to client | Announce serving ballot and a time-bucketed stateless cookie |
+| `W` | Worker to leader | Register worker node name and local pod server port |
+| `N` | Leader to worker | Wake the worker kubelet for an immediate pod sync |
+| `O` | Client to leader | Open a forward API stream using the leader's stateless cookie |
+| `o` | Leader to worker | Open a reverse stream to the worker's advertised pod server port |
+| `C` | Acceptor to initiator | Confirm stream establishment and assign the random 8-byte stream cookie |
+| `B` | Either direction | Carry sequenced stream payload bytes and optional `FIN` flag |
+| `K` | Either direction | Acknowledge cumulative receive sequence, 8-segment `SACK` mask, and window state |
+| `P` | Either direction | Probe an idle established stream such as a long-lived watch |
+| `R` | Either direction | Reset and tear down an unknown or aborted stream |
+
+Each stream allows up to eight unacknowledged segments in flight on PSRAM boards
+and hosts, or two segments on boards without PSRAM. Unacknowledged segments not
+covered by the peer's selective acknowledgment bitmask retransmit after 80 ms.
+Unestablished streams expire after 2.5 seconds so unreachable leaders or key
+mismatches cannot accumulate queued socket buffers on constrained workers.
+
+### Consensus messages
+
+Class `1` payloads carry an eight-byte little-endian ballot after a one-byte
+message type:
+
+| Type | Purpose |
+| --- | --- |
+| `Q`, `R` | Pre-Vote request and grant |
+| `P`, `V` | Prepare request and promise carrying live, durable, and reserved revisions |
+| `F`, `D` | Candidate fetch request and chunked snapshot transfer from the newest voter |
+| `A`, `Y` | Leader snapshot proposal or catch-up chunk and follower progress acknowledgment |
+| `H` | Periodic leader heartbeat carrying current committed revision and lease round |
+| `E`, `e`, `p` | Incremental delta chunk, full delta acknowledgment, and multi-chunk progress |
+| `m` | Follower notice requesting missing revisions from its current accepted point |
+| `N` | Higher-ballot rejection |
+
+## Verification
+
+On a host built with OpenSSL 3, set `K32_LINK` to the string following
+`K32_CMD:LINK:`, `K32_LINK_KEY` to the 64-character hex link key, and
+`K32_VOTE_KEY` to a distinct 64-character hex voter key on redundant voters. Use
+separate `--data-dir`, `--port`, `--ipc-port`, and `--node-name` values per
+process. Host workers bind their local proxy on port `16443`, overridable with
+`K32_PROXY_PORT`. Omit `--enable-flash` on replicated voters so `k32.vote` owns
+persistence.
 
 ```sh
 ctest --test-dir build -R 'test_quorum|test_cluster_failover' --output-on-failure
 VOTERS=1 python3 tools/tests/cluster_failover.py
+VOTERS=3 python3 tools/tests/cluster_failover.py
 VOTERS=5 python3 tools/tests/cluster_failover.py
 ```
 
-For a physical check, verify both consoles report radio-only mode without an
-IP address. Connect the gateway to the serving voter, run `kubectl get nodes
--o wide`, and create an embedded echo pod bound to the worker. Check the
-worker's uptime and pod count before and after restarting the leader, then
-delete the pod and confirm the worker frees its memory. With redundant
-voters also isolate one leader, check the replacement retains the object's
-UID and resourceVersion, and remove quorum to verify writes fail.
+### Hardware verification
 
-### Hardware test record
+Physical testing verified the protocol across a RISC-V ESP32-S31 CoreBoard with
+16 MiB PSRAM and an Xtensa AtomS3 Lite with no PSRAM:
 
-The first radio-only run used an ESP32-S3 with 2 MiB PSRAM as the API
-host and an Atom S3 Lite without PSRAM as the worker. Both used channel 6.
-An 8 KiB heartbeat stack overflowed on the Atom. After moving 4 KiB from
-the link task to that stack, both nodes reported Ready and the Atom ran
-`wasm://embedded/echo`. The API board was reset with the pod running.
-Deletion through the restarted API reached the worker and its free pod pool
-returned from 8,344 to 81,920 bytes. The last observed worker uptime was
-88.8 seconds. This was a short functional test with API authentication and
-TLS off. The test used temporary firmware and both original images were
-restored.
-
-The physical run preceded the final changes to partial socket writes,
-address reporting, roster checks and voter storage. Redundant leadership
-was tested on hosts. Separate hardware testing is still needed for
-multi-voter radio failover, storage power cuts, long-running wear, TLS
-across leadership changes and S31 interoperability.
-
-A follow-up test used the same pair on channel 11. With different link
-keys the worker did not register and open connections put pressure on its
-heap. The console reported insufficient memory for the IPC diagnostic
-command. After matching the keys and rebooting, the worker joined and
-completed five echo pod create/run/delete cycles.
-
-With the S3 hosting a standalone hotspot, the Atom also overflowed its
-8 KiB heartbeat stack on direct Wi-Fi. Three panics were captured while
-the API intermittently reported Ready. The S3 worker now uses 12 KiB on
-that path. After the change, both the Atom and an S31 running its existing
-firmware joined the hotspot as workers. All three nodes reported Ready.
-The Atom ran four direct API cycles, then three over the UDP link.
-The S31 ran echo and returned to zero pods, but its API object remained
-Terminating beyond 30 seconds and required force deletion during cleanup.
-Treat this as an unresolved interoperability issue.
-
-A mixed UDP run used the physical S3 and two independent simulator
-processes on one Mac. The S3 started the API, then restarted and rejoined
-the link. The reason for that restart was not established. Afterward,
-the first simulator served the API. A ConfigMap created on it retained
-its UID, resourceVersion (6) and data when that process was stopped and
-the second simulator took over with the S3 online. This exercised a
-physical participant in the remaining majority. The ConfigMap was
-created after the S3 restart, so this run does not demonstrate recovery
-of a write originally acknowledged by the board. Both simulators shared
-one host and the test used the LAN, not a three-board radio network.
+- Over radio-only ESP-NOW on channel 6, the AtomS3 Lite joined dynamically with
+  `K32_CMD:LINK:now:6` while omitted from the control-plane roster. With a
+  mismatched link key, the worker remained excluded and held stable internal heap
+  headroom without exhausting IPC diagnostic memory. With matching keys, both
+  nodes reported `Ready`, reverse node proxy queries and live pod log streams
+  succeeded over ESP-NOW, a running `wasm://embedded/echo` pod survived a leader
+  reset, and pod deletion after leader recovery reclaimed the full worker pod
+  pool.
+- In combined access-point and station mode with an unreachable upstream SSID on
+  the control plane, exponential station scan backoff kept the local
+  `Kube32-Cluster` hotspot stable across repeated pod create, log, and delete
+  cycles on both boards without heartbeat stack overflows or stuck terminating
+  pods.
+- In a four-node UDP cluster combining the physical ESP32-S31 voter, two host
+  simulator voters, and the zero-PSRAM AtomS3 Lite as a dynamic UDP worker, the
+  physical ESP32-S31 elected itself leader, committed ConfigMap and Pod mutations
+  through the delta flash log without rebooting, and served reverse node proxy
+  and container log streams from the AtomS3 Lite. Rebooting the physical leader
+  triggered failover to a host voter presenting the same voter-sealed TLS
+  certificate and preserving object UIDs and resourceVersions. When the physical
+  board rejoined in standby, Pre-Vote left the active leader undisturbed, the USB
+  serial gateway forwarded API requests through the standby board to the active
+  leader, and stopping the host leader promoted the standby ESP32-S31 back to
+  active HTTPS leader in-process without a reboot.

@@ -99,7 +99,19 @@ esp_netif_t* create_station_netif() {
 class EspNetworkManager : public NetworkManager {
 public:
     EspNetworkManager() = default;
-    ~EspNetworkManager() override { disconnect(); }
+    ~EspNetworkManager() override {
+        if (reconnect_timer_) {
+            esp_timer_stop(reconnect_timer_);
+            esp_timer_delete(reconnect_timer_);
+            reconnect_timer_ = nullptr;
+        }
+        if (roam_timer_) {
+            esp_timer_stop(roam_timer_);
+            esp_timer_delete(roam_timer_);
+            roam_timer_ = nullptr;
+        }
+        disconnect();
+    }
 
     bool init(const WifiConfig& config) override {
         config_ = config;
@@ -149,11 +161,26 @@ public:
             }
             self->sta_has_ip_ = false;
             self->uplink_down();
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            if (!s_rejoin_held.load()) esp_wifi_connect();
+            // In AP+STA mode the SoftAP shares the single 2.4 GHz radio. Back off
+            // exponentially when an upstream SSID is missing so all-channel scans
+            // do not starve SoftAP beacons and associated worker handshakes.
+            const bool sharing_ap = (self->mode_ == NetworkMode::StationAndSoftAP);
+            uint32_t delay_ms = 1000;
+            if (sharing_ap) {
+                const uint32_t shift = std::min<uint32_t>(self->sta_disconnect_streak_, 6);
+                delay_ms = std::min<uint32_t>(1000u << shift, self->ap_clients_ > 0 ? 60000u : 30000u);
+            } else if (self->sta_disconnect_streak_ > 0) {
+                const uint32_t shift = std::min<uint32_t>(self->sta_disconnect_streak_, 4);
+                delay_ms = std::min<uint32_t>(1000u << shift, 10000u);
+            }
+            if (self->sta_disconnect_streak_ < 16) ++self->sta_disconnect_streak_;
+            self->schedule_station_connect(delay_ms);
         } else if (id == WIFI_EVENT_STA_START && self->mode_ != NetworkMode::SoftAP) {
-            esp_wifi_connect();
+            self->sta_disconnect_streak_ = 0;
+            if (!s_rejoin_held.load()) esp_wifi_connect();
         } else if (id == WIFI_EVENT_STA_CONNECTED) {
+            self->sta_disconnect_streak_ = 0;
+            if (self->reconnect_timer_) esp_timer_stop(self->reconnect_timer_);
             esp_wifi_set_rssi_threshold(k_roam_rssi);
         } else if (id == WIFI_EVENT_STA_BSS_RSSI_LOW) {
             self->start_roam_scan();
@@ -161,6 +188,11 @@ public:
             self->roam_scan_ = false;
             self->finish_roam_scan();
         } else if (id == WIFI_EVENT_AP_STACONNECTED || id == WIFI_EVENT_AP_STADISCONNECTED) {
+            if (id == WIFI_EVENT_AP_STACONNECTED) {
+                ++self->ap_clients_;
+            } else if (self->ap_clients_ > 0) {
+                --self->ap_clients_;
+            }
             // A client joining the cluster AP must not steal the default route
             if (self->mode_ == NetworkMode::StationAndSoftAP && self->sta_netif_ && self->sta_has_ip_) {
                 esp_netif_set_default_netif(self->sta_netif_);
@@ -172,6 +204,7 @@ public:
         auto* self = static_cast<EspNetworkManager*>(arg);
         auto* ev = static_cast<ip_event_got_ip_t*>(data);
         self->sta_has_ip_ = true;
+        self->sta_disconnect_streak_ = 0;
         self->last_disconnect_reason_ = 0;
         if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0 && self->sta_netif_) {
             // Without PSRAM the heap soon holds no 1.6 KB block, and a full
@@ -252,7 +285,26 @@ public:
         std::memcpy(cfg.sta.password, config_.password.data(), std::min(config_.password.size(), sizeof(cfg.sta.password)));
         cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
         cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-        cfg.sta.failure_retry_cnt = 2;
+        // Keep internal driver retries low when sharing the radio with SoftAP so
+        // each failed attempt yields the channel promptly back to the AP.
+        cfg.sta.failure_retry_cnt = (mode_ == NetworkMode::StationAndSoftAP) ? 0 : 2;
+    }
+
+    void schedule_station_connect(uint32_t delay_ms) {
+        if (!reconnect_timer_) {
+            esp_timer_create_args_t args = {};
+            args.callback = [](void*) {
+                if (!s_rejoin_held.load()) esp_wifi_connect();
+            };
+            args.name = "k32_sta_rejoin";
+            if (esp_timer_create(&args, &reconnect_timer_) != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(delay_ms, 5000u)));
+                if (!s_rejoin_held.load()) esp_wifi_connect();
+                return;
+            }
+        }
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_start_once(reconnect_timer_, static_cast<uint64_t>(delay_ms) * 1000ULL);
     }
 
     void start_roam_scan() {
@@ -374,6 +426,7 @@ public:
         ap_cfg.ap.max_connection = 4;
         ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
         wifi_config_t sta_cfg = {};
+        mode_ = NetworkMode::StationAndSoftAP;
         fill_station_config(sta_cfg);
         esp_wifi_set_mode(WIFI_MODE_APSTA);
         esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
@@ -381,27 +434,34 @@ public:
         esp_wifi_start();
         esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_connect();
-        mode_ = NetworkMode::StationAndSoftAP;
         connected_ = true;
         return true;
     }
 
     bool disconnect() override {
+        if (reconnect_timer_) esp_timer_stop(reconnect_timer_);
         esp_wifi_disconnect();
         esp_wifi_stop();
         connected_ = false;
+        sta_has_ip_ = false;
+        ap_clients_ = 0;
+        sta_disconnect_streak_ = 0;
         mode_ = NetworkMode::Disconnected;
         return true;
     }
 
     bool rejoin() override {
         if (mode_ != NetworkMode::Station && mode_ != NetworkMode::StationAndSoftAP) return false;
+        sta_disconnect_streak_ = 0;
+        if (reconnect_timer_) esp_timer_stop(reconnect_timer_);
         return esp_wifi_disconnect() == ESP_OK;
     }
 
     bool restart_radio() override {
         if (mode_ != NetworkMode::Station && mode_ != NetworkMode::StationAndSoftAP) return false;
         sta_has_ip_ = false;
+        sta_disconnect_streak_ = 0;
+        if (reconnect_timer_) esp_timer_stop(reconnect_timer_);
         return esp_wifi_stop() == ESP_OK && esp_wifi_start() == ESP_OK;   // WIFI_EVENT_STA_START joins
     }
 
@@ -440,11 +500,14 @@ private:
     esp_netif_t* ap_netif_{nullptr};
     NetworkMode mode_{NetworkMode::Disconnected};
     uint8_t last_disconnect_reason_{0};
+    uint32_t sta_disconnect_streak_{0};
+    uint32_t ap_clients_{0};
     bool connected_{false};
     volatile bool sta_has_ip_{false};
     volatile bool roam_scan_{false};
     bool napt_on_{false};   // read and written on the event loop task only
     esp_timer_handle_t roam_timer_{nullptr};
+    esp_timer_handle_t reconnect_timer_{nullptr};
 };
 
 #elif !defined(KUBE32_TARGET_ESP32) // Host Simulation (POSIX)

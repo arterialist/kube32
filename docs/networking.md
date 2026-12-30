@@ -326,6 +326,7 @@ When the control plane has Wi-Fi credentials (`K32_CMD:WIFI`) and keeps the `Kub
 - The control plane forwards traffic from the access point's stations to the station network with NAT (lwIP NAPT). The NAT table takes 16 KiB, from PSRAM, when the uplink first comes up.
 - The access point's DHCP server offers the station's name server, with two-minute leases. A worker that joined before the uplink came up learns the name server when it renews its lease, within a minute.
 - When the station loses its address, the control plane turns NAT off until the station has one again.
+- When the configured station network is unreachable, reconnect scans back off exponentially from 1 second to 60 seconds so background channel scans do not starve stations connected to `Kube32-Cluster`.
 
 The control plane logs `[NET] uplink up: NAT from the cluster AP on, DNS <server> offered (internal RAM <n> bytes, PSRAM <n> bytes)` and `[NET] uplink down: NAT from the cluster AP off`.
 

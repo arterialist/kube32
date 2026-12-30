@@ -43,6 +43,7 @@ See the detailed pages for each subsystem:
 - [Scheduler and controllers](scheduler.md)
 - [Wasm runtime](wasm-runtime.md)
 - [Capability firewall](capability-firewall.md)
+- [Cluster links and redundant control planes](cluster-link.md)
 - [Events between nodes](espnow-ipc.md)
 
 ## Boot sequence on a board
@@ -55,7 +56,7 @@ See the detailed pages for each subsystem:
 4. Start Wi-Fi. With credentials from `K32_CMD:WIFI:<ssid>:<password>`, the board joins that network as a station and waits up to 10 s for SNTP time sync. The control plane notes on its uptime clock when each object created before clock sync came into being (up to 256 objects), and once the clock synchronizes it stamps the object with that moment (an Event with its first and last occurrence). Objects from an earlier boot that have no timestamp keep none, and `kubectl` shows their age as `<unknown>`. A control plane also runs the `Kube32-Cluster` access point unless `K32_CMD:AP:off` is set. Without stored credentials, the control plane runs only the access point, and workers join it using the password set by `K32_CMD:APPASS`. A control plane without a stored password generates one at boot.
 5. Start [event channels](espnow-ipc.md) over ESP-NOW and UDP port 7400, with peer discovery every 3 s.
 6. Register embedded Wasm images compiled from `images/*.wasm`.
-7. Start role services. The control plane recovers the [object store](radix-store.md), starts the node lifecycle, [scheduler, Deployment, DaemonSet, Job](scheduler.md), Device, Checkpoint, and FirmwareRollout controllers, starts the API server on port 6443 (serving HTTP and TLS on the same port), starts a local kubelet pointing to `127.0.0.1:6443`, starts the pod HTTP server on port 7000, and starts the Ingress controller on port 80. A worker starts its kubelet pointing to `K32_CMD:API:<host>` (default `192.168.4.1`) and starts a pod HTTP server on port 7000 (on all workers, with or without PSRAM).
+7. Start role services. The control plane recovers the [object store](radix-store.md), starts the node lifecycle, [scheduler, Deployment, DaemonSet, Job](scheduler.md), Device, Checkpoint, and FirmwareRollout controllers, starts the API server on port 6443 (serving HTTP and TLS on the same port), starts a local kubelet pointing to `127.0.0.1:6443`, starts the pod HTTP server on port 7000, and starts the Ingress controller on port 80. On a redundant [cluster link](cluster-link.md), every voter starts its local pod HTTP server and kubelet at boot, while only the elected leader runs the API server, controllers, and Ingress. A worker starts its kubelet pointing to `K32_CMD:API:<host>` (default `192.168.4.1`, or the local link proxy when linked) and starts a pod HTTP server on port 7000 (on all workers, with or without PSRAM).
 8. Start the serial console task, the pod workers (one per core on boards with PSRAM, a single tick thread without; each calls its pods' `k32_tick` once per `kube32.io/tick-interval`, 1 s by default, or every 10 ms with zero-gap scheduling on workers when a tick returns pending work, see [pod workers](wasm-runtime.md#pod-workers)), and the 1 s housekeeping loop (flushing batched controller and deferred node heartbeat store writes, ticking the Ingress controller, running the firmware rollout controller every 3 s, and seeding UDP peers from node `InternalIP` addresses every 10 s).
 
 Run `K32_CMD:TASKS` on the serial console to inspect the live task table and stack high-water marks.
@@ -84,6 +85,7 @@ Each board mounts one node storage root: `/sd` when a microSD card is inserted, 
 | Path under `<root>/kube32/` | Contents |
 | --- | --- |
 | `store/journal.img` (microSD) or raw `journal` partition (internal flash) | Control-plane [object store](radix-store.md) log-structured journal with CRC-checked records (`1 MiB` on S3/S31 or `128 KiB` on C3 in the `journal` partition, `4 MiB` on microSD). API writes commit before the server responds; controller writes flush within 1 s, node heartbeats flush at most every 10 min, and Leases and Events stay in RAM. |
+| `quorum/k32.vote` | Replicated ballot metadata and delta journal for redundant voting control planes; see [Cluster links and redundant control planes](cluster-link.md). |
 | `volumes/_pvc/<uid>` | [PersistentVolumeClaim](../storage.md#bind-a-claim-to-a-board) directories accessed through `k32_fs_*`. |
 | `volumes/<claim>` or `volumes/_ns/<ns>/<claim>` | [Inline Pod directories](../storage.md#inline-directories) in the default namespace or another namespace. |
 | `logs/<ns>_<pod>/<container>.log` | Container logs on microSD and the host simulator (capped at 32 KiB, rotated to `.log.1` on restart, and served by `kubectl logs --previous`; deleted when the pod is deleted). On ESP32 boards without a microSD card, logs stay in in-RAM rings (`16 KiB` active / `4 KiB` previous with PSRAM, `1 KiB` without PSRAM) and are never written to internal flash. |

@@ -122,6 +122,29 @@ public:
         std::shared_ptr<WatchEvent> event;
 
         {
+            std::unique_lock<std::mutex> rep_lock(
+                replicate_mutex_, std::defer_lock);
+            if (options_.replicate) rep_lock.lock();
+
+            uint64_t next_ver = 0;
+            {
+                std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+                if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
+                size_t bytes = 0;
+                uint64_t version = 0;
+                if (!tree_.stat(key, &bytes, &version, nullptr, nullptr, nullptr)) {
+                    return Status::NotFound();
+                }
+                if (expected_version && version != expected_version) return Status::VersionConflict();
+                next_ver = current_version_ + 1;
+            }
+
+            // Replicate outside rw_mutex_ so GET/LIST/WATCH readers never stall
+            // on network round-trips; replicate_mutex_ serializes all writers.
+            if (options_.replicate && !options_.replicate(next_ver, key, nullptr)) {
+                return Status::InternalError("quorum delete failed");
+            }
+
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
             if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
             size_t bytes = 0;
@@ -147,8 +170,6 @@ public:
                 rec = record_bytes_locked(key, bytes, on_flash);
             }
 
-            if (options_.replicate && !options_.replicate(current_version_ + 1, key, nullptr))
-                return Status::InternalError("quorum delete failed");
             if (!tree_.remove(key)) {
                 return Status::NotFound();
             }
@@ -302,6 +323,48 @@ private:
         std::shared_ptr<WatchEvent> event;
 
         {
+            std::unique_lock<std::mutex> rep_lock(
+                replicate_mutex_, std::defer_lock);
+            if (options_.replicate) rep_lock.lock();
+
+            uint64_t new_ver = 0;
+            if (options_.replicate) {
+                {
+                    std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
+                    if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
+                    uint64_t existing_ver = 0;
+                    const bool exists = tree_.stat(key, nullptr, &existing_ver, nullptr, nullptr, nullptr);
+                    if (expected_version > 0) {
+                        if (!exists) {
+                            return Status::VersionConflict("ResourceVersion mismatch: key does not exist for expected version " +
+                                                           std::to_string(expected_version));
+                        }
+                        if (existing_ver != expected_version) {
+                            return Status::VersionConflict("ResourceVersion mismatch: expected " +
+                                                           std::to_string(expected_version) + " but found " +
+                                                           std::to_string(existing_ver));
+                        }
+                    }
+                    if (exists && !overwrite) return Status::AlreadyExists();
+                    if (check_write_) {
+                        auto admission = check_write_(*this, key, json, exists);
+                        if (!admission.ok()) return admission;
+                    }
+                    const PersistClass pclass = persist_class(key);
+                    new_ver = current_version_ + 1;
+                    if (!value) {
+                        value = pclass == PersistClass::FlashOnly
+                            ? std::make_shared<const std::string>(json)
+                            : std::make_shared<const std::string>(inject_resource_version(json, new_ver));
+                    }
+                }
+                // Replicate outside rw_mutex_ so concurrent readers never block
+                // on network or flash quorum round-trips.
+                if (!options_.replicate(new_ver, key, &(*value))) {
+                    return Status::InternalError("quorum write failed or image full");
+                }
+            }
+
             std::lock_guard<std::recursive_mutex> lock(rw_mutex_);
 
             if (state_ == JournalState::Unrecovered) return Status::InternalError("the journal has not been recovered");
@@ -313,28 +376,30 @@ private:
             StoredValue previous;
             bool exists = tree_.stat(key, &existing_bytes, &existing_ver, &existing_ephemeral, &existing_on_flash, &previous);
 
-            if (expected_version > 0) {
-                if (!exists) {
-                    return Status::VersionConflict("ResourceVersion mismatch: key does not exist for expected version " +
-                                                  std::to_string(expected_version));
+            if (!options_.replicate) {
+                if (expected_version > 0) {
+                    if (!exists) {
+                        return Status::VersionConflict("ResourceVersion mismatch: key does not exist for expected version " +
+                                                      std::to_string(expected_version));
+                    }
+                    if (existing_ver != expected_version) {
+                        return Status::VersionConflict("ResourceVersion mismatch: expected " +
+                                                      std::to_string(expected_version) + " but found " +
+                                                      std::to_string(existing_ver));
+                    }
                 }
-                if (existing_ver != expected_version) {
-                    return Status::VersionConflict("ResourceVersion mismatch: expected " +
-                                                  std::to_string(expected_version) + " but found " +
-                                                  std::to_string(existing_ver));
-                }
-            }
 
-            if (exists && !overwrite) {
-                return Status::AlreadyExists();
-            }
-            if (check_write_) {
-                auto admission = check_write_(*this, key, json, exists);
-                if (!admission.ok()) return admission;
+                if (exists && !overwrite) {
+                    return Status::AlreadyExists();
+                }
+                if (check_write_) {
+                    auto admission = check_write_(*this, key, json, exists);
+                    if (!admission.ok()) return admission;
+                }
             }
 
             const PersistClass pclass = persist_class(key);
-            uint64_t new_ver = current_version_ + 1;
+            new_ver = current_version_ + 1;
             // An inline upload already supplied the exact immutable bytes.
             // JSON resources always take the revision-stamping path.
             if (!value) {
@@ -393,8 +458,6 @@ private:
                 slot = reserve_flush_locked(key);
             }
 
-            if (options_.replicate && !options_.replicate(new_ver, key, &stored))
-                return Status::InternalError("quorum write failed or image full");
             if (!tree_.put_shared(key, std::move(value), new_ver, !persist, overwrite)) {
                 if (options_.replicate) std::abort(); // restart from the committed image
                 return Status::InternalError("Failed inserting key into state store index");
@@ -570,6 +633,7 @@ private:
     struct Item { PendingMap::iterator slot; bool present; uint64_t rev; bool flash_only; };
 
     StoreOptions options_;
+    mutable std::mutex replicate_mutex_;
     mutable std::recursive_mutex rw_mutex_;
     RadixTree tree_;
     LittleFSJournal journal_;

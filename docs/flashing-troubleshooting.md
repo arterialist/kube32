@@ -120,6 +120,10 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | `K32_CMD:WIFI:<ssid>:<password>` | Join a 2.4 GHz network as a station. The station picks the strongest access point with that name and roams to one at least 10 dB stronger when signal drops below -70 dBm. The SSID cannot contain `:`. `K32_CMD:WIFI:` erases credentials. |
 | `K32_CMD:API:<host>` | Set a worker's home control plane address, default `192.168.4.1`. `auto` or an empty value (`K32_CMD:API:`) erases it, clears the followed address, and forgets the control plane the worker knows (note: a trailing `:` is required; plain `K32_CMD:API` is ignored). A worker whose API server has not answered for 30 seconds dials its home address again, or the address its control plane announces in HELLO frames, once a kube32 API server answers there. It stores an address it follows beside the home address and restarts, and comes back to the home address when that answers again ([Following the network](cli-reference.md#following-the-network)). |
 | `K32_CMD:AP:off` | Disable the `Kube32-Cluster` access point on the control plane. `on` erases the setting. |
+| `K32_CMD:LOCAL:on` | Force standalone board hotspot mode, ignoring saved uplink Wi-Fi credentials, `AP:off`, and worker API overrides. `off` restores normal network selection. |
+| `K32_CMD:LINK:<config>` | Configure the encrypted [cluster link](architecture/cluster-link.md), such as `now:6` or `worker,udp,<voters>` on dynamic workers and `<id>,<voters>,<transport>,<voter-endpoints>` on voting control planes. `off` disables the link. |
+| `K32_CMD:LINKKEY:<hex>` | Store the 64-character hex AES-256 transport key for the cluster link without rebooting. `off` erases the key. |
+| `K32_CMD:VOTEKEY:<hex>` | Store the separate 64-character hex AES-256 voter consensus key on redundant control planes without rebooting. `off` erases the key. |
 | `K32_CMD:APPASS:<password>` | Set the `Kube32-Cluster` access point password (8 to 63 printable characters) on the control plane and on each worker that joins the access point. An empty value erases the password, and the control plane generates a replacement on its next boot. |
 | `K32_CMD:APPASS` | Print the stored access point password as `K32_APPASS <password>`. |
 | `K32_CMD:BOARDS` | Print `K32_BOARDS <profiles...>` listing every board profile valid for the running chip target (for example `generic cardputer atoms3-lite atoms3r-cam esp32s3-devkitc xiao-esp32s3 feather-s3-tft esp32-s3-box-3` on `esp32s3`). |
@@ -182,7 +186,7 @@ Profile commands write to the `k32` NVS namespace, return `K32_OK ..., rebooting
 | From | Frame | Effect |
 | --- | --- | --- |
 | Host | `K32_RESET` | Ends every stream. The board answers `K32_READY <streams> <role>`. |
-| Host | `K32_OPEN <id> <port> <length> <crc32>\n<request>` | Opens stream `<id>` and sends an HTTP request under 64 KiB with `Connection: close` to `<port>` on the control plane. A worker forwards the request over Wi-Fi. |
+| Host | `K32_OPEN <id> <port> <length> <crc32>\n<request>` | Opens stream `<id>` and sends an HTTP request under 64 KiB with `Connection: close` to `<port>` on the control plane. A worker forwards the request over Wi-Fi or the cluster link, and a standby voter forwards port 6443 to the elected leader. |
 | Board | `K32_DATA <id> <length> <crc32>\n<bytes>` | Carries the next bytes of the response. |
 | Board | `K32_END <id> <0\|1>` | Ends the response: `0` when complete, `1` when cut short. |
 | Host | `K32_CLOSE <id>` | Indicates that the client closed the connection. The board closes its connection. |

@@ -203,7 +203,7 @@ In a checkout, `tools/kube32_serial_gateway.py` runs it from the source tree wit
 
 - Without `--port`, the gateway reads `KUBE32_SERIAL_PORT`, or scans native USB-Serial/JTAG devices (`0x303a`), USB-UART bridges (CH340 `0x1a86`, CP210x `0x10c4`, FTDI `0x0403`), and any `usbmodem`/`ttyACM`/`ttyUSB` ports, selecting the control plane (or falling back to the first answering worker if no control plane answers).
 - Default port mappings are `6443:6443` for the API server and `8080:80` for the ingress, on `127.0.0.1`.
-- A worker forwards streams to the control plane over Wi-Fi.
+- A worker forwards streams to the control plane over Wi-Fi or the [cluster link](architecture/cluster-link.md), and a standby voting board forwards API streams to the elected leader.
 - The gateway opens the port without resetting the board.
 - If a board specified with `--port` does not respond because it is still booting, the gateway retries every 3 seconds until it answers (printing a status note on the sixth try).
 - The gateway prints device output to stdout and sends lines from stdin to the console, such as `K32_CMD:STATUS`.

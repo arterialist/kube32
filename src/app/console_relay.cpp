@@ -304,7 +304,8 @@ osal::Socket ConsoleRelay::connect_to(uint16_t port) const {
 #if !defined(ESP_PLATFORM)
     if (socket.native_handle() >= FD_SETSIZE) return {};
 #endif
-    if (socket.connect_within(ipv4, port, opts_.connect_timeout_ms, never_stop) != 0) return {};
+    const uint16_t dial_port = (port == opts_.api_port && opts_.api_forward_port != 0) ? opts_.api_forward_port : port;
+    if (socket.connect_within(ipv4, dial_port, opts_.connect_timeout_ms, never_stop) != 0) return {};
     socket.set_tcp_nodelay(true);
     if (port == opts_.api_port && opts_.api_tls &&
         opts_.api_tls->handshake(socket, 8000, never_stop) != osal::TlsStatus::Ok) return {};

@@ -1010,21 +1010,18 @@ int main(int argc, char* argv[]) {
         if (const char* key = std::getenv("K32_VOTE_KEY")) link.voter_key = key;
         link.directory = opts.data_dir;
         link.api = opts.port;
+        link.dynamic_proxy_on_voter = true;
         if (const char* port = std::getenv("K32_PROXY_PORT")) {
             char* end = nullptr;
             long value = std::strtol(port, &end, 10);
             if (*end || value < 1 || value > 65535) return 2;
             link.proxy = static_cast<uint16_t>(value);
         }
-        if (!link.parse(roster) || !link.api || !link.proxy ||
-            (link.id > link.voters) != (opts.role == "worker") ||
+        if (!link.parse(roster) || (opts.role != "worker" && !link.api) || !link.proxy ||
+            link.is_worker() != (opts.role == "worker") ||
             (link.voters > 1 && opts.enable_flash) || !kube32::cluster::start(link)) {
             std::cerr << "[FATAL] invalid cluster link, voter state or socket binding" << std::endl;
             return 2;
-        }
-        while (!kube32::cluster::elected()) {
-            if (!g_sim_running.load()) return 0;
-            kube32::osal::Thread::sleep_ms(50);
         }
     }
     if (opts.role == "worker") {
@@ -1034,7 +1031,7 @@ int main(int argc, char* argv[]) {
         bool secure_api = scoped || !opts.api_ca.empty() || opts.tls;
 
         if (roster) {
-            master_port = link.proxy;
+            master_port = kube32::cluster::proxy_port();
         } else if (!opts.join_url.empty() && opts.join_url != "auto") {
             if (!parse_join(opts.join_url, master_host, master_port, secure_api)) {
                 std::cerr << "[FATAL] Invalid --join endpoint. Use https://host:port with --api-ca or --tls.\n";
@@ -1188,6 +1185,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "[FATAL] Failed to start Kubelet worker agent." << std::endl;
             return 1;
         }
+        if (roster) {
+            kube32::cluster::set_local_worker(opts.node_name, kubelet_cfg.kubelet_port,
+                                              [k = kubelet.get()]() { if (k) k->request_sync(); });
+        }
         // Back after a graceful leave: schedulable again, once the Node is
         // seen without kube32.io/left (the control plane may still write
         // back the Node it last saw while the node was away)
@@ -1296,240 +1297,18 @@ int main(int argc, char* argv[]) {
         }
         release_linux_board();
         release_mac_audio();
+        kube32::cluster::stop();
         kube32::ipc::ChannelManager::instance().shutdown();
         kube32::osal::Socket::cleanup_networking();
         return 0;
     }
 
     // CONTROL PLANE / STANDALONE ROLE
-    // --enable-flash: the object store journal lives on the node storage
-    // root, as on the board (<root>/kube32/store/journal.img)
-    kube32::storage::StoreOptions store_opts;
-    store_opts.base_path = opts.data_dir;
-    store_opts.enable_flash_persistence = false;
-    std::unique_ptr<kube32::storage::FlashRegion> journal;
-    if (opts.enable_flash) {
-        const std::string dir = kube32::hal::node_storage_path("store");
-        if (!dir.empty() && kube32::hal::node_storage_make_dirs(dir)) {
-            journal = kube32::storage::create_file_flash_region(dir + "/journal.img", 4 * 1024 * 1024);
-        }
-        if (journal) {
-            store_opts.enable_flash_persistence = true;
-            store_opts.flash_region = journal.get();
-        } else {
-            std::cerr << "[FATAL] --enable-flash requires a writable journal in the data directory" << std::endl;
-            return 1;
-        }
-    }
-    kube32::cluster::configure_store(store_opts);
-    auto store = kube32::storage::create_radix_store(store_opts);
-
-    if (journal) {
-        kube32::storage::Status rs = store->recover();
-        std::vector<std::string> keys;
-        store->list("/registry/", keys);
-        std::cout << "[STORE] journal " << kube32::hal::node_storage_path("store/journal.img") << ": " << keys.size()
-                  << " object(s) recovered" << (rs.ok() ? "" : " (" + rs.message + ")") << std::endl;
-    }
-
-    // Fence recovered terminating Namespaces before controllers create Pods.
-    if (auto result = kube32::controller::initialize_namespaces(*store); !result.ok())
-        std::cerr << "[NAMESPACE] initialization failed: " << result.message << std::endl;
-
-    // Start Node Lifecycle Controller
-    kube32::controller::NodeLifecycleConfig nl_cfg;
-    nl_cfg.check_interval_ms = 500;
-    nl_cfg.not_ready_threshold_ms = opts.not_ready_timeout_ms;
-    nl_cfg.eviction_threshold_ms = opts.eviction_timeout_ms;
-    auto node_lifecycle = std::make_unique<kube32::controller::NodeLifecycleController>(*store, nl_cfg);
-    if (!node_lifecycle->start()) {
-        std::cerr << "[FATAL] Failed to start Node Lifecycle Controller." << std::endl;
-        return 1;
-    }
-    std::cout << "[INIT] Node Lifecycle Controller active (NotReady: " << opts.not_ready_timeout_ms
-              << "ms, NoExecute: " << opts.eviction_timeout_ms << "ms)." << std::endl;
-
-    // Start Autonomous Scheduler
-    kube32::scheduler::SchedulerConfig sched_config;
-    sched_config.strategy = kube32::scheduler::ScoringStrategy::LeastAllocated;
-    sched_config.reconcile_interval_ms = opts.reconcile_interval_ms;
-    sched_config.node_heartbeat_timeout_ms = opts.eviction_timeout_ms;
-    auto scheduler = kube32::scheduler::create_scheduler(*store, sched_config);
-    if (!scheduler->start()) {
-        std::cerr << "[FATAL] Failed to start autonomous scheduler." << std::endl;
-        node_lifecycle->stop();
-        return 1;
-    }
-    std::cout << "[INIT] Autonomous scheduler started with LeastAllocated scoring." << std::endl;
-
-    // Deployments: replicas from the template, status from the pods that exist
-    kube32::controller::DeploymentControllerConfig dc_cfg;
-    dc_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
-    auto deployments = std::make_unique<kube32::controller::DeploymentController>(*store, scheduler.get(), dc_cfg);
-    if (!deployments->start()) {
-        std::cerr << "[FATAL] Failed to start Deployment controller." << std::endl;
-        scheduler->stop();
-        node_lifecycle->stop();
-        return 1;
-    }
-    std::cout << "[INIT] Deployment controller active." << std::endl;
-
-    // DaemonSets and Jobs: their pods, from the nodes and pods that exist
-    kube32::controller::WorkloadControllerConfig wc_cfg;
-    wc_cfg.metrics = std::make_shared<kube32::api::MetricsRegistry>();
-    wc_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
-    auto workloads = std::make_unique<kube32::controller::WorkloadController>(*store, scheduler.get(), wc_cfg);
-    if (!workloads->start()) {
-        std::cerr << "[FATAL] Failed to start DaemonSet/Job controller." << std::endl;
-        deployments->stop();
-        scheduler->stop();
-        node_lifecycle->stop();
-        return 1;
-    }
-    std::cout << "[INIT] DaemonSet and Job controller active." << std::endl;
-
-    // Start HTTP Server
-    kube32::api::HttpServerOptions http_opts;
-    http_opts.kubelet_metrics = wc_cfg.metrics;
-    http_opts.host = "0.0.0.0";
-    http_opts.port = opts.port;
-    http_opts.backlog = 20;
-    http_opts.rx_buffer_size = 16384;
-    http_opts.watch_streams = 16;        // k9s opens several informers at once
-    http_opts.watch_stack_bytes = 65536;
-    // --tls: the key and self-signed certificate live on the node storage
-    // root (<root>/kube32/tls/), so the certificate survives restarts
-    std::unique_ptr<kube32::osal::TlsServer> tls;
-    if (opts.tls) {
-        const std::string dir = kube32::hal::node_storage_path("tls");
-        auto read_file = [](const std::string& path, std::string& out) {
-            std::ifstream f(path, std::ios::binary);
-            if (!f) return false;
-            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-            return !out.empty();
-        };
-        std::string err;
-        tls = kube32::osal::TlsServer::create({opts.node_name}, {},
-            [&](std::string& key, std::string& cert) { return !dir.empty() && read_file(dir + "/key.der", key) && read_file(dir + "/cert.der", cert); },
-            [&](const std::string& key, const std::string& cert) {
-                if (dir.empty() || !kube32::hal::node_storage_make_dirs(dir)) return;
-                std::ofstream(dir + "/key.der", std::ios::binary) << key;
-                std::ofstream(dir + "/cert.der", std::ios::binary) << cert;
-            }, err);
-        if (tls) {
-            http_opts.tls = tls.get();
-        } else {
-            std::cerr << "[TLS] off: " << err << std::endl;
-        }
-    }
-    auto server = std::make_unique<kube32::api::HttpServer>(http_opts, *store, scheduler.get());
-
-    using kube32::api::ReadyCheck;
-    auto& diagnostics = server->route_handler().diagnostics();
-    diagnostics.check(ReadyCheck::Startup, false);
-    diagnostics.check(ReadyCheck::NodeLifecycle, node_lifecycle->is_running());
-    diagnostics.check(ReadyCheck::Scheduler, scheduler->is_running());
-    diagnostics.check(ReadyCheck::Deployments, deployments->is_running());
-    diagnostics.check(ReadyCheck::Workloads, workloads->is_running());
-
-    // Bearer token for every API request except the health probes and /version
-    server->route_handler().set_bearer_token(opts.token);
-
-    // Node proxy (/api/v1/nodes/<node>/proxy/...): node storage of this
-    // process's own node in-process, other nodes through their kubelet endpoint
-    const std::string local_node = (opts.role == "standalone") ? opts.kubelet_name : opts.node_name;
-    kube32::api::NodeProxyHandler node_proxy(*store, server->route_handler(), local_node,
-        [](kube32::api::HttpConnection& conn, std::string_view path) {
-            if (kube32::app::is_pod_checkpoint_path(path)) return kube32::app::serve_pod_checkpoint(conn, path, std::string());
-            if (kube32::app::is_node_blobs_path(path)) return kube32::app::serve_node_blobs(conn, path, std::string());
-            if (!kube32::app::is_node_storage_path(path)) return false;
-            return kube32::app::serve_node_storage(conn, path, std::string(), 64u * 1024 * 1024);
-        });
-    node_proxy.set_node_token(opts.token);
-
-    // Firmware rollouts: the image is staged in this node's update slot (a
-    // file under --data-dir), the controller runs in the loop below
+    const bool replicated_cp = roster && link.voters > 1;
     const kube32::hal::FirmwareInfo builtin_firmware = sim_firmware(argv[0]);
     auto cp_slots = sim_slots(opts.data_dir + "/firmware", builtin_firmware, opts.firmware_slot_bytes);
-    // Checkpoint data (/apis/kube32.io/v1/.../checkpoints/<name>/data), in memory
-    kube32::api::CheckpointApi checkpoint_api(*store, server->route_handler(), 16u * 1024 * 1024, &node_proxy);
-    kube32::api::FirmwareApi firmware_api(*cp_slots, *store, server->route_handler(), &checkpoint_api);
-    kube32::controller::FirmwareRolloutController firmware_rollouts(*store, [&firmware_api] { return firmware_api.staged(); });
-    // Devices: driver pods and Services, Devices from discovery
-    kube32::controller::DeviceControllerConfig dev_cfg;
-    dev_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
-    dev_cfg.stack_bytes = 65536;
-    kube32::controller::DeviceController devices(*store, scheduler.get(), dev_cfg);
-    diagnostics.check(ReadyCheck::Devices, devices.start());
-    // A use of an OnDemand Device, from this process's callers and the activate subresource
-    kube32::app::DeviceDemand::Activate activate_device = [&devices](const std::string& ns, const std::string& name, std::string_view) {
-        devices.activate(ns, name);
-        return true;
-    };
-    server->route_handler().set_device_activator([&devices](const std::string& ns, const std::string& name) { devices.activate(ns, name); });
-    // k32_http_call: Services and NetworkPolicies read from the store; https://
-    // calls made here, for this process's pods and through the egress gateway
-    // for workers' pods, trusting the system's roots and --egress-ca
-    std::unique_ptr<kube32::osal::TlsClient> tls_client;
-    if (kube32::osal::tls_available()) {
-        std::string roots, err;
-        if (!opts.egress_ca.empty()) {
-            std::ifstream f(opts.egress_ca, std::ios::binary);
-            roots.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-            if (roots.empty()) std::cerr << "[EGRESS] cannot read " << opts.egress_ca << std::endl;
-        }
-        tls_client = kube32::osal::TlsClient::create(roots, err);
-        if (!tls_client) std::cerr << "[EGRESS] no https:// calls: " << err << std::endl;
-    }
-    kube32::app::ServiceClientOptions sc_opts;
-    sc_opts.response_head_bytes = 8192;
-    sc_opts.tls = tls_client.get();
-    sc_opts.tls_stack_bytes = 262144;
-    sc_opts.activate_device = activate_device;
-    sc_opts.node_name = local_node;
-    kube32::app::ServiceClient service_client(kube32::app::make_store_service_resolver(*store), sc_opts,
-                                              kube32::app::make_store_egress_source(*store));
-    kube32::app::install_service_client(&service_client);
-    kube32::app::EgressGateway egress_gateway(service_client, *store, server->route_handler(), &firmware_api);
-    server->set_handler(&egress_gateway);
+    const std::string local_node = (opts.role == "standalone") ? opts.kubelet_name : opts.node_name;
 
-    if (!server->start()) {
-        std::cerr << "[FATAL] Failed to bind HTTP API server to port " << opts.port << std::endl;
-        scheduler->stop();
-        node_lifecycle->stop();
-        return 1;
-    }
-
-    // Let the kernel choose the port atomically for parallel test clusters.
-    // Every local client and the discovery records need the actual port.
-    if (!opts.port) opts.port = server->local_port();
-    kube32::controller::CheckpointControllerConfig ck_cfg;
-    ck_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
-    ck_cfg.stack_bytes = 65536;
-    ck_cfg.api_port = opts.port;
-    ck_cfg.local_node = local_node;
-    ck_cfg.token = opts.token;
-    kube32::controller::CheckpointController checkpoints(*store, scheduler.get(), ck_cfg);
-    diagnostics.check(ReadyCheck::Checkpoints, checkpoints.start());
-    if (tls) std::cout << "[TLS] https://127.0.0.1:" << opts.port << " (tls-server-name kube32-apiserver)" << std::endl;
-    std::cout << "[READY] Kube32 API Server listening on http://0.0.0.0:" << opts.port << std::endl;
-
-    // Start ZeroConf mDNS announcement
-    auto mdns = kube32::net::create_mdns_discovery();
-    std::map<std::string, std::string> txt_records = {
-        {"version", "v1.33.0-kube32"},
-        {"cluster_id", "kube32-cluster"},
-        {"node_name", opts.node_name}
-    };
-    if (mdns->start_service_announcement("_kube32-api._tcp", opts.port, txt_records)) {
-        std::cout << "[M4-NET] Local discovery advertising _kube32-api._tcp on port " << opts.port << std::endl;
-    } else {
-        std::cerr << "[M4-NET] Local discovery unavailable. Point workers at --join http://127.0.0.1:" << opts.port << std::endl;
-    }
-
-    // --node-ip auto: the local address of the default route, read again
-    // while the process runs (the network may change). Its nodes' kubelets
-    // read it through node_ip_provider; "" (no route) keeps the last address.
     const bool node_ip_auto = opts.node_ip == "auto";
     auto route_address = [] { return kube32::osal::Socket::local_address_toward(kRouteProbeHost, 9); };
     std::function<std::string()> node_ip_now;
@@ -1540,22 +1319,31 @@ int main(int argc, char* argv[]) {
         if (node_ip.empty()) node_ip = "127.0.0.1";
         std::cout << "[NET] node address " << node_ip << " (follows the default route)" << std::endl;
     }
-    // Workers learn where the API server answers from the HELLO frames of
-    // the IPC channel. A control plane announces the address it was given
-    // (--node-ip) or finds (auto), and nothing without one: the default
-    // loopback address names this host to no other.
     auto announce_api = [&] {
-        kube32::ipc::ChannelManager::instance().set_announced_api(node_ip_auto ? route_address() : (opts.node_ip_set ? opts.node_ip : std::string()));
+        kube32::ipc::ChannelManager::instance().set_announced_api(
+            node_ip_auto ? route_address() : (opts.node_ip_set ? opts.node_ip : std::string()));
     };
-    announce_api();
+
+    std::unique_ptr<kube32::storage::FlashRegion> journal;
+    if (opts.enable_flash) {
+        const std::string dir = kube32::hal::node_storage_path("store");
+        if (!dir.empty() && kube32::hal::node_storage_make_dirs(dir)) {
+            journal = kube32::storage::create_file_flash_region(dir + "/journal.img", 4 * 1024 * 1024);
+        }
+        if (!journal) {
+            std::cerr << "[FATAL] --enable-flash requires a writable journal in the data directory" << std::endl;
+            return 1;
+        }
+    }
 
     std::unique_ptr<kube32::kubelet::Kubelet> local_kubelet;
     std::vector<std::unique_ptr<kube32::kubelet::Kubelet>> worker_kubelets;
     std::vector<kube32::kubelet::KubeletConfig> worker_configs;
     std::unique_ptr<kube32::runtime::Runtime> wasm_runtime;
-    // The standalone simulator's nodes share one pod HTTP server, which is
-    // also their kubelet endpoint (node storage through the node proxy)
     std::unique_ptr<kube32::app::PodServer> pod_server;
+    std::shared_ptr<kube32::kubelet::HttpKubeClient> standby_svc_api;
+    std::unique_ptr<kube32::app::ServiceClient> standby_service_client;
+
     if (opts.role == "standalone") {
         kube32::app::PodServerOptions po;
         po.port = opts.pod_port;
@@ -1563,15 +1351,31 @@ int main(int argc, char* argv[]) {
         po.token = opts.token;
         pod_server = std::make_unique<kube32::app::PodServer>(po);
         if (!pod_server->start()) pod_server.reset();
-        diagnostics.check(ReadyCheck::PodServer, pod_server != nullptr);
-    }
-    if (opts.role == "standalone") {
         wasm_runtime = kube32::runtime::create_wasm_runtime();
+        if (replicated_cp && kube32::cluster::proxy_port() != 0) {
+            standby_svc_api = std::make_shared<kube32::kubelet::HttpKubeClient>("127.0.0.1", kube32::cluster::proxy_port());
+            standby_svc_api->set_bearer_token(opts.token);
+            auto api_get = [api = standby_svc_api](const std::string& path, std::string& body) { return api->get(path, body); };
+            auto net_pol = std::make_shared<kube32::net::NodeNetworkPolicies>();
+            kube32::app::ServiceClientOptions sc_opts;
+            sc_opts.gateway_host = "127.0.0.1";
+            sc_opts.gateway_port = kube32::cluster::proxy_port();
+            sc_opts.gateway_token = opts.token;
+            sc_opts.node_name = local_node;
+            standby_service_client = std::make_unique<kube32::app::ServiceClient>(
+                kube32::app::make_api_service_resolver(api_get), sc_opts,
+                kube32::app::make_node_egress_source(net_pol, api_get));
+            kube32::app::install_service_client(standby_service_client.get());
+        }
+    }
+
+    auto start_local_kubelets = [&](uint16_t target_api_port) {
+        if (opts.role != "standalone" || local_kubelet) return;
         kube32::kubelet::KubeletConfig kubelet_cfg;
         kubelet_cfg.node_name = opts.kubelet_name;
         kubelet_cfg.control_plane = true;
         kubelet_cfg.api_server_host = "127.0.0.1";
-        kubelet_cfg.api_server_port = opts.port;
+        kubelet_cfg.api_server_port = target_api_port;
         kubelet_cfg.node_ip = node_ip;
         kubelet_cfg.node_ip_provider = node_ip_now;
         kubelet_cfg.heartbeat_interval_ms = opts.lease_interval_ms;
@@ -1580,7 +1384,6 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.node_labels["kube32.io/maturity"] = kube32::hal::hardware_maturity_str(
             linux_board ? linux_board->maturity() : kube32::hal::KUBE32_CHIP_MATURITY);
         if (!linux_board) kubelet_cfg.node_labels[kube32::models::kLabelSimulator] = "true";
-        // The simulator's own buses belong to this node, not to the extra workers
         static kube32::hal::I2cDiscovery discovery;
         kubelet_cfg.node_label_source = [] {
             discovery.scan();
@@ -1597,6 +1400,10 @@ int main(int argc, char* argv[]) {
         kubelet_cfg.firmware.local_staging = true;
         local_kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
         if (!local_kubelet->start()) std::cerr << "[KUBELET] failed to start " << opts.kubelet_name << std::endl;
+        if (roster) {
+            kube32::cluster::set_local_worker(opts.kubelet_name, kubelet_cfg.kubelet_port,
+                                              [k = local_kubelet.get()]() { if (k) k->request_sync(); });
+        }
 
         for (const auto& worker : opts.workers) {
             kube32::kubelet::KubeletConfig wcfg = kubelet_cfg;
@@ -1613,59 +1420,372 @@ int main(int argc, char* argv[]) {
             worker_kubelets.push_back(std::make_unique<kube32::kubelet::Kubelet>(wcfg, *wasm_runtime));
             if (!worker_kubelets.back()->start()) std::cerr << "[KUBELET] failed to start " << worker << std::endl;
         }
-        // The node's address and its apps' URL (the Ingress, else the API server)
         if (linux_board) {
             const uint16_t app_port = opts.ingress_port > 0 ? opts.ingress_port : opts.port;
             linux_board->show_ready(node_ip, "http://" + node_ip + (app_port == 80 ? "" : ":" + std::to_string(app_port)) + "/");
         }
+    };
+
+    if (replicated_cp && opts.role == "standalone" && kube32::cluster::proxy_port() != 0) {
+        start_local_kubelets(kube32::cluster::proxy_port());
     }
 
-    // Ingress controller: port --ingress-port, routes from Ingress objects
-    std::unique_ptr<kube32::app::IngressController> ingress;
-    if (opts.ingress_port > 0) {
-        kube32::app::IngressControllerOptions io;
-        io.store = store.get();
-        io.local_node_name = (opts.role == "standalone") ? opts.kubelet_name : opts.node_name;
-        io.address = [node_ip, node_ip_now]() {
-            const std::string found = node_ip_now ? node_ip_now() : std::string();
-            return found.empty() ? node_ip : found;
+    struct ControlPlaneServices {
+        std::unique_ptr<kube32::storage::Store> store;
+        std::unique_ptr<kube32::controller::NodeLifecycleController> node_lifecycle;
+        std::unique_ptr<kube32::scheduler::Scheduler> scheduler;
+        std::unique_ptr<kube32::controller::DeploymentController> deployments;
+        std::unique_ptr<kube32::controller::WorkloadController> workloads;
+        std::unique_ptr<kube32::osal::TlsServer> tls;
+        std::unique_ptr<kube32::api::HttpServer> server;
+        std::unique_ptr<kube32::api::NodeProxyHandler> node_proxy;
+        std::unique_ptr<kube32::api::CheckpointApi> checkpoint_api;
+        std::unique_ptr<kube32::api::FirmwareApi> firmware_api;
+        std::unique_ptr<kube32::controller::FirmwareRolloutController> firmware_rollouts;
+        std::unique_ptr<kube32::controller::DeviceController> devices;
+        std::unique_ptr<kube32::osal::TlsClient> tls_client;
+        std::unique_ptr<kube32::app::ServiceClient> service_client;
+        std::unique_ptr<kube32::app::EgressGateway> egress_gateway;
+        std::unique_ptr<kube32::controller::CheckpointController> checkpoints;
+        std::unique_ptr<kube32::net::MdnsDiscovery> mdns;
+        std::unique_ptr<kube32::app::IngressController> ingress;
+        uint64_t ballot{0};
+        bool running{false};
+    } cp;
+
+    auto stop_cp = [&]() {
+        if (!cp.running) return;
+        using kube32::api::ReadyCheck;
+        if (cp.server) cp.server->route_handler().diagnostics().check(ReadyCheck::Startup, false);
+        if (cp.ingress) { cp.ingress->stop(); cp.ingress.reset(); }
+        if (cp.mdns) { cp.mdns->stop_service_announcement(); cp.mdns.reset(); }
+        kube32::app::install_service_client(standby_service_client.get());
+        if (cp.server) { cp.server->stop(); cp.server.reset(); }
+        cp.egress_gateway.reset();
+        cp.service_client.reset();
+        cp.tls_client.reset();
+        if (cp.checkpoints) { cp.checkpoints->stop(); cp.checkpoints.reset(); }
+        if (cp.devices) { cp.devices->stop(); cp.devices.reset(); }
+        cp.firmware_rollouts.reset();
+        cp.firmware_api.reset();
+        cp.checkpoint_api.reset();
+        cp.node_proxy.reset();
+        cp.tls.reset();
+        if (cp.workloads) { cp.workloads->stop(); cp.workloads.reset(); }
+        if (cp.deployments) { cp.deployments->stop(); cp.deployments.reset(); }
+        if (cp.scheduler) { cp.scheduler->stop(); cp.scheduler.reset(); }
+        if (cp.node_lifecycle) { cp.node_lifecycle->stop(); cp.node_lifecycle.reset(); }
+        if (cp.store) { cp.store->flush(true); cp.store.reset(); }
+        cp.running = false;
+        cp.ballot = 0;
+    };
+
+    auto start_cp = [&]() -> bool {
+        stop_cp();
+        kube32::storage::StoreOptions store_opts;
+        store_opts.base_path = opts.data_dir;
+        store_opts.enable_flash_persistence = false;
+        if (journal) {
+            store_opts.enable_flash_persistence = true;
+            store_opts.flash_region = journal.get();
+        }
+        kube32::cluster::configure_store(store_opts);
+        cp.store = kube32::storage::create_radix_store(store_opts);
+
+        if (journal) {
+            kube32::storage::Status rs = cp.store->recover();
+            std::vector<std::string> keys;
+            cp.store->list("/registry/", keys);
+            std::cout << "[STORE] journal " << kube32::hal::node_storage_path("store/journal.img") << ": " << keys.size()
+                      << " object(s) recovered" << (rs.ok() ? "" : " (" + rs.message + ")") << std::endl;
+        }
+
+        if (auto result = kube32::controller::initialize_namespaces(*cp.store); !result.ok())
+            std::cerr << "[NAMESPACE] initialization failed: " << result.message << std::endl;
+
+        if (roster) {
+            cp.store->watch("/registry/pods/", [local_node](const kube32::storage::WatchEvent& ev) {
+                if (ev.type == kube32::storage::WatchEventType::Deleted) return;
+                static constexpr std::string_view kKey = "\"nodeName\":\"";
+                const size_t at = ev.json.find(kKey);
+                if (at == std::string::npos) return;
+                const size_t from = at + kKey.size();
+                const size_t to = ev.json.find('"', from);
+                if (to != std::string::npos && to > from && to - from <= 63) {
+                    kube32::cluster::notify_worker_sync(ev.json.substr(from, to - from));
+                }
+            });
+        }
+
+        kube32::controller::NodeLifecycleConfig nl_cfg;
+        nl_cfg.check_interval_ms = 500;
+        nl_cfg.not_ready_threshold_ms = opts.not_ready_timeout_ms;
+        nl_cfg.eviction_threshold_ms = opts.eviction_timeout_ms;
+        cp.node_lifecycle = std::make_unique<kube32::controller::NodeLifecycleController>(*cp.store, nl_cfg);
+        if (!cp.node_lifecycle->start()) {
+            std::cerr << "[FATAL] Failed to start Node Lifecycle Controller." << std::endl;
+            stop_cp();
+            return false;
+        }
+        std::cout << "[INIT] Node Lifecycle Controller active (NotReady: " << opts.not_ready_timeout_ms
+                  << "ms, NoExecute: " << opts.eviction_timeout_ms << "ms)." << std::endl;
+
+        kube32::scheduler::SchedulerConfig sched_config;
+        sched_config.strategy = kube32::scheduler::ScoringStrategy::LeastAllocated;
+        sched_config.reconcile_interval_ms = opts.reconcile_interval_ms;
+        sched_config.node_heartbeat_timeout_ms = opts.eviction_timeout_ms;
+        cp.scheduler = kube32::scheduler::create_scheduler(*cp.store, sched_config);
+        if (!cp.scheduler->start()) {
+            std::cerr << "[FATAL] Failed to start autonomous scheduler." << std::endl;
+            stop_cp();
+            return false;
+        }
+        std::cout << "[INIT] Autonomous scheduler started with LeastAllocated scoring." << std::endl;
+
+        kube32::controller::DeploymentControllerConfig dc_cfg;
+        dc_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
+        cp.deployments = std::make_unique<kube32::controller::DeploymentController>(*cp.store, cp.scheduler.get(), dc_cfg);
+        if (!cp.deployments->start()) {
+            std::cerr << "[FATAL] Failed to start Deployment controller." << std::endl;
+            stop_cp();
+            return false;
+        }
+        std::cout << "[INIT] Deployment controller active." << std::endl;
+
+        kube32::controller::WorkloadControllerConfig wc_cfg;
+        wc_cfg.metrics = std::make_shared<kube32::api::MetricsRegistry>();
+        wc_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
+        cp.workloads = std::make_unique<kube32::controller::WorkloadController>(*cp.store, cp.scheduler.get(), wc_cfg);
+        if (!cp.workloads->start()) {
+            std::cerr << "[FATAL] Failed to start DaemonSet/Job controller." << std::endl;
+            stop_cp();
+            return false;
+        }
+        std::cout << "[INIT] DaemonSet and Job controller active." << std::endl;
+
+        kube32::api::HttpServerOptions http_opts;
+        http_opts.kubelet_metrics = wc_cfg.metrics;
+        http_opts.host = "0.0.0.0";
+        http_opts.port = opts.port;
+        http_opts.backlog = 20;
+        http_opts.rx_buffer_size = 16384;
+        http_opts.watch_streams = 16;
+        http_opts.watch_stack_bytes = 65536;
+        if (opts.tls) {
+            const std::string dir = kube32::hal::node_storage_path("tls");
+            auto read_file = [](const std::string& path, std::string& out) {
+                std::ifstream f(path, std::ios::binary);
+                if (!f) return false;
+                out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+                return !out.empty();
+            };
+            std::string err;
+            auto* st_ptr = cp.store.get();
+            cp.tls = kube32::osal::TlsServer::create({opts.node_name}, {},
+                [&, st_ptr](std::string& key, std::string& cert) {
+                    if (replicated_cp && kube32::cluster::has_voter_key()) {
+                        std::string sk, sc;
+                        if (st_ptr->get("/_cluster/tls_key", sk).ok() && st_ptr->get("/_cluster/tls_crt", sc).ok() &&
+                            kube32::cluster::open_voter_secret(sk, key) && kube32::cluster::open_voter_secret(sc, cert)) {
+                            return true;
+                        }
+                    }
+                    if (!dir.empty() && read_file(dir + "/key.der", key) && read_file(dir + "/cert.der", cert)) {
+                        if (replicated_cp && kube32::cluster::has_voter_key()) {
+                            std::string sk, sc;
+                            if (kube32::cluster::seal_voter_secret(key, sk) && kube32::cluster::seal_voter_secret(cert, sc)) {
+                                st_ptr->put("/_cluster/tls_key", sk, true);
+                                st_ptr->put("/_cluster/tls_crt", sc, true);
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                [&, st_ptr](const std::string& key, const std::string& cert) {
+                    if (!dir.empty() && kube32::hal::node_storage_make_dirs(dir)) {
+                        std::ofstream(dir + "/key.der", std::ios::binary) << key;
+                        std::ofstream(dir + "/cert.der", std::ios::binary) << cert;
+                    }
+                    if (replicated_cp && kube32::cluster::has_voter_key()) {
+                        std::string sk, sc;
+                        if (kube32::cluster::seal_voter_secret(key, sk) && kube32::cluster::seal_voter_secret(cert, sc)) {
+                            st_ptr->put("/_cluster/tls_key", sk, true);
+                            st_ptr->put("/_cluster/tls_crt", sc, true);
+                        }
+                    }
+                }, err);
+            if (cp.tls) {
+                http_opts.tls = cp.tls.get();
+            } else {
+                std::cerr << "[TLS] off: " << err << std::endl;
+            }
+        }
+        cp.server = std::make_unique<kube32::api::HttpServer>(http_opts, *cp.store, cp.scheduler.get());
+
+        using kube32::api::ReadyCheck;
+        auto& diagnostics = cp.server->route_handler().diagnostics();
+        diagnostics.check(ReadyCheck::Startup, false);
+        diagnostics.check(ReadyCheck::NodeLifecycle, cp.node_lifecycle->is_running());
+        diagnostics.check(ReadyCheck::Scheduler, cp.scheduler->is_running());
+        diagnostics.check(ReadyCheck::Deployments, cp.deployments->is_running());
+        diagnostics.check(ReadyCheck::Workloads, cp.workloads->is_running());
+
+        cp.server->route_handler().set_bearer_token(opts.token);
+
+        cp.node_proxy = std::make_unique<kube32::api::NodeProxyHandler>(*cp.store, cp.server->route_handler(), local_node,
+            [](kube32::api::HttpConnection& conn, std::string_view path) {
+                if (kube32::app::is_pod_checkpoint_path(path)) return kube32::app::serve_pod_checkpoint(conn, path, std::string());
+                if (kube32::app::is_node_blobs_path(path)) return kube32::app::serve_node_blobs(conn, path, std::string());
+                if (!kube32::app::is_node_storage_path(path)) return false;
+                return kube32::app::serve_node_storage(conn, path, std::string(), 64u * 1024 * 1024);
+            });
+        cp.node_proxy->set_node_token(opts.token);
+
+        cp.checkpoint_api = std::make_unique<kube32::api::CheckpointApi>(*cp.store, cp.server->route_handler(), 16u * 1024 * 1024, cp.node_proxy.get());
+        cp.firmware_api = std::make_unique<kube32::api::FirmwareApi>(*cp_slots, *cp.store, cp.server->route_handler(), cp.checkpoint_api.get());
+        auto* fw_api_ptr = cp.firmware_api.get();
+        cp.firmware_rollouts = std::make_unique<kube32::controller::FirmwareRolloutController>(*cp.store, [fw_api_ptr] { return fw_api_ptr->staged(); });
+
+        kube32::controller::DeviceControllerConfig dev_cfg;
+        dev_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
+        dev_cfg.stack_bytes = 65536;
+        cp.devices = std::make_unique<kube32::controller::DeviceController>(*cp.store, cp.scheduler.get(), dev_cfg);
+        diagnostics.check(ReadyCheck::Devices, cp.devices->start());
+        auto* dev_ptr = cp.devices.get();
+        kube32::app::DeviceDemand::Activate activate_device = [dev_ptr](const std::string& ns, const std::string& name, std::string_view) {
+            dev_ptr->activate(ns, name);
+            return true;
         };
-        io.port = opts.ingress_port;
-        io.workers = 4;
-        io.worker_stack = 262144;
-        io.activate_device = activate_device;
-        ingress = std::make_unique<kube32::app::IngressController>(io);
-        diagnostics.check(ReadyCheck::Ingress, ingress->start());
-    }
-    auto sample_diagnostics = [&](uint64_t now) {
+        cp.server->route_handler().set_device_activator([dev_ptr](const std::string& ns, const std::string& name) { dev_ptr->activate(ns, name); });
+
+        if (kube32::osal::tls_available()) {
+            std::string roots, err;
+            if (!opts.egress_ca.empty()) {
+                std::ifstream f(opts.egress_ca, std::ios::binary);
+                roots.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+                if (roots.empty()) std::cerr << "[EGRESS] cannot read " << opts.egress_ca << std::endl;
+            }
+            cp.tls_client = kube32::osal::TlsClient::create(roots, err);
+            if (!cp.tls_client) std::cerr << "[EGRESS] no https:// calls: " << err << std::endl;
+        }
+        kube32::app::ServiceClientOptions sc_opts;
+        sc_opts.response_head_bytes = 8192;
+        sc_opts.tls = cp.tls_client.get();
+        sc_opts.tls_stack_bytes = 262144;
+        sc_opts.activate_device = activate_device;
+        sc_opts.node_name = local_node;
+        cp.service_client = std::make_unique<kube32::app::ServiceClient>(kube32::app::make_store_service_resolver(*cp.store), sc_opts,
+                                                                         kube32::app::make_store_egress_source(*cp.store));
+        kube32::app::install_service_client(cp.service_client.get());
+        cp.egress_gateway = std::make_unique<kube32::app::EgressGateway>(*cp.service_client, *cp.store, cp.server->route_handler(), cp.firmware_api.get());
+        cp.server->set_handler(cp.egress_gateway.get());
+
+        if (!cp.server->start()) {
+            std::cerr << "[FATAL] Failed to bind HTTP API server to port " << opts.port << std::endl;
+            stop_cp();
+            return false;
+        }
+
+        if (!opts.port) opts.port = cp.server->local_port();
+        kube32::controller::CheckpointControllerConfig ck_cfg;
+        ck_cfg.reconcile_interval_ms = opts.reconcile_interval_ms;
+        ck_cfg.stack_bytes = 65536;
+        ck_cfg.api_port = opts.port;
+        ck_cfg.local_node = local_node;
+        ck_cfg.token = opts.token;
+        cp.checkpoints = std::make_unique<kube32::controller::CheckpointController>(*cp.store, cp.scheduler.get(), ck_cfg);
+        diagnostics.check(ReadyCheck::Checkpoints, cp.checkpoints->start());
+        if (cp.tls) std::cout << "[TLS] https://127.0.0.1:" << opts.port << " (tls-server-name kube32-apiserver)" << std::endl;
+        std::cout << "[READY] Kube32 API Server listening on http://0.0.0.0:" << opts.port << std::endl;
+
+        cp.mdns = kube32::net::create_mdns_discovery();
+        std::map<std::string, std::string> txt_records = {
+            {"version", "v1.33.0-kube32"},
+            {"cluster_id", "kube32-cluster"},
+            {"node_name", opts.node_name}
+        };
+        if (cp.mdns->start_service_announcement("_kube32-api._tcp", opts.port, txt_records)) {
+            std::cout << "[M4-NET] Local discovery advertising _kube32-api._tcp on port " << opts.port << std::endl;
+        } else {
+            std::cerr << "[M4-NET] Local discovery unavailable. Point workers at --join http://127.0.0.1:" << opts.port << std::endl;
+        }
+        announce_api();
+
+        if (opts.role == "standalone") {
+            diagnostics.check(ReadyCheck::PodServer, pod_server != nullptr);
+            start_local_kubelets(replicated_cp && kube32::cluster::proxy_port() != 0 ? kube32::cluster::proxy_port() : opts.port);
+        }
+
+        if (opts.ingress_port > 0) {
+            kube32::app::IngressControllerOptions io;
+            io.store = cp.store.get();
+            io.local_node_name = local_node;
+            io.address = [node_ip, node_ip_now]() {
+                const std::string found = node_ip_now ? node_ip_now() : std::string();
+                return found.empty() ? node_ip : found;
+            };
+            io.port = opts.ingress_port;
+            io.workers = 4;
+            io.worker_stack = 262144;
+            io.activate_device = activate_device;
+            cp.ingress = std::make_unique<kube32::app::IngressController>(io);
+            diagnostics.check(ReadyCheck::Ingress, cp.ingress->start());
+        }
+
         if (local_kubelet) {
             bool running = local_kubelet->is_running();
             for (const auto& worker : worker_kubelets) running = running && worker->is_running();
             diagnostics.check(ReadyCheck::Kubelet, running);
         }
-        diagnostics.tick(now, deployments->passes(), workloads->passes(), devices.passes(), checkpoints.passes());
+        diagnostics.tick(kube32::osal::System::get_uptime_ms(), cp.deployments->passes(), cp.workloads->passes(),
+                         cp.devices->passes(), cp.checkpoints->passes());
+        diagnostics.check(ReadyCheck::Startup, true);
+        std::cout << "[INIT] Startup complete. Check /readyz?verbose for the status of each service." << std::endl;
+        cp.running = true;
+        cp.ballot = kube32::cluster::leader_ballot();
+        return true;
     };
-    sample_diagnostics(kube32::osal::System::get_uptime_ms());
-    diagnostics.check(ReadyCheck::Startup, true);
-    std::cout << "[INIT] Startup complete. Check /readyz?verbose for the status of each service." << std::endl;
+
+    if (kube32::cluster::elected()) {
+        if (!start_cp()) return 1;
+    } else {
+        std::cout << "[QUORUM] standby voter ready; waiting for quorum leadership" << std::endl;
+    }
 
     // Pod ticks as on the boards (10 ms while a pod reports work left, else
-    // 1 Hz); ingress and store housekeeping once a second.
+    // 1 Hz); ingress, store housekeeping, and quorum promotion/demotion.
     uint64_t last_tick = 0;
     while (g_sim_running.load()) {
-        const uint32_t wait = pod_workers ? 250 : kube32::runtime::AppPodHost::instance().tick_due(kube32::osal::System::get_uptime_ms(), 250);
+        if (replicated_cp) {
+            const bool want_cp = kube32::cluster::elected();
+            const uint64_t cur_ballot = kube32::cluster::leader_ballot();
+            if (!want_cp && cp.running) {
+                stop_cp();
+            } else if (want_cp && (!cp.running || cur_ballot != cp.ballot)) {
+                if (!start_cp()) return 1;
+            }
+        }
+        const uint32_t wait = pod_workers ? 50 : kube32::runtime::AppPodHost::instance().tick_due(kube32::osal::System::get_uptime_ms(), 50);
         kube32::osal::Thread::sleep_ms(std::max<uint32_t>(wait, 10));
         uint64_t now = kube32::osal::System::get_uptime_ms();
         const bool second = now - last_tick >= 1000;
         if (second) {
             last_tick = now;
-            if (ingress) ingress->tick();
-            store->flush(false);
-            sample_diagnostics(now);
+            if (cp.running) {
+                if (cp.ingress) cp.ingress->tick();
+                cp.store->flush(false);
+                auto& diagnostics = cp.server->route_handler().diagnostics();
+                if (local_kubelet) {
+                    bool running = local_kubelet->is_running();
+                    for (const auto& worker : worker_kubelets) running = running && worker->is_running();
+                    diagnostics.check(kube32::api::ReadyCheck::Kubelet, running);
+                }
+                diagnostics.tick(now, cp.deployments->passes(), cp.workloads->passes(), cp.devices->passes(), cp.checkpoints->passes());
+            }
             static uint32_t seconds = 0;
-            if (++seconds % 3 == 0) firmware_rollouts.reconcile();
-            if (seconds % 5 == 0) announce_api();
-            // A worker that switched firmware slots boots again
+            if (++seconds % 3 == 0 && cp.running && cp.firmware_rollouts) cp.firmware_rollouts->reconcile();
+            if (seconds % 5 == 0 && cp.running) announce_api();
             for (size_t i = 0; i < worker_kubelets.size(); ++i) {
                 auto* slots = static_cast<kube32::hal::FileFirmwareSlots*>(worker_configs[i].firmware_slots.get());
                 if (!slots->reboot_requested()) continue;
@@ -1683,9 +1803,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    diagnostics.check(ReadyCheck::Startup, false);
     std::cout << "\n[SHUTDOWN] Intercepted termination signal. Stopping services..." << std::endl;
-    if (ingress) ingress->stop();
+    stop_cp();
     if (pod_server) pod_server->stop();
     if (local_kubelet) local_kubelet->stop();
     for (auto& k : worker_kubelets) k->stop();
@@ -1693,15 +1812,7 @@ int main(int argc, char* argv[]) {
     kube32::app::install_service_client(nullptr);
     release_linux_board();
     release_mac_audio();
-    mdns->stop_service_announcement();
-    server->stop();
-    checkpoints.stop();
-    devices.stop();
-    workloads->stop();
-    deployments->stop();
-    scheduler->stop();
-    node_lifecycle->stop();
-    store->flush(true);
+    kube32::cluster::stop();
     kube32::ipc::ChannelManager::instance().shutdown();
     kube32::osal::Socket::cleanup_networking();
     std::cout << "[SHUTDOWN] Kube32 Simulation Daemon cleanly terminated." << std::endl;

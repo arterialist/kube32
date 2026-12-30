@@ -59,6 +59,7 @@ struct ConsoleRelayOptions {
     bool stack_in_psram{false};
     net::TlsPeer::Ptr api_tls;          // worker to control board, including serial clients
     uint16_t api_port{6443};
+    uint16_t api_forward_port{0};       // local proxy port when forwarding API traffic through cluster::Link
 };
 
 class ConsoleRelay {

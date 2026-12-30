@@ -167,8 +167,22 @@ std::unique_ptr<FlashRegion> create_file_flash_region(const std::string& path, s
     // writes); what the gap reads back is never taken for log data
     if (static_cast<size_t>(st.st_size) < size) {
         const char zero = 0;
-        if (::lseek(fd, static_cast<off_t>(size - 1), SEEK_SET) != static_cast<off_t>(size - 1) || ::write(fd, &zero, 1) != 1 ||
-            ::fsync(fd) != 0) {
+        if (::lseek(fd, static_cast<off_t>(size - 1), SEEK_SET) != static_cast<off_t>(size - 1) || ::write(fd, &zero, 1) != 1) {
+            ::close(fd);
+            return nullptr;
+        }
+        // FAT/wear-levelling volumes reuse unlinked clusters without erasing
+        // them: clear the 16-byte sector header slot of every newly allocated
+        // 4 KiB sector so stale "K32L" headers from an earlier file never recover.
+        static constexpr uint8_t kZeroHdr[16] = {};
+        const size_t first_new_sector = (static_cast<size_t>(st.st_size) / 4096) * 4096;
+        for (size_t off = first_new_sector; off + sizeof(kZeroHdr) <= size; off += 4096) {
+            if (::pwrite(fd, kZeroHdr, sizeof(kZeroHdr), static_cast<off_t>(off)) != static_cast<ssize_t>(sizeof(kZeroHdr))) {
+                ::close(fd);
+                return nullptr;
+            }
+        }
+        if (::fsync(fd) != 0) {
             ::close(fd);
             return nullptr;
         }
@@ -325,6 +339,10 @@ bool FlashLog::open_sector(uint32_t seq, size_t first) {
     h[11] = 0xFF;
     put32(h + 12, crc32_update(0, h, 12));
     if (!region_.write(index * sector_, h, sizeof(h))) return false;
+    if (!region_.erase_required() && first != kNoRecordStart && first + 4 <= sector_) {
+        static constexpr uint8_t kEndSentinel[4] = {};
+        if (!region_.write(index * sector_ + first, kEndSentinel, sizeof(kEndSentinel))) return false;
+    }
     if (!have_head_) { tail_seq_ = seq; have_head_ = true; }
     head_seq_ = seq;
     head_off_ = kSectorHeader;
@@ -476,6 +494,11 @@ bool FlashLog::append_record(RecordType type, const std::string& key, const std:
             }
         }
     }
+    if (ok && !region_.erase_required() && head_off_ + 4 <= sector_) {
+        // Terminate the record stream on non-erased file regions (reused FAT clusters).
+        static constexpr uint8_t kEndSentinel[4] = {};
+        ok = region_.write(phys(head_seq_) * sector_ + head_off_, kEndSentinel, sizeof(kEndSentinel));
+    }
     if (!ok) {
         abandon_head();
         return fail(Error::Io);
@@ -573,6 +596,10 @@ bool FlashLog::move_record(const RecordRef& r, uint32_t crc, uint64_t fingerprin
     if (ok && remaining > 0) {
         static const uint8_t kPad[4] = {0, 0, 0, 0};
         ok = stream_write(kPad, remaining, remaining);
+    }
+    if (ok && !region_.erase_required() && head_off_ + 4 <= sector_) {
+        static constexpr uint8_t kEndSentinel[4] = {};
+        ok = region_.write(phys(head_seq_) * sector_ + head_off_, kEndSentinel, sizeof(kEndSentinel));
     }
     // The bytes copied are the ones checked, and the CRC was made for the
     // sector the copy starts in

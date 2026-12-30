@@ -240,7 +240,7 @@ NodeIdentity detect_identity() {
 std::string read_nvs_str(const char* key, esp_err_t* status) {
     nvs_handle_t h;
     auto result = nvs_open("k32", NVS_READONLY, &h);
-    char v[129] = {0};
+    char v[513] = {0};
     size_t vl = sizeof(v);
     if (result == ESP_OK) {
         result = nvs_get_str(h, key, v, &vl);
@@ -1433,16 +1433,26 @@ void console_task(void* arg) {
                 } else if (!clear && (!fits || !size || pem.size() != size || pem.find('\0') != std::string::npos)) {
                     constexpr char msg[] = "K32_ERR expected 1 to 4095 PEM bytes after APICA length\n";
                     con.write(msg, sizeof(msg) - 1);
+                } else if (clear) {
+                    if (write_nvs_str("api_ca", "") != ESP_OK) {
+                        constexpr char msg[] = "K32_ERR API certificate storage failed\n";
+                        con.write(msg, sizeof(msg) - 1);
+                    } else {
+                        constexpr char ok[] = "K32_OK API trust stored, rebooting\n";
+                        con.write(ok, sizeof(ok) - 1);
+                        vTaskDelay(pdMS_TO_TICKS(200));
+                        esp_restart();
+                    }
                 } else {
                     console_run_deep(con, [&] {
                         try {
                             std::string why;
-                            if (!clear && !kube32::net::TlsPeer::board(pem, why)) {
+                            if (!kube32::net::TlsPeer::board(pem, why)) {
                                 constexpr char msg[] = "K32_ERR invalid API certificate\n";
                                 con.write(msg, sizeof(msg) - 1);
                                 return;
                             }
-                            const auto result = clear ? write_nvs_str("api_ca", "") : write_nvs_blob("api_ca", pem);
+                            const auto result = write_nvs_blob("api_ca", pem);
                             if (result != ESP_OK) {
                                 constexpr char msg[] = "K32_ERR API certificate storage failed\n";
                                 con.write(msg, sizeof(msg) - 1);
@@ -1494,8 +1504,8 @@ void console_task(void* arg) {
                 auto value = line.substr(roster ? 13 : 16);
                 if (value == "off") value.clear();
                 kube32::cluster::Config cfg;
-                if (value.size() > 128 || (!value.empty() && (roster ?
-                        (!cfg.parse(value) || (cfg.id <= cfg.voters) != ident.is_control_plane ||
+                if (value.size() > 384 || (!value.empty() && (roster ?
+                        (!cfg.parse(value) || cfg.is_voter() != ident.is_control_plane ||
                         read_nvs_str("linkkey").empty() || (cfg.voters > 1 && ident.is_control_plane &&
                         (!ident.has_psram || read_nvs_str("votekey").empty()))) :
                         !kube32::osal::Sha256::valid_hex(value)))) {
@@ -2405,8 +2415,8 @@ void cluster_task(void* pv) {
         return;
     }
     const bool linked = !roster.empty();
-    const bool valid_link = !linked || (link.parse(roster) && (link.id <= link.voters) == ident.is_control_plane);
-    const bool radio = linked && link.radio_channel();
+    const bool valid_link = !linked || (link.parse(roster) && link.is_voter() == ident.is_control_plane);
+    const bool radio = linked && link.radio_channel() > 0;
     const bool replicated = linked && link.voters > 1 && ident.is_control_plane;
     const bool local_only = read_nvs_str("local_only") == "on";
     if (local_only) printf("[NET] local only: ignoring saved uplink and API addresses\n");
@@ -2509,34 +2519,21 @@ void cluster_task(void* pv) {
     // pod code: its stack holds about 3 KB of native frames
     kube32::ipc::ChannelManager::instance().start_background(3000, ident.has_psram ? 8192 : 4096, ident.has_psram);
 
-    bool console_started = false;
+    bool link_ok = !linked;
     if (linked) {
+        const auto storage_info = kube32::hal::node_storage_info();
         link.key = read_nvs_str("linkkey");
         link.voter_key = read_nvs_str("votekey");
-        link.proxy = 6443;
+        link.api = 6443;
+        link.proxy = ident.is_control_plane ? 16443 : 6443;
         link.directory = kube32::hal::node_storage_path("quorum");
-        bool ok = valid_link && (!radio || radio_started) &&
+        link.log_region_bytes = (storage_info.total_bytes >= 1024 * 1024) ? (256 * 1024) : (192 * 1024);
+        link.io_call = [](const std::function<void()>& fn) { kube32::hal::node_storage_call(fn); };
+        link_ok = valid_link && (!radio || radio_started) &&
                   (!replicated || (ident.has_psram && !link.directory.empty() && kube32::hal::node_storage_make_dirs(link.directory))) &&
                   kube32::cluster::start(link);
-        printf("[LINK] %s id=%u voters=%u\n", ok ? "started" : "failed", link.id, link.voters);
-        if (!ok || !kube32::cluster::elected()) {
-            // Standbys own no API or controllers. Keep a serial recovery path.
-            console.init(ident.board && ident.board->usb_only_console());
-            console_started = true;
-            std::string input;
-            while (!ok || !kube32::cluster::elected()) {
-                char data[64];
-                int count = console.read(data, sizeof data, 50);
-                for (int i = 0; i < count; ++i) {
-                    if (data[i] == '\n' || data[i] == '\r') {
-                        if (input == "K32_CMD:LINK:off" && write_nvs_str("link", "") == ESP_OK) esp_restart();
-                        input.clear();
-                    } else if (input.size() < 64) input += data[i];
-                }
-                kube32::osal::System::feed_watchdog();
-                vTaskDelay(pdMS_TO_TICKS(50));
-            }
-        }
+        printf("[LINK] %s id=%u voters=%u proxy=%u\n", link_ok ? "started" : "failed",
+               link.id, link.voters, (unsigned)kube32::cluster::proxy_port());
     }
 
     // Local image registry
@@ -2627,25 +2624,62 @@ void cluster_task(void* pv) {
         if (s_store) s_store->flush(true);
     };
 
-    if (ident.is_control_plane) {
-        // The object store's journal: the raw `journal` partition on a board
-        // whose storage root is internal flash, a file on a card; without
-        // either the cluster state is kept in RAM only
+    std::unique_ptr<kube32::api::NodeProxyHandler> node_proxy;
+    std::unique_ptr<kube32::api::CheckpointApi> checkpoint_api;
+    std::unique_ptr<kube32::api::FirmwareApi> firmware_api;
+    std::unique_ptr<kube32::osal::TlsClient> cp_tls_client;
+    std::unique_ptr<kube32::app::ServiceClient> cp_service_client;
+    std::unique_ptr<kube32::app::EgressGateway> egress_gateway;
+    std::unique_ptr<kube32::osal::TlsServer> cp_tls;
+    std::unique_ptr<kube32::app::ServiceClient> fallback_service_client;
+    std::shared_ptr<kube32::kubelet::HttpKubeClient> fallback_svc_api;
+    uint64_t active_cp_ballot = 0;
+    bool cp_running = false;
+
+    auto stop_control_plane = [&]() {
+        if (!cp_running) return;
+        printf("[CONTROL-PLANE] stepping down control-plane services\n");
+        s_ingress_server = nullptr;
+        if (ingress) { ingress->stop(); ingress.reset(); }
+        s_api_server = nullptr;
+        if (api_server) { api_server->stop(); api_server.reset(); }
+        s_firmware_api = nullptr;
+        egress_gateway.reset();
+        kube32::app::install_service_client(fallback_service_client.get());
+        cp_service_client.reset();
+        cp_tls_client.reset();
+        firmware_api.reset();
+        checkpoint_api.reset();
+        node_proxy.reset();
+        s_tls = nullptr;
+        cp_tls.reset();
+        if (checkpoints) { checkpoints->stop(); checkpoints.reset(); }
+        if (devices) { devices->stop(); devices.reset(); }
+        firmware_rollouts.reset();
+        if (workloads) { workloads->stop(); workloads.reset(); }
+        if (deployments) { deployments->stop(); deployments.reset(); }
+        if (scheduler) { scheduler->stop(); scheduler.reset(); }
+        if (node_lifecycle) { node_lifecycle->stop(); node_lifecycle.reset(); }
+        backfill.reset();
+        s_store = nullptr;
+        if (store) { store->flush(true); store.reset(); }
+        cp_running = false;
+        active_cp_ballot = 0;
+    };
+
+    auto start_control_plane = [&]() {
+        stop_control_plane();
         kube32::storage::StoreOptions store_opts;
         store_opts.enable_flash_persistence = false;
-        // Journal writes made for API requests (commit) run on the API
-        // workers, whose stacks may be in PSRAM
         store_opts.io_call = [](const std::function<void()>& fn) { kube32::hal::node_storage_call(fn); };
         static std::unique_ptr<kube32::storage::FlashRegion> journal;
         const kube32::hal::NodeStorageInfo storage_info = kube32::hal::node_storage_info();
         const std::string journal_dir = kube32::hal::node_storage_path("store");
         const std::string journal_file = journal_dir + "/journal.img";
         if (!replicated && storage_info.medium == kube32::hal::StorageMedium::InternalFlash) {
-            // Not a file on the FAT volume: FATFS rewrites a file's directory
-            // entry on every sync and wear levelling rewrites a sector by
-            // erasing it first, so a reset between the two loses the whole
-            // file. A journal.img left on the FAT volume is moved over once.
-            kube32::hal::node_storage_call([&]() { journal = kube32::storage::create_partition_flash_region("journal", 1u << 20); });
+            if (!journal) {
+                kube32::hal::node_storage_call([&]() { journal = kube32::storage::create_partition_flash_region("journal", 1u << 20); });
+            }
             bool found = false, moved = false, copied = false;
             if (journal && !journal_dir.empty()) {
                 kube32::hal::node_storage_call([&]() {
@@ -2658,7 +2692,6 @@ void cluster_task(void* pv) {
                         file.reset();
                         ::unlink(journal_file.c_str());
                     } else {
-                        // Retried at the next boot; this one keeps using the file
                         journal = std::move(file);
                     }
                 });
@@ -2672,8 +2705,6 @@ void cluster_task(void* pv) {
             }
         }
         if (!replicated && !journal && !journal_dir.empty() && kube32::hal::node_storage_make_dirs(journal_dir)) {
-            // 1 MiB on internal flash without a journal partition (an older
-            // partition table), 4 MiB on a card
             const size_t journal_bytes = storage_info.medium == kube32::hal::StorageMedium::SdCard ? 4u << 20 : 1u << 20;
             kube32::hal::node_storage_call([&]() { journal = kube32::storage::create_file_flash_region(journal_file, journal_bytes); });
             if (journal) s_journal_location = journal_file;
@@ -2683,7 +2714,8 @@ void cluster_task(void* pv) {
             }
         }
         if (replicated) {
-            printf("[STORE] using quorum journal\n");
+            s_journal_location = "quorum";
+            printf("[STORE] using quorum delta journal\n");
         } else if (journal) {
             store_opts.enable_flash_persistence = true;
             store_opts.flash_region = journal.get();
@@ -2693,7 +2725,7 @@ void cluster_task(void* pv) {
         }
         kube32::cluster::configure_store(store_opts);
         store = kube32::storage::create_radix_store(store_opts);
-        if (journal) {
+        if (journal && !replicated) {
             const uint64_t t0 = kube32::osal::System::get_uptime_ms();
             kube32::storage::Status rs = kube32::storage::Status::Ok();
             kube32::hal::node_storage_call([&]() { rs = store->recover(); });
@@ -2704,19 +2736,14 @@ void cluster_task(void* pv) {
                    (unsigned long long)store->current_version(), rs.ok() ? "" : (" (" + rs.message + ")").c_str());
         }
         s_store = store.get();
-        // From here on (the journal's objects are an earlier boot's): what
-        // is created before the clock is set gets its time once it is
         if (kube32::osal::System::get_unix_time_ms() == 0) backfill = std::make_unique<kube32::api::TimestampBackfill>(*store);
         if (auto result = kube32::controller::initialize_namespaces(*store); !result.ok())
             ESP_LOGE(TAG, "Namespace initialization failed: %s", result.message.c_str());
-        // A pod bound to another node, or one it is to stop: tell that
-        // node's kubelet over the channel fabric, so it lists its pods now
-        // and not at its next poll (two seconds on a board). At most every
-        // 200 ms a node; the watch runs on the writer's thread.
+
         store->watch("/registry/pods/", [self = ident.name](const kube32::storage::WatchEvent& ev) {
             static kube32::osal::Mutex mu;
-            static std::map<std::string, std::string, std::less<>> bound;   // pod key -> node, pods of other nodes
-            static std::map<std::string, uint64_t, std::less<>> last;       // node -> last wake
+            static std::map<std::string, std::string, std::less<>> bound;
+            static std::map<std::string, uint64_t, std::less<>> last;
             std::string_view node;
             if (ev.type != kube32::storage::WatchEventType::Deleted) {
                 static constexpr std::string_view kKey = "\"nodeName\":\"";
@@ -2735,9 +2762,9 @@ void cluster_task(void* pv) {
                 auto it = bound.find(ev.key);
                 if (ev.type == kube32::storage::WatchEventType::Deleted || node.empty() || node == self) {
                     if (it != bound.end()) bound.erase(it);
+                    if (node == self) kube32::cluster::notify_worker_sync(self);
                     return;
                 }
-                // Bound here or to another node since the last write, or being deleted
                 if (it == bound.end() || it->second != node) bound[ev.key] = std::string(node);
                 else if (!deleting) return;
                 const uint64_t now = kube32::osal::System::get_uptime_ms();
@@ -2746,6 +2773,7 @@ void cluster_task(void* pv) {
                 last[std::string(node)] = now;
                 wake.assign(node);
             }
+            kube32::cluster::notify_worker_sync(wake);
             kube32::ipc::ChannelManager::instance().publish("control-plane", kube32::ipc::K32C_KUBELET_SYNC_TOPIC,
                                                             reinterpret_cast<const uint8_t*>(wake.data()), wake.size());
         });
@@ -2774,25 +2802,22 @@ void cluster_task(void* pv) {
         workloads = std::make_unique<kube32::controller::WorkloadController>(*store, scheduler.get(), wc_cfg);
         const bool workloads_started = workloads->start();
 
-        // FirmwareRollouts: driven from the housekeeping loop below
         kube32::controller::FirmwareRolloutConfig fw_cfg;
         fw_cfg.chip = CONFIG_IDF_TARGET;
         firmware_rollouts = std::make_unique<kube32::controller::FirmwareRolloutController>(*store, [] {
             return s_firmware_api ? s_firmware_api->staged() : kube32::api::StagedFirmware{};
         }, fw_cfg);
-        // Devices: driver pods, their Services, Devices from discovery
+
         kube32::controller::DeviceControllerConfig dev_cfg;
         dev_cfg.reconcile_interval_ms = 2000;
         dev_cfg.stack_in_psram = ident.has_psram;
         devices = std::make_unique<kube32::controller::DeviceController>(*store, scheduler.get(), dev_cfg);
         const bool devices_started = devices->start();
-        // A use of an OnDemand Device, from this node's callers and the activate subresource
         kube32::app::DeviceDemand::Activate activate_device = [dc = devices.get()](const std::string& ns, const std::string& name, std::string_view) {
             dc->activate(ns, name);
             return true;
         };
-        // Checkpoints and moves of pods: snapshots go from the kubelets to
-        // this node's API server (checkpoint data), freezes wait 10 s at most
+
         kube32::controller::CheckpointControllerConfig ck_cfg;
         ck_cfg.stack_bytes = 16384;
         ck_cfg.stack_in_psram = ident.has_psram;
@@ -2808,34 +2833,57 @@ void cluster_task(void* pv) {
         http_opts.backlog = 4;
         http_opts.rx_buffer_size = 4096;
         http_opts.workers = ident.has_psram ? 2 : 1;
-        http_opts.worker_stack_bytes = 16384; // pod admission + scheduler run on this stack
+        http_opts.worker_stack_bytes = 16384;
         http_opts.worker_stack_in_psram = ident.has_psram;
         http_opts.worker_core_affinity = ident.has_psram ? 0 : 1;
         http_opts.worker_priority = ident.has_psram ? 4 : 5;
         http_opts.acceptor_priority = ident.has_psram ? 4 : 6;
         http_opts.name = "k32_api";
-        // Watch streams (k9s opens several): one hub thread owns the sockets
         http_opts.watch_streams = ident.has_psram ? 8 : 4;
         http_opts.watch_stack_bytes = 16384;
         http_opts.watch_stack_in_psram = ident.has_psram;
-        // HTTPS on the same port: kubectl sends a bearer token only over TLS.
-        // The key and self-signed certificate are made once and kept in NVS.
         {
-            static std::unique_ptr<kube32::osal::TlsServer> tls;
             std::string tls_error;
             const uint64_t t0 = kube32::osal::System::get_uptime_ms();
             const size_t ram0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            tls = kube32::osal::TlsServer::create({ident.name}, {ip},
-                [](std::string& key, std::string& cert) { return read_nvs_blob("tls_key", key) && read_nvs_blob("tls_crt", cert); },
-                [](const std::string& key, const std::string& cert) { write_nvs_blob("tls_key", key); write_nvs_blob("tls_crt", cert); },
+            auto* st_ptr = store.get();
+            cp_tls = kube32::osal::TlsServer::create({ident.name}, {ip},
+                [st_ptr, replicated](std::string& key, std::string& cert) {
+                    if (replicated && kube32::cluster::has_voter_key()) {
+                        std::string sk, sc;
+                        if (st_ptr->get("/_cluster/tls_key", sk).ok() && st_ptr->get("/_cluster/tls_crt", sc).ok() &&
+                            kube32::cluster::open_voter_secret(sk, key) && kube32::cluster::open_voter_secret(sc, cert)) {
+                            return true;
+                        }
+                    }
+                    if (read_nvs_blob("tls_key", key) && read_nvs_blob("tls_crt", cert)) {
+                        if (replicated && kube32::cluster::has_voter_key()) {
+                            std::string sk, sc;
+                            if (kube32::cluster::seal_voter_secret(key, sk) && kube32::cluster::seal_voter_secret(cert, sc)) {
+                                st_ptr->put("/_cluster/tls_key", sk, true);
+                                st_ptr->put("/_cluster/tls_crt", sc, true);
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                [st_ptr, replicated](const std::string& key, const std::string& cert) {
+                    write_nvs_blob("tls_key", key);
+                    write_nvs_blob("tls_crt", cert);
+                    if (replicated && kube32::cluster::has_voter_key()) {
+                        std::string sk, sc;
+                        if (kube32::cluster::seal_voter_secret(key, sk) && kube32::cluster::seal_voter_secret(cert, sc)) {
+                            st_ptr->put("/_cluster/tls_key", sk, true);
+                            st_ptr->put("/_cluster/tls_crt", sc, true);
+                        }
+                    }
+                },
                 tls_error);
-            if (tls) {
-                http_opts.tls = tls.get();
-                // Board workers sync every eight seconds. Retain the last
-                // few sessions across a sync to avoid a new handshake per
-                // list. The idle TLS session limit still bounds their RAM.
+            if (cp_tls) {
+                http_opts.tls = cp_tls.get();
                 http_opts.keepalive_timeout_ms = 12000;
-                s_tls = tls.get();
+                s_tls = cp_tls.get();
                 printf("[TLS] API server certificate ready in %llu ms (%d bytes internal RAM): https://%s:6443, tls-server-name kube32-apiserver\n",
                        (unsigned long long)(kube32::osal::System::get_uptime_ms() - t0),
                        (int)((long)ram0 - (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)), ip.c_str());
@@ -2855,9 +2903,7 @@ void cluster_task(void* pv) {
         diagnostics.check(ReadyCheck::Checkpoints, checkpoints_started);
         if (s_api_token_set) api_server->route_handler().set_bearer_token(api_token);
         api_server->route_handler().set_device_activator([dc = devices.get()](const std::string& ns, const std::string& name) { dc->activate(ns, name); });
-        // Node proxy (/api/v1/nodes/<node>/proxy/...): this node's storage
-        // in-process, the workers' through their kubelet endpoint
-        static std::unique_ptr<kube32::api::NodeProxyHandler> node_proxy;
+
         node_proxy = std::make_unique<kube32::api::NodeProxyHandler>(*store, api_server->route_handler(), ident.name,
             [](kube32::api::HttpConnection& conn, std::string_view path) {
                 if (kube32::app::is_pod_checkpoint_path(path)) return kube32::app::serve_pod_checkpoint(conn, path, std::string());
@@ -2867,42 +2913,30 @@ void cluster_task(void* pv) {
                 return kube32::app::serve_node_storage(conn, path, std::string(), 8u * 1024 * 1024);
             });
         if (s_api_token_set) node_proxy->set_node_token(api_token);
-        // The staged firmware image (/apis/kube32.io/v1/firmware); everything
-        // else goes on to the node proxy
-        static std::unique_ptr<kube32::api::FirmwareApi> firmware_api;
-        // Checkpoint data (/apis/kube32.io/v1/.../checkpoints/<name>/data), in PSRAM
-        static std::unique_ptr<kube32::api::CheckpointApi> checkpoint_api;
+
         const size_t ck_budget = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) >= 8u * 1024 * 1024 ? 1024u * 1024 : 256u * 1024;
         checkpoint_api = std::make_unique<kube32::api::CheckpointApi>(*store, api_server->route_handler(), ck_budget, node_proxy.get());
         firmware_api = std::make_unique<kube32::api::FirmwareApi>(*s_firmware_slots, *store, api_server->route_handler(), checkpoint_api.get());
         s_firmware_api = firmware_api.get();
 
-        // k32_http_call: Services and NetworkPolicies read from the store.
-        // https:// calls are made here, for this node's pods and, through the
-        // egress gateway (/apis/kube32.io/v1/egress), for the workers' pods:
-        // at most two TLS sessions at once, their stacks and buffers in PSRAM.
-        // Public sites send response heads of several KB (cookies, policies).
-        static std::unique_ptr<kube32::osal::TlsClient> tls_client;
         {
             std::string tls_error;
-            tls_client = kube32::osal::TlsClient::create("", tls_error);
-            if (!tls_client) printf("[EGRESS] no https:// calls: %s\n", tls_error.c_str());
+            cp_tls_client = kube32::osal::TlsClient::create("", tls_error);
+            if (!cp_tls_client) printf("[EGRESS] no https:// calls: %s\n", tls_error.c_str());
         }
-        static std::unique_ptr<kube32::app::ServiceClient> service_client;
         kube32::app::ServiceClientOptions sc_opts;
         sc_opts.pool_size = 4;
         sc_opts.response_head_bytes = 8192;
-        sc_opts.tls = tls_client.get();
+        sc_opts.tls = cp_tls_client.get();
         sc_opts.tls_sessions = 2;
         sc_opts.tls_stack_bytes = 12288;
         sc_opts.tls_stack_in_psram = ident.has_psram;
         sc_opts.activate_device = activate_device;
         sc_opts.node_name = ident.name;
-        service_client = std::make_unique<kube32::app::ServiceClient>(kube32::app::make_store_service_resolver(*store), sc_opts,
-                                                                      kube32::app::make_store_egress_source(*store));
-        kube32::app::install_service_client(service_client.get());
-        static std::unique_ptr<kube32::app::EgressGateway> egress_gateway;
-        egress_gateway = std::make_unique<kube32::app::EgressGateway>(*service_client, *store, api_server->route_handler(), firmware_api.get());
+        cp_service_client = std::make_unique<kube32::app::ServiceClient>(kube32::app::make_store_service_resolver(*store), sc_opts,
+                                                                         kube32::app::make_store_egress_source(*store));
+        kube32::app::install_service_client(cp_service_client.get());
+        egress_gateway = std::make_unique<kube32::app::EgressGateway>(*cp_service_client, *store, api_server->route_handler(), firmware_api.get());
         api_server->set_handler(egress_gateway.get());
         if (!api_server->start()) {
             ESP_LOGE(TAG, "API server failed to start");
@@ -2911,9 +2945,35 @@ void cluster_task(void* pv) {
             printf("[CONTROL-PLANE] API server at %s:6443, see /readyz?verbose for service status\n", ip.c_str());
         }
 
-        // Pods here behind a Service are reached by service calls from other
-        // nodes through the pod HTTP server; the ingress calls them in-process.
-        // One worker; the pod's interpreter runs on the shared stack.
+        diagnostics.check(ReadyCheck::PodServer, pod_server != nullptr);
+        diagnostics.check(ReadyCheck::Kubelet, kubelet && kubelet->is_running());
+
+        kube32::app::IngressControllerOptions io;
+        io.store = store.get();
+        io.local_node_name = ident.name;
+        io.address = [nm = net_mgr.get()]() { return nm->get_ip_address(); };
+        io.port = 80;
+        io.workers = 1;
+        io.worker_stack = kube32_interp_stack_active() ? (ident.has_psram ? 16384 : 8192) : 65536;
+        io.rx_buffer = ident.has_psram ? 4096 : 2560;
+        io.core_affinity = ident.has_psram ? 0 : 1;
+        io.worker_priority = ident.has_psram ? 4 : 5;
+        io.acceptor_priority = ident.has_psram ? 4 : 6;
+        io.stacks_in_psram = ident.has_psram;
+        io.activate_device = activate_device;
+        ingress = std::make_unique<kube32::app::IngressController>(io);
+        diagnostics.check(ReadyCheck::Ingress, ingress->start());
+        s_ingress_server = ingress->server();
+        diagnostics.tick(kube32::osal::System::get_uptime_ms(), deployments->passes(), workloads->passes(), devices->passes(), checkpoints->passes());
+        diagnostics.check(ReadyCheck::Startup, true);
+        cp_running = true;
+        active_cp_ballot = kube32::cluster::leader_ballot();
+    };
+
+    if (ident.is_control_plane) {
+        // Local pod server and kubelet run on every control-plane board (both
+        // active leaders and redundant standbys) so standby PSRAM boards remain
+        // schedulable compute nodes and keep their USB consoles operational.
         {
             kube32::app::PodServerOptions po;
             po.port = 7000;
@@ -2925,39 +2985,42 @@ void cluster_task(void* pv) {
             po.stacks_in_psram = ident.has_psram;
             if (s_api_token_set) po.token = api_token;
             pod_server = std::make_unique<kube32::app::PodServer>(po);
-            const bool started = pod_server->start();
-            diagnostics.check(ReadyCheck::PodServer, started);
-            if (started) kubelet_cfg.kubelet_port = po.port;
+            if (pod_server->start()) kubelet_cfg.kubelet_port = po.port;
+            else pod_server.reset();
         }
-
+        const uint16_t local_api_port = (replicated && kube32::cluster::proxy_port() != 0)
+                                            ? kube32::cluster::proxy_port()
+                                            : 6443;
+        if (replicated) {
+            fallback_svc_api = std::make_shared<kube32::kubelet::HttpKubeClient>("127.0.0.1", local_api_port);
+            if (s_api_token_set) fallback_svc_api->set_bearer_token(api_token);
+            auto api_get = [api = fallback_svc_api](const std::string& path, std::string& body) { return api->get(path, body); };
+            kubelet_cfg.network_policies = std::make_shared<kube32::net::NodeNetworkPolicies>();
+            kube32::app::ServiceClientOptions sc_opts;
+            sc_opts.gateway_host = "127.0.0.1";
+            sc_opts.gateway_port = local_api_port;
+            if (s_api_token_set) sc_opts.gateway_token = api_token;
+            sc_opts.node_name = ident.name;
+            fallback_service_client = std::make_unique<kube32::app::ServiceClient>(
+                kube32::app::make_api_service_resolver(api_get), sc_opts,
+                kube32::app::make_node_egress_source(kubelet_cfg.network_policies, api_get));
+            kube32::app::install_service_client(fallback_service_client.get());
+        }
         kubelet_cfg.api_server_host = "127.0.0.1";
-        kubelet_cfg.api_server_port = 6443;
-        kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
-        diagnostics.check(ReadyCheck::Kubelet, kubelet->start());
-
-        // Ingress controller on port 80, routes from networking.k8s.io/v1
-        // Ingress objects. It calls request-handling pods on this node
-        // directly.
-        kube32::app::IngressControllerOptions io;
-        io.store = store.get();
-        io.local_node_name = ident.name;
-        io.address = [nm = net_mgr.get()]() { return nm->get_ip_address(); };
-        io.port = 80;
-        // One worker: calls into a pod are serialized per pod anyway, and SSE
-        // streams leave the worker once their head is sent. Local pod calls
-        // run on the shared interpreter stack.
-        io.workers = 1;
-        io.worker_stack = kube32_interp_stack_active() ? (ident.has_psram ? 16384 : 8192) : 65536;
-        io.rx_buffer = ident.has_psram ? 4096 : 2560;
-        io.core_affinity = ident.has_psram ? 0 : 1;
-        io.worker_priority = ident.has_psram ? 4 : 5;
-        io.acceptor_priority = ident.has_psram ? 4 : 6;
-        io.stacks_in_psram = ident.has_psram;
-        io.activate_device = activate_device;
-        ingress = std::make_unique<kube32::app::IngressController>(io);
-        diagnostics.check(ReadyCheck::Ingress, ingress->start());
-        diagnostics.tick(kube32::osal::System::get_uptime_ms(), deployments->passes(), workloads->passes(), devices->passes(), checkpoints->passes());
-        diagnostics.check(ReadyCheck::Startup, true);
+        kubelet_cfg.api_server_port = local_api_port;
+        if (link_ok) {
+            kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
+            kubelet->start();
+            if (linked) {
+                kube32::cluster::set_local_worker(ident.name, kubelet_cfg.kubelet_port,
+                                                  [k = kubelet.get()]() { if (k) k->request_sync(); });
+            }
+            if (kube32::cluster::elected()) {
+                start_control_plane();
+            } else {
+                printf("[CONTROL-PLANE] standby voter ready; waiting for quorum leadership\n");
+            }
+        }
     } else {
         kubelet_cfg.api_server_host = api_host;
         kubelet_cfg.api_server_port = 6443;
@@ -3082,15 +3145,21 @@ void cluster_task(void* pv) {
                                                                       kube32::app::make_node_egress_source(kubelet_cfg.network_policies, api_get));
         kube32::app::install_service_client(service_client.get());
 
-        kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
-        if (!kubelet->start()) ESP_LOGE(TAG, "Worker kubelet failed to start");
-        // The control plane names this node when it binds or deletes a pod
-        // here: list the pods now, not at the next poll
-        kube32::ipc::ChannelManager::instance().subscribe(kube32::ipc::K32C_KUBELET_SYNC_TOPIC,
-            [k = kubelet.get(), name = ident.name](std::string_view, uint32_t, const uint8_t* data, size_t len) {
-                if (len == name.size() && std::memcmp(data, name.data(), len) == 0) k->request_sync();
-            });
-        printf("[WORKER] kubelet -> %s://%s:6443\n", s_worker_tls ? "https" : "http", api_host.c_str());
+        if (link_ok) {
+            kubelet = std::make_unique<kube32::kubelet::Kubelet>(kubelet_cfg, *wasm_runtime);
+            if (!kubelet->start()) ESP_LOGE(TAG, "Worker kubelet failed to start");
+            if (linked) {
+                kube32::cluster::set_local_worker(ident.name, po.port,
+                                                  [k = kubelet.get()]() { if (k) k->request_sync(); });
+            }
+            // The control plane names this node when it binds or deletes a pod
+            // here: list the pods now, not at the next poll
+            kube32::ipc::ChannelManager::instance().subscribe(kube32::ipc::K32C_KUBELET_SYNC_TOPIC,
+                [k = kubelet.get(), name = ident.name](std::string_view, uint32_t, const uint8_t* data, size_t len) {
+                    if (len == name.size() && std::memcmp(data, name.data(), len) == 0) k->request_sync();
+                });
+            printf("[WORKER] kubelet -> %s://%s:6443\n", s_worker_tls ? "https" : "http", api_host.c_str());
+        }
     }
     if (has_display) {
         // The boot screen stays product-neutral on purpose: what runs the
@@ -3107,11 +3176,12 @@ void cluster_task(void* pv) {
     log_memory("cluster services up");
 
     // Console on a small task of its own
-    if (!console_started) console.init(ident.board && ident.board->usb_only_console());   // USB only on boards sharing UART0 pins (Cardputer), else USB + UART0
+    console.init(ident.board && ident.board->usb_only_console());   // USB only on boards sharing UART0 pins (Cardputer), else USB + UART0
     if (ingress) s_ingress_server = ingress->server();
     {
         kube32::app::ConsoleRelayOptions ro;
         if (!ident.is_control_plane) ro.host = api_host;
+        if (replicated && kube32::cluster::proxy_port() != 0) ro.api_forward_port = kube32::cluster::proxy_port();
         ro.role = ident.is_control_plane ? "control-plane" : "worker";
         // An idle stream (an event stream or a watch) costs a socket; the
         // ingress takes 6 event streams and the API server 8 watches
@@ -3204,6 +3274,15 @@ void cluster_task(void* pv) {
         // second later, when pods or requests have let go of some
         try {
             if (s_cluster_throw.exchange(false)) throw std::bad_alloc();   // K32_CMD:THROW
+            if (ident.is_control_plane && replicated && link_ok) {
+                const bool want_cp = kube32::cluster::elected();
+                const uint64_t cur_ballot = kube32::cluster::leader_ballot();
+                if (!want_cp && cp_running) {
+                    stop_control_plane();
+                } else if (want_cp && (!cp_running || cur_ballot != active_cp_ballot)) {
+                    start_control_plane();
+                }
+            }
             if (ingress) ingress->tick();
             if (firmware_rollouts && iter % 3 == 0) {
                 try {

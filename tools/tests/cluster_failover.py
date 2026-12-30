@@ -1,78 +1,127 @@
-"""Exercise the actual simulator, worker bridge and quorum backend on loopback."""
+"""Exercise kube32-sim, dynamic worker links, reverse NodeProxy, TLS failover, and in-process quorum recovery."""
 
 import http.client
-import shutil
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 
 binary = sys.argv[1] if len(sys.argv) > 1 else "build/kube32-sim"
 base = 20000 + secrets.randbelow(20000)
 count = int(os.getenv("VOTERS", "3"))
-worker = count + 1
-roster = "udp," + ",".join(f"127.0.0.1:{base + i}" for i in range(1, worker + 1))
+use_tls = os.getenv("USE_TLS", "1") == "1"
+
+# Voter roster lists ONLY the voting control planes; workers join dynamically!
+voter_eps = ",".join(f"127.0.0.1:{base + i}" for i in range(1, count + 1))
+voter_roster = f"udp,{voter_eps}"
 key, vote = secrets.token_hex(32), secrets.token_hex(32)
 processes = {}
 root = Path(tempfile.mkdtemp(prefix="k32-vote-"))
 print(root, flush=True)
 
+ssl_ctx = ssl._create_unverified_context()
 
-def start(i):
-    directory = root / str(i)
+
+def start_voter(i):
+    directory = root / f"v{i}"
     directory.mkdir(exist_ok=True)
     env = dict(
         os.environ,
-        K32_LINK=f"{i},{count},{roster}",
+        K32_LINK=f"{i},{count},{voter_roster}",
         K32_LINK_KEY=key,
-        K32_PROXY_PORT=str(base + 100),
     )
-    if i != worker:
+    if count > 1:
         env["K32_VOTE_KEY"] = vote
-    with (root / f"{i}.log").open("ab") as log:
-        processes[i] = subprocess.Popen(
-            [
-                binary,
-                "--role",
-                "worker" if i == worker else "control-plane",
-                "--port",
-                str(base + 50 + i),
-                "--data-dir",
-                str(directory),
-                "--pod-port",
-                "0",
-                "--node-name",
-                f"test-{i}",
-                "--kubelet-name",
-                f"test-{i}",
-                "--ipc-port",
-                str(base + 120 + i),
-            ],
-            env=env,
-            stdout=log,
-            stderr=log,
-        )
+    args = [
+        binary,
+        "--role",
+        "control-plane",
+        "--port",
+        str(base + 50 + i),
+        "--data-dir",
+        str(directory),
+        "--pod-port",
+        "0",
+        "--node-name",
+        f"voter-{i}",
+        "--kubelet-name",
+        f"voter-{i}",
+        "--ipc-port",
+        str(base + 120 + i),
+    ]
+    if use_tls:
+        args.append("--tls")
+    with (root / f"v{i}.log").open("ab") as log:
+        processes[f"v{i}"] = subprocess.Popen(args, env=env, stdout=log, stderr=log)
 
 
-def request(i, path="/readyz", obj=None, method=None):
-    port = base + 100 if i == worker else base + 50 + i
+def start_dynamic_worker(w_idx):
+    directory = root / f"w{w_idx}"
+    directory.mkdir(exist_ok=True)
+    proxy_port = base + 100 + w_idx
+    env = dict(
+        os.environ,
+        K32_LINK=f"worker,{voter_roster}",
+        K32_LINK_KEY=key,
+        K32_PROXY_PORT=str(proxy_port),
+    )
+    args = [
+        binary,
+        "--role",
+        "worker",
+        "--data-dir",
+        str(directory),
+        "--pod-port",
+        "0",
+        "--node-name",
+        f"dyn-worker-{w_idx}",
+        "--kubelet-name",
+        f"dyn-worker-{w_idx}",
+        "--ipc-port",
+        str(base + 160 + w_idx),
+    ]
+    with (root / f"w{w_idx}.log").open("ab") as log:
+        processes[f"w{w_idx}"] = subprocess.Popen(args, env=env, stdout=log, stderr=log)
+
+
+def request_port(port, path="/readyz", obj=None, method=None, https=False):
+    scheme = "https" if https else "http"
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}" + path,
+        f"{scheme}://127.0.0.1:{port}{path}",
         data=json.dumps(obj).encode() if obj is not None else None,
         headers={"Content-Type": "application/json"},
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=3) as r:
+    kwargs = {"timeout": 3}
+    if https:
+        kwargs["context"] = ssl_ctx
+    with urllib.request.urlopen(req, **kwargs) as r:
         return r.read()
 
 
-def wait(fn, timeout=20):
+def request_voter(i, path="/readyz", obj=None, method=None, https=False):
+    return request_port(base + 50 + i, path, obj, method, https=https)
+
+
+def request_worker(w_idx, path="/readyz", obj=None, method=None, https=False):
+    return request_port(base + 100 + w_idx, path, obj, method, https=https)
+
+
+def server_cert_der(port):
+    with ssl.create_connection(("127.0.0.1", port), timeout=3) as tcp:
+        with ssl_ctx.wrap_socket(tcp, server_hostname="kube32-apiserver") as tls_sock:
+            return tls_sock.getpeercert(binary_form=True)
+
+
+def wait(fn, timeout=25):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         try:
@@ -82,85 +131,142 @@ def wait(fn, timeout=20):
         except (OSError, ValueError, http.client.HTTPException):
             pass
         time.sleep(0.15)
-    raise RuntimeError("timed out: " + str({i: p.poll() for i, p in processes.items()}))
+    status = {k: p.poll() for k, p in processes.items()}
+    raise RuntimeError(f"timed out: {status}")
 
 
 def ready():
     active = []
-    for i in range(1, worker):
+    for i in range(1, count + 1):
         try:
-            if request(i):
+            if request_voter(i):
                 active.append(i)
         except OSError:
             pass
-    assert len(active) <= 1, active
-    return active and active[0]
+    assert len(active) <= 1, f"multiple active leaders: {active}"
+    return active[0] if active else None
 
 
-def kill(i):
-    processes[i].kill()
-    processes[i].wait()
+def kill_proc(tag):
+    p = processes.get(tag)
+    if p and p.poll() is None:
+        p.kill()
+        p.wait()
 
 
 try:
-    for i in range(1, worker + 1):
-        start(i)
+    for i in range(1, count + 1):
+        start_voter(i)
+    start_dynamic_worker(1)
+
     first = wait(ready)
     print("first leader", first, flush=True)
-    path = "/api/v1/namespaces/default/configmaps"
 
-    def put(name):
+    first_cert = server_cert_der(base + 50 + first) if use_tls else None
+    if use_tls:
+        # HTTPS through the dynamic worker's binary proxy must carry the exact same TLS cert!
+        assert server_cert_der(base + 101) == first_cert
+
+    cm_path = "/api/v1/namespaces/default/configmaps"
+
+    def put_cm(name, w_idx=1):
         return json.loads(
-            request(
-                worker,
-                path,
+            request_worker(
+                w_idx,
+                cm_path,
                 {
                     "kind": "ConfigMap",
                     "apiVersion": "v1",
                     "metadata": {"name": name},
                     "data": {"key": "text" * 512},
                 },
+                https=use_tls,
             )
         )
 
-    saved = put("durable")
+    saved = put_cm("durable")
     wait(
         lambda: any(
-            n["metadata"]["name"] == f"test-{worker}"
-            for n in json.loads(request(worker, "/api/v1/nodes"))["items"]
+            n["metadata"]["name"] == "dyn-worker-1"
+            for n in json.loads(request_worker(1, "/api/v1/nodes", https=use_tls))["items"]
         )
     )
-    print("worker registered", flush=True)
+    print("dynamic worker 1 registered", flush=True)
+
+    # Verify reverse NodeProxy stream from leader -> dynamic worker over binary datagrams!
+    blobs_resp = wait(
+        lambda: json.loads(
+            request_voter(first, "/api/v1/nodes/dyn-worker-1/proxy/blobs", https=use_tls)
+        )
+    )
+    assert isinstance(blobs_resp, dict), blobs_resp
+    print("reverse NodeProxy tunnel verified", flush=True)
+
+    # Dynamically add a second worker with zero voter reconfiguration!
+    start_dynamic_worker(2)
+    wait(
+        lambda: any(
+            n["metadata"]["name"] == "dyn-worker-2"
+            for n in json.loads(request_worker(2, "/api/v1/nodes", https=use_tls))["items"]
+        )
+    )
+    print("dynamic worker 2 joined seamlessly", flush=True)
+
     if count > 1:
-        kill(first)
+        kill_proc(f"v{first}")
         second = wait(ready)
         assert first != second
-        print("replacement", second, flush=True)
-        wait(lambda: json.loads(request(worker, path + "/durable")) == saved)
-        request(worker, path + "/durable", method="DELETE")
-        start(first)
-        time.sleep(2)
-        kill(second)
+        print("replacement leader", second, flush=True)
+
+        if use_tls:
+            # Shared voter-sealed TLS certificate must stay identical across leader failover!
+            assert server_cert_der(base + 50 + second) == first_cert
+            assert server_cert_der(base + 101) == first_cert
+            print("shared cluster TLS identity survived failover", flush=True)
+
+        wait(lambda: json.loads(request_worker(1, cm_path + "/durable", https=use_tls)) == saved)
+        request_worker(1, cm_path + "/durable", method="DELETE", https=use_tls)
+
+        start_voter(first)
+        time.sleep(1.5)
+        kill_proc(f"v{second}")
         third = wait(ready)
         assert third != second
         assert not any(
             x["metadata"]["name"] == "durable"
-            for x in json.loads(request(worker, path))["items"]
+            for x in json.loads(request_worker(2, cm_path, https=use_tls))["items"]
         )
         print("delete survived, leader", third, flush=True)
-        for i in range(1, worker):
+
+        # Remove majority: remaining minority voter must step down in-process
+        # (withdrawing /readyz and refusing writes WITHOUT crashing its process!)
+        for i in range(1, count + 1):
             if i != third:
-                kill(i)
+                kill_proc(f"v{i}")
+
+        wait(lambda: ready() is None, timeout=10)
+        assert processes[f"v{third}"].poll() is None, "minority voter crashed instead of stepping down cleanly"
         try:
-            put("minority")
+            put_cm("minority")
         except (OSError, urllib.error.HTTPError, http.client.HTTPException):
             pass
         else:
             raise AssertionError("minority accepted a write")
-        wait(lambda: processes[third].poll() == 75)
-        print("minority fenced", flush=True)
+        print("minority stepped down cleanly in-process", flush=True)
+
+        # Heal the quorum by restarting one peer -> cluster automatically recovers!
+        peer_to_revive = 1 if third != 1 else 2
+        start_voter(peer_to_revive)
+        if count >= 5:
+            for i in range(1, count + 1):
+                if i != third and i != peer_to_revive and len([k for k in range(1, count + 1) if processes[f"v{k}"].poll() is None]) <= count // 2:
+                    start_voter(i)
+        recovered = wait(ready)
+        recovered_cm = put_cm("post-heal")
+        assert recovered_cm["metadata"]["name"] == "post-heal"
+        print("quorum automatically healed with leader", recovered, flush=True)
 finally:
-    for i in processes:
-        kill(i)
+    for tag in list(processes):
+        kill_proc(tag)
     if sys.exc_info()[0] is None:
         shutil.rmtree(root)
