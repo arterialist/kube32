@@ -168,3 +168,30 @@ address reporting, roster checks and voter storage. Redundant leadership
 was tested on hosts. Separate hardware testing is still needed for
 multi-voter radio failover, storage power cuts, long-running wear, TLS
 across leadership changes and S31 interoperability.
+
+A follow-up test used the same pair on channel 11. With different link
+keys the worker did not register and open connections put pressure on its
+heap. The console reported insufficient memory for the IPC diagnostic
+command. After matching the keys and rebooting, the worker joined and
+completed five echo pod create/run/delete cycles.
+
+With the S3 hosting a standalone hotspot, the Atom also overflowed its
+8 KiB heartbeat stack on direct Wi-Fi. Three panics were captured while
+the API intermittently reported Ready. The S3 worker now uses 12 KiB on
+that path. After the change, both the Atom and an S31 running its existing
+firmware joined the hotspot as workers. All three nodes reported Ready.
+The Atom ran four direct API cycles, then three over the UDP link.
+The S31 ran echo and returned to zero pods, but its API object remained
+Terminating beyond 30 seconds and required force deletion during cleanup.
+Treat this as an unresolved interoperability issue.
+
+A mixed UDP run used the physical S3 and two independent simulator
+processes on one Mac. The S3 started the API, then restarted and rejoined
+the link. The reason for that restart was not established. Afterward,
+the first simulator served the API. A ConfigMap created on it retained
+its UID, resourceVersion (6) and data when that process was stopped and
+the second simulator took over with the S3 online. This exercised a
+physical participant in the remaining majority. The ConfigMap was
+created after the S3 restart, so this run does not demonstrate recovery
+of a write originally acknowledged by the board. Both simulators shared
+one host and the test used the LAN, not a three-board radio network.

@@ -267,9 +267,14 @@ bool Kubelet::start() {
     h_cfg.name = "k32_kubelet_hb";
     // A stale idle connection can require a full TLS handshake while
     // the heartbeat's status patch and HTTP buffers are still live.
-    // A no-PSRAM S3 can exhaust 8 KiB on the worker's loopback link.
-    const bool bridge = !config_.control_plane && config_.api_server_host == "127.0.0.1";
-    h_cfg.stack_size = config_.api_tls ? 14336 : (config_.task_stack_in_psram || bridge) ? 12288 : 8192;
+    // The Atom S3 Lite exhausts 8 KiB during heartbeats on both direct
+    // Wi-Fi and the loopback bridge. PSRAM is optional on this target.
+    bool large_stack = config_.task_stack_in_psram ||
+                       (!config_.control_plane && config_.api_server_host == "127.0.0.1");
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    if (!config_.control_plane) large_stack = true;
+#endif
+    h_cfg.stack_size = config_.api_tls ? 14336 : large_stack ? 12288 : 8192;
 #if defined(__riscv) && !defined(CONFIG_SPIRAM)
     // Reconnecting with a status patch live peaks at 9.1 KiB on RV32.
     if (config_.api_tls) h_cfg.stack_size = 12288;
