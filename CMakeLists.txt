@@ -176,6 +176,8 @@ else()
         src/net/mdns_discovery.cpp
         src/net/network_policy.cpp
         src/net/api_follow.cpp
+        src/cluster/link.cpp
+        src/cluster/quorum.cpp
         src/net/kubelet_endpoint.cpp
         src/controller/node_lifecycle_controller.cpp
         src/controller/deployment_controller.cpp
@@ -358,6 +360,18 @@ else()
     # Unit Test Targets & CTest Registration
     # ==========================================================================
     enable_testing()
+    add_executable(test_quorum tests/test_quorum.cpp)
+    target_link_libraries(test_quorum PRIVATE kube32_core)
+    add_test(NAME test_quorum COMMAND test_quorum)
+    set_tests_properties(test_quorum PROPERTIES TIMEOUT 30)
+    if(OpenSSL_FOUND AND TARGET kube32-sim)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_cluster_failover COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cluster_failover.py $<TARGET_FILE:kube32-sim>)
+            set_tests_properties(test_cluster_failover PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+        endif()
+    endif()
 
     # 1. OSAL Unit & Concurrency Tests
     add_executable(test_osal

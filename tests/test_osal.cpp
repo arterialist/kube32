@@ -202,28 +202,33 @@ void test_socket_loopback() {
     Socket server;
     assert(server.create(SocketType::Tcp));
     assert(server.set_reuse_addr(true));
-    assert(server.bind("127.0.0.1", 16443));
+    assert(server.bind("127.0.0.1", 0));
     assert(server.listen(5));
 
-    std::atomic<bool> client_done{false};
+    // Other cluster tests and the local worker proxy can use port 16443.
+    struct Client {
+        uint16_t port;
+        std::atomic<bool> done{false};
+    } state{server.local_port()};
+    assert(state.port != 0);
 
     Thread client_th;
     client_th.start([](void* arg) {
-        auto* done = static_cast<std::atomic<bool>*>(arg);
+        auto* state = static_cast<Client*>(arg);
         Thread::sleep_ms(20);
         Socket client;
         if (client.create(SocketType::Tcp)) {
-            if (client.connect("127.0.0.1", 16443, 2000)) {
+            if (client.connect("127.0.0.1", state->port, 2000)) {
                 const char msg[] = "PING";
                 client.send_all(msg, 4);
                 char buf[8] = {0};
                 client.recv(buf, 4);
                 if (std::memcmp(buf, "PONG", 4) == 0) {
-                    *done = true;
+                    state->done = true;
                 }
             }
         }
-    }, &client_done);
+    }, &state);
 
     std::string client_ip;
     uint16_t client_port = 0;
@@ -237,7 +242,7 @@ void test_socket_loopback() {
 
     accepted.send_all("PONG", 4);
     client_th.join();
-    assert(client_done.load());
+    assert(state.done.load());
     std::cout << "[PASS] test_socket_loopback" << std::endl;
 }
 

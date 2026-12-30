@@ -98,6 +98,11 @@ struct StoreOptions {
     // sets hal::node_storage_call, which moves them onto a stack in internal
     // RAM; unset, they run on the calling thread.
     std::function<void(const std::function<void()>&)> io_call{};
+    // Optional quorum backend. Invoked under the same lock as the CAS check.
+    uint64_t initial_revision{0};
+    using RestoreEntry = std::function<void(const std::string&, const std::string&, uint64_t)>;
+    std::function<void(const RestoreEntry&)> restore{};
+    std::function<bool(uint64_t, const std::string&, const std::string*)> replicate{};
 };
 
 // Readiness is cheap to sample even while the journal is syncing. A store

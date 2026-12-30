@@ -1,3 +1,4 @@
+#include "cluster/link.hpp"
 #include "osal/socket.hpp"
 #include "hal/sd_card.hpp"
 #include "hal/i2c_discovery.hpp"
@@ -1002,13 +1003,39 @@ int main(int argc, char* argv[]) {
     const std::string interp_check = interp_i64.empty() ? "ok" : "failed: " + interp_i64;
     std::cout << "[SIM] interpreter check: " << interp_check << std::endl;
 
+    kube32::cluster::Config link;
+    const char* roster = std::getenv("K32_LINK");
+    if (roster) {
+        if (const char* key = std::getenv("K32_LINK_KEY")) link.key = key;
+        if (const char* key = std::getenv("K32_VOTE_KEY")) link.voter_key = key;
+        link.directory = opts.data_dir;
+        link.api = opts.port;
+        if (const char* port = std::getenv("K32_PROXY_PORT")) {
+            char* end = nullptr;
+            long value = std::strtol(port, &end, 10);
+            if (*end || value < 1 || value > 65535) return 2;
+            link.proxy = static_cast<uint16_t>(value);
+        }
+        if (!link.parse(roster) || !link.api || !link.proxy ||
+            (link.id > link.voters) != (opts.role == "worker") ||
+            (link.voters > 1 && opts.enable_flash) || !kube32::cluster::start(link)) {
+            std::cerr << "[FATAL] invalid cluster link, voter state or socket binding" << std::endl;
+            return 2;
+        }
+        while (!kube32::cluster::elected()) {
+            if (!g_sim_running.load()) return 0;
+            kube32::osal::Thread::sleep_ms(50);
+        }
+    }
     if (opts.role == "worker") {
         // WORKER ROLE
         std::string master_host = "127.0.0.1";
         uint16_t master_port = 6443;
         bool secure_api = scoped || !opts.api_ca.empty() || opts.tls;
 
-        if (!opts.join_url.empty() && opts.join_url != "auto") {
+        if (roster) {
+            master_port = link.proxy;
+        } else if (!opts.join_url.empty() && opts.join_url != "auto") {
             if (!parse_join(opts.join_url, master_host, master_port, secure_api)) {
                 std::cerr << "[FATAL] Invalid --join endpoint. Use https://host:port with --api-ca or --tls.\n";
                 return 2;
@@ -1225,7 +1252,7 @@ int main(int argc, char* argv[]) {
         bool rebooting = false;
         while (g_sim_running.load()) {
             tick();
-            rejoin();
+            if (!roster) rejoin();
             if (worker_slots->reboot_requested()) {
                 std::cout << "[SIM] " << opts.node_name << " switched firmware slots: start kube32-sim again to boot it" << std::endl;
                 rebooting = true;
@@ -1294,6 +1321,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    kube32::cluster::configure_store(store_opts);
     auto store = kube32::storage::create_radix_store(store_opts);
 
     if (journal) {

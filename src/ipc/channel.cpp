@@ -1,3 +1,4 @@
+#include "cluster/link.hpp"
 #include "ipc/channel.hpp"
 #include "osal/system.hpp"
 #include "osal/thread.hpp"
@@ -444,6 +445,7 @@ private:
     }
 
     static void recv_callback(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+        if (info && data && len > 0 && cluster::radio_receive(info->src_addr, data, len)) return;
         // Runs on the Wi-Fi task: copy out and let the dispatcher thread parse it
         if (data && len >= static_cast<int>(K32C_HEADER_LEN + K32C_CRC_LEN) && len <= static_cast<int>(K32C_MAX_FRAME_LEN)) {
             ChannelManager::instance().enqueue_raw_frame((info && info->src_addr) ? info->src_addr : nullptr, data, static_cast<size_t>(len));
@@ -489,6 +491,13 @@ ChannelManager& ChannelManager::instance() {
 // construction completes, makes it the later one to be destroyed.
 ChannelManager::ChannelManager() { (void)VirtualChannelRoutingTable::instance(); }
 ChannelManager::~ChannelManager() { shutdown(); }
+
+bool ChannelManager::send_radio(const uint8_t* mac, const uint8_t* bytes, size_t size) {
+    NodeEndpoint endpoint{};
+    endpoint.is_espnow = true;
+    std::memcpy(endpoint.mac_address, mac, 6);
+    return transport_ && transport_->send_frame(endpoint, bytes, size) == IPC_OK;
+}
 
 bool ChannelManager::init(uint32_t node_id, uint16_t base_udp_port) {
     osal::LockGuard guard(mutex_);

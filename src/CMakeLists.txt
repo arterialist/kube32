@@ -125,6 +125,8 @@ set(KUBE32_APP_SRCS
     net/esp_emac_network_manager.cpp
     net/network_policy.cpp
     net/api_follow.cpp
+    cluster/link.cpp
+    cluster/quorum.cpp
     net/kubelet_endpoint.cpp
     osal/condition_variable_posix.cpp
     osal/mutex_posix.cpp
@@ -364,6 +366,8 @@ set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/app/egress_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/network_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/api_follow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/cluster/link.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/cluster/quorum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/kubelet_endpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/runtime/pod_assets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/api/firmware_api.cpp

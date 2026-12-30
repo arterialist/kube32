@@ -138,6 +138,7 @@ public:
     static void wifi_event(void* arg, esp_event_base_t base, int32_t id, void* data) {
         (void)base;
         auto* self = static_cast<EspNetworkManager*>(arg);
+        if (self->mode_ == NetworkMode::RadioOnly) return;
         if (id == WIFI_EVENT_STA_DISCONNECTED && self->mode_ != NetworkMode::SoftAP) {
             // The reason, once per change: 201 no AP with that name in range,
             // 15 or 204 a wrong password, 2 or 4 the AP dropped this station
@@ -297,6 +298,13 @@ public:
         }
         esp_timer_stop(roam_timer_);
         esp_timer_start_once(roam_timer_, k_roam_retry_us);
+    }
+
+    bool start_radio(unsigned channel) override {
+        mode_ = NetworkMode::RadioOnly;
+        return esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK &&
+               esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK &&
+               esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK;
     }
 
     bool start_station() override {

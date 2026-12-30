@@ -80,6 +80,7 @@ nav:
       - Scheduler and controllers: architecture/scheduler.md
       - Wasm runtime: architecture/wasm-runtime.md
       - Capability firewall: architecture/capability-firewall.md
+      - Cluster links and redundant control planes: architecture/cluster-link.md
       - Events between nodes: architecture/espnow-ipc.md
   - Reference:
       - Kubernetes API coverage: api-reference.md

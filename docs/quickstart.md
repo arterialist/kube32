@@ -145,9 +145,64 @@ After reboot, the Cardputer LCD displays `ready`, its node IP, and `http://<cont
 
 The control plane announces its API server address to workers on the same network over ESP-NOW and UDP. A worker whose control plane address gets no answer for 30 seconds switches to the address the control plane announces once a kube32 API server answers there. It stores that address beside the one set with `K32_CMD:API` and restarts, and goes back to the address set with `K32_CMD:API` when that one answers again. After a network change or a new DHCP lease, workers find the control plane again without `K32_CMD:API`. A `kube32-sim` worker does the same without a restart.
 
-Without stored Wi-Fi credentials, the control plane starts a WPA2 softAP named `Kube32-Cluster` at `192.168.4.1`. The control plane generates a password on first boot; run `K32_CMD:APPASS` on its console to print it. Send `K32_CMD:APPASS:<password>` to each worker so workers without other Wi-Fi credentials can join the access point.
+### Run on boards alone
 
-To run the cluster without a local network, keep both boards on that access point. Send `K32_CMD:WIFI:` to each board to erase stored credentials, and send `K32_CMD:API:auto` to the worker. Connect the control plane to the host computer over USB and run `kube32 gateway`. The gateway serves the API server at `http://127.0.0.1:6443` and the ingress at `http://127.0.0.1:8080`. Use `http://127.0.0.1:6443` as the server in step 3. If a worker on a connected link receives no response to pod syncs for 60 seconds, it disconnects from the access point and reconnects. If the control plane does not answer a minute later, the worker restarts its Wi-Fi driver (at most once a minute); after 5 unanswered driver restarts, the worker reboots. This clears the 802.11w keys of a restarted access point and recovers the connection when the control plane restarts.
+One board can host both the WPA2 network and the API. Choose the board with
+the most available PSRAM for the control plane. Assign roles explicitly.
+Auto selects control plane on **every** board with detected PSRAM. Two such
+boards can start independent clusters named `Kube32-Cluster` with different
+passwords. There is no leader election.
+
+Send one command at a time and wait for reboot after each setting. Use a
+private serial console for passwords. Check the role with `K32_CMD:STATUS`.
+
+| Order | Control plane | Each worker |
+| --- | --- | --- |
+| 1 | `K32_CMD:ROLE:control-plane` | `K32_CMD:ROLE:worker` |
+| 2 | `K32_CMD:APPASS` prints the generated key | `K32_CMD:APPASS:<same-key>` |
+| 3 | `K32_CMD:LOCAL:on` | `K32_CMD:LOCAL:on` |
+
+On firmware with LOCAL support, this persists across power cycles. It ignores
+saved Wi-Fi credentials, AP disablement and worker API overrides, and suspends
+API address following. `K32_CMD:LOCAL:off` restores automatic network selection
+on that board. Role and AP password changes persist separately. On older
+firmware replace step 3 with `K32_CMD:WIFI:` on every board and then
+`K32_CMD:API:auto` on workers. This **erases** saved network and worker API
+settings. Keep API authentication and TLS credentials consistent with the
+chosen control plane. The Wi-Fi key only grants network access.
+
+Expect the control plane at `192.168.4.1`, workers with distinct DHCP addresses
+on that subnet and worker logs targeting `192.168.4.1:6443`. To verify,
+join the hotspot and follow step 3 below with that address. Check
+`kubectl get nodes -o wide` for one Ready row per board. Power-cycle the
+control plane and check again after workers reconnect. The cluster runs
+without a computer. For optional management without joining the hotspot,
+run `kube32 gateway` over USB as described in [Cluster access](cluster-access.md).
+Preload workloads that need external downloads. Without network time,
+`K32_CMD:TIME:<RFC3339>` can seed an unset clock.
+
+#### Network choices
+
+| API host | Worker network | Limits |
+| --- | --- | --- |
+| Board, AP only | Board hotspot | Three clients total, including management devices. No upstream required. |
+| Board, AP plus station | Hotspot, external LAN, or both | Keep LOCAL off on the host, set WIFI and AP:on. Four hotspot clients. Use the AP address on the hotspot and the station address on the LAN. Uplink channel changes can interrupt clients. NAT does not give LAN peers direct routes to hotspot workers. Avoid overlapping subnets. |
+| Board, station only | Shared LAN | Set WIFI and AP:off. The router must allow peer traffic. |
+| Computer running kube32-sim | Reachable LAN or computer hotspot | Use the computer's reachable API address. Host must stay on. |
+| Ethernet-capable board | Routed IP network | Requires a supported Ethernet interface and firmware. USB console alone provides no worker network. |
+
+For boards without a shared IP network, the experimental
+[cluster link](architecture/cluster-link.md) carries the kubelet API over
+ESP-NOW and supports multiple voting control planes. It can also run over
+UDP. The existing [pod message channel](architecture/espnow-ipc.md) alone
+does not register workers.
+
+#### Reconnection
+
+A station reporting reason 201 could not find the configured AP. Check for
+saved uplink settings first. For reasons 15 or 204 check the shared key.
+An address of `0.0.0.0` means the station has no usable IPv4 address yet.
+After DHCP, check the worker API destination and credentials. If a worker on a connected link receives no response to pod syncs for 60 seconds, it disconnects from the access point and reconnects. If the control plane does not answer a minute later, the worker restarts its Wi-Fi driver (at most once a minute); after 5 unanswered driver restarts, the worker reboots. This clears the 802.11w keys of a restarted access point and recovers the connection when the control plane restarts.
 
 ### 3. Configure kubectl and deploy Tessera
 

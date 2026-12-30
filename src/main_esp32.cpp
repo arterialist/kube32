@@ -1,3 +1,4 @@
+#include "cluster/link.hpp"
 // Kube32 firmware entry point.
 //
 // One image boots both cluster roles. A board with PSRAM becomes the control
@@ -1486,6 +1487,46 @@ void console_task(void* arg) {
                     l = snprintf(buf, sizeof(buf), "K32_ERR no firmware slots\n");
                 }
                 con.write(buf, static_cast<size_t>(l));
+            } else if (line.rfind("K32_CMD:LINK:", 0) == 0 || line.rfind("K32_CMD:LINKKEY:", 0) == 0 ||
+                       line.rfind("K32_CMD:VOTEKEY:", 0) == 0) {
+                const bool roster = line.rfind("K32_CMD:LINK:", 0) == 0;
+                const char* key = roster ? "link" : line[8] == 'V' ? "votekey" : "linkkey";
+                auto value = line.substr(roster ? 13 : 16);
+                if (value == "off") value.clear();
+                kube32::cluster::Config cfg;
+                if (value.size() > 128 || (!value.empty() && (roster ?
+                        (!cfg.parse(value) || (cfg.id <= cfg.voters) != ident.is_control_plane ||
+                        read_nvs_str("linkkey").empty() || (cfg.voters > 1 && ident.is_control_plane &&
+                        (!ident.has_psram || read_nvs_str("votekey").empty()))) :
+                        !kube32::osal::Sha256::valid_hex(value)))) {
+                    constexpr char msg[] = "K32_ERR check link roster, role and keys\n";
+                    con.write(msg, sizeof msg - 1);
+                } else if (write_nvs_str(key, value) != ESP_OK) {
+                    constexpr char msg[] = "K32_ERR link storage failed\n";
+                    con.write(msg, sizeof msg - 1);
+                } else {
+                    constexpr char msg[] = "K32_OK link setting stored\n";
+                    con.write(msg, sizeof msg - 1);
+                    if (roster) {
+                        vTaskDelay(pdMS_TO_TICKS(200));
+                        esp_restart();
+                    }
+                }
+            } else if (line == "K32_CMD:LOCAL:on" || line == "K32_CMD:LOCAL:off") {
+                const bool enable = line == "K32_CMD:LOCAL:on";
+                if (enable && !ident.is_control_plane && !valid_ap_password(read_nvs_str("appass"))) {
+                    constexpr char msg[] = "K32_ERR set K32_CMD:APPASS:<password> first\n";
+                    con.write(msg, sizeof msg - 1);
+                } else if (write_nvs_str("local_only", enable ? "on" : "") != ESP_OK) {
+                    constexpr char msg[] = "K32_ERR cannot store local mode\n";
+                    con.write(msg, sizeof msg - 1);
+                } else {
+                    constexpr char msg[] = "K32_OK network mode stored, rebooting\n";
+                    con.write(msg, sizeof msg - 1);
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                    if (s_board) s_board->shutdown();
+                    esp_restart();
+                }
             } else if (line == "K32_CMD:APPASS") {
                 const std::string pass = read_nvs_str("appass");
                 const std::string out = pass.empty() ? "K32_ERR no cluster access point password stored\n" : "K32_APPASS " + pass + "\n";
@@ -2356,11 +2397,25 @@ void cluster_task(void* pv) {
     // the cluster access point. A worker there dials K32_CMD:API:<host>, its
     // home address, or an address its control plane announced that answered
     // when the home address was silent ("apifollow", net::ApiFollower).
-    bool uplink = read_nvs_wifi(uplink_ssid, uplink_pass);
-    std::string api_home = read_nvs_str("api");
+    kube32::cluster::Config link;
+    esp_err_t link_status = ESP_OK;
+    auto roster = read_nvs_str("link", &link_status);
+    if (link_status != ESP_OK && link_status != ESP_ERR_NVS_NOT_FOUND) {
+        settings_error("cluster link", link_status);
+        return;
+    }
+    const bool linked = !roster.empty();
+    const bool valid_link = !linked || (link.parse(roster) && (link.id <= link.voters) == ident.is_control_plane);
+    const bool radio = linked && link.radio_channel();
+    const bool replicated = linked && link.voters > 1 && ident.is_control_plane;
+    const bool local_only = read_nvs_str("local_only") == "on";
+    if (local_only) printf("[NET] local only: ignoring saved uplink and API addresses\n");
+    bool uplink = !radio && !local_only && read_nvs_wifi(uplink_ssid, uplink_pass);
+    std::string api_home = local_only ? "" : read_nvs_str("api");
     if (api_home.empty()) api_home = "192.168.4.1";
-    std::string api_host = read_nvs_str("apifollow");
+    std::string api_host = local_only ? "" : read_nvs_str("apifollow");
     if (api_host.empty()) api_host = api_home;
+    if (linked) api_host = "127.0.0.1";
     // K32_CMD:AP:off turns the cluster access point off (uplink only), useful
     // when a misbehaving station keeps flapping and disturbing the radio.
     bool ap_enabled = true;
@@ -2376,7 +2431,7 @@ void cluster_task(void* pv) {
     if (uplink) {
         wifi_cfg.ssid = uplink_ssid;
         wifi_cfg.password = uplink_pass;
-    } else if (!ident.is_control_plane && ap_password.empty()) {
+    } else if (!radio && !ident.is_control_plane && ap_password.empty()) {
         printf("[NET] no password for the cluster access point: send K32_CMD:APPASS:<password> "
                "(K32_CMD:APPASS on the control plane prints it)\n");
     }
@@ -2399,7 +2454,10 @@ void cluster_task(void* pv) {
     net_mgr = kube32::net::create_network_manager();
 #endif
     net_mgr->init(wifi_cfg);
-    if (ident.is_control_plane) {
+    bool radio_started = false;
+    if (radio) {
+        radio_started = net_mgr->start_radio(link.radio_channel());
+    } else if (ident.is_control_plane) {
         if (uplink && !ap_enabled) net_mgr->start_station();
         else if (uplink) net_mgr->start_station_and_softap();
         else net_mgr->start_softap();
@@ -2407,7 +2465,7 @@ void cluster_task(void* pv) {
         net_mgr->start_station();
     }
     std::string ip = net_mgr->get_ip_address();
-    printf("[NET] %s ip=%s%s\n", net_mgr->current_mode() == kube32::net::NetworkMode::Station ? "station" : "softap", ip.c_str(), uplink ? " (+uplink)" : "");
+    printf("[NET] %s ip=%s%s\n", radio ? "radio only" : net_mgr->current_mode() == kube32::net::NetworkMode::Station ? "station" : "softap", ip.c_str(), uplink ? " (+uplink)" : "");
     log_memory("after wifi");
 #if CONFIG_HEAP_USE_HOOKS
     heapwatch_arm_at_boot();
@@ -2450,6 +2508,36 @@ void cluster_task(void* pv) {
     // The dispatcher queues messages for the pods' event thread and runs no
     // pod code: its stack holds about 3 KB of native frames
     kube32::ipc::ChannelManager::instance().start_background(3000, ident.has_psram ? 8192 : 4096, ident.has_psram);
+
+    bool console_started = false;
+    if (linked) {
+        link.key = read_nvs_str("linkkey");
+        link.voter_key = read_nvs_str("votekey");
+        link.proxy = 6443;
+        link.directory = kube32::hal::node_storage_path("quorum");
+        bool ok = valid_link && (!radio || radio_started) &&
+                  (!replicated || (ident.has_psram && !link.directory.empty() && kube32::hal::node_storage_make_dirs(link.directory))) &&
+                  kube32::cluster::start(link);
+        printf("[LINK] %s id=%u voters=%u\n", ok ? "started" : "failed", link.id, link.voters);
+        if (!ok || !kube32::cluster::elected()) {
+            // Standbys own no API or controllers. Keep a serial recovery path.
+            console.init(ident.board && ident.board->usb_only_console());
+            console_started = true;
+            std::string input;
+            while (!ok || !kube32::cluster::elected()) {
+                char data[64];
+                int count = console.read(data, sizeof data, 50);
+                for (int i = 0; i < count; ++i) {
+                    if (data[i] == '\n' || data[i] == '\r') {
+                        if (input == "K32_CMD:LINK:off" && write_nvs_str("link", "") == ESP_OK) esp_restart();
+                        input.clear();
+                    } else if (input.size() < 64) input += data[i];
+                }
+                kube32::osal::System::feed_watchdog();
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
+    }
 
     // Local image registry
     {
@@ -2552,7 +2640,7 @@ void cluster_task(void* pv) {
         const kube32::hal::NodeStorageInfo storage_info = kube32::hal::node_storage_info();
         const std::string journal_dir = kube32::hal::node_storage_path("store");
         const std::string journal_file = journal_dir + "/journal.img";
-        if (storage_info.medium == kube32::hal::StorageMedium::InternalFlash) {
+        if (!replicated && storage_info.medium == kube32::hal::StorageMedium::InternalFlash) {
             // Not a file on the FAT volume: FATFS rewrites a file's directory
             // entry on every sync and wear levelling rewrites a sector by
             // erasing it first, so a reset between the two loses the whole
@@ -2583,7 +2671,7 @@ void cluster_task(void* pv) {
                 s_journal_location = "partition:journal";
             }
         }
-        if (!journal && !journal_dir.empty() && kube32::hal::node_storage_make_dirs(journal_dir)) {
+        if (!replicated && !journal && !journal_dir.empty() && kube32::hal::node_storage_make_dirs(journal_dir)) {
             // 1 MiB on internal flash without a journal partition (an older
             // partition table), 4 MiB on a card
             const size_t journal_bytes = storage_info.medium == kube32::hal::StorageMedium::SdCard ? 4u << 20 : 1u << 20;
@@ -2594,13 +2682,16 @@ void cluster_task(void* pv) {
                        "which a reset during a write can lose (flash the current partitions.csv)\n");
             }
         }
-        if (journal) {
+        if (replicated) {
+            printf("[STORE] using quorum journal\n");
+        } else if (journal) {
             store_opts.enable_flash_persistence = true;
             store_opts.flash_region = journal.get();
         } else {
             printf("[STORE] no journal (node storage: %s): cluster state is kept in RAM only\n",
                    storage_info.error.empty() ? "not mounted" : storage_info.error.c_str());
         }
+        kube32::cluster::configure_store(store_opts);
         store = kube32::storage::create_radix_store(store_opts);
         if (journal) {
             const uint64_t t0 = kube32::osal::System::get_uptime_ms();
@@ -2898,11 +2989,11 @@ void cluster_task(void* pv) {
             }
         }
         // The control plane may sit on another access point: reach it over UDP too
-        kube32::ipc::ChannelManager::instance().add_seed_peer(api_host, 7400);
+        if (!linked) kube32::ipc::ChannelManager::instance().add_seed_peer(api_host, 7400);
         // A control plane that has moved, or one without ESP-NOW such as a
         // Linux board, has no address for this worker: the broadcast reaches
         // it, it adds this worker as a peer and its HELLO announces its address
-        kube32::ipc::ChannelManager::instance().add_seed_peer("255.255.255.255", 7400);
+        if (!radio) kube32::ipc::ChannelManager::instance().add_seed_peer("255.255.255.255", 7400);
 
         // The pod HTTP server: the ingress controller and other nodes' service
         // calls reach request-handling pods here, and it is the kubelet
@@ -3016,7 +3107,7 @@ void cluster_task(void* pv) {
     log_memory("cluster services up");
 
     // Console on a small task of its own
-    console.init(ident.board && ident.board->usb_only_console());   // USB only on boards sharing UART0 pins (Cardputer), else USB + UART0
+    if (!console_started) console.init(ident.board && ident.board->usb_only_console());   // USB only on boards sharing UART0 pins (Cardputer), else USB + UART0
     if (ingress) s_ingress_server = ingress->server();
     {
         kube32::app::ConsoleRelayOptions ro;
@@ -3180,7 +3271,7 @@ void cluster_task(void* pv) {
                     esp_restart();
                 }
             }
-            if (!ident.is_control_plane && kubelet && iter % 10 == 0) {
+            if (!linked && !ident.is_control_plane && kubelet && iter % 10 == 0) {
                 // A station can stay associated with an access point that no
                 // longer knows it: a control plane that restarts its AP within
                 // the beacon timeout drops the worker's frames while its beacons
@@ -3217,21 +3308,23 @@ void cluster_task(void* pv) {
                 // changed), once a kube32 API server answers there. The worker
                 // stores the address followed beside its home address and
                 // starts again with it.
-                static kube32::net::ApiFollower follower(api_home, api_host, read_nvs_str("apicp"));
-                const std::string known = follower.control_plane();
-                const std::string next = follower.poll(now, contact, quiet_since,
-                    kube32::ipc::ChannelManager::instance().api_announcements(), [&](const std::string& host) {
-                        kube32::osal::System::feed_watchdog();
-                        return net_mgr->station_has_ip() && kube32::net::api_server_answers(
-                            host, 6443, kube32::net::kApiProbeTimeoutMs, kubelet_cfg.api_tls.get());
-                    });
-                if (follower.control_plane() != known) write_nvs_str("apicp", follower.control_plane());
-                if (!next.empty()) {
-                    write_nvs_str("apifollow", next == api_home ? std::string() : next);
-                    printf("[NET] no answer from %s; %s %s answers, restarting with it\n", api_host.c_str(),
-                           next == api_home ? "the home address" : "the announced address", next.c_str());
-                    fflush(stdout);
-                    esp_restart();
+                if (!local_only) {
+                    static kube32::net::ApiFollower follower(api_home, api_host, read_nvs_str("apicp"));
+                    const std::string known = follower.control_plane();
+                    const std::string next = follower.poll(now, contact, quiet_since,
+                        kube32::ipc::ChannelManager::instance().api_announcements(), [&](const std::string& host) {
+                            kube32::osal::System::feed_watchdog();
+                            return net_mgr->station_has_ip() && kube32::net::api_server_answers(
+                                host, 6443, kube32::net::kApiProbeTimeoutMs, kubelet_cfg.api_tls.get());
+                        });
+                    if (follower.control_plane() != known) write_nvs_str("apicp", follower.control_plane());
+                    if (!next.empty()) {
+                        write_nvs_str("apifollow", next == api_home ? std::string() : next);
+                        printf("[NET] no answer from %s; %s %s answers, restarting with it\n", api_host.c_str(),
+                               next == api_home ? "the home address" : "the announced address", next.c_str());
+                        fflush(stdout);
+                        esp_restart();
+                    }
                 }
                 if (now - heard > 60000 && !rejoined && net_mgr->station_has_ip()) {
                     printf("[NET] no answer from the control plane for %u s on a connected link, joining the access point again\n",

@@ -267,7 +267,9 @@ bool Kubelet::start() {
     h_cfg.name = "k32_kubelet_hb";
     // A stale idle connection can require a full TLS handshake while
     // the heartbeat's status patch and HTTP buffers are still live.
-    h_cfg.stack_size = config_.api_tls ? 14336 : config_.task_stack_in_psram ? 12288 : 8192;
+    // A no-PSRAM S3 can exhaust 8 KiB on the worker's loopback link.
+    const bool bridge = !config_.control_plane && config_.api_server_host == "127.0.0.1";
+    h_cfg.stack_size = config_.api_tls ? 14336 : (config_.task_stack_in_psram || bridge) ? 12288 : 8192;
 #if defined(__riscv) && !defined(CONFIG_SPIRAM)
     // Reconnecting with a status patch live peaks at 9.1 KiB on RV32.
     if (config_.api_tls) h_cfg.stack_size = 12288;
@@ -1748,7 +1750,9 @@ void Kubelet::build_running_patch(const LocalPodRecord& rec, std::string& patch,
     send_start_time = !rec.start_time_set && !since.empty();
     patch.clear();
     patch.reserve(640);
-    patch += "{\"status\":{\"phase\":\"Running\",\"podIP\":\"" + rec.pod_ip + "\",\"hostIP\":\"" + config_.node_ip + "\",";
+    patch += "{\"status\":{\"phase\":\"Running\",";
+    if (!rec.pod_ip.empty() && rec.pod_ip != "0.0.0.0") patch += "\"podIP\":\"" + rec.pod_ip + "\",";
+    if (!config_.node_ip.empty() && config_.node_ip != "0.0.0.0") patch += "\"hostIP\":\"" + config_.node_ip + "\",";
     if (send_start_time) patch += "\"startTime\":\"" + since + "\",";
     patch += "\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Initialized\",\"status\":\"True\"}";
     for (const auto* type : {"ContainersReady", "Ready"}) {

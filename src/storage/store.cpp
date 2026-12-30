@@ -92,6 +92,12 @@ public:
     explicit RadixStore(StoreOptions options = {})
         : options_(std::move(options)),
           journal_(options_.base_path) {
+        if (options_.restore) {
+            current_version_ = options_.initial_revision;
+            options_.restore([this](const auto& k, const auto& v, uint64_t rev) {
+                if (!tree_.put(k, v, rev, is_key_ephemeral(k), false)) std::abort();
+            });
+        }
         if (options_.enable_flash_persistence && options_.flash_region) {
             state_ = JournalState::Unrecovered;
             log_ = std::make_unique<FlashLog>(*options_.flash_region, options_.max_value_size_bytes + 1024);
@@ -141,6 +147,8 @@ public:
                 rec = record_bytes_locked(key, bytes, on_flash);
             }
 
+            if (options_.replicate && !options_.replicate(current_version_ + 1, key, nullptr))
+                return Status::InternalError("quorum delete failed");
             if (!tree_.remove(key)) {
                 return Status::NotFound();
             }
@@ -385,7 +393,10 @@ private:
                 slot = reserve_flush_locked(key);
             }
 
+            if (options_.replicate && !options_.replicate(new_ver, key, &stored))
+                return Status::InternalError("quorum write failed or image full");
             if (!tree_.put_shared(key, std::move(value), new_ver, !persist, overwrite)) {
+                if (options_.replicate) std::abort(); // restart from the committed image
                 return Status::InternalError("Failed inserting key into state store index");
             }
             current_version_ = new_ver;

@@ -289,6 +289,7 @@ constexpr const char* K32C_SUBS_TOPIC = "k32.subs";
 class ChannelManager {
 public:
     static ChannelManager& instance();
+    bool send_radio(const uint8_t* mac, const uint8_t* bytes, size_t size);
 
     bool init(uint32_t node_id = 0, uint16_t base_udp_port = 7400);
     void shutdown();
